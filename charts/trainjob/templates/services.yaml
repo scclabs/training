@@ -16,22 +16,3 @@ spec:
       targetPort: webhook
       protocol: TCP
 {{- end }}
-{{- if .Values.ui.enabled }}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ include "trainjob.uiServiceName" . }}
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
-spec:
-  type: ClusterIP
-  selector:
-    {{- include "trainjob.selectorLabels" . | nindent 4 }}
-  ports:
-    - name: http
-      port: 80
-      targetPort: ui
-      protocol: TCP
-{{- end }}

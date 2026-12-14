@@ -52,9 +52,6 @@ const (
 
 	// GroupIndexField indexes child TrainTasks by TrainTaskGroup label.
 	GroupIndexField = "metadata.labels.group"
-
-	// BenchmarkSuiteIndexField indexes child TrainTasks by BenchmarkSuite label.
-	BenchmarkSuiteIndexField = "metadata.labels.benchmark-suite"
 )
 
 // ExtractModelCacheRefs returns "<namespace>/<modelCache>" keys for every modelMount.
@@ -127,14 +124,6 @@ func ExtractGroupLabel(rawObj client.Object) []string {
 	return nil
 }
 
-// ExtractBenchmarkSuiteLabel indexes a TrainTask by its owning BenchmarkSuite label.
-func ExtractBenchmarkSuiteLabel(rawObj client.Object) []string {
-	if suite := rawObj.GetLabels()[BenchmarkSuiteLabel]; suite != "" {
-		return []string{suite}
-	}
-	return nil
-}
-
 // RegisterTrainTaskFieldIndexes registers all O(1) field indexes used by TrainTaskReconciler.
 func RegisterTrainTaskFieldIndexes(ctx context.Context, indexer client.FieldIndexer) error {
 	entries := []struct {
@@ -158,7 +147,7 @@ func RegisterTrainTaskFieldIndexes(ctx context.Context, indexer client.FieldInde
 	return nil
 }
 
-// trainTaskEventPredicate triggers TrainTask reconciliation on spec/action/label/deletion changes,
+// trainTaskEventPredicate triggers TrainTask reconciliation on spec/label/deletion changes,
 // suppressing self-induced status-update reconcile storms.
 func trainTaskEventPredicate() predicate.Predicate {
 	return predicate.Funcs{
@@ -172,9 +161,6 @@ func trainTaskEventPredicate() predicate.Predicate {
 				return true
 			}
 			if e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() {
-				return true
-			}
-			if e.ObjectOld.GetAnnotations()[AnnotationAction] != e.ObjectNew.GetAnnotations()[AnnotationAction] {
 				return true
 			}
 			return !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
@@ -226,7 +212,8 @@ func podEventPredicate() predicate.Predicate {
 				podReady(oldPod) != podReady(newPod) {
 				return true
 			}
-			return containerWaitOrTermChanged(oldPod.Status.ContainerStatuses, newPod.Status.ContainerStatuses)
+			return containerWaitOrTermChanged(oldPod.Status.ContainerStatuses, newPod.Status.ContainerStatuses) ||
+				containerWaitOrTermChanged(oldPod.Status.InitContainerStatuses, newPod.Status.InitContainerStatuses)
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}
@@ -313,7 +300,7 @@ func modelCacheFingerprint(u *unstructured.Unstructured) string {
 }
 
 // specOrDeletionPredicate fires on Create, Delete, Generation change, or DeletionTimestamp change,
-// eliminating status-update self-triggers for TrainTaskGroup and BenchmarkSuite.
+// eliminating status-update self-triggers for TrainTaskGroup.
 func specOrDeletionPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return true },
@@ -344,26 +331,6 @@ func groupChildEventPredicate() predicate.Predicate {
 			return classifyPhase(oldTK) != classifyPhase(newTK) ||
 				oldTK.Status.Phase != newTK.Status.Phase && (oldTK.Status.Phase == trainjobv1alpha1.PhaseStopped || newTK.Status.Phase == trainjobv1alpha1.PhaseStopped) ||
 				oldTK.Spec.WantsRunning() != newTK.Spec.WantsRunning() ||
-				oldTK.DeletionTimestamp.IsZero() != newTK.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(_ event.GenericEvent) bool { return false },
-	}
-}
-
-// benchmarkChildEventPredicate wakes BenchmarkSuite only when a child TrainTask's
-// phase, suspend state, or deletion changes.
-func benchmarkChildEventPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(_ event.CreateEvent) bool { return true },
-		DeleteFunc: func(_ event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldTK, ok1 := e.ObjectOld.(*trainjobv1alpha1.TrainTask)
-			newTK, ok2 := e.ObjectNew.(*trainjobv1alpha1.TrainTask)
-			if !ok1 || !ok2 {
-				return true
-			}
-			return oldTK.Status.Phase != newTK.Status.Phase ||
-				oldTK.Spec.Suspend != newTK.Spec.Suspend ||
 				oldTK.DeletionTimestamp.IsZero() != newTK.DeletionTimestamp.IsZero()
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },

@@ -63,6 +63,7 @@ delete_tasks() { k delete traintask "$@" --ignore-not-found --wait=false >/dev/n
 # objects still terminating from an earlier run make the operator observe a
 # round it did not start and charge it as a preemption.
 reset_namespace() {
+  k delete traintaskgroup --all --wait=true --timeout=120s >/dev/null 2>&1 || true
   k delete traintask --all --wait=true --timeout=180s >/dev/null 2>&1 || true
   local left
   for _ in $(seq 1 60); do
@@ -147,6 +148,95 @@ queue_scenario() { # queue_scenario LABEL QUEUE_FILE TASK1 TASK2 TASK3
 s05_queue() { queue_scenario 05-queue examples/kueue/queues-gpu-small.yaml verify-queue-1 verify-queue-2 verify-queue-3; }
 s06_queue_cpu() { queue_scenario 06-queue-cpu examples/kueue/queues-cpu.yaml verify-queue-cpu-1 verify-queue-cpu-2 verify-queue-cpu-3; }
 
+s07_multirole() {
+  echo "== 07 multi-role Ray + Leader completion + endpoints + native sidecar"
+  k apply -f "$V/07-multirole-sidecar-endpoints.yaml" >/dev/null
+  if expect verify-multirole "Running" 300 has_phase verify-multirole Running; then
+    local eps
+    eps=$(field verify-multirole '{.status.endpoints[*].port}')
+    check "endpoints expose 8080 and 8081" bash -c "echo '$eps' | grep -q 8080 && echo '$eps' | grep -q 8081"
+  fi
+  if expect verify-multirole "Succeeded (Leader completion)" 300 has_phase verify-multirole Succeeded; then
+    check "meteredSeconds > 0" test "$(field verify-multirole '{.status.meteredSeconds}')" -gt 0
+  fi
+  delete_tasks verify-multirole
+}
+
+s08_debug_hold() {
+  echo "== 08 debug hold-on-failure + live exec + declarative release"
+  k apply -f "$V/08-debug-hold.yaml" >/dev/null
+  if expect verify-debug-hold "DebugHolding" 300 has_phase verify-debug-hold DebugHolding; then
+    local pod
+    pod=$(field verify-debug-hold '{.status.workers[0].name}')
+    check "kubectl exec reads exit code 42" bash -c "test \"\$(kubectl -n '$NS' exec '$pod' -c node -- cat /tmp/.trainjob-debug-holding)\" = 42"
+    k patch traintask verify-debug-hold --type=merge -p '{"spec":{"debug":{"release":true}}}' >/dev/null
+    if expect verify-debug-hold "Failed after release" 180 has_phase verify-debug-hold Failed; then
+      check "reason = RestartsExhausted" test "$(field verify-debug-hold '{.status.reason}')" = RestartsExhausted
+      check "segment endReason = ExitCode" test "$(field verify-debug-hold '{.status.segments[0].endReason}')" = ExitCode
+    fi
+  fi
+  delete_tasks verify-debug-hold
+}
+
+s09_preflight() {
+  echo "== 09 preflight check pass & fail budget isolation"
+  k apply -f "$V/09-preflight.yaml" >/dev/null
+  expect verify-preflight-pass "Succeeded" 300 has_phase verify-preflight-pass Succeeded || true
+  if expect verify-preflight-fail "Interrupted (NodeFailuresExhausted)" 300 has_phase verify-preflight-fail Interrupted; then
+    local rc excluded
+    rc=$(field verify-preflight-fail '{.status.restartCount}')
+    excluded=$(field verify-preflight-fail '{.status.excludedNodes[0]}')
+    check "reason = NodeFailuresExhausted" test "$(field verify-preflight-fail '{.status.reason}')" = NodeFailuresExhausted
+    check "nodeFailureCount = 1" test "$(field verify-preflight-fail '{.status.nodeFailureCount}')" = 1
+    check "restartCount = 0" test "${rc:-0}" = 0
+    check "failed node excluded" test -n "$excluded"
+  fi
+  delete_tasks verify-preflight-pass verify-preflight-fail
+  kubectl delete nodereports.nodehealth.scclabs.dev -l "trainjob.scclabs.dev/task=verify-preflight-fail" --ignore-not-found >/dev/null 2>&1 || true
+}
+
+s10_elastic_spot() {
+  echo "== 10 elastic scale-down (2 -> 1) + Spot capacity tier"
+  k apply -f "$V/10-elastic-spot.yaml" >/dev/null
+  if expect verify-elastic-spot "Running round 1 with 2 workers" 300 has_phase verify-elastic-spot Running; then
+    check "currentWorkers = 2" test "$(field verify-elastic-spot '{.status.currentWorkers}')" = 2
+    local bad_node
+    bad_node=$(field verify-elastic-spot '{.status.workers[1].node}')
+    k patch traintask verify-elastic-spot --type=merge -p "{\"spec\":{\"excludedNodes\":[\"$bad_node\"]}}" >/dev/null
+    if expect verify-elastic-spot "Succeeded after ElasticScaleDown" 300 has_phase verify-elastic-spot Succeeded; then
+      check "currentWorkers shrunk to 1" test "$(field verify-elastic-spot '{.status.currentWorkers}')" = 1
+      check "segment capacityType = Spot" test "$(field verify-elastic-spot '{.status.segments[0].capacityType}')" = Spot
+    fi
+  fi
+  delete_tasks verify-elastic-spot
+  kubectl delete nodereports.nodehealth.scclabs.dev -l "trainjob.scclabs.dev/task=verify-elastic-spot" --ignore-not-found >/dev/null 2>&1 || true
+}
+
+s11_batch_group() {
+  echo "== 11 batch TrainTaskGroup override preservation + maxParallelism + failFast"
+  k apply -f "$V/11-batch-group.yaml" >/dev/null
+  if expect_group() {
+    local end=$((SECONDS + 300))
+    until [[ "$(k get traintaskgroup verify-batch-group -o jsonpath='{.status.phase}' 2>/dev/null || true)" == "Failed" ]]; do
+      ((SECONDS < end)) || return 1
+      sleep 3
+    done
+  }; expect_group; then
+    echo "  PASS verify-batch-group: Failed (failFast)"
+    check "m1 inherited autoRestart=false" test "$(field verify-batch-group-m1 '{.spec.faultTolerance.autoRestart}')" = false
+    check "m1 succeeded" has_phase verify-batch-group-m1 Succeeded
+    check "m2 failed" has_phase verify-batch-group-m2 Failed
+    check "m3 kept Stopped by failFast" has_phase verify-batch-group-m3 Stopped
+    local m3_started
+    m3_started=$(field verify-batch-group-m3 '{.status.startedAt}')
+    check "m3 never started" test -z "$m3_started"
+  else
+    echo "  FAIL verify-batch-group: did not reach Failed"
+    FAILS=$((FAILS + 1))
+  fi
+  k delete traintaskgroup verify-batch-group --ignore-not-found --wait=false >/dev/null
+}
+
 main() {
   ensure_namespace
   selected 01 && { reset_namespace; s01_basic; }
@@ -155,6 +245,11 @@ main() {
   selected 04 && { reset_namespace; s04_max_runtime; }
   selected 05 && { reset_namespace; s05_queue; }
   selected 06 && { reset_namespace; s06_queue_cpu; }
+  selected 07 && { reset_namespace; s07_multirole; }
+  selected 08 && { reset_namespace; s08_debug_hold; }
+  selected 09 && { reset_namespace; s09_preflight; }
+  selected 10 && { reset_namespace; s10_elastic_spot; }
+  selected 11 && { reset_namespace; s11_batch_group; }
   echo
   if ((FAILS > 0)); then
     echo "RESULT: $FAILS assertion(s) failed"

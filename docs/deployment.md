@@ -2,16 +2,15 @@
 
 ## 前置条件
 
-1. Kubernetes ≥ 1.28，已安装 **Kubeflow Trainer v2** 与 **JobSet**。
-2. 如需成组排队，安装 **Kueue**（`kueue.x-k8s.io/v1beta2`）并在 `integrations.frameworks` 启用 `trainer.kubeflow.org/trainjob`。
-3. 默认启用 Webhook 证书与看板 TLS（依赖 **cert-manager** 与名为 `selfsigned-cluster-issuer` 的 `ClusterIssuer`）。
+1. Kubernetes ≥ 1.28（原生 Sidecar 与 Indexed Job 标签需要 1.28+），已安装 **Kubeflow Trainer v2** 与 **JobSet**。
+2. 如需成组排队与 TAS 拓扑感知调度，安装 **Kueue**（`kueue.x-k8s.io/v1beta2`）并在 `integrations.frameworks` 启用 `trainer.kubeflow.org/trainjob`。
+3. 默认启用 Webhook 证书（依赖 **cert-manager** 与名为 `selfsigned-cluster-issuer` 的 `ClusterIssuer`）。
 
 ## 安装 `trainjob`
 
 ```bash
 helm upgrade --install trainjob oci://ghcr.io/scclabs/charts/trainjob \
-  --namespace trainjob-system --create-namespace \
-  --set ingress.host=trainjob.example.com
+  --namespace trainjob-system --create-namespace
 ```
 
 集群无 cert-manager 时：
@@ -19,77 +18,44 @@ helm upgrade --install trainjob oci://ghcr.io/scclabs/charts/trainjob \
 ```bash
 helm upgrade --install trainjob oci://ghcr.io/scclabs/charts/trainjob \
   --namespace trainjob-system --create-namespace \
-  --set webhook.enabled=false --set ingress.enabled=false
+  --set webhook.enabled=false
 ```
 
 [`charts/trainjob/values.yaml`](../charts/trainjob/values.yaml) 核心参数：
 
 | Key | 默认值 | 说明 |
 | --- | --- | --- |
-| `replicaCount` / `leaderElection` | `2` / `true` | 控制器副本与选主；所有副本提供看板 |
-| `controller.gpuNodeLabel` / `gpuTolerationKeys` | `nvidia.com/gpu.product` / `nvidia.com/gpu` | GPU 型号标签与容忍污点 |
+| `replicaCount` / `leaderElection` | `2` / `true` | 控制器副本与选主 |
+| `controller.gpuNodeLabel` / `gpuResourceName` / `gpuTolerationKeys` | `nvidia.com/gpu.product` / `nvidia.com/gpu` / `nvidia.com/gpu` | GPU 型号标签、扩展资源名与容忍污点 |
+| `controller.spotTolerationKeys` / `spotPriorityClass` / `guaranteedPriorityClass` | `""` | Spot 算力额外容忍污点及 Kueue `WorkloadPriorityClass` 映射 |
 | `controller.sharedMemoryRatio` | `0.5` | `/dev/shm` 占内存上限比例 |
-| `controller.workerServiceAccount` | `""` | worker Pod ServiceAccount |
-| `controller.defaultQueueName` | `""` | 全局默认 LocalQueue；留空不走 Kueue |
-| `controller.enforceDefaultQueue` | `false` | 设为 `true` 时禁止通过 `kueue.x-k8s.io/queue-name=none` 绕过默认队列 |
-| `controller.allowHostNetwork` | `true` | 设为 `false` 时禁止 worker Pod 启用 `hostNetwork` |
-| `controller.strictWorkerSecurity` | `true` | 默认在 worker 容器注入 `allowPrivilegeEscalation=false` 与 `capabilities.drop=[ALL]`（RDMA 时保留 `IPC_LOCK`）；设为 `false` 可兼容需 `chown`/`chmod`/`sshd`/MPI 提权的传统镜像 |
-| `controller.allowedModelNamespaces` | `""` | 允许跨命名空间挂载 `ModelCache` 的白名单（逗号分隔）；留空仅允许同命名空间 |
-| `controller.rdmaResourceName` / `rdmaPerWorker` | `rdma/hca` / `1` | RDMA 扩展资源名与每 worker 数量 |
-| `controller.defaultMasterPort` | `29500` | 默认 `MASTER_PORT` |
-| `controller.defaultTTLSecondsAfterFinished` | `-1` | 完成后清理底层对象的默认 TTL（`-1` 禁用） |
+| `controller.workerServiceAccount` / `allowCustomServiceAccount` | `""` / `false` | worker Pod ServiceAccount 与任务级自定义开关 |
+| `controller.defaultQueueName` / `enforceDefaultQueue` | `""` / `false` | 全局默认 LocalQueue 及是否禁止 `queue-name=none` 跳过 |
+| `controller.allowHostNetwork` / `strictWorkerSecurity` | `true` / `true` | `hostNetwork` 许可与严格容器安全上下文 |
+| `controller.enableTaskNetworkPolicy` | `false` | 单任务 NetworkPolicy（同任务互访 + 显式暴露端口入站 + 拦截云元数据出站） |
+| `controller.passthroughLabelPrefixes` | `""` | 非 Kueue 标签透传白名单前缀（逗号分隔，如 `workspace.scclabs.dev/`） |
+| `controller.allowedModelNamespaces` | `""` | 允许跨命名空间挂载 `ModelCache` 的白名单（留空仅同命名空间） |
+| `controller.rdmaResourceName` / `rdmaPerWorker` | `rdma/hca` / `1` | 独立任务默认 RDMA 扩展资源名与数量（`InstanceType` 优先） |
+| `controller.datasetCSIDriver` | `csi.s3.scclabs.dev` | `spec.datasetMounts[].uri` 渲染使用的 CSI 驱动名 |
+| `controller.prometheusURL` | `""` | 可选 Prometheus/VictoriaMetrics HTTP 地址，用于 DCGM GPU 低利用率治理 |
 | `controller.unhealthyNodeConditions` / `unhealthyNodeTaints` | `""` | 确认硬件故障的节点 Condition / 污点（如 `scclabs.dev/node-unhealthy`） |
-| `controller.enableNodeReporting` | `true` | 灰故障或人工摘除时自动向 `nodehealth` 提交 `Suspected` `NodeReport`（CRD 缺席时自动静默降级） |
-| `controller.kubeAPIQPS` / `kubeAPIBurst` | `50` / `100` | Kubernetes API 客户端限流阈值 |
-| `controller.concurrentTrainTaskReconciles` / `Group` / `Benchmark` | `16` / `4` / `2` | 各控制器最大并发调谐协程数 |
-| `ui.enabled` / `ui.port` | `true` / `8082` | 只读看板 |
-| `metrics.enabled` / `metrics.secure` / `metrics.port` | `true` / `true` / `8443` | Prometheus 指标（启用 `rbac.create` 时自动配置 `TokenReview` / `SubjectAccessReview` 鉴权权限） |
+| `controller.enableNodeReporting` / `enableWorkspaceIntegration` / `enableModelHubIntegration` | `true` | 外部组件按需解耦开关 |
+| `controller.enablePerTaskMetrics` | `true` | 是否暴露任务级计量指标（超大集群可设 `false` 保持 O(namespaces) 基数） |
+| `controller.shardCount` / `shardID` | `1` / `0` | 水平分片参数 |
+| `metrics.enabled` / `metrics.secure` / `metrics.port` | `true` / `true` / `8443` | Prometheus 指标（自动配置 TokenReview/SAR RBAC） |
 | `webhook.enabled` / `webhook.failurePolicy` | `true` / `Ignore` | 准入校验 Webhook |
-| `crds.install` / `crds.keep` | `true` / `true` | 安装/升级 CRD，`helm uninstall` 默认保留 CRD |
-| `ingress.enabled` / `host` / `tls.enabled` | `false` / `trainjob.scclabs.dev` / `true` | 看板 Ingress（默认关闭，推荐配合鉴权网关开启） |
-
-卸载时若需连同 CRD 一起删除，需手动执行 `kubectl delete crd traintasks.trainjob.scclabs.dev traintaskgroups.trainjob.scclabs.dev benchmarksuites.trainjob.scclabs.dev`（或安装时设 `crds.keep=false`）。
+| `crds.install` / `crds.keep` | `true` / `true` | 安装/升级 `TrainTask` 与 `TrainTaskGroup` CRD，`helm uninstall` 默认保留 |
 
 ## 安全与权限边界
 
-- **命名空间隔离与 RBAC**：能够创建 `TrainTask` 的用户等价于能在该命名空间运行任意容器并挂载同命名空间 PVC。[`config/rbac/traintask_{admin,editor,viewer}_role.yaml`](../config/rbac/) 提供参考用户角色；`trainjob` Operator 本身拥有集群范围权限，但 ClusterRole **不包含 `secrets`**，不会读取 Secret 内容。
-- **Metrics 端点鉴权 RBAC**：启用 `metrics.secure=true`（默认）且 `rbac.create=true` 时，Chart 通过 [`metrics-auth-rbac.yaml`](../charts/trainjob/templates/metrics-auth-rbac.yaml) 为控制器 ServiceAccount 授予 `authentication.k8s.io/tokenreviews` 与 `authorization.k8s.io/subjectaccessreviews` 的 `create` 权限，保证 Prometheus 抓取鉴权正常生效。
-- **凭据安全**：`envFrom` 引用的 Secret 由 kubelet 在启动 Pod 时注入；切勿将凭据明文写入 `spec.env`。
-- **Worker 安全**：Operator 默认（`controller.strictWorkerSecurity=true`）为 worker 容器注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]`（启用 RDMA 时保留 `IPC_LOCK`），并为 Pod 注入 `seccompProfile: RuntimeDefault`；仅当未设置 `controller.workerServiceAccount`（使用命名空间 `default` SA）时才设置 `automountServiceAccountToken: false`，显式配置工作账号时保留 IRSA/Workload Identity/API 令牌挂载；需兼容传统 root/MPI 镜像时可设为 `controller.strictWorkerSecurity=false`。仅启用 `HostNetwork` 模式 RDMA（且 `controller.allowHostNetwork=true`）时使用 `hostNetwork`，与 Pod Security `restricted` 冲突时需为训练命名空间放宽策略；建议配置 `controller.workerServiceAccount` 为最小权限账号。
-- **最小权限 RBAC**：控制器对 `nodes` 仅保留只读（`get/list/watch`），对 `nodereports` 仅保留 `create`，对 `traintaskgroups` / `benchmarksuites` 主资源仅保留只读及 `status`/`finalizers` 更新；跨命名空间 `ModelCache` 挂载默认禁止，需通过 `controller.allowedModelNamespaces` 显式授信；仅白名单内的 `kueue.x-k8s.io/*` 与 `workspace.scclabs.dev/*` 元数据允许透传至底层任务。
-- **看板与 Webhook**：只读看板**无内置鉴权**且展示全集群任务摘要，生产环境勿直接暴露公网，应在 Ingress 层加认证或使用 `port-forward`。Webhook 默认 `failurePolicy: Ignore` 以防阻塞任务创建，强校验场景可改为 `Fail`。
+- **纯内核最小权限**：Operator **不拥有任何 `secrets` 权限**，不内嵌 Web UI，不向外部发起通知或计费 HTTP 推送（零 SSRF 面）。
+- **节点与跨组件权限**：对 `nodes` 仅只读（`get/list/watch`），对 `nodereports` 仅 `create`，对 `services` 仅管理任务自身暴露端口的 ClusterIP Service。
+- **凭据安全**：`envFrom`、`configMounts` 与 `datasetMounts[].secretRef` 均由 kubelet / CSI 驱动在节点侧消费，控制器永不读取 Secret 内容。
+- **Worker 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]`（RDMA 保留 `IPC_LOCK`）与 `seccompProfile: RuntimeDefault`。
 
-## 联动独立仓库组件 `scclabs/nodehealth`
+## 联动独立组件 `scclabs/nodehealth`
 
-`trainjob` 对 `nodes` 仅保留只读权限。节点的自动隔离、NPD 硬件采集（可选 Subchart）、疑似故障聚合与主动诊断压测由独立仓库 [`scclabs/nodehealth`](https://github.com/scclabs/nodehealth) 完成：
+节点的自动隔离、NPD 硬件采集、疑似故障聚合与主动诊断压测（含集群多机通信基准验收）由独立仓库 [`scclabs/nodehealth`](https://github.com/scclabs/nodehealth) 完成：
 
-```bash
-helm upgrade --install nodehealth oci://ghcr.io/scclabs/charts/nodehealth \
-  --namespace nodehealth-system --create-namespace
-```
-
-- **自动闭环上报**：启用 `controller.enableNodeReporting: true`（默认开启）时，`trainjob` 在最先失败容器摘要命中灰故障特征（如 `NCCL watchdog timeout`、ECC、Xid、RDMA 错误）或用户通过 `report-worker` / `report-node` 注解摘除节点时，会自动创建 `Suspected` `NodeReport`。
-- **确定性隔离**：`nodehealth` 监听 `controller.unhealthyConditions`（默认 `GPUXidError=True,RDMALinkDown=True,GPUHealthy=False`），在不超过 `maxUnhealthyPercent` 时打上 `scclabs.dev/node-unhealthy=true:NoSchedule`。
-- **疑似聚合与主动诊断**：同一节点在 `aggregationWindow`（默认 `30m`）内收到至少 `minDistinctTasks`（默认 `2`）个不同任务的 `Suspected` `NodeReport` 时，打临时污点 `scclabs.dev/node-suspected=true:NoSchedule`，并通过 `NodeAffinity` 等待在跑 GPU 释放后启动诊断 Job；不达标则升级为永久隔离。
-- **与 `trainjob` 联动**：在 `trainjob` values 中配置 `controller.unhealthyNodeTaints: "scclabs.dev/node-unhealthy"`（勿配 `node-suspected`）。同时建议在 Kueue 开启 `waitForPodsReady`（参见 [`examples/kueue/kueue-wait-for-pods-ready.yaml`](../examples/kueue/kueue-wait-for-pods-ready.yaml)）。
-
-一个 `Suspected` 报告的最小示例（`NodeReport` 是集群级资源）：
-
-```yaml
-apiVersion: nodehealth.scclabs.dev/v1alpha1
-kind: NodeReport
-metadata:
-  name: gpu-node-1-nccl-timeout
-spec:
-  nodeName: gpu-node-1
-  severity: Suspected
-  source: user
-  taskRef: team-a/llama-finetune
-  reason: NCCLTimeout
-  evidence: "NCCL watchdog timeout at step 1200"
-```
-
-```bash
-kubectl apply -f nodereport.yaml
-kubectl get nodereports   # 短名 nr
-```
+- `trainjob` 在最先失败容器摘要命中 NVIDIA/AMD/Ascend 灰故障特征、预检（`preflightCheck`）失败或用户通过 `spec.excludedNodes` 摘除活跃节点时，自动提交 `Suspected` `NodeReport`。
+- 建议在 `trainjob` values 中配置 `controller.unhealthyNodeTaints: "scclabs.dev/node-unhealthy"`（勿配 `node-suspected`）。

@@ -280,10 +280,75 @@ func TestUpdateFreezesStructuralFieldsWithinARun(t *testing.T) {
 	newTask := mkTask()
 	newTask.Spec.Description = "updated note"
 	newTask.Spec.Suspend = true
+	newTask.Spec.ResumeToken = "resume-1"
+	newTask.Spec.ExcludedNodes = []string{"gn-01"}
+	newTask.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300, Release: true}
 	newTask.Spec.FaultTolerance.MaxRestarts = 5
 	ttl := int32(300)
 	newTask.Spec.TTLSecondsAfterFinished = &ttl
 	if _, err := w.ValidateUpdate(context.Background(), oldTask, newTask); err != nil {
 		t.Fatalf("mutable lifecycle/tolerance update rejected: %v", err)
+	}
+}
+
+func TestValidateMultiRoleElasticSidecarsPortsDatasetsAndDebug(t *testing.T) {
+	w := &TrainTaskWebhook{}
+
+	// Valid multi-role + sidecar + dataset + debug + preflight.
+	okTask := mkTask()
+	okTask.Spec.Framework = trainjobv1alpha1.FrameworkRay
+	okTask.Spec.CompletionPolicy = trainjobv1alpha1.CompletionPolicyLeader
+	okTask.Spec.Roles = []trainjobv1alpha1.RoleSpec{
+		{Name: "head", Replicas: 1, Command: []string{"ray start --head"}, Ports: []trainjobv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}}},
+		{Name: "worker", Replicas: 2, Command: []string{"ray start --address=$RAY_HEAD_ADDR"}},
+	}
+	okTask.Spec.Sidecars = []trainjobv1alpha1.SidecarSpec{
+		{Name: "tb", Image: testBusyboxImage, Command: []string{"sleep 10"}, Ports: []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}}},
+	}
+	okTask.Spec.DatasetMounts = []trainjobv1alpha1.DatasetMountSpec{
+		{Name: "ds1", URI: "s3://bucket/prefix"},
+	}
+	okTask.Spec.PreflightCheck = &trainjobv1alpha1.PreflightCheckSpec{Enabled: true, TimeoutSeconds: 60}
+	okTask.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
+	if _, err := w.ValidateCreate(context.Background(), okTask); err != nil {
+		t.Fatalf("valid multi-role task rejected: %v", err)
+	}
+
+	// Roles + Elastic mutually exclusive.
+	badCombo := okTask.DeepCopy()
+	badCombo.Spec.Elastic = &trainjobv1alpha1.ElasticSpec{MinWorkers: 1, MaxWorkers: 2}
+	if _, err := w.ValidateCreate(context.Background(), badCombo); err == nil {
+		t.Fatal("roles+elastic must be rejected")
+	}
+
+	// Duplicate role names rejected.
+	dupRole := okTask.DeepCopy()
+	dupRole.Spec.Roles[1].Name = "head"
+	if _, err := w.ValidateCreate(context.Background(), dupRole); err == nil {
+		t.Fatal("duplicate role names must be rejected")
+	}
+
+	// Sidecar colliding with reserved preflight container name rejected.
+	badSidecar := mkTask()
+	badSidecar.Spec.Sidecars = []trainjobv1alpha1.SidecarSpec{
+		{Name: "trainjob-preflight", Image: testBusyboxImage, Command: []string{"sleep 10"}},
+	}
+	if _, err := w.ValidateCreate(context.Background(), badSidecar); err == nil {
+		t.Fatal("sidecar colliding with reserved preflight name must be rejected")
+	}
+
+	// Invalid debug hold window (< 60s) rejected.
+	badDebug := mkTask()
+	badDebug.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 10}
+	if _, err := w.ValidateCreate(context.Background(), badDebug); err == nil {
+		t.Fatal("retainOnFailureSeconds < 60 must be rejected")
+	}
+
+	// Dataset URI overlap with sharedStorage rejected.
+	overlapDS := mkTask()
+	overlapDS.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{{ClaimName: "pvc", MountPath: "/datasets"}}
+	overlapDS.Spec.DatasetMounts = []trainjobv1alpha1.DatasetMountSpec{{Name: "ds1", URI: "s3://b/p"}}
+	if _, err := w.ValidateCreate(context.Background(), overlapDS); err == nil {
+		t.Fatal("overlapping dataset mountPath must be rejected")
 	}
 }

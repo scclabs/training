@@ -184,28 +184,28 @@ func TestInstanceTypeRDMAAndEphemeralStorageRendering(t *testing.T) {
 		},
 	}
 
-	// Without explicit workspace.scclabs.dev/rdma=true, RDMA stays disabled even
-	// on an 8-GPU multi-node flavor.
+	// With single-source RDMA precedence: InstanceType.RDMA enables Multus RDMA
+	// automatically when spec.rdma is nil, and explicit spec.rdma=false disables it.
 	tkNoRDMA := task(2, 1)
 	tkNoRDMA.Spec.InstanceTypeRef = testFlavorName
+	tkNoRDMA.Spec.RDMA = new(false)
 	effNoRDMA := ApplyInstanceTypeShape(tkNoRDMA, *flavor)
 	rtNoRDMA := TrainingRuntime(effNoRDMA, Round{RunID: 1, Round: 1, Flavor: flavor}, Options{})
 	podNoRDMA := rtNoRDMA.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template
 	if podNoRDMA.Spec.HostNetwork {
-		t.Fatalf("unexpected HostNetwork without rdma=true")
+		t.Fatalf("unexpected HostNetwork with spec.rdma=false")
 	}
 	if _, ok := podNoRDMA.Spec.Containers[0].Resources.Limits["rdma/roce_hca"]; ok {
-		t.Fatalf("unexpected RDMA resource without rdma=true")
+		t.Fatalf("unexpected RDMA resource with spec.rdma=false")
 	}
 	if q := podNoRDMA.Spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]; q.String() != testEphemeral2Ti {
 		t.Fatalf("ephemeral-storage = %q, want 2Ti", q.String())
 	}
 
-	// With workspace.scclabs.dev/rdma=true, Multus RDMA resources + annotations
-	// are injected without enabling hostNetwork.
+	// When spec.rdma is nil and flavor declares RDMA, Multus RDMA resources + annotations
+	// are injected automatically without enabling hostNetwork or requiring hidden labels.
 	tkRDMA := task(2, 1)
 	tkRDMA.Spec.InstanceTypeRef = testFlavorName
-	tkRDMA.Labels = map[string]string{LabelRDMA: "true"}
 	effRDMA := ApplyInstanceTypeShape(tkRDMA, *flavor)
 	rtRDMA := TrainingRuntime(effRDMA, Round{RunID: 1, Round: 1, Flavor: flavor}, Options{})
 	podRDMA := rtRDMA.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template
@@ -217,9 +217,6 @@ func TestInstanceTypeRDMAAndEphemeralStorageRendering(t *testing.T) {
 	}
 	if podRDMA.Annotations["k8s.v1.cni.cncf.io/networks"] != "roce-net" {
 		t.Fatalf("pod annotations = %+v", podRDMA.Annotations)
-	}
-	if podRDMA.Spec.NodeSelector[LabelRDMA] != "true" {
-		t.Fatalf("nodeSelector = %+v, want rdma=true", podRDMA.Spec.NodeSelector)
 	}
 }
 

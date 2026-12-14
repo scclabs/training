@@ -31,6 +31,11 @@ var reservedEnvNames = map[string]bool{
 	"MASTER_ADDR":    true,
 	"MASTER_PORT":    true,
 	"CHECKPOINT_DIR": true,
+	"ROLE_NAME":      true,
+	"ROLE_INDEX":     true,
+	"ROLE_REPLICAS":  true,
+	"TOTAL_WORKERS":  true,
+	"LEADER_ADDR":    true,
 }
 
 // IsReservedEnv reports whether name is injected by the platform or Trainer

@@ -460,54 +460,44 @@ func TestStopReleasesWorkers(t *testing.T) {
 	}
 }
 
-// A rerun bumps runID and wipes per-run state; the webhook allows new image
-// and command because the runID changed.
+// Incrementing spec.runID triggers a fresh run and wipes per-run state.
 func TestRerunResetsRunState(t *testing.T) {
 	tk := task("rerun-me", 1, 0)
-	tk.Annotations = map[string]string{
-		AnnotationAction: "rerun=abc",
-	}
-	tk.Status.AppliedAction = "rerun=old"
+	tk.Spec.RunID = 2
+	tk.Status.RunID = 1
 	tk.Status.RestartCount = 2
 	tk.Status.ExcludedNodes = []string{"gn-a"}
 	tk.Status.MeteredSeconds = 100
 	tk.Status.Phase = trainjobv1alpha1.PhaseFailed
 	r, _ := newReconciler(t, tk)
 
-	// The first pass persists the action (new runID); the second begins the run.
-	reconcileOnce(t, r, tk.Name)
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, r.Client, tk.Name)
-	if got.Spec.RunID != 2 {
-		t.Fatalf("runID = %d, want 2", got.Spec.RunID)
-	}
-	if got.Status.AppliedAction != "rerun=abc" {
-		t.Fatalf("action not marked applied: %q", got.Status.AppliedAction)
-	}
 	if got.Status.RunID != 2 || got.Status.RestartCount != 0 || len(got.Status.ExcludedNodes) != 0 ||
 		got.Status.MeteredSeconds != 0 {
 		t.Fatalf("run state not reset: %+v", got.Status)
 	}
 }
 
-// Continue keeps runID, resets both budgets and un-terminates the task.
+// Declarative spec.resumeToken keeps runID, resets budgets and un-terminates the task.
 func TestContinueKeepsRunAndResetsBudgets(t *testing.T) {
 	tk := task("continue-me", 1, 0)
-	tk.Annotations = map[string]string{AnnotationAction: "continue=xyz"}
+	tk.Spec.ResumeToken = "resume-1"
 	tk.Status.RestartCount = 3
 	tk.Status.PreemptionCount = 7
 	tk.Status.Phase = trainjobv1alpha1.PhaseFailed
 	tk.Status.CompletionTime = timePtr(fixedNow.Add(-time.Minute))
 	r, _ := newReconciler(t, tk)
 
-	// Persisting the action and applying its status half are separate passes.
-	reconcileOnce(t, r, tk.Name)
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, r.Client, tk.Name)
 	if got.Spec.RunID != 1 {
 		t.Fatalf("runID = %d: continue must keep the run", got.Spec.RunID)
+	}
+	if got.Status.ObservedResumeToken != "resume-1" {
+		t.Fatalf("observedResumeToken = %q, want resume-1", got.Status.ObservedResumeToken)
 	}
 	if got.Status.RestartCount != 0 || got.Status.PreemptionCount != 0 {
 		t.Fatalf("budgets not reset: %d / %d", got.Status.RestartCount, got.Status.PreemptionCount)
@@ -524,7 +514,7 @@ func workerPod(taskName string, round int32, node string) *corev1.Pod {
 		Labels: map[string]string{
 			"trainjob.scclabs.dev/task": taskName,
 			roundLabel:                  strconv.Itoa(int(round)),
-			render.TrainerNodeLabel:     "trainer",
+			render.TrainerNodeLabel:     render.TrainerNodeValue,
 		},
 		Annotations: map[string]string{"batch.kubernetes.io/job-completion-index": "0"},
 		Spec:        corev1.PodSpec{NodeName: node},
@@ -532,12 +522,11 @@ func workerPod(taskName string, round int32, node string) *corev1.Pod {
 	}
 }
 
-func TestStopActionAnnotationStopsTask(t *testing.T) {
-	tk := task("action-stop", 1, 0)
-	tk.Annotations = map[string]string{AnnotationAction: "stop=s1"}
+func TestSuspendStopsTask(t *testing.T) {
+	tk := task("suspend-stop", 1, 0)
+	tk.Spec.Suspend = true
 	r, c := newReconciler(t, tk)
 
-	reconcileOnce(t, r, tk.Name)
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
@@ -546,9 +535,6 @@ func TestStopActionAnnotationStopsTask(t *testing.T) {
 	}
 	if got.Status.Phase != trainjobv1alpha1.PhaseStopped {
 		t.Fatalf("phase = %q, want Stopped", got.Status.Phase)
-	}
-	if got.Status.AppliedAction != "stop=s1" {
-		t.Fatalf("appliedAction = %q, want stop=s1", got.Status.AppliedAction)
 	}
 }
 
@@ -576,13 +562,12 @@ func TestResumeFromStoppedWithoutAction(t *testing.T) {
 
 func TestContinueFromSucceededBumpsRound(t *testing.T) {
 	tk := task("cont-ok", 1, 0)
-	tk.Annotations = map[string]string{AnnotationAction: "continue=c1"}
+	tk.Spec.ResumeToken = "c1"
 	tk.Status.Phase = trainjobv1alpha1.PhaseSucceeded
 	tk.Status.Round = 2
 	tk.Status.CompletionTime = timePtr(fixedNow.Add(-time.Minute))
 	r, c := newReconciler(t, tk)
 
-	reconcileOnce(t, r, tk.Name)
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)

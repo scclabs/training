@@ -1,0 +1,40 @@
+# 批量任务组（TrainTaskGroup）：零默认值 TrainTaskSpecOverride 合并、maxParallelism 与 failFast。
+# 期望：
+#   - 模板 autoRestart=false、gpusPerWorker=0 不被成员覆盖结构体默认值污染
+#   - maxParallelism=1 严格串行执行
+#   - m1 成功，m2 失败后 failFast=true 立即终止组（Failed），不再启动 m3。
+apiVersion: trainjob.scclabs.dev/v1alpha1
+kind: TrainTaskGroup
+metadata:
+  name: verify-batch-group
+spec:
+  maxParallelism: 1
+  failurePolicy:
+    failFast: true
+  template:
+    image: busybox:1.36
+    command:
+      - |
+        echo "member-lr=${LR:-unset}"
+        sleep 3
+    workers: 1
+    resources:
+      gpusPerWorker: 0
+      cpu: "500m"
+      memory: 512Mi
+    faultTolerance:
+      autoRestart: false
+      maxRestarts: 0
+      maxRuntimeSeconds: 300
+  members:
+    - name: m1
+      spec:
+        env:
+          - name: LR
+            value: "1e-4"
+    - name: m2
+      spec:
+        command: ["echo failing-m2; exit 1"]
+    - name: m3
+      spec:
+        command: ["echo should-be-skipped-by-failfast; sleep 5"]

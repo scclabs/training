@@ -6,41 +6,49 @@
 kubectl -n trainjob-system rollout status deploy/trainjob
 kubectl -n trainjob-system get lease trainjob.scclabs.dev
 kubectl -n trainjob-system logs deploy/trainjob --tail=200
-kubectl -n <ns> get traintask <name> -o yaml
+kubectl -n <ns> get traintasks -o wide
 kubectl -n <ns> describe traintask <name>
-kubectl -n <ns> get trainingruntimes,trainjobs,pods -l trainjob.scclabs.dev/task=<name> -o wide
-kubectl -n trainjob-system port-forward svc/trainjob-ui 8082:80
+kubectl -n <ns> get trainingruntimes,trainjobs,pods,svc -l trainjob.scclabs.dev/task=<name> -o wide
 ```
 
-## 停止、继续、重跑与检查点
+## 声明式生命周期控制与 `kubectl-trainjob`
+
+全部生命周期控制统一通过声明式 `spec` 字段完成（也可使用 `kubectl-trainjob` 插件简化操作）：
 
 ```bash
-kubectl -n trainjob-demo annotate --overwrite traintask hello trainjob.scclabs.dev/action=stop=$(date +%s)
-kubectl -n trainjob-demo annotate --overwrite traintask hello trainjob.scclabs.dev/action=continue=$(date +%s)
-kubectl -n trainjob-demo annotate --overwrite traintask hello trainjob.scclabs.dev/action=rerun=$(date +%s)
-kubectl -n trainjob-demo annotate --overwrite traintask hello trainjob.scclabs.dev/action=report-worker=0:$(date +%s)
-kubectl -n trainjob-demo annotate --overwrite traintask hello trainjob.scclabs.dev/action=report-node=gn-01:$(date +%s)
-# 或直接通过 spec.suspend 控制启停：
+# 停止 / 恢复（保留 runID 与累计计量）
 kubectl -n trainjob-demo patch traintask hello --type=merge -p '{"spec":{"suspend":true}}'
+kubectl -n trainjob-demo patch traintask hello --type=merge -p '{"spec":{"suspend":false}}'
+
+# 从终态（Failed/Interrupted/Succeeded）继续运行（重置预算与自动排除列表，保留 runID 与计量）
+kubectl -n trainjob-demo patch traintask hello --type=merge -p "{\"spec\":{\"resumeToken\":\"resume-$(date +%s)\"}}"
+
+# 重跑（递增 runID，清空预算/排除列表/计量，同时允许修改冻结字段）
+kubectl -n trainjob-demo patch traintask hello --type=merge -p '{"spec":{"runID":2}}'
+
+# 人工摘除故障或慢节点（若该节点正承载活跃 worker，将提交 Suspected NodeReport(source=user) 并重排）
+kubectl -n trainjob-demo patch traintask hello --type=merge -p '{"spec":{"excludedNodes":["gn-01"]}}'
+
+# 提前释放失败保留现场（DebugHolding）
+kubectl -n trainjob-demo patch traintask hello --type=merge -p '{"spec":{"debug":{"release":true}}}'
+
+# 使用 kubectl-trainjob 插件（等价于上述声明式 patch，并支持日志查看与从 Workspace 生成任务）
+kubectl trainjob list -n trainjob-demo
+kubectl trainjob stop hello -n trainjob-demo
+kubectl trainjob continue hello -n trainjob-demo
+kubectl trainjob rerun hello -n trainjob-demo
+kubectl trainjob report-worker hello 0 -n trainjob-demo
+kubectl trainjob release-debug hello -n trainjob-demo
+kubectl trainjob logs hello --role head --rank 0 -f -n trainjob-demo
+kubectl trainjob from-workspace dev-llm --command "torchrun train.py" --workers 2
+kubectl trainjob from-devbox gpu-jupyter-dev --command "torchrun train.py" --workers 2 -n default
 ```
-
-| 动作 | 行为 |
-| --- | --- |
-| `stop` / `suspend: true` | 释放 worker 进入 `Stopped`，保留 `runID` 与计量 |
-| `continue` | 终态恢复运行：保留 `runID` 与累计计量，重置失败/抢占/节点故障预算并清空 `excludedNodes` |
-| `rerun` | `runID` 加 1，清空所有预算计数、`excludedNodes`、`lastFailureSummary` 与计量重新开跑 |
-| `report-worker=<idx>` / `report-node=<node>` | 人工摘除慢节点或疑似坏节点：将其加入 `status.excludedNodes`、向 `nodehealth` 提交 `Suspected` `NodeReport(source=user)`，并按 `nodeFailureCount` 预算重排下一轮 |
-
-- 动作注解的 `<id>` 必须每次不同（如时间戳）；与 `status.appliedAction` 相同时忽略，未知动词静默忽略。
-- 修改 `image`、`command`、`workers`、`resources`、`env`、挂载、调度、`instanceTypeRef`、`modelMounts` 等 worker 规格时，同一 `runID` 内会被 CEL 与 Webhook 拒绝，必须通过 `rerun`（或递增 `spec.runID`）生效。
-- 抢占后续训：训练代码需将 Checkpoint 写到 `sharedStorage`，按 `RESTART_COUNT` 恢复，并合理设置 `terminationGracePeriodSeconds`（默认 `30`，上限 `3600`）。
 
 ## 常见故障速查
 
-- **一直停在 `Queued`**：确认 `metadata.labels["kueue.x-k8s.io/queue-name"]`（或 `defaultQueueName`）指向同命名空间存在的 `LocalQueue`，Kueue 已启用 `trainer.kubeflow.org/trainjob` 集成且 ClusterQueue 配额足够放下全部 worker。`Queued` 阶段无 Pod 属正常现象。
-- **卡在 `Starting` / `StartupCheckFailed`**：查看 `status.startingStep`（`AllocatingResources` 查 GPU/调度约束、`MountingStorage` 表示容器尚未 Running，长镜像拉取也会停在这里，需结合 Pod 事件确认是否 `Pulling` / `ImagePullBackOff`、`PullingImage` 查镜像与 `imagePullSecrets`、`StartingContainers` 查容器日志）。准入后 15 分钟未全部 Running 触发 `StartupCheckFailed`。
-- **`Failed (RestartsExhausted)`**：查看 `status.lastFailureSummary` 与 `status.segments[].endReason`。失败轮次底层对象会在落库后清理，需结合日志采集系统排查；修复后通过 `rerun` 开新运行。
-- **节点被排除（`excludedNodes`）**：检查节点 `Ready` 状态、`NodeReport` 诊断记录及 `--unhealthy-node-conditions` / `--unhealthy-node-taints` 命中情况；节点恢复后可通过 `continue` 清空排除列表（最多保留 8 台）。
-- **动作注解无效**：确认 `action` 值中的 `<id>` 每次唯一且不同于 `status.appliedAction`，动词支持 `stop`、`continue`、`rerun`、`report-worker=<idx>`、`report-node=<node>`。
-- **挂起在 `InstanceTypeReady=False` / `ModelMountsReady=False`**：检查对应 `InstanceType` / `ModelCache` 是否存在且就绪，或挂载路径是否与 `sharedStorage`/`/dev/shm` 冲突；条件恢复后自动继续。
-- **编辑被 Webhook 拒绝**：同一 `runID` 内 worker 规格不可变，需递增 `spec.runID` 或执行 `rerun`。
+- **一直停在 `Queued`**：确认 `metadata.labels["kueue.x-k8s.io/queue-name"]`（或 `defaultQueueName`）指向同命名空间存在的 `LocalQueue`，Kueue 已启用 `trainer.kubeflow.org/trainjob` 且 ClusterQueue 配额充足。
+- **卡在 `Starting` / `PreflightFailed` / `StartupCheckFailed`**：查看 `status.startingStep`（`AllocatingResources` / `MountingStorage` / `PullingImage` / `PreflightCheck` / `StartingContainers`）。若 `PreflightFailed`，说明 `trainjob-preflight` 预检失败，控制器已自动排除该节点并计入 `maxNodeFailures`（不消耗 `maxRestarts`）。
+- **停在 `DebugHolding`**：任务配置了 `spec.debug.retainOnFailureSeconds` 且容器非 0 退出。可通过 `kubectl exec -it <pod> -- sh` 排查现场，排查完毕执行 `kubectl trainjob release-debug <name>` 或设置 `spec.debug.release=true` 立即释放。
+- **`GPUUtilizationLow` / `GPUIdleDetected`**：检查 DataLoader 瓶颈或通信死锁；确认 `--prometheus-url` 可正常查询 `DCGM_FI_DEV_GPU_UTIL`。
+- **弹性任务 `status.currentWorkers` 小于 `maxWorkers`**：任务在 `NodeFailure`/`PreflightFailed`/`Preempted` 后自动缩容至 `>= minWorkers` 继续训练；下次 `continue` 或 `rerun` 会恢复至 `maxWorkers`。
+- **编辑被 CEL/Webhook 拒绝**：同一 `runID` 内 worker 规格不可变，仅 `suspend`、`resumeToken`、`excludedNodes`、`debug.release`、`faultTolerance`、`ttlSecondsAfterFinished` 与 `description` 允许原地修改。

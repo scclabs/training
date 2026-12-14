@@ -246,11 +246,44 @@ func TestTrainTaskDefaults(t *testing.T) {
 		{"resources.gpusPerWorker", s.Resources.GPUsPerWorker, int32(1)},
 		{"resources.cpu", s.Resources.CPU, "8"},
 		{"resources.memory", s.Resources.Memory, "32Gi"},
+		{"faultTolerance.autoRestart", s.FaultTolerance.AutoRestart, true},
+		{"faultTolerance.maxRestarts", s.FaultTolerance.MaxRestarts, int32(10)},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
 			t.Errorf("spec.%s defaulted to %v, want %v", c.field, c.got, c.want)
 		}
+	}
+
+	// Typed Go client creating a TrainTask with explicit zero FaultTolerance values
+	// (e.g. TrainTaskGroupReconciler copying template) must preserve false/0 without
+	// apiserver re-defaulting them back to true/10.
+	explicit := &trainjobv1alpha1.TrainTask{
+		Name:      "explicit-no-restart",
+		Namespace: testNamespace,
+		Spec: trainjobv1alpha1.TrainTaskSpec{
+			Image:   "example/train:latest",
+			Command: []string{"echo hello"},
+			Workers: 1,
+			Resources: trainjobv1alpha1.WorkerResources{
+				GPUsPerWorker: 0,
+			},
+			FaultTolerance: trainjobv1alpha1.FaultTolerance{
+				AutoRestart: false,
+				MaxRestarts: 0,
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx(t), explicit); err != nil {
+		t.Fatalf("creating typed TrainTask with autoRestart=false: %v", err)
+	}
+	var gotExplicit trainjobv1alpha1.TrainTask
+	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(explicit), &gotExplicit); err != nil {
+		t.Fatalf("reading typed TrainTask back: %v", err)
+	}
+	if gotExplicit.Spec.FaultTolerance.AutoRestart || gotExplicit.Spec.FaultTolerance.MaxRestarts != 0 {
+		t.Fatalf("explicit zero FaultTolerance overwritten by apiserver defaults: autoRestart=%v maxRestarts=%d",
+			gotExplicit.Spec.FaultTolerance.AutoRestart, gotExplicit.Spec.FaultTolerance.MaxRestarts)
 	}
 }
 
@@ -351,13 +384,13 @@ func TestWorkspaceInstanceTypeContract(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		flavorName string
-		rdmaLabel  string
+		rdmaSpec   *bool
 		wantGPUs   int64
 		wantHost   bool
 	}{
-		{"cpu-flavor", "contract-cpu-16c61g", "", 0, false},
-		{"gpu-flavor-no-rdma", "contract-gpu-5090-8x", "", 8, false},
-		{"gpu-flavor-with-rdma", "contract-gpu-5090-8x", "true", 8, true},
+		{"cpu-flavor", "contract-cpu-16c61g", nil, 0, false},
+		{"gpu-flavor-rdma-off", "contract-gpu-5090-8x", new(false), 8, false},
+		{"gpu-flavor-rdma-inherited", "contract-gpu-5090-8x", nil, 8, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := &unstructured.Unstructured{}
@@ -371,9 +404,7 @@ func TestWorkspaceInstanceTypeContract(t *testing.T) {
 			}
 			tk := renderedTask("it-"+tc.name, 2, 1, func(tk *trainjobv1alpha1.TrainTask) {
 				tk.Spec.InstanceTypeRef = tc.flavorName
-				if tc.rdmaLabel != "" {
-					tk.Labels = map[string]string{render.LabelRDMA: tc.rdmaLabel}
-				}
+				tk.Spec.RDMA = tc.rdmaSpec
 			})
 			eff := render.ApplyInstanceTypeShape(tk, shape)
 			round := render.Round{RunID: 1, Round: 1, Flavor: &shape}
@@ -521,6 +552,9 @@ func TestTrainTaskCELValidation(t *testing.T) {
 	cur.Spec.Suspend = true
 	cur.Spec.Description = "paused for inspection"
 	cur.Spec.FaultTolerance.MaxRestarts = 5
+	cur.Spec.ResumeToken = "resume-1"
+	cur.Spec.ExcludedNodes = []string{"gn-bad-01"}
+	cur.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300, Release: true}
 	if err := k8sClient.Update(ctx(t), cur); err != nil {
 		t.Fatalf("mutable field update rejected: %v", err)
 	}
@@ -534,76 +568,124 @@ func TestTrainTaskCELValidation(t *testing.T) {
 	}
 }
 
-// TestTrainTaskGroupCELValidation checks that members and sweep are mutually
-// exclusive at the apiserver CRD schema level.
-func TestTrainTaskGroupCELValidation(t *testing.T) {
-	neither := &trainjobv1alpha1.TrainTaskGroup{
-		Name: "cel-grp-neither", Namespace: testNamespace,
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{Image: "example/train:v1", Command: []string{"echo hi"}},
+// TestMultiRoleAndNewFeaturesContract verifies multi-role TrainingRuntime + TrainJob
+// objects, elastic/debug/preflight/datasetMounts/sidecars/ports pass real kube-apiserver
+// and Trainer v2 CRD validation.
+func TestMultiRoleAndNewFeaturesContract(t *testing.T) {
+	multi := &trainjobv1alpha1.TrainTask{
+		Spec: trainjobv1alpha1.TrainTaskSpec{
+			Framework:        trainjobv1alpha1.FrameworkRay,
+			CompletionPolicy: trainjobv1alpha1.CompletionPolicyLeader,
+			CapacityType:     trainjobv1alpha1.CapacitySpot,
+			Image:            "rayproject/ray:2.40.0",
+			Roles: []trainjobv1alpha1.RoleSpec{
+				{
+					Name:      "head",
+					Replicas:  1,
+					Command:   []string{"ray start --head"},
+					Resources: &trainjobv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "2", Memory: "4Gi"},
+					Ports:     []trainjobv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}},
+				},
+				{
+					Name:      "worker",
+					Replicas:  2,
+					Command:   []string{"ray start --address=${RAY_HEAD_ADDR}"},
+					Resources: &trainjobv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "4", Memory: "8Gi"},
+				},
+			},
+			Sidecars: []trainjobv1alpha1.SidecarSpec{{
+				Name:       "tb",
+				Image:      "busybox:1.36",
+				Command:    []string{"sleep 3600"},
+				Ports:      []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+				LeaderOnly: true,
+			}},
+			PreflightCheck: &trainjobv1alpha1.PreflightCheckSpec{Enabled: true},
+			Debug:          &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
+			DatasetMounts: []trainjobv1alpha1.DatasetMountSpec{{
+				Name: "corpus",
+				URI:  "s3://datasets/corpus/v1",
+			}},
 		},
 	}
-	if err := k8sClient.Create(ctx(t), neither); err == nil || !apierrors.IsInvalid(err) {
-		t.Fatalf("group with neither members nor sweep: got %v, want Invalid", err)
+	multi.Name = "contract-multi-ray"
+	multi.Namespace = testNamespace
+	if err := k8sClient.Create(ctx(t), multi); err != nil {
+		t.Fatalf("create multi-role TrainTask failed: %v", err)
 	}
 
-	both := &trainjobv1alpha1.TrainTaskGroup{
-		Name: "cel-grp-both", Namespace: testNamespace,
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{Image: "example/train:v1", Command: []string{"echo hi"}},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{
-				{Name: "m1", Spec: trainjobv1alpha1.TrainTaskSpec{Image: "example/train:v1", Command: []string{"echo hi"}}},
-			},
-			Sweep: &trainjobv1alpha1.TrainSweepSpec{
-				EnvKeys: []string{"LR"},
-				Values:  map[string][]string{"LR": {"1e-4"}},
-			},
-		},
+	round := render.Round{RunID: 1, Round: 1}
+	rt := render.TrainingRuntime(multi, round, render.Options{})
+	if err := k8sClient.Create(ctx(t), rt); err != nil {
+		t.Fatalf("multi-role TrainingRuntime rejected by Trainer v2 CRD: %v", err)
 	}
-	if err := k8sClient.Create(ctx(t), both); err == nil || !apierrors.IsInvalid(err) {
-		t.Fatalf("group with both members and sweep: got %v, want Invalid", err)
+	tj := render.TrainJob(multi, round, render.Options{})
+	if err := k8sClient.Create(ctx(t), tj); err != nil {
+		t.Fatalf("multi-role TrainJob rejected by Trainer v2 CRD: %v", err)
+	}
+	svcs, _ := render.TaskServices(multi, round)
+	for _, svc := range svcs {
+		if err := k8sClient.Create(ctx(t), svc); err != nil {
+			t.Fatalf("endpoint Service rejected: %v", err)
+		}
 	}
 
-	valid := &trainjobv1alpha1.TrainTaskGroup{
-		Name: "cel-grp-sweep", Namespace: testNamespace,
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{Image: "example/train:v1", Command: []string{"echo hi"}},
-			Sweep: &trainjobv1alpha1.TrainSweepSpec{
-				EnvKeys: []string{"LR"},
-				Values:  map[string][]string{"LR": {"1e-4"}},
-			},
-		},
-	}
-	if err := k8sClient.Create(ctx(t), valid); err != nil {
-		t.Fatalf("valid sweep group rejected: %v", err)
+	// Roles + Elastic must be mutually exclusive by CRD CEL.
+	bad := multi.DeepCopy()
+	bad.Name = "contract-roles-elastic"
+	bad.ResourceVersion = ""
+	bad.Spec.Elastic = &trainjobv1alpha1.ElasticSpec{MinWorkers: 1, MaxWorkers: 2}
+	if err := k8sClient.Create(ctx(t), bad); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("roles+elastic must be rejected by CEL, got %v", err)
 	}
 }
 
-// TestBenchmarkSuiteAndNodeReportContract verifies BenchmarkSuite template CEL
-// rules (template.image required, template.command optional) and verifies that
-// unstructured NodeReport objects created by trainjob pass the synced NodeReport CRD.
-func TestBenchmarkSuiteAndNodeReportContract(t *testing.T) {
-	missingImg := &trainjobv1alpha1.BenchmarkSuite{
-		Name: "bench-no-img", Namespace: testNamespace,
-		Spec: trainjobv1alpha1.BenchmarkSuiteSpec{
-			WorkerCounts: []int32{1, 2},
+// TestTrainTaskGroupCELValidation checks that TrainTaskGroup requires at least
+// one member and uses zero-default TrainTaskSpecOverride.
+func TestTrainTaskGroupCELValidation(t *testing.T) {
+	empty := &trainjobv1alpha1.TrainTaskGroup{
+		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
+			Template: trainjobv1alpha1.TrainTaskSpec{Image: "example/train:v1", Command: []string{"echo hi"}},
 		},
 	}
-	if err := k8sClient.Create(ctx(t), missingImg); err == nil || !apierrors.IsInvalid(err) {
-		t.Fatalf("BenchmarkSuite without template.image: got %v, want Invalid", err)
+	empty.Name = "cel-grp-empty"
+	empty.Namespace = testNamespace
+	if err := k8sClient.Create(ctx(t), empty); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("group without members: got %v, want Invalid", err)
 	}
 
-	validSuite := &trainjobv1alpha1.BenchmarkSuite{
-		Name: "bench-valid", Namespace: testNamespace,
-		Spec: trainjobv1alpha1.BenchmarkSuiteSpec{
-			Template:     trainjobv1alpha1.TrainTaskSpec{Image: "ghcr.io/scclabs/nccl-bench:v1"},
-			WorkerCounts: []int32{1, 2},
+	valid := &trainjobv1alpha1.TrainTaskGroup{
+		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
+			Template: trainjobv1alpha1.TrainTaskSpec{
+				Image:          "example/train:v1",
+				Command:        []string{"echo hi"},
+				FaultTolerance: trainjobv1alpha1.FaultTolerance{AutoRestart: false},
+			},
+			Members: []trainjobv1alpha1.TrainTaskGroupMember{
+				{Name: "m1", Spec: trainjobv1alpha1.TrainTaskSpecOverride{
+					Env: []corev1.EnvVar{{Name: "LR", Value: "1e-4"}},
+				}},
+			},
 		},
 	}
-	if err := k8sClient.Create(ctx(t), validSuite); err != nil {
-		t.Fatalf("valid BenchmarkSuite without command rejected: %v", err)
+	valid.Name = "cel-grp-members"
+	valid.Namespace = testNamespace
+	if err := k8sClient.Create(ctx(t), valid); err != nil {
+		t.Fatalf("valid batch group rejected: %v", err)
 	}
+	var fetched trainjobv1alpha1.TrainTaskGroup
+	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(valid), &fetched); err != nil {
+		t.Fatalf("get group: %v", err)
+	}
+	// Verify apiserver did NOT inject CRD defaults onto member.spec.faultTolerance!
+	if fetched.Spec.Members[0].Spec.FaultTolerance != nil || fetched.Spec.Members[0].Spec.Workers != nil {
+		t.Fatalf("apiserver injected unexpected defaults on TrainTaskSpecOverride: %+v", fetched.Spec.Members[0].Spec)
+	}
+}
 
+// TestNodeReportContract verifies that unstructured NodeReport objects created by
+// trainjob pass the synced NodeReport CRD schema.
+func TestNodeReportContract(t *testing.T) {
 	report := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "nodehealth.scclabs.dev/v1alpha1",
 		"kind":       "NodeReport",

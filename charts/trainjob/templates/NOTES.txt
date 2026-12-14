@@ -1,28 +1,24 @@
 TrainJob {{ .Chart.AppVersion }} deployed to namespace {{ .Release.Namespace }}.
 
-Dashboard:
-{{- if and .Values.ingress.enabled .Values.ui.enabled }}
-  https://{{ .Values.ingress.host }}/        (ingress {{ .Values.ingress.className }})
-{{- else if .Values.ui.enabled }}
-  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "trainjob.uiServiceName" . }} 8082:80
-  http://localhost:8082/
-{{- end }}
-
 Create a task:
 
   kubectl apply -f config/samples/trainjob_v1alpha1_traintask.yaml
 
-Then watch it:
+Watch task status:
 
   kubectl -n <namespace> get traintasks -w
 
-Notes:
-  - Metering is operator-side: nothing extra needs to be installed for it.
-  - Queueing and gang admission are cluster-side: the cluster must already run
-    Kueue, and the task's queue name must reference an existing LocalQueue in its
-    namespace (see examples/kueue/queues.yaml). Without Kueue, tasks are not
-    queued against quota and start directly.
-  - Stop / continue / rerun a task with
-    kubectl annotate --overwrite traintask <name> trainjob.scclabs.dev/action=stop=$(date +%s)
-    kubectl annotate --overwrite traintask <name> trainjob.scclabs.dev/action=continue=$(date +%s)
-    kubectl annotate --overwrite traintask <name> trainjob.scclabs.dev/action=rerun=$(date +%s)
+Declarative lifecycle control (or use kubectl-trainjob CLI):
+
+  # Stop / resume
+  kubectl -n <ns> patch traintask <name> --type=merge -p '{"spec":{"suspend":true}}'
+  kubectl -n <ns> patch traintask <name> --type=merge -p '{"spec":{"suspend":false}}'
+
+  # Continue from terminal phase (preserving runID & metering)
+  kubectl -n <ns> patch traintask <name> --type=merge -p '{"spec":{"resumeToken":"resume-1"}}'
+
+  # Rerun from scratch (increment runID)
+  kubectl -n <ns> patch traintask <name> --type=merge -p '{"spec":{"runID":2}}'
+
+  # Release debug hold early
+  kubectl -n <ns> patch traintask <name> --type=merge -p '{"spec":{"debug":{"release":true}}}'

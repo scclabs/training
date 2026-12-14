@@ -360,12 +360,12 @@ func TestGreyFaultFilesSuspectedNodeReportAndExcludesNode(t *testing.T) {
 	}
 }
 
-// User report-worker action excludes the worker's node, creates NodeReport(source=user),
+// Declarative spec.excludedNodes excludes the worker's node, creates NodeReport(source=user),
 // and reschedules under NodeFailureCount without burning RestartCount.
-func TestReportWorkerActionExcludesNodeAndFilesUserReport(t *testing.T) {
+func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
 	const stragglerNode = "gn-straggler"
 	tk := task("manual-evict", 2, 0)
-	tk.Annotations = map[string]string{AnnotationAction: "report-worker=1:u1"}
+	tk.Spec.ExcludedNodes = []string{stragglerNode}
 	tk.Status.StartedRound = 2
 	tk.Status.Workers = []trainjobv1alpha1.WorkerPod{
 		{Name: tk.Name + "-node-0-0", WorkerIndex: 0, Node: "gn-good"},
@@ -379,9 +379,6 @@ func TestReportWorkerActionExcludesNodeAndFilesUserReport(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.AppliedAction != "report-worker=1:u1" {
-		t.Fatalf("appliedAction = %q, want report-worker=1:u1", got.Status.AppliedAction)
-	}
 	if got.Status.NodeFailureCount != 1 || got.Status.RestartCount != 0 {
 		t.Fatalf("nodeFailureCount=%d restartCount=%d, want 1/0", got.Status.NodeFailureCount, got.Status.RestartCount)
 	}

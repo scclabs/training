@@ -5,7 +5,6 @@ dst="charts/trainjob/templates/crd.yaml"
 crds=(
   "config/crd/bases/trainjob.scclabs.dev_traintasks.yaml:traintasks.trainjob.scclabs.dev"
   "config/crd/bases/trainjob.scclabs.dev_traintaskgroups.yaml:traintaskgroups.trainjob.scclabs.dev"
-  "config/crd/bases/trainjob.scclabs.dev_benchmarksuites.yaml:benchmarksuites.trainjob.scclabs.dev"
 )
 
 {

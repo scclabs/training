@@ -18,7 +18,7 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
-    - jsonPath: .spec.workers
+    - jsonPath: .status.currentWorkers
       name: Workers
       type: integer
     - jsonPath: .status.resources.gpusPerWorker
@@ -42,8 +42,8 @@ spec:
       openAPIV3Schema:
         description: |-
           TrainTask is the Schema for the traintasks API.
-          It wraps a Kubeflow Trainer v2 TrainJob with queueing, automatic restart,
-          node exclusion and per-run-segment metering.
+          It wraps a Kubeflow Trainer v2 TrainJob with queueing, multi-role orchestration,
+          elastic recovery, fault isolation, failure inspection, and per-run-segment metering.
         properties:
           apiVersion:
             description: |-
@@ -65,6 +65,14 @@ spec:
           spec:
             description: TrainTaskSpec defines the desired state of TrainTask.
             properties:
+              capacityType:
+                description: |-
+                  CapacityType selects Guaranteed (default) or Spot/idle capacity tier,
+                  driving Kueue priority class mapping and per-segment billing tags.
+                enum:
+                - Guaranteed
+                - Spot
+                type: string
               checkpoint:
                 description: Checkpoint configures CHECKPOINT_DIR injection and optional
                   preStop flushing.
@@ -92,16 +100,21 @@ spec:
                     && !self.dir.contains('..')
               command:
                 description: |-
-                  Command is the startup command. The lines are joined and run by the
-                  image's POSIX shell (`/bin/sh -c`), which re-executes it under `bash -lc`
-                  when the image provides bash. Exit code 0 means success, anything else
-                  means failure. Required on TrainTask; defaults to all_reduce_perf when
-                  omitted in BenchmarkSuite.spec.template.
+                  Command is the default startup command. Joined and run by POSIX shell / bash -lc.
+                  Required unless every role specifies its own command.
                 items:
                   type: string
                 maxItems: 64
                 minItems: 1
                 type: array
+              completionPolicy:
+                description: |-
+                  CompletionPolicy controls whether all roles or only the leader role must
+                  exit 0 to mark the task Succeeded (defaults to All).
+                enum:
+                - All
+                - Leader
+                type: string
               configMounts:
                 description: ConfigMounts mounts ConfigMaps or Secrets as read-only
                   files into every worker.
@@ -182,14 +195,118 @@ spec:
                       !self.mountPath.startsWith('/dev/shm/') && !self.mountPath.contains('..')
                 maxItems: 32
                 type: array
+              datasetMounts:
+                description: DatasetMounts mounts S3/TOS CSI datasets or dataset PVCs
+                  into every worker (read-only by default).
+                items:
+                  description: DatasetMountSpec mounts an object-storage dataset (S3/TOS
+                    URI via CSI) or PVC read-only by default.
+                  properties:
+                    claimName:
+                      description: ClaimName references a PVC directly when datasets
+                        are backed by a PersistentVolumeClaim.
+                      maxLength: 253
+                      type: string
+                    mountPath:
+                      description: MountPath inside worker containers; defaults to
+                        /datasets/<name>.
+                      maxLength: 512
+                      pattern: ^/[^ ]*$
+                      type: string
+                    name:
+                      description: Name uniquely identifies the dataset mount (default
+                        mountPath becomes /datasets/<name>).
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    readOnly:
+                      description: ReadOnly mounts the dataset read-only (defaults
+                        to true).
+                      type: boolean
+                    secretRef:
+                      description: |-
+                        SecretRef names a same-namespace Secret passed to the CSI driver via nodePublishSecretRef.
+                        The controller never reads this Secret directly.
+                      maxLength: 253
+                      type: string
+                    subPath:
+                      description: SubPath is an optional relative sub-directory inside
+                        the dataset volume.
+                      maxLength: 512
+                      type: string
+                    uri:
+                      description: URI is an object-storage location (e.g. s3://bucket/prefix
+                        or tos://bucket/prefix) mounted via CSI.
+                      maxLength: 512
+                      type: string
+                  required:
+                  - name
+                  type: object
+                  x-kubernetes-validations:
+                  - message: exactly one of uri or claimName must be set
+                    rule: (has(self.uri) && size(self.uri) > 0) != (has(self.claimName)
+                      && size(self.claimName) > 0)
+                  - message: mountPath must be non-root, non-/dev/shm without '..'
+                    rule: '!has(self.mountPath) || (self.mountPath != ''/'' && self.mountPath
+                      != ''/dev/shm'' && !self.mountPath.startsWith(''/dev/shm/'')
+                      && !self.mountPath.contains(''..''))'
+                  - message: subPath must be relative without '..'
+                    rule: '!has(self.subPath) || (!self.subPath.startsWith(''/'')
+                      && !self.subPath.contains(''..''))'
+                maxItems: 32
+                type: array
+              debug:
+                description: Debug configures failure retention (hold-on-failure)
+                  for live container inspection.
+                properties:
+                  release:
+                    description: |-
+                      Release ends an active DebugHolding window early and transitions the failed round
+                      into normal recovery or terminal failure handling.
+                    type: boolean
+                  retainOnFailureSeconds:
+                    description: |-
+                      RetainOnFailureSeconds keeps a failed worker container alive for up to this
+                      duration (60-14400s) so engineers can exec in to inspect core dumps, logs, or GPU state.
+                    format: int64
+                    maximum: 14400
+                    minimum: 0
+                    type: integer
+                type: object
               description:
                 description: Description is a free-form note, at most 200 characters.
                 maxLength: 200
                 type: string
-              env:
+              elastic:
                 description: |-
-                  Env is injected into every worker pod as-is, including credentials, so do
-                  not place plaintext secrets in this user-readable field.
+                  Elastic enables elastic worker scaling (minWorkers..maxWorkers) for symmetric PyTorch jobs.
+                  Mutually exclusive with Roles.
+                properties:
+                  maxWorkers:
+                    description: MaxWorkers is the target initial and maximum worker
+                      count.
+                    format: int32
+                    maximum: 256
+                    minimum: 1
+                    type: integer
+                  minWorkers:
+                    description: MinWorkers is the minimum healthy worker count required
+                      to continue training.
+                    format: int32
+                    maximum: 256
+                    minimum: 1
+                    type: integer
+                required:
+                - maxWorkers
+                - minWorkers
+                type: object
+                x-kubernetes-validations:
+                - message: spec.elastic.maxWorkers must be >= spec.elastic.minWorkers
+                  rule: self.maxWorkers >= self.minWorkers
+              env:
+                description: Env is injected into every worker pod as-is; never place
+                  plaintext credentials here.
                 items:
                   description: EnvVar represents an environment variable present in
                     a Container.
@@ -397,10 +514,19 @@ spec:
                   type: object
                 maxItems: 64
                 type: array
+              excludedNodes:
+                description: |-
+                  ExcludedNodes declares user-excluded node hostnames (mutable within a runID).
+                  Newly added nodes hosting active pods trigger a NodeFailure reschedule and optional
+                  user-sourced Suspected NodeReport.
+                items:
+                  type: string
+                maxItems: 32
+                type: array
               faultTolerance:
                 default: {}
-                description: FaultTolerance configures automatic restarts and runtime
-                  limits.
+                description: FaultTolerance configures automatic restarts, stall/GPU-idle
+                  governance, and runtime limits.
                 properties:
                   autoRestart:
                     default: true
@@ -452,21 +578,31 @@ spec:
                     minimum: 60
                     type: integer
                   stallDetection:
-                    description: StallDetection configures active hang detection while
-                      the task is Running.
+                    description: StallDetection configures active hang and GPU-idle
+                      detection while the task is Running.
                     properties:
                       action:
                         default: Restart
-                        description: 'Action controls how a confirmed stall is handled:
-                          "Restart" (default) or "Fail".'
+                        description: |-
+                          Action controls how a confirmed stall or GPU idle condition is handled:
+                          "Restart" (default), "Fail", or "Warn" (emits condition & Warning event only).
                         enum:
+                        - Warn
                         - Restart
                         - Fail
                         type: string
                       enabled:
-                        description: Enabled turns on active hang detection while
-                          the task is Running.
+                        description: Enabled turns on active hang / GPU-idle detection
+                          while the task is Running.
                         type: boolean
+                      gpuIdleDurationSeconds:
+                        description: |-
+                          GPUIdleDurationSeconds is the sustained low-utilization window before triggering
+                          GPU idle action (minimum 60s, default 1800s).
+                        format: int64
+                        maximum: 86400
+                        minimum: 60
+                        type: integer
                       logInactivitySeconds:
                         default: 1800
                         description: |-
@@ -476,23 +612,39 @@ spec:
                         maximum: 86400
                         minimum: 60
                         type: integer
+                      minGPUUtilizationPercent:
+                        description: |-
+                          MinGPUUtilizationPercent optionally enables DCGM/Prometheus GPU idle governance:
+                          if all task GPUs remain strictly below this SM utilization percentage (1-100) for
+                          GPUIdleDurationSeconds, the configured Action is taken.
+                        format: int32
+                        maximum: 100
+                        minimum: 1
+                        type: integer
                     type: object
                 type: object
-              gpuType:
+              framework:
                 description: |-
-                  GPUType pins workers to nodes exposing this GPU type, matched against the
-                  type label configured with --gpu-node-label (e.g. a100, h100).
+                  Framework selects distributed topology and coordination env conventions
+                  (PyTorch default, Ray, MPI, Plain).
+                enum:
+                - PyTorch
+                - Ray
+                - MPI
+                - Plain
+                type: string
+              gpuType:
+                description: GPUType pins workers to nodes exposing this GPU type,
+                  matched against --gpu-node-label.
                 type: string
               image:
-                description: |-
-                  Image is the training container image (required on TrainTask; optional on
-                  templates when overridden by members).
+                description: Image is the default training container image (required
+                  unless every role specifies its own).
                 minLength: 1
                 type: string
               imagePullSecrets:
-                description: |-
-                  ImagePullSecrets references secrets in the same namespace for pulling
-                  private training images.
+                description: ImagePullSecrets references secrets in the same namespace
+                  for pulling private images.
                 items:
                   description: |-
                     LocalObjectReference contains enough information to let you locate the
@@ -757,9 +909,8 @@ spec:
                 type: array
               instanceTypeRef:
                 description: |-
-                  InstanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
-                  InstanceType flavor. The operator resolves it in memory without mutating
-                  spec, and records the resolved flavor and effective shape in status.
+                  InstanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1 InstanceType flavor.
+                  Resolved in memory without mutating spec; effective shape is recorded in status.
                 maxLength: 63
                 type: string
               masterPort:
@@ -807,47 +958,85 @@ spec:
                   type: string
                 description: NodeSelector is merged into the worker node selector.
                 type: object
-              notifications:
-                description: Notifications configures per-task lifecycle webhook notifications.
-                properties:
-                  events:
-                    description: |-
-                      Events filters which lifecycle events trigger notifications. Empty defaults to
-                      Succeeded, Failed, Interrupted, NodeFailure, and StallDetected.
-                    items:
+              ports:
+                description: Ports exposes container ports on single-role workers
+                  and optionally creates a Service.
+                items:
+                  description: |-
+                    ContainerPortSpec exposes a container port on workers and optionally creates a Service
+                    targeting the leader / rank-0 pod for TensorBoard, Ray Dashboard, or profiling.
+                  properties:
+                    containerPort:
+                      description: ContainerPort is the TCP/UDP port number inside
+                        the container (1-65535).
+                      format: int32
+                      maximum: 65535
+                      minimum: 1
+                      type: integer
+                    expose:
+                      description: Expose creates a ClusterIP Service pointing at
+                        the rank-0 / leader pod of this role.
+                      type: boolean
+                    name:
+                      description: Name uniquely identifies the port within the task
+                        (RFC-1123 label, <=15 chars).
+                      maxLength: 15
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
-                    maxItems: 16
-                    type: array
-                  webhookSecretRef:
-                    description: WebhookSecretRef references a Secret key in the same
-                      namespace holding the webhook URL.
-                    properties:
-                      key:
-                        description: Key is the key inside the Secret containing the
-                          webhook URL.
-                        maxLength: 253
-                        minLength: 1
-                        type: string
-                      name:
-                        description: Name is the Secret name in the same namespace.
-                        maxLength: 253
-                        minLength: 1
-                        type: string
-                    required:
-                    - key
-                    - name
-                    type: object
-                required:
-                - webhookSecretRef
+                    protocol:
+                      description: Protocol defaults to TCP.
+                      enum:
+                      - TCP
+                      - UDP
+                      type: string
+                  required:
+                  - containerPort
+                  - name
+                  type: object
+                maxItems: 16
+                type: array
+              preflightCheck:
+                description: PreflightCheck optionally validates GPU, RDMA, and storage
+                  health before launching training.
+                properties:
+                  checkGPU:
+                    description: CheckGPU verifies GPU device visibility matches requested
+                      gpusPerWorker (defaults true when gpus > 0).
+                    type: boolean
+                  checkRDMA:
+                    description: CheckRDMA verifies RDMA HCA device presence under
+                      /sys/class/infiniband (defaults true when RDMA enabled).
+                    type: boolean
+                  checkStorage:
+                    description: CheckStorage verifies sharedStorage and checkpoint
+                      mount paths are accessible and writable as configured.
+                    type: boolean
+                  customCommand:
+                    description: CustomCommand executes an additional user-supplied
+                      POSIX shell preflight command.
+                    maxLength: 1024
+                    type: string
+                  enabled:
+                    description: Enabled turns on the pre-start environment verification
+                      init container.
+                    type: boolean
+                  timeoutSeconds:
+                    description: TimeoutSeconds bounds preflight execution duration
+                      (10-600s, default 120s).
+                    format: int32
+                    maximum: 600
+                    minimum: 10
+                    type: integer
                 type: object
               rdma:
                 description: |-
-                  RDMA controls whether workers request hostNetwork and an RDMA device.
-                  Nil defaults to auto (enabled when workers > 1 and gpusPerWorker >= 8).
+                  RDMA explicitly enables or disables RDMA devices and networking.
+                  Nil inherits from InstanceType.rdma (or auto-enables for standalone workers > 1 && gpusPerWorker >= 8).
                 type: boolean
               resources:
                 default: {}
-                description: Resources is the per-worker compute shape.
+                description: Resources is the default per-worker compute shape.
                 properties:
                   cpu:
                     default: "8"
@@ -866,6 +1055,330 @@ spec:
                       "64Gi".
                     type: string
                 type: object
+              resumeToken:
+                description: |-
+                  ResumeToken declaratively continues a terminal task (Failed/Interrupted/Succeeded)
+                  within the same RunID, preserving accumulated metering while resetting fault budgets
+                  and auto-excluded nodes. Set to any new non-empty value different from status.observedResumeToken.
+                maxLength: 64
+                type: string
+              roles:
+                description: |-
+                  Roles defines a heterogeneous multi-role distributed job (e.g. Ray head+worker,
+                  RLHF actor+rollout+ref, MPI launcher+worker). Mutually exclusive with Elastic.
+                items:
+                  description: |-
+                    RoleSpec defines one heterogeneous role inside a multi-role TrainTask (e.g. head/worker,
+                    actor/rollout/reference, launcher/worker, ps/worker).
+                  properties:
+                    command:
+                      description: Command overrides spec.command for this role.
+                      items:
+                        type: string
+                      maxItems: 64
+                      minItems: 1
+                      type: array
+                    env:
+                      description: Env appends/overrides role-specific environment
+                        variables.
+                      items:
+                        description: EnvVar represents an environment variable present
+                          in a Container.
+                        properties:
+                          name:
+                            description: |-
+                              Name of the environment variable.
+                              May consist of any printable ASCII characters except '='.
+                            type: string
+                          value:
+                            description: |-
+                              Variable references $(VAR_NAME) are expanded
+                              using the previously defined environment variables in the container and
+                              any service environment variables. If a variable cannot be resolved,
+                              the reference in the input string will be unchanged. Double $$ are reduced
+                              to a single $, which allows for escaping the $(VAR_NAME) syntax: i.e.
+                              "$$(VAR_NAME)" will produce the string literal "$(VAR_NAME)".
+                              Escaped references will never be expanded, regardless of whether the variable
+                              exists or not.
+                              Defaults to "".
+                            type: string
+                          valueFrom:
+                            description: Source for the environment variable's value.
+                              Cannot be used if value is not empty.
+                            properties:
+                              configMapKeyRef:
+                                description: Selects a key of a ConfigMap.
+                                properties:
+                                  key:
+                                    description: |-
+                                      The key to select from the ConfigMap's Data field.
+                                      Keys in the BinaryData field are not currently propagated to container env vars.
+                                    type: string
+                                  name:
+                                    default: ""
+                                    description: |-
+                                      Name of the referent.
+                                      This field is effectively required, but due to backwards compatibility is
+                                      allowed to be empty. Instances of this type with an empty value here are
+                                      almost certainly wrong.
+                                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                    type: string
+                                  optional:
+                                    description: Specify whether the ConfigMap or
+                                      its key must be defined
+                                    type: boolean
+                                required:
+                                - key
+                                type: object
+                                x-kubernetes-map-type: atomic
+                              fieldRef:
+                                description: |-
+                                  Selects a field of the pod: supports metadata.name, metadata.namespace, `metadata.labels['<KEY>']`, `metadata.annotations['<KEY>']`,
+                                  spec.nodeName, spec.serviceAccountName, status.hostIP, status.podIP, status.podIPs.
+                                properties:
+                                  apiVersion:
+                                    description: Version of the schema the FieldPath
+                                      is written in terms of, defaults to "v1".
+                                    type: string
+                                  fieldPath:
+                                    description: Path of the field to select in the
+                                      specified API version.
+                                    type: string
+                                required:
+                                - fieldPath
+                                type: object
+                                x-kubernetes-map-type: atomic
+                              fileKeyRef:
+                                description: |-
+                                  FileKeyRef selects a key of the env file.
+                                  Requires the EnvFiles feature gate to be enabled.
+                                properties:
+                                  key:
+                                    description: |-
+                                      The key within the env file. An invalid key will prevent the pod from starting.
+                                      The keys defined within a source may consist of any printable ASCII characters except '='.
+                                      During Alpha stage of the EnvFiles feature gate, the key size is limited to 128 characters.
+                                    type: string
+                                  optional:
+                                    default: false
+                                    description: |-
+                                      Specify whether the file or its key must be defined. If the file or key
+                                      does not exist, then the env var is not published.
+                                      If optional is set to true and the specified key does not exist,
+                                      the environment variable will not be set in the Pod's containers.
+
+                                      If optional is set to false and the specified key does not exist,
+                                      an error will be returned during Pod creation.
+                                    type: boolean
+                                  path:
+                                    description: |-
+                                      The path within the volume from which to select the file.
+                                      Must be relative and may not contain the '..' path or start with '..'.
+                                    type: string
+                                  volumeName:
+                                    description: The name of the volume mount containing
+                                      the env file.
+                                    type: string
+                                required:
+                                - key
+                                - path
+                                - volumeName
+                                type: object
+                                x-kubernetes-map-type: atomic
+                              resourceFieldRef:
+                                description: |-
+                                  Selects a resource of the container: only resources limits and requests
+                                  (limits.cpu, limits.memory, limits.ephemeral-storage, requests.cpu, requests.memory and requests.ephemeral-storage) are currently supported.
+                                properties:
+                                  containerName:
+                                    description: 'Container name: required for volumes,
+                                      optional for env vars'
+                                    type: string
+                                  divisor:
+                                    anyOf:
+                                    - type: integer
+                                    - type: string
+                                    description: Specifies the output format of the
+                                      exposed resources, defaults to "1"
+                                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                    x-kubernetes-int-or-string: true
+                                  resource:
+                                    description: 'Required: resource to select'
+                                    type: string
+                                required:
+                                - resource
+                                type: object
+                                x-kubernetes-map-type: atomic
+                              secretKeyRef:
+                                description: Selects a key of a secret in the pod's
+                                  namespace
+                                properties:
+                                  key:
+                                    description: The key of the secret to select from.  Must
+                                      be a valid secret key.
+                                    type: string
+                                  name:
+                                    default: ""
+                                    description: |-
+                                      Name of the referent.
+                                      This field is effectively required, but due to backwards compatibility is
+                                      allowed to be empty. Instances of this type with an empty value here are
+                                      almost certainly wrong.
+                                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                    type: string
+                                  optional:
+                                    description: Specify whether the Secret or its
+                                      key must be defined
+                                    type: boolean
+                                required:
+                                - key
+                                type: object
+                                x-kubernetes-map-type: atomic
+                            type: object
+                        required:
+                        - name
+                        type: object
+                      maxItems: 128
+                      type: array
+                    gpuType:
+                      description: GPUType overrides spec.gpuType for this role.
+                      type: string
+                    image:
+                      description: Image overrides spec.image for this role.
+                      minLength: 1
+                      type: string
+                    instanceTypeRef:
+                      description: InstanceTypeRef overrides spec.instanceTypeRef
+                        for this role.
+                      maxLength: 63
+                      type: string
+                    name:
+                      description: Name uniquely identifies the role (e.g. "head",
+                        "worker", "actor", "rollout").
+                      maxLength: 32
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    nodeSelector:
+                      additionalProperties:
+                        type: string
+                      description: NodeSelector merges role-specific node selector
+                        constraints.
+                      type: object
+                    ports:
+                      description: Ports exposes ports on this role's containers.
+                      items:
+                        description: |-
+                          ContainerPortSpec exposes a container port on workers and optionally creates a Service
+                          targeting the leader / rank-0 pod for TensorBoard, Ray Dashboard, or profiling.
+                        properties:
+                          containerPort:
+                            description: ContainerPort is the TCP/UDP port number
+                              inside the container (1-65535).
+                            format: int32
+                            maximum: 65535
+                            minimum: 1
+                            type: integer
+                          expose:
+                            description: Expose creates a ClusterIP Service pointing
+                              at the rank-0 / leader pod of this role.
+                            type: boolean
+                          name:
+                            description: Name uniquely identifies the port within
+                              the task (RFC-1123 label, <=15 chars).
+                            maxLength: 15
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          protocol:
+                            description: Protocol defaults to TCP.
+                            enum:
+                            - TCP
+                            - UDP
+                            type: string
+                        required:
+                        - containerPort
+                        - name
+                        type: object
+                      maxItems: 16
+                      type: array
+                    rdma:
+                      description: RDMA overrides spec.rdma for this role.
+                      type: boolean
+                    replicas:
+                      description: Replicas is the number of pods for this role (1-256).
+                      format: int32
+                      maximum: 256
+                      minimum: 1
+                      type: integer
+                    resources:
+                      description: Resources overrides spec.resources for this role.
+                      properties:
+                        cpu:
+                          default: "8"
+                          description: CPU is the CPU request/limit per worker, e.g.
+                            "16".
+                          type: string
+                        gpusPerWorker:
+                          default: 1
+                          description: GPUsPerWorker is the number of GPUs attached
+                            to every worker.
+                          format: int32
+                          minimum: 0
+                          type: integer
+                        memory:
+                          default: 32Gi
+                          description: Memory is the memory request/limit per worker,
+                            e.g. "64Gi".
+                          type: string
+                      type: object
+                    tolerations:
+                      description: Tolerations appends role-specific tolerations.
+                      items:
+                        description: |-
+                          The pod this Toleration is attached to tolerates any taint that matches
+                          the triple <key,value,effect> using the matching operator <operator>.
+                        properties:
+                          effect:
+                            description: |-
+                              Effect indicates the taint effect to match. Empty means match all taint effects.
+                              When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                            type: string
+                          key:
+                            description: |-
+                              Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                              If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                            type: string
+                          operator:
+                            description: |-
+                              Operator represents a key's relationship to the value.
+                              Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                              Exists is equivalent to wildcard for value, so that a pod can
+                              tolerate all taints of a particular category.
+                              Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                            type: string
+                          tolerationSeconds:
+                            description: |-
+                              TolerationSeconds represents the period of time the toleration (which must be
+                              of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                              it is not set, which means tolerate the taint forever (do not evict). Zero and
+                              negative values will be treated as 0 (evict immediately) by the system.
+                            format: int64
+                            type: integer
+                          value:
+                            description: |-
+                              Value is the taint value the toleration matches to.
+                              If the operator is Exists, the value should be empty, otherwise just a regular string.
+                            type: string
+                        type: object
+                      maxItems: 32
+                      type: array
+                  required:
+                  - name
+                  - replicas
+                  type: object
+                maxItems: 8
+                type: array
               runID:
                 default: 1
                 description: |-
@@ -955,6 +1468,303 @@ spec:
                       && !self.subPath.contains(''..''))'
                 maxItems: 32
                 type: array
+              sidecars:
+                description: |-
+                  Sidecars defines restricted native Kubernetes sidecar containers (e.g. TensorBoard)
+                  sharing task volumes and automatically stopping when the main container exits.
+                items:
+                  description: |-
+                    SidecarSpec defines a restricted native Kubernetes sidecar container (restartPolicy=Always
+                    initContainer) that runs alongside the worker and terminates cleanly when the main container exits.
+                  properties:
+                    command:
+                      description: Command is the startup command lines executed via
+                        the image's POSIX shell.
+                      items:
+                        type: string
+                      maxItems: 64
+                      minItems: 1
+                      type: array
+                    cpu:
+                      description: CPU optionally caps CPU limit (default "1", max
+                        "8").
+                      type: string
+                    env:
+                      description: Env injects extra environment variables into the
+                        sidecar container.
+                      items:
+                        description: EnvVar represents an environment variable present
+                          in a Container.
+                        properties:
+                          name:
+                            description: |-
+                              Name of the environment variable.
+                              May consist of any printable ASCII characters except '='.
+                            type: string
+                          value:
+                            description: |-
+                              Variable references $(VAR_NAME) are expanded
+                              using the previously defined environment variables in the container and
+                              any service environment variables. If a variable cannot be resolved,
+                              the reference in the input string will be unchanged. Double $$ are reduced
+                              to a single $, which allows for escaping the $(VAR_NAME) syntax: i.e.
+                              "$$(VAR_NAME)" will produce the string literal "$(VAR_NAME)".
+                              Escaped references will never be expanded, regardless of whether the variable
+                              exists or not.
+                              Defaults to "".
+                            type: string
+                          valueFrom:
+                            description: Source for the environment variable's value.
+                              Cannot be used if value is not empty.
+                            properties:
+                              configMapKeyRef:
+                                description: Selects a key of a ConfigMap.
+                                properties:
+                                  key:
+                                    description: |-
+                                      The key to select from the ConfigMap's Data field.
+                                      Keys in the BinaryData field are not currently propagated to container env vars.
+                                    type: string
+                                  name:
+                                    default: ""
+                                    description: |-
+                                      Name of the referent.
+                                      This field is effectively required, but due to backwards compatibility is
+                                      allowed to be empty. Instances of this type with an empty value here are
+                                      almost certainly wrong.
+                                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                    type: string
+                                  optional:
+                                    description: Specify whether the ConfigMap or
+                                      its key must be defined
+                                    type: boolean
+                                required:
+                                - key
+                                type: object
+                                x-kubernetes-map-type: atomic
+                              fieldRef:
+                                description: |-
+                                  Selects a field of the pod: supports metadata.name, metadata.namespace, `metadata.labels['<KEY>']`, `metadata.annotations['<KEY>']`,
+                                  spec.nodeName, spec.serviceAccountName, status.hostIP, status.podIP, status.podIPs.
+                                properties:
+                                  apiVersion:
+                                    description: Version of the schema the FieldPath
+                                      is written in terms of, defaults to "v1".
+                                    type: string
+                                  fieldPath:
+                                    description: Path of the field to select in the
+                                      specified API version.
+                                    type: string
+                                required:
+                                - fieldPath
+                                type: object
+                                x-kubernetes-map-type: atomic
+                              fileKeyRef:
+                                description: |-
+                                  FileKeyRef selects a key of the env file.
+                                  Requires the EnvFiles feature gate to be enabled.
+                                properties:
+                                  key:
+                                    description: |-
+                                      The key within the env file. An invalid key will prevent the pod from starting.
+                                      The keys defined within a source may consist of any printable ASCII characters except '='.
+                                      During Alpha stage of the EnvFiles feature gate, the key size is limited to 128 characters.
+                                    type: string
+                                  optional:
+                                    default: false
+                                    description: |-
+                                      Specify whether the file or its key must be defined. If the file or key
+                                      does not exist, then the env var is not published.
+                                      If optional is set to true and the specified key does not exist,
+                                      the environment variable will not be set in the Pod's containers.
+
+                                      If optional is set to false and the specified key does not exist,
+                                      an error will be returned during Pod creation.
+                                    type: boolean
+                                  path:
+                                    description: |-
+                                      The path within the volume from which to select the file.
+                                      Must be relative and may not contain the '..' path or start with '..'.
+                                    type: string
+                                  volumeName:
+                                    description: The name of the volume mount containing
+                                      the env file.
+                                    type: string
+                                required:
+                                - key
+                                - path
+                                - volumeName
+                                type: object
+                                x-kubernetes-map-type: atomic
+                              resourceFieldRef:
+                                description: |-
+                                  Selects a resource of the container: only resources limits and requests
+                                  (limits.cpu, limits.memory, limits.ephemeral-storage, requests.cpu, requests.memory and requests.ephemeral-storage) are currently supported.
+                                properties:
+                                  containerName:
+                                    description: 'Container name: required for volumes,
+                                      optional for env vars'
+                                    type: string
+                                  divisor:
+                                    anyOf:
+                                    - type: integer
+                                    - type: string
+                                    description: Specifies the output format of the
+                                      exposed resources, defaults to "1"
+                                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                    x-kubernetes-int-or-string: true
+                                  resource:
+                                    description: 'Required: resource to select'
+                                    type: string
+                                required:
+                                - resource
+                                type: object
+                                x-kubernetes-map-type: atomic
+                              secretKeyRef:
+                                description: Selects a key of a secret in the pod's
+                                  namespace
+                                properties:
+                                  key:
+                                    description: The key of the secret to select from.  Must
+                                      be a valid secret key.
+                                    type: string
+                                  name:
+                                    default: ""
+                                    description: |-
+                                      Name of the referent.
+                                      This field is effectively required, but due to backwards compatibility is
+                                      allowed to be empty. Instances of this type with an empty value here are
+                                      almost certainly wrong.
+                                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                    type: string
+                                  optional:
+                                    description: Specify whether the Secret or its
+                                      key must be defined
+                                    type: boolean
+                                required:
+                                - key
+                                type: object
+                                x-kubernetes-map-type: atomic
+                            type: object
+                        required:
+                        - name
+                        type: object
+                      maxItems: 64
+                      type: array
+                    envFrom:
+                      description: EnvFrom populates environment variables from ConfigMaps
+                        or Secrets.
+                      items:
+                        description: EnvFromSource represents the source of a set
+                          of ConfigMaps or Secrets
+                        properties:
+                          configMapRef:
+                            description: The ConfigMap to select from
+                            properties:
+                              name:
+                                default: ""
+                                description: |-
+                                  Name of the referent.
+                                  This field is effectively required, but due to backwards compatibility is
+                                  allowed to be empty. Instances of this type with an empty value here are
+                                  almost certainly wrong.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                type: string
+                              optional:
+                                description: Specify whether the ConfigMap must be
+                                  defined
+                                type: boolean
+                            type: object
+                            x-kubernetes-map-type: atomic
+                          prefix:
+                            description: |-
+                              Optional text to prepend to the name of each environment variable.
+                              May consist of any printable ASCII characters except '='.
+                            type: string
+                          secretRef:
+                            description: The Secret to select from
+                            properties:
+                              name:
+                                default: ""
+                                description: |-
+                                  Name of the referent.
+                                  This field is effectively required, but due to backwards compatibility is
+                                  allowed to be empty. Instances of this type with an empty value here are
+                                  almost certainly wrong.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                type: string
+                              optional:
+                                description: Specify whether the Secret must be defined
+                                type: boolean
+                            type: object
+                            x-kubernetes-map-type: atomic
+                        type: object
+                      maxItems: 16
+                      type: array
+                    image:
+                      description: Image is the container image for the sidecar.
+                      minLength: 1
+                      type: string
+                    leaderOnly:
+                      description: LeaderOnly runs this sidecar only on the leader
+                        / rank-0 role when multi-role is configured.
+                      type: boolean
+                    memory:
+                      description: Memory optionally caps memory limit (default "2Gi",
+                        max "32Gi").
+                      type: string
+                    name:
+                      description: Name identifies the sidecar container within the
+                        pod.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    ports:
+                      description: Ports optionally exposes ports served by the sidecar
+                        (e.g. TensorBoard :6006).
+                      items:
+                        description: |-
+                          ContainerPortSpec exposes a container port on workers and optionally creates a Service
+                          targeting the leader / rank-0 pod for TensorBoard, Ray Dashboard, or profiling.
+                        properties:
+                          containerPort:
+                            description: ContainerPort is the TCP/UDP port number
+                              inside the container (1-65535).
+                            format: int32
+                            maximum: 65535
+                            minimum: 1
+                            type: integer
+                          expose:
+                            description: Expose creates a ClusterIP Service pointing
+                              at the rank-0 / leader pod of this role.
+                            type: boolean
+                          name:
+                            description: Name uniquely identifies the port within
+                              the task (RFC-1123 label, <=15 chars).
+                            maxLength: 15
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          protocol:
+                            description: Protocol defaults to TCP.
+                            enum:
+                            - TCP
+                            - UDP
+                            type: string
+                        required:
+                        - containerPort
+                        - name
+                        type: object
+                      maxItems: 8
+                      type: array
+                  required:
+                  - command
+                  - image
+                  - name
+                  type: object
+                maxItems: 4
+                type: array
               suspend:
                 description: |-
                   Suspend stops the underlying TrainJob and releases workers without deleting
@@ -963,7 +1773,7 @@ spec:
               terminationGracePeriodSeconds:
                 description: |-
                   TerminationGracePeriodSeconds sets the pod graceful shutdown window
-                  (default 30s) so training processes can flush checkpoints on preemption or stop.
+                  (default 30s; 120s when checkpoint is set) to flush checkpoints on preemption or stop.
                 format: int64
                 maximum: 3600
                 minimum: 0
@@ -1033,15 +1843,16 @@ spec:
               ttlSecondsAfterFinished:
                 description: |-
                   TTLSecondsAfterFinished cleans up finished round resources (TrainJob,
-                  TrainingRuntime, JobSet, Pods) this many seconds after CompletionTime
+                  TrainingRuntime, JobSet, Pods, Services) this many seconds after CompletionTime
                   while keeping the TrainTask status.
                 format: int32
                 minimum: 0
                 type: integer
               workers:
                 default: 1
-                description: Workers is the number of workers (>= 1). All workers
-                  are scheduled as a gang.
+                description: |-
+                  Workers is the number of workers (>= 1) for single-role jobs.
+                  Ignored when Roles or Elastic is set.
                 format: int32
                 maximum: 256
                 minimum: 1
@@ -1052,17 +1863,25 @@ spec:
                 type: string
             type: object
             x-kubernetes-validations:
-            - message: spec.image is required
-              rule: has(self.image) && size(self.image) > 0
-            - message: spec.command is required
-              rule: has(self.command) && size(self.command) > 0
+            - message: spec.image is required (or set image on every role)
+              rule: '(has(self.roles) && size(self.roles) > 0) ? self.roles.all(r,
+                (has(r.image) && size(r.image) > 0) || (has(self.image) && size(self.image)
+                > 0)) : (has(self.image) && size(self.image) > 0)'
+            - message: spec.command is required (or set command on every role)
+              rule: '(has(self.roles) && size(self.roles) > 0) ? self.roles.all(r,
+                (has(r.command) && size(r.command) > 0) || (has(self.command) && size(self.command)
+                > 0)) : (has(self.command) && size(self.command) > 0)'
+            - message: spec.roles and spec.elastic are mutually exclusive
+              rule: '!(has(self.roles) && size(self.roles) > 0 && has(self.elastic))'
             - message: spec.runID cannot decrease
               rule: self.runID >= oldSelf.runID
             - message: image, command, workers, and resources can only change with
                 a re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (self.image == oldSelf.image &&
-                self.command == oldSelf.command && self.workers == oldSelf.workers
-                && self.resources == oldSelf.resources)
+              rule: self.runID != oldSelf.runID || (has(self.image) == has(oldSelf.image)
+                && (!has(self.image) || self.image == oldSelf.image) && has(self.command)
+                == has(oldSelf.command) && (!has(self.command) || self.command ==
+                oldSelf.command) && self.workers == oldSelf.workers && self.resources
+                == oldSelf.resources)
             - message: gpuType, instanceTypeRef, workingDir, masterPort, and rdma
                 can only change with a re-run (increment spec.runID)
               rule: self.runID != oldSelf.runID || (has(self.gpuType) == has(oldSelf.gpuType)
@@ -1074,14 +1893,15 @@ spec:
                 && (!has(self.masterPort) || self.masterPort == oldSelf.masterPort)
                 && has(self.rdma) == has(oldSelf.rdma) && (!has(self.rdma) || self.rdma
                 == oldSelf.rdma))
-            - message: modelMounts, sharedStorage, and imagePullSecrets can only change
-                with a re-run (increment spec.runID)
+            - message: modelMounts, sharedStorage, datasetMounts, and imagePullSecrets
+                can only change with a re-run (increment spec.runID)
               rule: self.runID != oldSelf.runID || (has(self.modelMounts) == has(oldSelf.modelMounts)
                 && (!has(self.modelMounts) || self.modelMounts == oldSelf.modelMounts)
                 && has(self.sharedStorage) == has(oldSelf.sharedStorage) && (!has(self.sharedStorage)
-                || self.sharedStorage == oldSelf.sharedStorage) && has(self.imagePullSecrets)
-                == has(oldSelf.imagePullSecrets) && (!has(self.imagePullSecrets) ||
-                self.imagePullSecrets == oldSelf.imagePullSecrets))
+                || self.sharedStorage == oldSelf.sharedStorage) && has(self.datasetMounts)
+                == has(oldSelf.datasetMounts) && (!has(self.datasetMounts) || self.datasetMounts
+                == oldSelf.datasetMounts) && has(self.imagePullSecrets) == has(oldSelf.imagePullSecrets)
+                && (!has(self.imagePullSecrets) || self.imagePullSecrets == oldSelf.imagePullSecrets))
             - message: nodeSelector and tolerations can only change with a re-run
                 (increment spec.runID)
               rule: self.runID != oldSelf.runID || (has(self.nodeSelector) == has(oldSelf.nodeSelector)
@@ -1099,12 +1919,13 @@ spec:
                 && (!has(self.configMounts) || self.configMounts == oldSelf.configMounts)
                 && has(self.scratchMounts) == has(oldSelf.scratchMounts) && (!has(self.scratchMounts)
                 || self.scratchMounts == oldSelf.scratchMounts))
-            - message: initContainers and topology can only change with a re-run (increment
-                spec.runID)
+            - message: initContainers, sidecars, and topology can only change with
+                a re-run (increment spec.runID)
               rule: self.runID != oldSelf.runID || (has(self.initContainers) == has(oldSelf.initContainers)
                 && (!has(self.initContainers) || self.initContainers == oldSelf.initContainers)
-                && has(self.topology) == has(oldSelf.topology) && (!has(self.topology)
-                || self.topology == oldSelf.topology))
+                && has(self.sidecars) == has(oldSelf.sidecars) && (!has(self.sidecars)
+                || self.sidecars == oldSelf.sidecars) && has(self.topology) == has(oldSelf.topology)
+                && (!has(self.topology) || self.topology == oldSelf.topology))
             - message: checkpoint, serviceAccountName, and runtimeClassName can only
                 change with a re-run (increment spec.runID)
               rule: self.runID != oldSelf.runID || (has(self.checkpoint) == has(oldSelf.checkpoint)
@@ -1113,9 +1934,25 @@ spec:
                 && (!has(self.serviceAccountName) || self.serviceAccountName == oldSelf.serviceAccountName)
                 && has(self.runtimeClassName) == has(oldSelf.runtimeClassName) &&
                 (!has(self.runtimeClassName) || self.runtimeClassName == oldSelf.runtimeClassName))
+            - message: framework, completionPolicy, capacityType, and elastic can
+                only change with a re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.framework) == has(oldSelf.framework)
+                && (!has(self.framework) || self.framework == oldSelf.framework) &&
+                has(self.completionPolicy) == has(oldSelf.completionPolicy) && (!has(self.completionPolicy)
+                || self.completionPolicy == oldSelf.completionPolicy) && has(self.capacityType)
+                == has(oldSelf.capacityType) && (!has(self.capacityType) || self.capacityType
+                == oldSelf.capacityType) && has(self.elastic) == has(oldSelf.elastic)
+                && (!has(self.elastic) || self.elastic == oldSelf.elastic))
+            - message: roles, ports, and preflightCheck can only change with a re-run
+                (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.roles) == has(oldSelf.roles)
+                && (!has(self.roles) || self.roles == oldSelf.roles) && has(self.ports)
+                == has(oldSelf.ports) && (!has(self.ports) || self.ports == oldSelf.ports)
+                && has(self.preflightCheck) == has(oldSelf.preflightCheck) && (!has(self.preflightCheck)
+                || self.preflightCheck == oldSelf.preflightCheck))
             - message: spec.env cannot override reserved platform variables or PET_*
                 variables
-              rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR''])
+              rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR''])
                 && !e.name.startsWith(''PET_''))'
             - message: each spec.envFrom entry must set exactly one of configMapRef
                 or secretRef
@@ -1130,8 +1967,6 @@ spec:
           status:
             description: TrainTaskStatus defines the observed state of TrainTask.
             properties:
-              appliedAction:
-                type: string
               archivedMeteredGPUSeconds:
                 format: int64
                 type: integer
@@ -1197,6 +2032,39 @@ spec:
                   - type
                   type: object
                 type: array
+              currentWorkers:
+                format: int32
+                type: integer
+              debugHoldUntil:
+                format: date-time
+                type: string
+              endpoints:
+                items:
+                  description: ServiceEndpoint describes an exposed port endpoint
+                    created for a TrainTask.
+                  properties:
+                    name:
+                      type: string
+                    port:
+                      format: int32
+                      type: integer
+                    protocol:
+                      description: Protocol defines network protocols supported for
+                        things like container ports.
+                      type: string
+                    role:
+                      type: string
+                    serviceName:
+                      type: string
+                    url:
+                      type: string
+                  required:
+                  - name
+                  - port
+                  - serviceName
+                  - url
+                  type: object
+                type: array
               excludedNodes:
                 items:
                   type: string
@@ -1252,10 +2120,12 @@ spec:
               observedGeneration:
                 format: int64
                 type: integer
+              observedResumeToken:
+                type: string
               phase:
                 description: |-
                   TrainTaskPhase is the lifecycle phase of a TrainTask:
-                  Queued, Starting, Running, Recovering, Succeeded, Failed, Stopped, Interrupted.
+                  Queued, Starting, Running, DebugHolding, Recovering, Succeeded, Failed, Stopped, Interrupted.
                 type: string
               preemptionCount:
                 format: int32
@@ -1303,6 +2173,13 @@ spec:
                     RunSegment is one metered run segment: from the moment every worker is running
                     to the moment the round ends.
                   properties:
+                    capacityType:
+                      description: CapacityType records Guaranteed or Spot for differential
+                        billing.
+                      enum:
+                      - Guaranteed
+                      - Spot
+                      type: string
                     endReason:
                       type: string
                     endedAt:
@@ -1323,6 +2200,11 @@ spec:
                     startedAt:
                       format: date-time
                       type: string
+                    totalGPUs:
+                      description: TotalGPUs records the exact GPU sum across all
+                        roles/workers for heterogeneous jobs.
+                      format: int32
+                      type: integer
                     workers:
                       format: int32
                       type: integer
@@ -1355,6 +2237,8 @@ spec:
                       type: string
                     ready:
                       type: boolean
+                    role:
+                      type: string
                     workerIndex:
                       format: int32
                       type: integer

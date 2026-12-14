@@ -11,7 +11,7 @@ imagePullSecrets: []
 
 replicaCount: 2
 
-# Leader election keeps one active reconciler; the dashboard is served by all.
+# Leader election keeps one active reconciler.
 leaderElection: true
 
 serviceAccount:
@@ -30,6 +30,12 @@ controller:
   gpuResourceName: nvidia.com/gpu
   # Taint keys the worker pods tolerate, comma-separated.
   gpuTolerationKeys: nvidia.com/gpu
+  # Additional taint keys tolerated by Spot TrainTasks, comma-separated.
+  spotTolerationKeys: ""
+  # Kueue WorkloadPriorityClass applied to queued Spot TrainTasks when unset.
+  spotPriorityClass: ""
+  # Kueue WorkloadPriorityClass applied to queued Guaranteed TrainTasks when unset.
+  guaranteedPriorityClass: ""
   # Fraction of a worker's memory limit mounted as /dev/shm.
   sharedMemoryRatio: 0.5
   # ServiceAccount for worker pods; empty uses the namespace default.
@@ -37,63 +43,44 @@ controller:
   # Allow TrainTasks to specify a custom spec.serviceAccountName.
   allowCustomServiceAccount: false
   # Kueue LocalQueue that admits tasks without the kueue.x-k8s.io/queue-name label.
-  # The LocalQueue and its ClusterQueue are created by the cluster admin, not by
-  # this chart. Empty means tasks are not queued through Kueue and their
-  # TrainJobs start unsuspended.
   defaultQueueName: ""
   # When true and defaultQueueName is set, reject kueue.x-k8s.io/queue-name=none opt-out.
   enforceDefaultQueue: false
   # Allow worker pods to enable hostNetwork when RDMA mode is HostNetwork.
-  # Set to false on multi-tenant clusters that forbid host networking.
   allowHostNetwork: true
   # Drop all container capabilities (preserving IPC_LOCK when RDMA is enabled) and
-  # set allowPrivilegeEscalation=false on worker containers. Set to false for
-  # legacy root ML images needing chown/chmod/sshd/MPI escalation.
+  # set allowPrivilegeEscalation=false on worker containers.
   strictWorkerSecurity: true
+  # Comma-separated non-Kueue label prefixes propagated to child objects (e.g. "workspace.scclabs.dev/").
+  passthroughLabelPrefixes: ""
   # Comma-separated namespaces permitted for cross-namespace ModelCache mounts.
-  # Empty restricts spec.modelMounts to the TrainTask's own namespace.
   allowedModelNamespaces: ""
   # Extended resource name and count per worker when RDMA is enabled.
   rdmaResourceName: rdma/hca
   rdmaPerWorker: 1
+  # CSI driver name used for spec.datasetMounts[].uri volumes.
+  datasetCSIDriver: csi.s3.scclabs.dev
   # Default torch rendezvous port injected as MASTER_PORT.
   defaultMasterPort: 29500
   # Default terminationGracePeriodSeconds when spec.checkpoint is configured.
   defaultCheckpointGraceSeconds: 120
-  # Create a per-TrainTask NetworkPolicy restricting worker ingress to peer workers.
+  # Create a per-TrainTask NetworkPolicy restricting worker ingress to peer workers and exposed ports.
   enableTaskNetworkPolicy: false
   # Seconds after CompletionTime to clean up finished round objects (-1 disables).
   defaultTTLSecondsAfterFinished: -1
-  # Comma-separated NodeConditions marking a node unhealthy, beyond NodeReady
-  # ("Type" = unhealthy when True; "Type=False|True|Unknown" for an explicit status),
-  # e.g. "GPUXidError,GPUHealthy=False". A match also ends a RUNNING round on that
-  # node, so list only confirmed hardware faults, not "suspected" states.
+  # Comma-separated NodeConditions marking a node unhealthy, beyond NodeReady.
   unhealthyNodeConditions: ""
-  # Comma-separated Node taint keys or key=value pairs marking a node unhealthy
-  # (same semantics: a match ends running rounds on the node).
+  # Comma-separated Node taint keys or key=value pairs marking a node unhealthy.
   unhealthyNodeTaints: ""
-  # Submit Suspected NodeReports to nodehealth.scclabs.dev on grey faults / user worker reports.
+  # Submit Suspected NodeReports to nodehealth.scclabs.dev on grey faults / user exclusions.
   enableNodeReporting: true
-  # Enable workspace.scclabs.dev InstanceType resolution and watch (set false for standalone clusters).
+  # Enable workspace.scclabs.dev InstanceType resolution and watch.
   enableWorkspaceIntegration: true
-  # Enable modelhub.scclabs.dev ModelCache resolution and watch (set false for standalone clusters).
+  # Enable modelhub.scclabs.dev ModelCache resolution and watch.
   enableModelHubIntegration: true
-  # Global webhook URL receiving TrainTask lifecycle notifications; empty disables.
-  notificationWebhookURL: ""
-  # Comma-separated lifecycle events sent to the global webhook; empty uses defaults.
-  notificationEvents: ""
-  # Comma-separated hostnames permitted for webhook notifications.
-  notificationAllowedHosts: ""
-  # Permit webhook delivery to private/loopback IPs (e.g. in-cluster relay services); metadata IPs stay blocked.
-  notificationAllowPrivateIPs: false
-  # Grant optional ClusterRole read access to Secrets for per-task spec.notifications.webhookSecretRef.
-  # Disabled by default to uphold least-privilege RBAC.
-  allowPerTaskNotificationSecrets: false
-  # Emit structured audit log records for every closed metering segment and guard deletion with a finalizer.
-  meteringAuditLog: false
-  # Optional HTTP endpoint receiving closed metering segment billing records.
-  meteringWebhookURL: ""
-  # Expose per-task metered gauges; set false on very large clusters for O(namespaces) Prometheus cardinality.
+  # Optional Prometheus/VictoriaMetrics HTTP base URL for DCGM_FI_DEV_GPU_UTIL idle detection.
+  prometheusURL: ""
+  # Expose per-task metered gauges; set false on very large clusters for O(namespaces) cardinality.
   enablePerTaskMetrics: true
   # Horizontal sharding across replicas (shardCount=1 disables sharding).
   shardCount: 1
@@ -103,17 +90,7 @@ controller:
   kubeAPIBurst: 100
   concurrentTrainTaskReconciles: 16
   concurrentGroupReconciles: 4
-  concurrentBenchmarkReconciles: 2
   extraArgs: []
-
-# Read-only dashboard served by the manager itself over plain HTTP.
-ui:
-  enabled: true
-  port: 8082
-  # Optional Bearer token required for /api/* requests.
-  authToken: ""
-  # Optional comma-separated namespaces visible in the dashboard.
-  allowedNamespaces: ""
 
 metrics:
   enabled: true
@@ -130,39 +107,20 @@ metrics:
 
 webhook:
   enabled: true
-  # Ignored when the API server cannot reach the webhook: a broken operator
-  # must not be able to block task creation.
   failurePolicy: Ignore
   timeoutSeconds: 10
   port: 9443
   certDir: /tmp/k8s-webhook-server/serving-certs
-  # The chart issues and rotates the serving certificate with cert-manager.
   certManager:
     enabled: true
     issuerRef:
       name: selfsigned-cluster-issuer
       kind: ClusterIssuer
-      # group: cert-manager.io
 
 crds:
-  # Install the TrainJob CRDs (TrainTask, TrainTaskGroup, BenchmarkSuite) with the release (upgraded on `helm upgrade`).
+  # Install the TrainJob CRDs (TrainTask, TrainTaskGroup) with the release.
   install: true
   keep: true
-
-ingress:
-  enabled: false
-  className: nginx
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: 10m
-  host: trainjob.scclabs.dev
-  path: /
-  tls:
-    enabled: true
-    secretName: trainjob-tls
-    # cert-manager issuer for the ingress certificate.
-    issuerRef:
-      name: selfsigned-cluster-issuer
-      kind: ClusterIssuer
 
 podAnnotations: {}
 podLabels: {}
@@ -185,8 +143,6 @@ resources:
     cpu: 50m
     memory: 128Mi
 
-# The manager tolerates GPU-node taints so it can run on an accelerated node
-# when the cluster has no control-plane capacity for it.
 nodeSelector: {}
 tolerations:
   - key: node-role.kubernetes.io/control-plane

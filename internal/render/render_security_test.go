@@ -100,8 +100,9 @@ func TestKueueAndWorkspaceMetadataSpoofingBlocked(t *testing.T) {
 	}
 
 	opts := Options{
-		DefaultQueueName:    "enforced-q",
-		EnforceDefaultQueue: true,
+		DefaultQueueName:         "enforced-q",
+		EnforceDefaultQueue:      true,
+		PassthroughLabelPrefixes: []string{"workspace.scclabs.dev/"},
 	}
 	tj := TrainJob(tk, Round{RunID: 1, Round: 1}, opts)
 	if tj.Labels[QueueNameLabel] != "enforced-q" {
@@ -116,7 +117,7 @@ func TestKueueAndWorkspaceMetadataSpoofingBlocked(t *testing.T) {
 		}
 	}
 	if tj.Labels[testWorkspaceNameLabel] != "ws-a" {
-		t.Fatalf("allowlisted workspace label lost: %+v", tj.Labels)
+		t.Fatalf("configured passthrough label lost: %+v", tj.Labels)
 	}
 	if _, ok := tj.Annotations["kueue.x-k8s.io/parent-workload"]; ok {
 		t.Fatalf("forbidden annotation leaked onto TrainJob: %+v", tj.Annotations)
@@ -125,9 +126,15 @@ func TestKueueAndWorkspaceMetadataSpoofingBlocked(t *testing.T) {
 		t.Fatalf("allowlisted priority annotation lost: %+v", tj.Annotations)
 	}
 
+	// Without passthrough prefixes, workspace labels are not blindly copied.
+	tjNoPrefix := TrainJob(tk, Round{RunID: 1, Round: 1}, Options{})
+	if _, ok := tjNoPrefix.Labels[testWorkspaceNameLabel]; ok {
+		t.Fatalf("unconfigured prefix label leaked onto TrainJob: %+v", tjNoPrefix.Labels)
+	}
+
 	// PropagateChildMetadata also enforces the same allowlist.
 	meta := &metav1.ObjectMeta{Labels: tk.Labels, Annotations: tk.Annotations}
-	childLabels, childAnns := PropagateChildMetadata(meta, map[string]string{"group": "g"})
+	childLabels, childAnns := PropagateChildMetadata(meta, map[string]string{"group": "g"}, "workspace.scclabs.dev/")
 	if _, ok := childLabels["kueue.x-k8s.io/prebuilt-workload-name"]; ok {
 		t.Fatalf("PropagateChildMetadata leaked prebuilt-workload-name: %+v", childLabels)
 	}

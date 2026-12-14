@@ -270,6 +270,14 @@ var greyFaultMarkers = []string{
 	"ibv_",
 	"mlx5",
 	"rdma",
+	// AMD ROCm / RCCL heterogeneous hardware & collective markers.
+	"rccl",
+	"hip error",
+	"gpu reset",
+	// Huawei Ascend CANN / HCCL heterogeneous hardware & collective markers.
+	"hccl",
+	"aicore error",
+	"hbm ecc",
 }
 
 // isSuspectedHardwareOrCommFault reports whether summary contains hardware or

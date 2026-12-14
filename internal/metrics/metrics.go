@@ -94,6 +94,7 @@ var allPhases = []trainjobv1alpha1.TrainTaskPhase{
 	trainjobv1alpha1.PhaseQueued,
 	trainjobv1alpha1.PhaseStarting,
 	trainjobv1alpha1.PhaseRunning,
+	trainjobv1alpha1.PhaseDebugHolding,
 	trainjobv1alpha1.PhaseRecovering,
 	trainjobv1alpha1.PhaseSucceeded,
 	trainjobv1alpha1.PhaseFailed,
@@ -155,6 +156,11 @@ var (
 		"Total metered GPU-seconds across all TrainTasks in a namespace.",
 		[]string{labelNamespace}, nil,
 	)
+	namespaceMeteredGPUSecondsByTierDesc = prometheus.NewDesc(
+		"trainjob_namespace_metered_gpu_seconds_by_tier",
+		"Total metered GPU-seconds partitioned by namespace and capacity tier (Guaranteed or Spot).",
+		[]string{labelNamespace, "capacity_type"}, nil,
+	)
 	activeGPUsByNamespaceDesc = prometheus.NewDesc(
 		"trainjob_active_gpus_by_namespace",
 		"Total GPUs allocated to currently Running TrainTasks partitioned by namespace and GPU type.",
@@ -170,6 +176,7 @@ func (c *TaskCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- meteredSecondsDesc
 	ch <- meteredGPUSecondsDesc
 	ch <- namespaceMeteredGPUSecondsDesc
+	ch <- namespaceMeteredGPUSecondsByTierDesc
 	ch <- activeGPUsByNamespaceDesc
 }
 
@@ -191,6 +198,11 @@ func (c *TaskCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	phaseCounts := make(map[trainjobv1alpha1.TrainTaskPhase]float64, len(allPhases))
 	nsGPUSeconds := make(map[string]float64, 16)
+	type nsTierKey struct {
+		ns   string
+		tier string
+	}
+	nsTierGPUSeconds := make(map[nsTierKey]float64, 16)
 	activeGPUsByNS := make(map[nsGPUKey]float64, 16)
 	var activeGPUs float64
 	var excludedNodes float64
@@ -202,12 +214,8 @@ func (c *TaskCollector) Collect(ch chan<- prometheus.Metric) {
 			phase = trainjobv1alpha1.PhaseQueued
 		}
 		phaseCounts[phase]++
-		if phase == trainjobv1alpha1.PhaseRunning {
-			gpusPerWorker := t.Spec.Resources.GPUsPerWorker
-			if t.Status.Resources != nil {
-				gpusPerWorker = t.Status.Resources.GPUsPerWorker
-			}
-			gpus := float64(t.Spec.Workers * gpusPerWorker)
+		if phase == trainjobv1alpha1.PhaseRunning || phase == trainjobv1alpha1.PhaseDebugHolding {
+			gpus := float64(taskActiveGPUs(t))
 			activeGPUs += gpus
 			if gpus > 0 {
 				gpuType := t.Status.GPUType
@@ -226,6 +234,8 @@ func (c *TaskCollector) Collect(ch chan<- prometheus.Metric) {
 
 		meteredSec, meteredGPUSec := t.Status.LiveMeteredTotals(now)
 		nsGPUSeconds[t.Namespace] += float64(meteredGPUSec)
+		tier := string(t.Spec.EffectiveCapacityType())
+		nsTierGPUSeconds[nsTierKey{ns: t.Namespace, tier: tier}] += float64(meteredGPUSec)
 
 		if !phase.IsTerminal() || t.Status.CompletionTime == nil ||
 			now.Sub(t.Status.CompletionTime.Time) <= terminalSeriesRetention {
@@ -247,9 +257,41 @@ func (c *TaskCollector) Collect(ch chan<- prometheus.Metric) {
 	for ns, total := range nsGPUSeconds {
 		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsDesc, prometheus.GaugeValue, total, ns)
 	}
+	for k, total := range nsTierGPUSeconds {
+		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsByTierDesc, prometheus.GaugeValue, total, k.ns, k.tier)
+	}
 	for k, total := range activeGPUsByNS {
 		ch <- prometheus.MustNewConstMetric(activeGPUsByNamespaceDesc, prometheus.GaugeValue, total, k.ns, k.gpuType)
 	}
 	ch <- prometheus.MustNewConstMetric(activeGPUsDesc, prometheus.GaugeValue, activeGPUs)
 	ch <- prometheus.MustNewConstMetric(excludedNodesDesc, prometheus.GaugeValue, excludedNodes)
+}
+
+func taskActiveGPUs(t *trainjobv1alpha1.TrainTask) int64 {
+	if n := len(t.Status.Segments); n > 0 && t.Status.Segments[n-1].EndedAt == nil {
+		if g := t.Status.Segments[n-1].EffectiveTotalGPUs(); g > 0 {
+			return g
+		}
+	}
+	if len(t.Spec.Roles) > 0 {
+		var total int64
+		for i := range t.Spec.Roles {
+			r := &t.Spec.Roles[i]
+			g := t.Spec.Resources.GPUsPerWorker
+			if r.Resources != nil {
+				g = r.Resources.GPUsPerWorker
+			}
+			total += int64(max(r.Replicas, 1)) * int64(g)
+		}
+		return total
+	}
+	gpusPerWorker := t.Spec.Resources.GPUsPerWorker
+	if t.Status.Resources != nil {
+		gpusPerWorker = t.Status.Resources.GPUsPerWorker
+	}
+	workers := t.Status.CurrentWorkers
+	if workers <= 0 {
+		workers = t.Spec.DesiredTotalWorkers()
+	}
+	return int64(workers) * int64(gpusPerWorker)
 }

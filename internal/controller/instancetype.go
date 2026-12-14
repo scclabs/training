@@ -36,64 +36,112 @@ const (
 	// ConditionInstanceTypeReady reports whether spec.instanceTypeRef resolved.
 	ConditionInstanceTypeReady = "InstanceTypeReady"
 
-	// InstanceTypeIndexField indexes TrainTask objects by spec.instanceTypeRef.
+	// InstanceTypeIndexField indexes TrainTask objects by spec.instanceTypeRef and role refs.
 	InstanceTypeIndexField = "spec.instanceTypeRef"
 )
 
-// ExtractInstanceTypeRef returns spec.instanceTypeRef for field indexing.
+// ExtractInstanceTypeRef returns all referenced InstanceType names for field indexing.
 func ExtractInstanceTypeRef(rawObj client.Object) []string {
 	task, ok := rawObj.(*trainjobv1alpha1.TrainTask)
 	if !ok {
 		return nil
 	}
-	ref := strings.TrimSpace(task.Spec.InstanceTypeRef)
-	if ref == "" {
-		return nil
+	seen := map[string]bool{}
+	var refs []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			refs = append(refs, s)
+		}
 	}
-	return []string{ref}
+	add(task.Spec.InstanceTypeRef)
+	for i := range task.Spec.Roles {
+		add(task.Spec.Roles[i].InstanceTypeRef)
+	}
+	return refs
 }
 
-// resolveInstanceType resolves spec.instanceTypeRef into an immutable
-// effective copy of task without mutating task.Spec.
-func (r *TrainTaskReconciler) resolveInstanceType(
-	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
-) (*trainjobv1alpha1.TrainTask, *render.InstanceTypeShape, error) {
-	ref := strings.TrimSpace(task.Spec.InstanceTypeRef)
-	if ref == "" {
-		task.Status.InstanceType = ""
-		task.Status.Resources = task.Spec.Resources.DeepCopy()
-		task.Status.GPUType = task.Spec.GPUType
-		meta.RemoveStatusCondition(&task.Status.Conditions, ConditionInstanceTypeReady)
-		return task.DeepCopy(), nil, nil
-	}
+func (r *TrainTaskReconciler) readInstanceTypeShape(ctx context.Context, ref string) (render.InstanceTypeShape, error) {
 	if r.DisableWorkspaceIntegration {
-		return nil, nil, fmt.Errorf("workspace InstanceType integration is disabled by operator configuration")
+		return render.InstanceTypeShape{}, fmt.Errorf("workspace InstanceType integration is disabled by operator configuration")
 	}
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(render.InstanceTypeGVK)
 	err := r.Get(ctx, types.NamespacedName{Name: ref}, obj)
 	if meta.IsNoMatchError(err) {
-		return nil, nil, fmt.Errorf("InstanceType API (workspace.scclabs.dev/v1alpha1) is not installed; "+
+		return render.InstanceTypeShape{}, fmt.Errorf("InstanceType API (workspace.scclabs.dev/v1alpha1) is not installed; "+
 			"install the workspace operator or clear spec.instanceTypeRef for %s", ref)
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("read InstanceType %s: %w", ref, err)
+		return render.InstanceTypeShape{}, fmt.Errorf("read InstanceType %s: %w", ref, err)
 	}
-	shape, err := render.ParseInstanceType(obj)
-	if err != nil {
-		return nil, nil, err
+	return render.ParseInstanceType(obj)
+}
+
+// resolveInstanceType resolves spec.instanceTypeRef (and per-role instanceTypeRefs)
+// into an immutable effective copy of task without mutating task.Spec.
+func (r *TrainTaskReconciler) resolveInstanceType(
+	ctx context.Context,
+	task *trainjobv1alpha1.TrainTask,
+) (*trainjobv1alpha1.TrainTask, *render.InstanceTypeShape, map[string]*render.InstanceTypeShape, error) {
+	ref := strings.TrimSpace(task.Spec.InstanceTypeRef)
+	var topFlavor *render.InstanceTypeShape
+	effective := task.DeepCopy()
+
+	hasAnyRef := ref != ""
+	if ref != "" {
+		shape, err := r.readInstanceTypeShape(ctx, ref)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := render.ValidateFlavorRDMA(task, &shape); err != nil {
+			return nil, nil, nil, err
+		}
+		effective = render.ApplyInstanceTypeShape(task, shape)
+		topFlavor = &shape
+		task.Status.InstanceType = ref
+		task.Status.Resources = effective.Spec.Resources.DeepCopy()
+		task.Status.GPUType = effective.Spec.GPUType
+	} else {
+		task.Status.InstanceType = ""
+		task.Status.Resources = task.Spec.Resources.DeepCopy()
+		task.Status.GPUType = task.Spec.GPUType
 	}
-	if err := render.ValidateFlavorRDMA(task, &shape); err != nil {
-		return nil, nil, err
+
+	var roleFlavors map[string]*render.InstanceTypeShape
+	for i := range effective.Spec.Roles {
+		role := &effective.Spec.Roles[i]
+		roleRef := strings.TrimSpace(role.InstanceTypeRef)
+		if roleRef == "" {
+			continue
+		}
+		hasAnyRef = true
+		shape, err := r.readInstanceTypeShape(ctx, roleRef)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := render.ValidateRoleFlavorRDMA(role.Name, roleRef, role.RDMA, &shape); err != nil {
+			return nil, nil, nil, err
+		}
+		render.ApplyInstanceTypeToRole(role, shape)
+		if roleFlavors == nil {
+			roleFlavors = make(map[string]*render.InstanceTypeShape, len(effective.Spec.Roles))
+		}
+		shapeCopy := shape
+		roleFlavors[role.Name] = &shapeCopy
 	}
-	effective := render.ApplyInstanceTypeShape(task, shape)
-	task.Status.InstanceType = ref
-	task.Status.Resources = effective.Spec.Resources.DeepCopy()
-	task.Status.GPUType = effective.Spec.GPUType
-	r.setCondition(task, ConditionInstanceTypeReady, metav1.ConditionTrue,
-		"InstanceTypeResolved", "InstanceType "+ref+" applied")
-	return effective, &shape, nil
+
+	if hasAnyRef {
+		msg := "InstanceType " + ref + " applied"
+		if ref == "" {
+			msg = "role InstanceTypes applied"
+		}
+		r.setCondition(task, ConditionInstanceTypeReady, metav1.ConditionTrue, "InstanceTypeResolved", msg)
+	} else {
+		meta.RemoveStatusCondition(&task.Status.Conditions, ConditionInstanceTypeReady)
+	}
+	return effective, topFlavor, roleFlavors, nil
 }
 
 // markInstanceTypeFailed records an unresolvable reference so the task stalls visibly.
@@ -125,7 +173,16 @@ func (r *TrainTaskReconciler) tasksForInstanceType(ctx context.Context, obj clie
 	var out []reconcile.Request
 	for i := range list.Items {
 		task := &list.Items[i]
-		if strings.TrimSpace(task.Spec.InstanceTypeRef) != obj.GetName() {
+		matched := strings.TrimSpace(task.Spec.InstanceTypeRef) == obj.GetName()
+		if !matched {
+			for j := range task.Spec.Roles {
+				if strings.TrimSpace(task.Spec.Roles[j].InstanceTypeRef) == obj.GetName() {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
 			continue
 		}
 		out = append(out, reconcile.Request{

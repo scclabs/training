@@ -292,7 +292,7 @@ func BenchmarkRoundPods(b *testing.B) {
 					render.TaskLabel:        taskName,
 					render.RoundLabel:       "1",
 					render.RunIDLabel:       "1",
-					render.TrainerNodeLabel: "trainer",
+					render.TrainerNodeLabel: render.TrainerNodeValue,
 				}
 				objs = append(objs, pod)
 			}
@@ -326,9 +326,9 @@ func BenchmarkTrainTaskGroupReconcileSteadyState(b *testing.B) {
 	for _, n := range []int{100, 256} {
 		b.Run(fmt.Sprintf("Trials=%d", n), func(b *testing.B) {
 			s := benchScheme()
-			vals := make([]string, n)
+			members := make([]trainjobv1alpha1.TrainTaskGroupMember, n)
 			for i := range n {
-				vals[i] = fmt.Sprintf("val-%d", i)
+				members[i] = trainjobv1alpha1.TrainTaskGroupMember{Name: fmt.Sprintf("m-%d", i)}
 			}
 			grp := &trainjobv1alpha1.TrainTaskGroup{
 				Spec: trainjobv1alpha1.TrainTaskGroupSpec{
@@ -337,13 +337,10 @@ func BenchmarkTrainTaskGroupReconcileSteadyState(b *testing.B) {
 						Command: []string{testTrainCommand},
 						Workers: 1,
 					},
-					Sweep: &trainjobv1alpha1.TrainSweepSpec{
-						EnvKeys: []string{"LR"},
-						Values:  map[string][]string{"LR": vals},
-					},
+					Members: members,
 				},
 			}
-			grp.Name = "sweep-grp"
+			grp.Name = "batch-grp"
 			grp.Namespace = testBenchNS
 			grp.UID = "uid-grp"
 			grp.Generation = 1
@@ -355,7 +352,7 @@ func BenchmarkTrainTaskGroupReconcileSteadyState(b *testing.B) {
 						Phase: trainjobv1alpha1.PhaseRunning,
 					},
 				}
-				child.Name = fmt.Sprintf("sweep-grp-t-%d", i)
+				child.Name = fmt.Sprintf("batch-grp-m-%d", i)
 				child.Namespace = testBenchNS
 				child.Labels = map[string]string{GroupLabel: grp.Name}
 				child.OwnerReferences = []metav1.OwnerReference{{
