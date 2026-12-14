@@ -21,47 +21,80 @@ package contract_test
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
+	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
 	"github.com/scclabs/trainjob/pkg/naming"
+	"github.com/scclabs/trainjob/pkg/validation"
 )
 
-func TestConsistencyAcrossCRDMetricsAndHelm(t *testing.T) {
-	// 1. Verify reserved env vars in pkg/naming match the CRD CEL validation rule.
+func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 	crdBytes, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", "trainjob.scclabs.dev_traintasks.yaml"))
 	if err != nil {
 		t.Fatalf("read TrainTask CRD: %v", err)
 	}
 	crd := string(crdBytes)
-	for _, envName := range []string{
-		"TASK_ID", "RUN_ID", "RESTART_COUNT", "NNODES", "NODE_RANK",
-		"MASTER_ADDR", "MASTER_PORT", "CHECKPOINT_DIR",
-		"ROLE_NAME", "ROLE_INDEX", "ROLE_REPLICAS", "TOTAL_WORKERS", "LEADER_ADDR",
-	} {
+
+	// Gate 1: Every TrainTaskSpec JSON field must be classified in validation.FrozenSpecFields
+	// or validation.MutableSpecFields (and never both), and every frozen field must appear in CRD CEL.
+	specType := reflect.TypeFor[trainjobv1alpha1.TrainTaskSpec]()
+	for i := range specType.NumField() {
+		f := specType.Field(i)
+		tag := f.Tag.Get("json")
+		jsonName, _, _ := strings.Cut(tag, ",")
+		if jsonName == "" || jsonName == "-" {
+			continue
+		}
+		isFrozen := validation.FrozenSpecFields[jsonName]
+		isMutable := validation.MutableSpecFields[jsonName]
+		if !isFrozen && !isMutable {
+			t.Errorf("Gate 1: TrainTaskSpec.%s (json:%q) is neither in FrozenSpecFields nor MutableSpecFields", f.Name, jsonName)
+		}
+		if isFrozen && isMutable {
+			t.Errorf("Gate 1: TrainTaskSpec.%s (json:%q) cannot be in both FrozenSpecFields and MutableSpecFields", f.Name, jsonName)
+		}
+		if isFrozen && !strings.Contains(crd, "self."+jsonName) && !strings.Contains(crd, "has(self."+jsonName+")") {
+			t.Errorf("Gate 1: frozen field %q missing from TrainTask CRD CEL transition rules", jsonName)
+		}
+	}
+
+	// Gate 2: Every field on TrainTaskSpecOverride must be a valid pointer/slice/map (no non-pointer scalar defaults)
+	// and correspond to an existing field on TrainTaskSpec.
+	overrideType := reflect.TypeFor[trainjobv1alpha1.TrainTaskSpecOverride]()
+	for i := range overrideType.NumField() {
+		f := overrideType.Field(i)
+		switch f.Type.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Map, reflect.String:
+			// Zero-value safe override types.
+		default:
+			t.Errorf("Gate 2: TrainTaskSpecOverride.%s has non-pointer scalar type %s (risk of silent template override)", f.Name, f.Type)
+		}
+		if _, ok := specType.FieldByName(f.Name); !ok {
+			t.Errorf("Gate 2: TrainTaskSpecOverride.%s does not match any TrainTaskSpec field", f.Name)
+		}
+	}
+
+	// Gate 3: Every reserved env name in pkg/naming.ReservedEnvNames() must be enforced in CRD CEL.
+	for _, envName := range naming.ReservedEnvNames() {
 		if !naming.IsReservedEnv(envName) {
-			t.Errorf("pkg/naming.IsReservedEnv(%q) = false, want true", envName)
+			t.Errorf("Gate 3: pkg/naming.IsReservedEnv(%q) = false, want true", envName)
 		}
 		if !strings.Contains(crd, "'"+envName+"'") {
-			t.Errorf("TrainTask CRD CEL rule missing reserved env %q", envName)
+			t.Errorf("Gate 3: TrainTask CRD CEL rule missing reserved env %q", envName)
 		}
 	}
 
-	// 2. Verify Chart.yaml does not grant cluster-wide secrets:get in default rbac.yaml.
-	rbacBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "trainjob", "templates", "rbac.yaml"))
-	if err != nil {
-		t.Fatalf("read helm rbac.yaml: %v", err)
-	}
-	if strings.Contains(string(rbacBytes), "- secrets\n") {
-		t.Errorf("default ClusterRole must not include cluster-wide secrets permission")
-	}
-
-	// 3. Verify PrometheusRule and Grafana dashboard reference real registered metric names.
+	// Gate 4: Every trainjob_* metric referenced by PrometheusRule and Grafana dashboard
+	// must exist in internal/metrics/metrics.go.
 	metricsSrc, err := os.ReadFile(filepath.Join("..", "..", "internal", "metrics", "metrics.go"))
 	if err != nil {
 		t.Fatalf("read metrics.go: %v", err)
 	}
 	metricsText := string(metricsSrc)
+	metricNameRE := regexp.MustCompile(`\btrainjob_[a-z0-9_]+\b`)
 	for _, relPath := range []string{
 		filepath.Join("..", "..", "charts", "trainjob", "templates", "prometheusrule.yaml"),
 		filepath.Join("..", "..", "docs", "dashboards", "trainjob-overview.json"),
@@ -70,15 +103,34 @@ func TestConsistencyAcrossCRDMetricsAndHelm(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", relPath, err)
 		}
-		content := string(data)
-		for _, metricName := range []string{
-			"trainjob_round_terminations_total",
-			"trainjob_queue_wait_seconds",
-			"trainjob_excluded_nodes",
-		} {
-			if strings.Contains(content, metricName) && !strings.Contains(metricsText, metricName) {
-				t.Errorf("%s references metric %q not found in internal/metrics/metrics.go", relPath, metricName)
+		for _, metricName := range metricNameRE.FindAllString(string(data), -1) {
+			// Histogram _bucket/_sum/_count suffixes map to their base metric name.
+			base := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(metricName, "_bucket"), "_sum"), "_count")
+			if !strings.Contains(metricsText, base) {
+				t.Errorf("Gate 4: %s references metric %q (base %q) not registered in internal/metrics/metrics.go", relPath, metricName, base)
 			}
+		}
+	}
+
+	// Gate 5: Helm rbac.yaml least-privilege and conditional decoupling check.
+	rbacBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "trainjob", "templates", "rbac.yaml"))
+	if err != nil {
+		t.Fatalf("read helm rbac.yaml: %v", err)
+	}
+	rbacText := string(rbacBytes)
+	for _, forbidden := range []string{"- secrets\n", "finalizers", "- configmaps\n"} {
+		if strings.Contains(rbacText, forbidden) {
+			t.Errorf("Gate 5: charts/trainjob/templates/rbac.yaml contains forbidden rule %q", strings.TrimSpace(forbidden))
+		}
+	}
+	for _, condGuard := range []string{
+		"enableWorkspaceIntegration",
+		"enableModelHubIntegration",
+		"enableNodeReporting",
+		"enableTaskNetworkPolicy",
+	} {
+		if !strings.Contains(rbacText, condGuard) {
+			t.Errorf("Gate 5: charts/trainjob/templates/rbac.yaml missing conditional guard %q", condGuard)
 		}
 	}
 }

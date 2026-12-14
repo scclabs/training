@@ -1,21 +1,21 @@
 # TrainJob
 
-基于 **Kubeflow Trainer v2** 与 **Kueue** 的云原生分布式 GPU 训练任务执行内核（API Group：`trainjob.scclabs.dev/v1alpha1`），并与独立节点健康隔离与主动诊断组件 [`scclabs/nodehealth`](https://github.com/scclabs/nodehealth)（API Group：`nodehealth.scclabs.dev/v1alpha1`）协同联动。
+基于 **Kubeflow Trainer v2** 与 **Kueue** 的零外部耦合云原生分布式 GPU 训练任务执行内核（API Group：`trainjob.scclabs.dev/v1alpha1`）。可选通过标准 SPI 适配器按需对接集群机型目录（`workspace.scclabs.dev`）、模型缓存（`modelhub.scclabs.dev`）与节点健康诊断（[`scclabs/nodehealth`](https://github.com/scclabs/nodehealth)），默认全部关闭以保持零外部 CRD 依赖与最小权限面。
 
 ## 核心能力与 CRD
 
 | CRD | API Group | 作用域 | 说明 |
 | --- | --- | --- | --- |
-| `TrainTask` | `trainjob.scclabs.dev/v1alpha1` | Namespace | 分布式训练任务：单角色/多角色异构拓扑（PyTorch/Ray/MPI/Plain）、成组排队、弹性容错、启动预检、失败保留现场、硬件空转治理与分层按段计量 |
-| `TrainTaskGroup` | `trainjob.scclabs.dev/v1alpha1` | Namespace | 批量作业编排：显式 `members`（零默认值 `TrainTaskSpecOverride` 覆盖）、`maxParallelism` 并发限流、`suspend` 与 `failurePolicy` 快停 |
+| `TrainTask` | `trainjob.scclabs.dev/v1alpha1` | Namespace | 分布式训练任务：单角色/多角色异构拓扑（PyTorch/Ray/MPI/Plain）、成组排队、弹性容错、启动预检、失败保留现场、异步批量硬件空转治理与分层按段计量 |
+| `TrainTaskGroup` | `trainjob.scclabs.dev/v1alpha1` | Namespace | 批量作业编排：显式 `members`（零默认值 `TrainTaskSpecOverride` 覆盖）、`maxParallelism` 并发限流、令牌桶创建限流、`suspend` 与 `failurePolicy` 快停 |
 
 关键特性：
-- **多角色异构与多框架编排**：支持 `spec.roles[]`（如 Ray Head + Worker、RLHF Actor + Rollout、MPI Launcher + Worker）与 `completionPolicy: All|Leader`，自动注入 `ROLE_NAME`、`ROLE_INDEX`、`LEADER_ADDR`、`RAY_HEAD_ADDR`、`MPI_HOSTLIST` 等拓扑变量。
-- **成组排队与三层诊断容错**：支持 Kueue 整任务准入与 TAS 拓扑感知调度、`maxRestarts` / `maxPreemptions` / `maxNodeFailures` 三类独立预算、启动前预检（`preflightCheck`）、DCGM/Prometheus 硬件级 GPU 低利用率治理与日志僵死看门狗、最先失败容器灰故障（含 NVIDIA/AMD/Ascend 特征）自动提交 `NodeReport` 与故障节点自动排除。
-- **弹性扩缩与分层计量**：支持 `spec.elastic`（`minWorkers..maxWorkers` 故障降级缩容续跑）与 `spec.capacityType`（`Guaranteed`/`Spot` 优先级映射与分档计费标签），按段记录 `status.segments[]`（精确统计异构多角色 `totalGPUs`）。
-- **失败保留现场与服务暴露**：支持 `spec.debug.retainOnFailureSeconds` 失败保留容器现场（进入 `DebugHolding` 供 `kubectl exec` 排查，支持 `spec.debug.release=true` 提前释放）、受控 `spec.ports[]` ClusterIP Service 暴露与原生 K8s `spec.sidecars[]`（如 TensorBoard）。
-- **纯声明式生命周期与平台目录集成**：统一由 `spec.suspend`、`spec.resumeToken`、`spec.runID`、`spec.excludedNodes`、`spec.debug.release` 控制生命周期（配套 `kubectl-trainjob` 插件，含 `from-workspace` 一键生成）；支持 `instanceTypeRef`、`modelMounts` 与 `datasetMounts`（S3/TOS CSI 或 PVC）。
-- **极简最小权限可观测性**：控制器不内嵌 Web UI、不读 `Secret`、不做外呼通知/计费推送，仅提供受 TokenReview/SubjectAccessReview 鉴权保护的 Prometheus 指标端点（`:8443`）与标准 Kubernetes Events。
+- **多角色异构与多框架编排**：支持 `spec.roles[]`（如 Ray Head + Worker、RLHF Actor + Rollout、MPI Launcher + Worker）与 `completionPolicy: All|Leader`，自动注入 `ROLE_NAME`、`ROLE_INDEX`、`LEADER_ADDR`、`RAY_HEAD_ADDR`、`MPI_HOSTLIST` 等拓扑变量，按角色独立反亲和打散。
+- **成组排队与三层诊断容错**：支持 Kueue 整任务准入与 TAS 拓扑感知调度、`maxRestarts` / `maxPreemptions` / `maxNodeFailures` 三类独立预算与指数退避、启动前预检（`preflightCheck`）、异步批量 DCGM/Prometheus GPU 低利用率治理与日志僵死看门狗、最先失败容器上下文灰故障识别（含 NVIDIA/AMD/Ascend 特征）与故障节点自动排除。
+- **弹性扩缩与分层计量**：支持 `spec.elastic`（`minWorkers..maxWorkers` 故障降级缩容续跑）与 `spec.capacityType`（`Guaranteed`/`Spot` 优先级映射与分档计费标签），按段记录 `status.segments[]`（精确统计容器实际运行时间与异构多角色 `totalGPUs` / `resolvedTotalGPUs`）。
+- **失败保留现场与受控服务暴露**：支持 `spec.debug.retainOnFailureSeconds` 失败保留容器现场（进入 `DebugHolding` 供 `kubectl exec` 排查，支持 `spec.debug.release=true` 提前释放）、受控 `spec.ports[]` ClusterIP Service 暴露与原生 K8s `spec.sidecars[]`（如 TensorBoard）；任务终止自动回收 Service 与 NetworkPolicy。
+- **纯声明式生命周期与零耦合扩展**：统一由 `spec.suspend`、`spec.resumeToken`、`spec.runID`、`spec.excludedNodes`、`spec.debug.release` 控制生命周期（配套 `kubectl-trainjob` 插件，提供零外部依赖的 `from-pod` 一键生成）；可选按需启用 `instanceTypeRef`、`modelMounts`、`NodeReport` 上报与 `datasetMounts`（任意合规 CSI 驱动或 PVC）。
+- **极简最小权限与高扩展架构**：控制器不内嵌 Web UI、不读 `Secret`、不做外呼通知/计费推送；默认 `webhook.failurePolicy: Fail` 与纵深防御双重校验，仅按启用开关渲染对应外部 RBAC；采用精确事件驱动 Requeue、`Status().Patch` 增量补丁、精确整数 `O(1)` 指标存储、全栈分片与缓存裁剪，支持超大集群规模运行。
 
 ## 快速开始
 

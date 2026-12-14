@@ -41,6 +41,8 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	"github.com/scclabs/trainjob/internal/adapters/modelhub"
+	"github.com/scclabs/trainjob/internal/adapters/workspace"
 	"github.com/scclabs/trainjob/internal/render"
 )
 
@@ -55,11 +57,11 @@ func benchScheme() *runtime.Scheme {
 	utilruntime.Must(trainjobv1alpha1.AddToScheme(s))
 	utilruntime.Must(trainerv1alpha1.AddToScheme(s))
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
-	s.AddKnownTypeWithName(render.InstanceTypeGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(workspace.InstanceTypeGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(
-		render.InstanceTypeGVK.GroupVersion().WithKind("InstanceTypeList"), &unstructured.UnstructuredList{})
-	s.AddKnownTypeWithName(ModelCacheGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(ModelCacheGVK.GroupVersion().WithKind("ModelCacheList"), &unstructured.UnstructuredList{})
+		workspace.InstanceTypeGVK.GroupVersion().WithKind("InstanceTypeList"), &unstructured.UnstructuredList{})
+	s.AddKnownTypeWithName(modelhub.ModelCacheGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(modelhub.ModelCacheGVK.GroupVersion().WithKind("ModelCacheList"), &unstructured.UnstructuredList{})
 	return s
 }
 
@@ -237,7 +239,7 @@ func BenchmarkTasksForModelCache(b *testing.B) {
 			cl := buildBenchTaskClient(s, objs)
 			r := &TrainTaskReconciler{Client: cl, Scheme: s, UseFieldIndex: true}
 			cache := &unstructured.Unstructured{}
-			cache.SetGroupVersionKind(ModelCacheGVK)
+			cache.SetGroupVersionKind(modelhub.ModelCacheGVK)
 			cache.SetNamespace("modelhub-public")
 			cache.SetName("model-007")
 			ctx := context.Background()
@@ -262,14 +264,14 @@ func BenchmarkTasksForInstanceType(b *testing.B) {
 			cl := buildBenchTaskClient(s, objs)
 			r := &TrainTaskReconciler{Client: cl, Scheme: s, UseFieldIndex: true}
 			flavor := &unstructured.Unstructured{}
-			flavor.SetGroupVersionKind(render.InstanceTypeGVK)
+			flavor.SetGroupVersionKind(workspace.InstanceTypeGVK)
 			flavor.SetName("flavor-07")
 			ctx := context.Background()
 
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				reqs := r.tasksForInstanceType(ctx, flavor)
+				reqs := r.tasksForFlavor(ctx, flavor)
 				if len(reqs) == 0 {
 					b.Fatal("expected matching tasks")
 				}

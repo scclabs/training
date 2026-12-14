@@ -42,6 +42,13 @@ webhooks:
     failurePolicy: {{ .Values.webhook.failurePolicy }}
     matchPolicy: Equivalent
     timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - {{ .Release.Namespace }}
     clientConfig:
       service:
         name: {{ include "trainjob.webhookServiceName" . }}
@@ -53,5 +60,30 @@ webhooks:
         apiVersions: ["v1alpha1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["traintasks"]
+        scope: Namespaced
+  - name: vtraintaskgroup.trainjob.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: {{ .Values.webhook.failurePolicy }}
+    matchPolicy: Equivalent
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - {{ .Release.Namespace }}
+    clientConfig:
+      service:
+        name: {{ include "trainjob.webhookServiceName" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /validate-trainjob-scclabs-dev-v1alpha1-traintaskgroup
+        port: 443
+    rules:
+      - apiGroups: ["trainjob.scclabs.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["traintaskgroups"]
         scope: Namespaced
 {{- end }}

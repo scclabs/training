@@ -256,8 +256,18 @@ func TestSuspendedTrainJobKeepsTaskQueued(t *testing.T) {
 	if got.Status.StartingSince != nil {
 		t.Fatal("the startup clock must not start before admission")
 	}
-	if res.RequeueAfter <= 0 {
-		t.Fatal("a queued task must be requeued")
+	if res.RequeueAfter != 0 {
+		t.Fatalf("queued task without QueueTimeoutSeconds should wait purely on Watch events, got RequeueAfter=%v", res.RequeueAfter)
+	}
+
+	// With QueueTimeoutSeconds configured, RequeueAfter targets the exact deadline.
+	got.Spec.FaultTolerance.QueueTimeoutSeconds = 1800
+	if err := c.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	resWithTimeout := reconcileOnce(t, r, tk.Name)
+	if resWithTimeout.RequeueAfter != 20*time.Minute {
+		t.Fatalf("queued task with 30m timeout after 10m wait: RequeueAfter = %v, want 20m", resWithTimeout.RequeueAfter)
 	}
 }
 
@@ -413,21 +423,28 @@ func TestNodeFailureExcludesNode(t *testing.T) {
 	}
 }
 
-// Node exclusion is capped so a run cannot grow status without bound.
+// Auto-discovered node exclusions are capped with FIFO eviction while
+// protecting user-pinned spec.excludedNodes from eviction (B09).
 func TestExcludedNodesAreCapped(t *testing.T) {
 	tk := task("many-nodes", 1, 0)
-	tk.Status.ExcludedNodes = []string{"n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"}
+	tk.Spec.ExcludedNodes = []string{testUserPinnedNode}
+	tk.Status.ExcludedNodes = []string{testUserPinnedNode}
 	r, _ := newReconciler(t, tk)
 	delta := &roundMetricDelta{}
-	r.excludeNode(tk, "n9", delta)
-	if len(tk.Status.ExcludedNodes) != maxExcludedNodes {
-		t.Fatalf("len = %d, want %d", len(tk.Status.ExcludedNodes), maxExcludedNodes)
+	for i := 1; i <= maxAutoExcludedNodes+1; i++ {
+		r.excludeNode(tk, "auto-n"+strconv.Itoa(i), delta)
 	}
-	if tk.Status.ExcludedNodes[0] != "n2" || tk.Status.ExcludedNodes[7] != "n9" {
-		t.Fatalf("FIFO eviction wrong: %v", tk.Status.ExcludedNodes)
+	if len(tk.Status.ExcludedNodes) != maxAutoExcludedNodes+1 {
+		t.Fatalf("len = %d, want %d (1 user + %d auto)", len(tk.Status.ExcludedNodes), maxAutoExcludedNodes+1, maxAutoExcludedNodes)
 	}
-	r.excludeNode(tk, "n9", delta)
-	if len(tk.Status.ExcludedNodes) != maxExcludedNodes {
+	if tk.Status.ExcludedNodes[0] != testUserPinnedNode {
+		t.Fatalf("user-pinned node was evicted: %v", tk.Status.ExcludedNodes)
+	}
+	if tk.Status.ExcludedNodes[1] != "auto-n2" || tk.Status.ExcludedNodes[len(tk.Status.ExcludedNodes)-1] != "auto-n17" {
+		t.Fatalf("auto FIFO eviction wrong: %v", tk.Status.ExcludedNodes)
+	}
+	r.excludeNode(tk, "auto-n17", delta)
+	if len(tk.Status.ExcludedNodes) != maxAutoExcludedNodes+1 {
 		t.Fatal("a repeated node must not be appended twice")
 	}
 }
@@ -614,7 +631,7 @@ func TestPodFailedWithDeletionTimestampIsNotPreempted(t *testing.T) {
 	pod := workerPod(tk.Name, 2, "gn-a")
 	nowMeta := metav1.NewTime(fixedNow)
 	pod.DeletionTimestamp = &nowMeta
-	pod.Finalizers = []string{"test/hold"}
+	pod.Finalizers = []string{testHoldFinalizer}
 	pod.Status = corev1.PodStatus{
 		Phase: corev1.PodFailed,
 		ContainerStatuses: []corev1.ContainerStatus{{

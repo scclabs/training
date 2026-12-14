@@ -20,7 +20,9 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
+	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,6 +38,7 @@ import (
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
 	"github.com/scclabs/trainjob/internal/render"
 	"github.com/scclabs/trainjob/pkg/batch"
+	"github.com/scclabs/trainjob/pkg/validation"
 )
 
 const (
@@ -51,16 +54,37 @@ type TrainTaskGroupReconciler struct {
 	client.Client
 	Scheme                   *runtime.Scheme
 	PassthroughLabelPrefixes []string
+	ValidationOptions        validation.Options
 	UseFieldIndex            bool
 	MaxConcurrentReconciles  int
+	ShardCount               int
+	ShardID                  int
+	GroupCreateQPS           float64
+
+	limiterOnce sync.Once
+	createLimit *rate.Limiter
 }
 
 // +kubebuilder:rbac:groups=trainjob.scclabs.dev,resources=traintaskgroups,verbs=get;list;watch
 // +kubebuilder:rbac:groups=trainjob.scclabs.dev,resources=traintaskgroups/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=trainjob.scclabs.dev,resources=traintaskgroups/finalizers,verbs=update
+
+func (r *TrainTaskGroupReconciler) rateLimiter() *rate.Limiter {
+	if r.GroupCreateQPS <= 0 {
+		return nil
+	}
+	r.limiterOnce.Do(func() {
+		burst := max(int(r.GroupCreateQPS), 1)
+		r.createLimit = rate.NewLimiter(rate.Limit(r.GroupCreateQPS), burst)
+	})
+	return r.createLimit
+}
 
 // Reconcile materializes child TrainTasks, enforces MaxParallelism/Suspend/FailurePolicy, and summarizes group status.
 func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if !OwnsShard(req.Namespace, req.Name, r.ShardCount, r.ShardID) {
+		return ctrl.Result{}, nil
+	}
+
 	var grp trainjobv1alpha1.TrainTaskGroup
 	if err := r.Get(ctx, req.NamespacedName, &grp); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -69,7 +93,10 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	origStatus := grp.Status.DeepCopy()
+	origGrp := grp.DeepCopy()
+	alreadyValidated := grp.Status.ObservedGeneration == grp.Generation &&
+		grp.Status.ObservedGeneration > 0 &&
+		grp.Status.Phase != trainjobv1alpha1.GroupPhaseFailed
 	grp.Status.ObservedGeneration = grp.Generation
 
 	existingList := &trainjobv1alpha1.TrainTaskList{}
@@ -88,9 +115,12 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		existingByName[item.Name] = item
 	}
 
-	members, err := batch.ExpandGroupFiltered(&grp, func(name string) bool {
-		return existingByName[name] == nil
-	})
+	members, err := batch.ExpandGroupWithOptions(
+		&grp,
+		alreadyValidated,
+		func(name string) bool { return existingByName[name] == nil },
+		r.ValidationOptions,
+	)
 	if err != nil {
 		grp.Status.Phase = trainjobv1alpha1.GroupPhaseFailed
 		meta.SetStatusCondition(&grp.Status.Conditions, metav1.Condition{
@@ -100,7 +130,10 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			Message:            err.Error(),
 			ObservedGeneration: grp.Generation,
 		})
-		if updateErr := r.updateGroupStatus(ctx, origStatus, &grp); updateErr != nil {
+		if updateErr := r.patchGroupStatus(ctx, origGrp, &grp); updateErr != nil {
+			if apierrors.IsConflict(updateErr) {
+				return ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
+			}
 			return ctrl.Result{}, updateErr
 		}
 		return ctrl.Result{}, nil
@@ -171,7 +204,13 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		})
 	}
 
-	return ctrl.Result{}, r.updateGroupStatus(ctx, origStatus, &grp)
+	if err := r.patchGroupStatus(ctx, origGrp, &grp); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
 }
 
 func effectiveMaxFailedTasks(policy *trainjobv1alpha1.GroupFailurePolicy) int32 {
@@ -300,6 +339,9 @@ func (r *TrainTaskGroupReconciler) deleteExtraMembers(ctx context.Context, items
 }
 
 func runBounded(ctx context.Context, count, workers int, fn func(context.Context, int) error) error {
+	if count <= 0 {
+		return nil
+	}
 	if workers <= 0 || workers > count {
 		workers = count
 	}
@@ -374,9 +416,18 @@ func (r *TrainTaskGroupReconciler) syncMemberTask(
 ) (*trainjobv1alpha1.TrainTask, error) {
 	logger := log.FromContext(ctx)
 	if cur == nil {
+		if lim := r.rateLimiter(); lim != nil {
+			if err := lim.Wait(ctx); err != nil {
+				return nil, err
+			}
+		}
 		spec := *member.Spec.DeepCopy()
 		applyRunControl(&spec, desiredRunning)
-		labels, annotations := render.PropagateChildMetadata(&grp.ObjectMeta, map[string]string{GroupLabel: grp.Name}, r.PassthroughLabelPrefixes...)
+		labels, annotations := render.PropagateChildMetadata(
+			&grp.ObjectMeta,
+			map[string]string{GroupLabel: grp.Name},
+			r.PassthroughLabelPrefixes...,
+		)
 		child := &trainjobv1alpha1.TrainTask{
 			Name:        member.Name,
 			Namespace:   grp.Namespace,
@@ -402,8 +453,9 @@ func (r *TrainTaskGroupReconciler) syncMemberTask(
 	}
 	if (!cur.Status.Phase.IsTerminal() || cur.Status.Phase == trainjobv1alpha1.PhaseStopped) &&
 		cur.Spec.WantsRunning() != desiredRunning {
+		orig := cur.DeepCopy()
 		applyRunControl(&cur.Spec, desiredRunning)
-		if err := r.Update(ctx, cur); err != nil {
+		if err := r.Patch(ctx, cur, client.MergeFrom(orig)); err != nil {
 			return nil, err
 		}
 	}
@@ -419,7 +471,8 @@ func classifyPhase(tk *trainjobv1alpha1.TrainTask) trainjobv1alpha1.TrainTaskPha
 		return trainjobv1alpha1.PhaseSucceeded
 	case trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.PhaseInterrupted:
 		return trainjobv1alpha1.PhaseFailed
-	case trainjobv1alpha1.PhaseRunning, trainjobv1alpha1.PhaseStarting, trainjobv1alpha1.PhaseRecovering, trainjobv1alpha1.PhaseDebugHolding:
+	case trainjobv1alpha1.PhaseRunning, trainjobv1alpha1.PhaseStarting,
+		trainjobv1alpha1.PhaseRecovering, trainjobv1alpha1.PhaseDebugHolding:
 		return trainjobv1alpha1.PhaseRunning
 	default:
 		return trainjobv1alpha1.PhaseQueued
@@ -441,15 +494,15 @@ func summarizeGroupPhase(suspend bool, total, _, running, succeeded, failed int3
 	}
 }
 
-func (r *TrainTaskGroupReconciler) updateGroupStatus(
+func (r *TrainTaskGroupReconciler) patchGroupStatus(
 	ctx context.Context,
-	orig *trainjobv1alpha1.TrainTaskGroupStatus,
+	orig *trainjobv1alpha1.TrainTaskGroup,
 	grp *trainjobv1alpha1.TrainTaskGroup,
 ) error {
-	if equalGroupStatus(orig, &grp.Status) {
+	if equalGroupStatus(&orig.Status, &grp.Status) {
 		return nil
 	}
-	return r.Status().Update(ctx, grp)
+	return r.Status().Patch(ctx, grp, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
 }
 
 func equalGroupStatus(a, b *trainjobv1alpha1.TrainTaskGroupStatus) bool {

@@ -4,15 +4,16 @@
 
 ## 核心规则
 
-- **严禁手工修改自动生成文件**：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`charts/trainjob/templates/crd.yaml`、`charts/trainjob/templates/rbac.yaml`、`**/zz_generated.*.go`。修改 `*_types.go` 或 RBAC 标记后执行 `make manifests generate`（自动同步 Helm CRD 与 RBAC）。
-- **纯内核边界**：控制器严禁内嵌 Web UI、严禁请求集群级 `secrets` 权限、严禁在控制器内做外部计费/通知 HTTP 推送；状态变更通过 CRD `status.segments[]`、标准 Kubernetes Events 与 Prometheus 指标对外暴露。
-- **Webhook 启用方式**：`config/default/kustomization.yaml` 默认注释 webhook 段落；webhook 由 Helm Chart 渲染（`charts/trainjob/templates/webhook.yaml`），无 cert-manager 时需设 `webhook.enabled=false`。
+- **严禁手工修改自动生成文件**：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`charts/trainjob/templates/crd.yaml`、`charts/trainjob/templates/rbac.yaml`、`**/zz_generated.*.go`。修改 `*_types.go` 或 RBAC 标记后执行 `make manifests generate`（自动同步 Helm CRD 与按开关条件包裹的 RBAC）。
+- **纯内核与 SPI 解耦边界**：控制器核心（`internal/core`、`internal/render`、`internal/controller`、`pkg/*`）严禁硬编码外部项目 GVK/CRD；所有外部生态适配（`workspace.scclabs.dev`、`modelhub.scclabs.dev`、`nodehealth.scclabs.dev`）严格收敛在 `internal/adapters/*` 并实现 `internal/core` SPI 接口，且默认全部关闭（opt-in）。严禁内嵌 Web UI、严禁请求集群级 `secrets` 权限、严禁在控制器内做外部计费/通知 HTTP 推送。
+- **单源校验与 Webhook 安全**：所有 `TrainTask`/`TrainTaskGroup` 校验逻辑收敛在 `pkg/validation/`（Webhook、Controller 纵深防御与 `pkg/batch` 共用）；`config/default/kustomization.yaml` 默认注释 webhook 段落，Helm Chart 默认 `webhook.failurePolicy: Fail` 并排除 `kube-system` 与自身命名空间，无 cert-manager 时设 `webhook.enabled=false`。
 - **Kueue `suspend` 语义**：Kueue 准入 Webhook 将初始 `TrainJob.spec.suspend` 置为 `true` 时，`TrainTask` 必须保持或转换至 `PhaseQueued`，严禁误判为 `ReasonPreempted`。
 - **队列选择与标签透传**：`render.QueueName` 读取 `metadata.labels["kueue.x-k8s.io/queue-name"]`，未设时回退 `--default-queue-name`；标签值 `"none"` 显式跳过队列；非 Kueue 标签仅按 `--passthrough-label-prefixes` 白名单透传（无平台硬编码）。
 - **单一声明式生命周期控制**：全部生命周期动作通过 `spec.suspend`、`spec.resumeToken`、`spec.runID`、`spec.excludedNodes` 与 `spec.debug.release` 声明式控制，禁止引入命令式字符串拼接注解。
-- **`instanceTypeRef` 只读展开与单轨 RDMA**：从 `workspace.scclabs.dev/v1alpha1` 读取集群级 `InstanceType`（支持顶层及 `spec.roles[].instanceTypeRef`），仅在内存副本展开并回写 `status.instanceType`，绝不改写用户 spec；RDMA 遵循单一优先级：`spec.rdma` > `InstanceType.rdma` > 独立任务自动规则。新增调度字段时同步 `internal/render/instancetype.go` 并保持 `runID` CEL 冻结清单与 `make sync-workspace-crd` 一致。
-- **`modelMounts` 只读挂载**：解析 `ModelCache` 的 `status.mountSpec`（回退 `spec.sharedFilesystem.pvcName`）为内存只读挂载（支持跨命名空间白名单），未就绪时以 `ModelMountsReady=False` 挂起，路径冲突显式拒绝，同样列入 `runID` CEL 冻结清单。
-- **`nodehealth` 解耦契约**：`nodehealth` 位于独立仓库 `scclabs/nodehealth`；`trainjob` 通过 `unstructured` 按需提交 `nodehealth.scclabs.dev/v1alpha1` `NodeReport`（无 Go 模块耦合，CRD 缺席自动降级），契约测试通过 `make sync-nodehealth-crd` 同步 Schema。
+- **可选适配器契约**：
+  - `internal/adapters/workspace`（`--enable-workspace-integration=true`）：只读展开集群级 `InstanceType`（仅写内存副本并回写 `status.instanceType`，绝不改写用户 spec）；RDMA 遵循单轨优先级 `spec.rdma` > `Flavor.rdma` > 独立任务自动规则。新增 `TrainTaskSpec` 字段必须同步更新 `pkg/validation.FrozenSpecFields`/`MutableSpecFields` 与 CRD CEL（由 `test/contract/consistency_test.go` 反射门禁强校验）。
+  - `internal/adapters/modelhub`（`--enable-modelhub-integration=true`）：解析 `ModelCache` 的 `status.mountSpec`（仅在 `status.phase == Ready` 后回退 `spec.sharedFilesystem.pvcName`）为内存只读挂载，跨命名空间须经白名单，路径冲突显式拒绝。
+  - `internal/adapters/nodehealth`（`--enable-node-reporting=true`）：通过 `unstructured` 按需提交 `nodehealth.scclabs.dev/v1alpha1` `NodeReport`（强制 `naming.RedactSecrets` 脱敏），契约测试通过 `make sync-nodehealth-crd` 同步 Schema。
 - **日志规范**：首字母大写、结尾不加句号、明确指明对象类型、键值对成对平衡。
 
 ## 提交前校验

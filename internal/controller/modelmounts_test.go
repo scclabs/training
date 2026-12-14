@@ -30,6 +30,7 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	"github.com/scclabs/trainjob/internal/adapters/modelhub"
 	"github.com/scclabs/trainjob/internal/render"
 )
 
@@ -59,7 +60,7 @@ func modelCache(name string, phase, claimName, subPath string) *unstructured.Uns
 		"spec":       spec,
 		"status":     status,
 	}}
-	obj.SetGroupVersionKind(ModelCacheGVK)
+	obj.SetGroupVersionKind(modelhub.ModelCacheGVK)
 	return obj
 }
 
@@ -129,7 +130,7 @@ func TestModelMountsWaitForUnresolvedCache(t *testing.T) {
 
 	// The cache becomes ready: the next reconcile starts the round.
 	cache := &unstructured.Unstructured{}
-	cache.SetGroupVersionKind(ModelCacheGVK)
+	cache.SetGroupVersionKind(modelhub.ModelCacheGVK)
 	if err := c.Get(context.Background(), types.NamespacedName{
 		Namespace: testNamespace, Name: testCacheName,
 	}, cache); err != nil {

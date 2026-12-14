@@ -23,13 +23,26 @@ import (
 
 func TestRedactSecrets(t *testing.T) {
 	in := "error: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc " +
-		"aws=AKIAIOSFODNN7EXAMPLE token=ghp_1234567890abcdefghij123456 password=mysecretpass"
+		"Basic dXNlcjpwYXNz " +
+		"jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U " +
+		"url=https://admin:supersecret@db.internal/app?sig=abcdef123456 " +
+		"aws=AKIAIOSFODNN7EXAMPLE aliyun=LTAI5tAbCdEfGhIjKlMnOpQr " +
+		"hf=hf_abcdefghijklmnopqrstuvwxyz1234 " +
+		"token=ghp_1234567890abcdefghij123456 password=mysecretpass " +
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
 	out := RedactSecrets(in)
 	leaks := []string{
 		"eyJhbGciOiJIUzI1NiJ9",
+		"dXNlcjpwYXNz",
+		"dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+		"supersecret",
+		"abcdef123456",
 		"AKIAIOSFODNN7EXAMPLE",
+		"LTAI5tAbCdEfGhIjKlMnOpQr",
+		"hf_abcdefghijklmnopqrstuvwxyz1234",
 		"ghp_1234567890abcdefghij123456",
 		"mysecretpass",
+		"MIIEowIBAAKCAQEA",
 	}
 	for _, leaked := range leaks {
 		if strings.Contains(out, leaked) {
@@ -46,10 +59,13 @@ func FuzzValidateMountPath(f *testing.F) {
 	f.Add("/")
 	f.Add("/dev/shm")
 	f.Add("/data/../etc/passwd")
+	f.Add("/data/$(id)")
 	f.Add("relative/path")
 	f.Fuzz(func(_ *testing.T, p string) {
 		_ = ValidateMountPath(p)
 		_ = ValidateSubPath(p)
+		_ = PathOverlaps(p, "/dev/shm")
+		_ = ShellSingleQuote(p)
 		_ = RedactSecrets(p)
 	})
 }

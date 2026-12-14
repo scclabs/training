@@ -131,18 +131,29 @@ queue_scenario() { # queue_scenario LABEL QUEUE_FILE TASK1 TASK2 TASK3
   echo "== $label: gang queueing through Kueue"
   kubectl apply -f "$file" >/dev/null
   k apply -f "$V/$label.yaml" >/dev/null
-  if expect "$t1" "admitted (not Queued)" 300 not_queued "$t1"; then
-    # Wait for the others to reach Queued first: their status may not be
-    # reconciled yet at the moment the first task is admitted.
-    expect "$t2" "Queued while $t1 holds quota" 120 has_phase "$t2" Queued || true
-    expect "$t3" "Queued while $t1 holds quota" 120 has_phase "$t3" Queued || true
+  # All 3 tasks are created in one apply (same second), so Kueue may admit any one first.
+  local admitted="" q1="" q2=""
+  if expect "$t1/$t2/$t3" "one task admitted (not Queued)" 300 bash -c \
+    "for t in '$t1' '$t2' '$t3'; do p=\$(kubectl -n '$NS' get traintask \"\$t\" -o jsonpath='{.status.phase}' 2>/dev/null); [[ -n \"\$p\" && \"\$p\" != Queued ]] && exit 0; done; exit 1"; then
+    for t in "$t1" "$t2" "$t3"; do
+      if not_queued "$t"; then
+        admitted=$t
+      elif [[ -z "$q1" ]]; then
+        q1=$t
+      else
+        q2=$t
+      fi
+    done
+    expect "$q1" "Queued while $admitted holds quota" 120 has_phase "$q1" Queued || true
+    expect "$q2" "Queued while $admitted holds quota" 120 has_phase "$q2" Queued || true
     sleep 15
-    check "$t2 still Queued after settling" has_phase "$t2" Queued
-    check "$t3 still Queued after settling" has_phase "$t3" Queued
+    check "$q1 still Queued after settling" has_phase "$q1" Queued
+    check "$q2 still Queued after settling" has_phase "$q2" Queued
+    k delete traintask "$admitted" --wait=false >/dev/null
+    expect "$q1/$q2" "one queued task admitted after $admitted released quota" 300 bash -c \
+      "for t in '$q1' '$q2'; do p=\$(kubectl -n '$NS' get traintask \"\$t\" -o jsonpath='{.status.phase}' 2>/dev/null); [[ -n \"\$p\" && \"\$p\" != Queued ]] && exit 0; done; exit 1" || true
   fi
-  k delete traintask "$t1" --wait=false >/dev/null
-  expect "$t2" "admitted after $t1 released quota" 300 not_queued "$t2" || true
-  delete_tasks "$t2" "$t3"
+  delete_tasks "$t1" "$t2" "$t3"
 }
 
 s05_queue() { queue_scenario 05-queue examples/kueue/queues-gpu-small.yaml verify-queue-1 verify-queue-2 verify-queue-3; }

@@ -20,13 +20,13 @@ package batch
 
 import (
 	"fmt"
-	"path"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
 	"github.com/scclabs/trainjob/pkg/naming"
+	"github.com/scclabs/trainjob/pkg/validation"
 )
 
 // MaxMembers caps the number of child TrainTasks created per group.
@@ -40,7 +40,7 @@ type MemberSpec struct {
 
 // ExpandGroup validates group and returns the ordered deterministic child tasks.
 func ExpandGroup(group *trainjobv1alpha1.TrainTaskGroup) ([]MemberSpec, error) {
-	return ExpandGroupFiltered(group, nil)
+	return ExpandGroupWithOptions(group, false, nil, validation.Options{})
 }
 
 // ExpandGroupFiltered validates group and returns ordered member entries,
@@ -48,6 +48,18 @@ func ExpandGroup(group *trainjobv1alpha1.TrainTaskGroup) ([]MemberSpec, error) {
 func ExpandGroupFiltered(
 	group *trainjobv1alpha1.TrainTaskGroup,
 	includeSpec func(name string) bool,
+) ([]MemberSpec, error) {
+	return ExpandGroupWithOptions(group, false, includeSpec, validation.Options{})
+}
+
+// ExpandGroupWithOptions expands members lazily: when skipExistingValidation is
+// true (e.g. group spec Generation was already validated on an earlier reconcile)
+// and includeSpec(name) returns false, it avoids MergeTemplate DeepCopies completely.
+func ExpandGroupWithOptions(
+	group *trainjobv1alpha1.TrainTaskGroup,
+	skipExistingValidation bool,
+	includeSpec func(name string) bool,
+	valOpts validation.Options,
 ) ([]MemberSpec, error) {
 	if len(group.Spec.Members) == 0 {
 		return nil, fmt.Errorf("spec.members must have at least one member")
@@ -57,7 +69,7 @@ func ExpandGroupFiltered(
 	}
 	members := make([]MemberSpec, 0, len(group.Spec.Members))
 	seen := make(map[string]bool, len(group.Spec.Members))
-	for _, m := range group.Spec.Members {
+	for i, m := range group.Spec.Members {
 		if err := naming.ValidateResourceName(m.Name); err != nil {
 			return nil, fmt.Errorf("member %q: %w", m.Name, err)
 		}
@@ -66,17 +78,59 @@ func ExpandGroupFiltered(
 			return nil, fmt.Errorf("duplicate member task name %q", name)
 		}
 		seen[name] = true
+
+		needSpec := includeSpec == nil || includeSpec(name)
+		if !needSpec && skipExistingValidation {
+			members = append(members, MemberSpec{Name: name})
+			continue
+		}
+
 		spec := MergeTemplate(&group.Spec.Template, &m.Spec)
-		if err := ValidateMemberSpec(spec); err != nil {
-			return nil, fmt.Errorf("member %q: %w", m.Name, err)
+		if errs := validation.ValidateTrainTaskSpec(
+			&spec,
+			field.NewPath("spec", "members").Index(i).Child("spec"),
+			valOpts,
+		); len(errs) > 0 {
+			return nil, fmt.Errorf("member %q: %w", m.Name, errs.ToAggregate())
 		}
 		var outSpec trainjobv1alpha1.TrainTaskSpec
-		if includeSpec == nil || includeSpec(name) {
+		if needSpec {
 			outSpec = spec
 		}
 		members = append(members, MemberSpec{Name: name, Spec: outSpec})
 	}
 	return members, nil
+}
+
+// ValidateGroup validates a TrainTaskGroup's metadata, members, and every merged child spec.
+func ValidateGroup(group *trainjobv1alpha1.TrainTaskGroup, opts validation.Options) field.ErrorList {
+	var errs field.ErrorList
+	p := field.NewPath("spec", "members")
+	if len(group.Spec.Members) == 0 {
+		errs = append(errs, field.Required(p, "at least one member is required"))
+		return errs
+	}
+	if len(group.Spec.Members) > MaxMembers {
+		errs = append(errs, field.TooMany(p, len(group.Spec.Members), MaxMembers))
+		return errs
+	}
+	seen := make(map[string]bool, len(group.Spec.Members))
+	for i, m := range group.Spec.Members {
+		mp := p.Index(i)
+		if err := naming.ValidateResourceName(m.Name); err != nil {
+			errs = append(errs, field.Invalid(mp.Child("name"), m.Name, err.Error()))
+			continue
+		}
+		name := MemberName(group.Name, m.Name)
+		if seen[name] {
+			errs = append(errs, field.Duplicate(mp.Child("name"), m.Name))
+			continue
+		}
+		seen[name] = true
+		spec := MergeTemplate(&group.Spec.Template, &m.Spec)
+		errs = append(errs, validation.ValidateTrainTaskSpec(&spec, mp.Child("spec"), opts)...)
+	}
+	return errs
 }
 
 // MergeTemplate applies only explicitly non-nil/non-empty override fields on top of tmpl.
@@ -269,129 +323,12 @@ func mergeEnvVars(base, overrides []corev1.EnvVar) []corev1.EnvVar {
 	return out
 }
 
-// ValidateMemberSpec verifies required and security-sensitive fields on a merged
-// TrainTaskSpec before creating child TrainTasks.
+// ValidateMemberSpec verifies all fields on a merged TrainTaskSpec using the
+// single validation source of truth.
 func ValidateMemberSpec(spec trainjobv1alpha1.TrainTaskSpec) error {
-	if err := validateMemberEntrypoint(&spec); err != nil {
-		return err
-	}
-	if err := naming.ValidateWorkingDir(spec.WorkingDir); err != nil {
-		return err
-	}
-	if spec.InstanceTypeRef != "" {
-		if err := naming.ValidateResourceName(spec.InstanceTypeRef); err != nil {
-			return err
-		}
-	}
-	if err := validateMemberEnv(spec.Env); err != nil {
-		return err
-	}
-	return validateMemberMounts(&spec)
-}
-
-func validateMemberEntrypoint(spec *trainjobv1alpha1.TrainTaskSpec) error {
-	if len(spec.Roles) == 0 {
-		if strings.TrimSpace(spec.Image) == "" {
-			return fmt.Errorf("image is required")
-		}
-		if len(spec.Command) == 0 || strings.TrimSpace(strings.Join(spec.Command, "")) == "" {
-			return fmt.Errorf("command is required")
-		}
-		return nil
-	}
-	if spec.Elastic != nil {
-		return fmt.Errorf("roles and elastic are mutually exclusive")
-	}
-	for _, role := range spec.Roles {
-		img := strings.TrimSpace(role.Image)
-		if img == "" {
-			img = strings.TrimSpace(spec.Image)
-		}
-		if img == "" {
-			return fmt.Errorf("role %q: image is required", role.Name)
-		}
-		cmd := role.Command
-		if len(cmd) == 0 {
-			cmd = spec.Command
-		}
-		if len(cmd) == 0 || strings.TrimSpace(strings.Join(cmd, "")) == "" {
-			return fmt.Errorf("role %q: command is required", role.Name)
-		}
-	}
-	return nil
-}
-
-func validateMemberEnv(env []corev1.EnvVar) error {
-	seenEnv := make(map[string]bool, len(env))
-	for _, e := range env {
-		if err := naming.ValidateEnvName(e.Name); err != nil {
-			return err
-		}
-		if seenEnv[e.Name] {
-			return fmt.Errorf("duplicate env name %q", e.Name)
-		}
-		seenEnv[e.Name] = true
-	}
-	return nil
-}
-
-func validateMemberMounts(spec *trainjobv1alpha1.TrainTaskSpec) error {
-	taken := make([]string, 0, len(spec.SharedStorage)+len(spec.ModelMounts)+len(spec.DatasetMounts))
-	recordPath := func(kind, raw string) error {
-		if err := naming.ValidateMountPath(raw); err != nil {
-			return err
-		}
-		if naming.PathOverlaps(raw, naming.PlatformShmPath) {
-			return fmt.Errorf("%s mountPath %q overlaps %s", kind, raw, naming.PlatformShmPath)
-		}
-		cleaned := path.Clean(raw)
-		for _, prev := range taken {
-			if naming.PathOverlaps(cleaned, prev) {
-				return fmt.Errorf("%s mountPath %q overlaps %s", kind, raw, prev)
-			}
-		}
-		taken = append(taken, cleaned)
-		return nil
-	}
-	for _, m := range spec.SharedStorage {
-		if strings.TrimSpace(m.ClaimName) == "" {
-			return fmt.Errorf("sharedStorage claimName is required")
-		}
-		if err := naming.ValidateSubPath(m.SubPath); err != nil {
-			return err
-		}
-		if err := recordPath("sharedStorage", m.MountPath); err != nil {
-			return err
-		}
-	}
-	for _, m := range spec.ModelMounts {
-		if err := naming.ValidateResourceName(m.ModelCache); err != nil {
-			return err
-		}
-		if m.Namespace != "" {
-			if err := naming.ValidateResourceName(m.Namespace); err != nil {
-				return err
-			}
-		}
-		mp := strings.TrimSpace(m.MountPath)
-		if mp == "" {
-			mp = "/models/" + m.ModelCache
-		}
-		if err := recordPath("modelMounts", mp); err != nil {
-			return err
-		}
-	}
-	for _, m := range spec.DatasetMounts {
-		if err := naming.ValidateResourceName(m.Name); err != nil {
-			return err
-		}
-		mp := strings.TrimSpace(m.MountPath)
-		if mp == "" {
-			mp = "/datasets/" + m.Name
-		}
-		if err := recordPath("datasetMounts", mp); err != nil {
-			return err
-		}
+	errs := validation.ValidateTrainTaskSpec(&spec, field.NewPath("spec"), validation.Options{})
+	if len(errs) > 0 {
+		return errs.ToAggregate()
 	}
 	return nil
 }

@@ -119,8 +119,8 @@ spec:
 | `gpuType` / `instanceTypeRef` | string | — | 节点 GPU 标签筛选或集群级 `InstanceType` 只读展开 |
 | `ports` | []ContainerPortSpec | — | 最多 16 个端口，`expose: true` 自动创建指向 Rank-0 的 ClusterIP Service |
 | `sharedStorage` | []StorageMount | — | PVC 挂载 |
-| `datasetMounts` | []DatasetMountSpec | — | S3/TOS CSI URI 或 PVC 数据集挂载，默认只读 |
-| `modelMounts` | []ModelMountSpec | — | `ModelCache` 只读挂载 |
+| `datasetMounts` | []DatasetMountSpec | — | CSI URI（需配置 `--dataset-csi-driver` 且命中协议白名单、禁止内嵌凭据）或 PVC 数据集挂载，默认只读 |
+| `modelMounts` | []ModelMountSpec | — | 可选 `ModelCache` 只读挂载（需开启 `--enable-modelhub-integration=true`） |
 | `configMounts` / `scratchMounts` | []ConfigMount / []ScratchMount | — | ConfigMap/Secret 只读文件与 EmptyDir 临时盘 |
 | `initContainers` / `sidecars` | []InitContainerSpec / []SidecarSpec | — | 最多各 4 个；`sidecars` 为 K8s 原生 Sidecar（`restartPolicy=Always`），支持 `leaderOnly` |
 | `preflightCheck` | *PreflightCheckSpec | — | 启动前预检（GPU/RDMA/Storage/CustomCommand），失败计入 `maxNodeFailures` |
@@ -134,9 +134,9 @@ spec:
 | `suspend` | bool | `false` | 暂停/恢复任务 |
 | `runID` | int32 | `1` | `>= 1`，单调不减；递增时解锁全部冻结字段并重新开跑 |
 
-**`status` 关键字段**：`phase`（含 `DebugHolding`）、`startingStep`（含 `PreflightCheck`）、`message`、`reason`、`runID`、`round`、`startedRound`、`currentWorkers`、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`debugHoldUntil`、`endpoints[]`、`segments[]`（含 `totalGPUs` 与 `capacityType`）、`meteredSeconds`、`meteredGPUSeconds`、`workers[]`（含 `role`）、`instanceType`、`modelMounts[]`、`conditions[]`。
+**`status` 关键字段**：`phase`（含 `DebugHolding`）、`startingStep`（含 `PreflightCheck`）、`message`、`reason`、`runID`、`round`、`startedRound`、`currentWorkers`、`resolvedTotalGPUs`、`workerSummary`（`{total, running, ready, failed}`）、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`debugHoldUntil`、`endpoints[]`、`segments[]`（含 `totalGPUs` 与 `capacityType`）、`meteredSeconds`、`meteredGPUSeconds`、`workers[]`（含 `role`，终态自动裁剪释放 etcd 空间）、`instanceType`、`modelMounts[]`、`conditions[]`。
 
 ### `TrainTaskGroup` (`trainjob.scclabs.dev/v1alpha1`, Namespaced)
 
-- `spec`：`template`（`TrainTaskSpec`）、`members`（`[]{name, spec: TrainTaskSpecOverride}`，1–256 项，全指针无 CRD 默认值，绝不覆盖 `template`）、`maxParallelism`（`>= 1`）、`suspend`、`failurePolicy`（`{failFast, maxFailedTasks}`）。
+- `spec`：`template`（`TrainTaskSpec`）、`members`（`[]{name, spec: TrainTaskSpecOverride}`，1–256 项，名称唯一、全指针无 CRD 默认值，绝不覆盖 `template`）、`maxParallelism`（`>= 1`）、`suspend`、`failurePolicy`（`{failFast, maxFailedTasks}`）。
 - `status`：`phase`（`Pending` / `Running` / `Suspended` / `Succeeded` / `Failed`）、`totalTasks`、`queuedTasks`、`runningTasks`、`succeededTasks`、`failedTasks`、`conditions[]`。

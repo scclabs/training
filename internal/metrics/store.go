@@ -37,38 +37,40 @@ type nsTierKey struct {
 }
 
 type taskEntry struct {
-	namespace             string
-	name                  string
-	phase                 trainjobv1alpha1.TrainTaskPhase
-	capacityType          string
-	runID                 int32
-	activeGPUs            float64
-	gpuType               string
-	excludedNodes         float64
-	persistedMeteredSec   int64
-	persistedMeteredGPU   int64
-	openSegmentStart      time.Time
-	openSegmentTotalGPUs  int64
-	hasOpenSegment        bool
-	completionTime        time.Time
-	hasCompletionTime     bool
-	isTerminal            bool
-	lastComputedGPUCredit float64
+	namespace            string
+	name                 string
+	phase                trainjobv1alpha1.TrainTaskPhase
+	capacityType         string
+	runID                int32
+	activeGPUs           int64
+	gpuType              string
+	excludedNodes        int64
+	persistedMeteredSec  int64
+	persistedMeteredGPU  int64
+	openSegmentStart     time.Time
+	openSegmentTotalGPUs int64
+	hasOpenSegment       bool
+	completionTime       time.Time
+	hasCompletionTime    bool
+	isTerminal           bool
 }
 
-// Store maintains O(1) incrementally updated aggregate metrics from Informer
-// events so Prometheus scrapes never perform O(N) cache Lists or deep copies.
+// Store maintains exact int64 O(1) incrementally updated aggregate metrics from
+// Informer events so Prometheus scrapes never perform O(N) cache Lists or suffer
+// floating-point drift, and per-task scrapes only scan active/recent tasks.
 type Store struct {
 	mu                        sync.RWMutex
 	tasks                     map[string]taskEntry
-	phaseCounts               map[trainjobv1alpha1.TrainTaskPhase]float64
-	activeGPUs                float64
-	activeGPUsByNS            map[nsGPUKey]float64
-	excludedNodes             float64
-	nsPersistedGPUSeconds     map[string]float64
-	nsTierPersistedGPUSeconds map[nsTierKey]float64
+	recentPerTask             map[string]taskEntry
+	phaseCounts               map[trainjobv1alpha1.TrainTaskPhase]int64
+	activeGPUs                int64
+	activeGPUsByNS            map[nsGPUKey]int64
+	excludedNodes             int64
+	nsPersistedGPUSeconds     map[string]int64
+	nsTierPersistedGPUSeconds map[nsTierKey]int64
 	openSegments              map[string]taskEntry
 	disablePerTaskSeries      bool
+	ShardFilter               func(namespace, name string) bool
 	Now                       func() time.Time
 }
 
@@ -77,10 +79,11 @@ type Store struct {
 func NewStore(disablePerTaskSeries bool) *Store {
 	return &Store{
 		tasks:                     make(map[string]taskEntry, 128),
-		phaseCounts:               make(map[trainjobv1alpha1.TrainTaskPhase]float64, len(allPhases)),
-		activeGPUsByNS:            make(map[nsGPUKey]float64, 16),
-		nsPersistedGPUSeconds:     make(map[string]float64, 16),
-		nsTierPersistedGPUSeconds: make(map[nsTierKey]float64, 16),
+		recentPerTask:             make(map[string]taskEntry, 64),
+		phaseCounts:               make(map[trainjobv1alpha1.TrainTaskPhase]int64, len(allPhases)),
+		activeGPUsByNS:            make(map[nsGPUKey]int64, 16),
+		nsPersistedGPUSeconds:     make(map[string]int64, 16),
+		nsTierPersistedGPUSeconds: make(map[nsTierKey]int64, 16),
 		openSegments:              make(map[string]taskEntry, 32),
 		disablePerTaskSeries:      disablePerTaskSeries,
 	}
@@ -119,22 +122,36 @@ func extractTask(obj any) (*trainjobv1alpha1.TrainTask, bool) {
 	return nil, false
 }
 
+func (s *Store) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
 // Upsert incrementally updates aggregate counters for task t.
 func (s *Store) Upsert(t *trainjobv1alpha1.TrainTask) {
+	if s.ShardFilter != nil && !s.ShardFilter(t.Namespace, t.Name) {
+		return
+	}
 	key := t.Namespace + "/" + t.Name
 	next := buildTaskEntry(t)
+	now := s.now()
 
 	s.mu.Lock()
 	if prev, exists := s.tasks[key]; exists {
 		s.subtractLocked(key, prev)
 	}
 	s.tasks[key] = next
-	s.addLocked(key, next)
+	s.addLocked(key, next, now)
 	s.mu.Unlock()
 }
 
 // Delete removes a deleted TrainTask from aggregate counters.
 func (s *Store) Delete(namespace, name string) {
+	if s.ShardFilter != nil && !s.ShardFilter(namespace, name) {
+		return
+	}
 	key := namespace + "/" + name
 	s.mu.Lock()
 	if prev, exists := s.tasks[key]; exists {
@@ -157,13 +174,13 @@ func buildTaskEntry(t *trainjobv1alpha1.TrainTask) taskEntry {
 		gpuType = "unknown"
 	}
 
-	var activeGPUs float64
+	var activeGPUs int64
 	if phase == trainjobv1alpha1.PhaseRunning || phase == trainjobv1alpha1.PhaseDebugHolding {
-		activeGPUs = float64(taskActiveGPUs(t))
+		activeGPUs = taskActiveGPUs(t)
 	}
-	var excl float64
+	var excl int64
 	if !phase.IsTerminal() {
-		excl = float64(len(t.Status.ExcludedNodes))
+		excl = int64(len(t.Status.ExcludedNodes))
 	}
 
 	persistedSec := t.Status.ArchivedMeteredSeconds
@@ -189,21 +206,20 @@ func buildTaskEntry(t *trainjobv1alpha1.TrainTask) taskEntry {
 	}
 
 	e := taskEntry{
-		namespace:             t.Namespace,
-		name:                  t.Name,
-		phase:                 phase,
-		capacityType:          string(t.Spec.EffectiveCapacityType()),
-		runID:                 max(t.Status.RunID, t.Spec.RunID),
-		activeGPUs:            activeGPUs,
-		gpuType:               gpuType,
-		excludedNodes:         excl,
-		persistedMeteredSec:   persistedSec,
-		persistedMeteredGPU:   persistedGPU,
-		openSegmentStart:      openStart,
-		openSegmentTotalGPUs:  openTotalGPUs,
-		hasOpenSegment:        hasOpen,
-		isTerminal:            phase.IsTerminal(),
-		lastComputedGPUCredit: float64(persistedGPU),
+		namespace:            t.Namespace,
+		name:                 t.Name,
+		phase:                phase,
+		capacityType:         string(t.Spec.EffectiveCapacityType()),
+		runID:                max(t.Status.RunID, t.Spec.RunID),
+		activeGPUs:           activeGPUs,
+		gpuType:              gpuType,
+		excludedNodes:        excl,
+		persistedMeteredSec:  persistedSec,
+		persistedMeteredGPU:  persistedGPU,
+		openSegmentStart:     openStart,
+		openSegmentTotalGPUs: openTotalGPUs,
+		hasOpenSegment:       hasOpen,
+		isTerminal:           phase.IsTerminal(),
 	}
 	if t.Status.CompletionTime != nil {
 		e.hasCompletionTime = true
@@ -212,17 +228,20 @@ func buildTaskEntry(t *trainjobv1alpha1.TrainTask) taskEntry {
 	return e
 }
 
-func (s *Store) addLocked(key string, e taskEntry) {
+func (s *Store) addLocked(key string, e taskEntry, now time.Time) {
 	s.phaseCounts[e.phase]++
 	s.activeGPUs += e.activeGPUs
 	if e.activeGPUs > 0 {
 		s.activeGPUsByNS[nsGPUKey{ns: e.namespace, gpuType: e.gpuType}] += e.activeGPUs
 	}
 	s.excludedNodes += e.excludedNodes
-	s.nsPersistedGPUSeconds[e.namespace] += e.lastComputedGPUCredit
-	s.nsTierPersistedGPUSeconds[nsTierKey{ns: e.namespace, tier: e.capacityType}] += e.lastComputedGPUCredit
+	s.nsPersistedGPUSeconds[e.namespace] += e.persistedMeteredGPU
+	s.nsTierPersistedGPUSeconds[nsTierKey{ns: e.namespace, tier: e.capacityType}] += e.persistedMeteredGPU
 	if e.hasOpenSegment {
 		s.openSegments[key] = e
+	}
+	if !s.disablePerTaskSeries && (!e.isTerminal || !e.hasCompletionTime || now.Sub(e.completionTime) <= terminalSeriesRetention) {
+		s.recentPerTask[key] = e
 	}
 }
 
@@ -237,16 +256,17 @@ func (s *Store) subtractLocked(key string, e taskEntry) {
 		}
 	}
 	s.excludedNodes -= e.excludedNodes
-	s.nsPersistedGPUSeconds[e.namespace] -= e.lastComputedGPUCredit
+	s.nsPersistedGPUSeconds[e.namespace] -= e.persistedMeteredGPU
 	if s.nsPersistedGPUSeconds[e.namespace] <= 0 {
 		delete(s.nsPersistedGPUSeconds, e.namespace)
 	}
 	tk := nsTierKey{ns: e.namespace, tier: e.capacityType}
-	s.nsTierPersistedGPUSeconds[tk] -= e.lastComputedGPUCredit
+	s.nsTierPersistedGPUSeconds[tk] -= e.persistedMeteredGPU
 	if s.nsTierPersistedGPUSeconds[tk] <= 0 {
 		delete(s.nsTierPersistedGPUSeconds, tk)
 	}
 	delete(s.openSegments, key)
+	delete(s.recentPerTask, key)
 }
 
 // Describe implements prometheus.Collector.
@@ -254,42 +274,40 @@ func (s *Store) Describe(ch chan<- *prometheus.Desc) {
 	ch <- tasksDesc
 	ch <- activeGPUsDesc
 	ch <- excludedNodesDesc
-	ch <- meteredSecondsDesc
-	ch <- meteredGPUSecondsDesc
+	if !s.disablePerTaskSeries {
+		ch <- meteredSecondsDesc
+		ch <- meteredGPUSecondsDesc
+	}
 	ch <- namespaceMeteredGPUSecondsDesc
 	ch <- namespaceMeteredGPUSecondsByTierDesc
 	ch <- activeGPUsByNamespaceDesc
 }
 
 // Collect implements prometheus.Collector in O(namespaces + openSegments) when
-// per-task series are disabled, without listing from the Informer cache.
+// per-task series are disabled, and O(recentPerTask) when enabled, never scanning
+// expired historical tasks or listing from the Informer cache.
 func (s *Store) Collect(ch chan<- prometheus.Metric) {
-	now := time.Now()
-	if s.Now != nil {
-		now = s.Now()
-	}
+	now := s.now()
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	for _, p := range allPhases {
-		ch <- prometheus.MustNewConstMetric(tasksDesc, prometheus.GaugeValue, s.phaseCounts[p], string(p))
+		ch <- prometheus.MustNewConstMetric(tasksDesc, prometheus.GaugeValue, float64(s.phaseCounts[p]), string(p))
 	}
-	ch <- prometheus.MustNewConstMetric(activeGPUsDesc, prometheus.GaugeValue, s.activeGPUs)
-	ch <- prometheus.MustNewConstMetric(excludedNodesDesc, prometheus.GaugeValue, s.excludedNodes)
+	ch <- prometheus.MustNewConstMetric(activeGPUsDesc, prometheus.GaugeValue, float64(s.activeGPUs))
+	ch <- prometheus.MustNewConstMetric(excludedNodesDesc, prometheus.GaugeValue, float64(s.excludedNodes))
 
 	for k, total := range s.activeGPUsByNS {
-		ch <- prometheus.MustNewConstMetric(activeGPUsByNamespaceDesc, prometheus.GaugeValue, total, k.ns, k.gpuType)
+		ch <- prometheus.MustNewConstMetric(activeGPUsByNamespaceDesc, prometheus.GaugeValue, float64(total), k.ns, k.gpuType)
 	}
 
-	var nsLiveDelta map[string]float64
-	var nsTierLiveDelta map[nsTierKey]float64
+	var nsLiveDelta map[string]int64
+	var nsTierLiveDelta map[nsTierKey]int64
 	if len(s.openSegments) > 0 {
-		nsLiveDelta = make(map[string]float64, len(s.openSegments))
-		nsTierLiveDelta = make(map[nsTierKey]float64, len(s.openSegments))
+		nsLiveDelta = make(map[string]int64, len(s.openSegments))
+		nsTierLiveDelta = make(map[nsTierKey]int64, len(s.openSegments))
 		for _, e := range s.openSegments {
 			sec := max(int64(now.Sub(e.openSegmentStart).Seconds()), 0)
-			deltaGPU := float64(sec * e.openSegmentTotalGPUs)
+			deltaGPU := sec * e.openSegmentTotalGPUs
 			nsLiveDelta[e.namespace] += deltaGPU
 			nsTierLiveDelta[nsTierKey{ns: e.namespace, tier: e.capacityType}] += deltaGPU
 		}
@@ -299,39 +317,51 @@ func (s *Store) Collect(ch chan<- prometheus.Metric) {
 			total += nsLiveDelta[ns]
 			delete(nsLiveDelta, ns)
 		}
-		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsDesc, prometheus.GaugeValue, total, ns)
+		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsDesc, prometheus.GaugeValue, float64(total), ns)
 	}
 	for ns, delta := range nsLiveDelta {
-		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsDesc, prometheus.GaugeValue, delta, ns)
+		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsDesc, prometheus.GaugeValue, float64(delta), ns)
 	}
 	for tk, total := range s.nsTierPersistedGPUSeconds {
 		if nsTierLiveDelta != nil {
 			total += nsTierLiveDelta[tk]
 			delete(nsTierLiveDelta, tk)
 		}
-		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsByTierDesc, prometheus.GaugeValue, total, tk.ns, tk.tier)
+		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsByTierDesc, prometheus.GaugeValue, float64(total), tk.ns, tk.tier)
 	}
 	for tk, delta := range nsTierLiveDelta {
-		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsByTierDesc, prometheus.GaugeValue, delta, tk.ns, tk.tier)
+		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsByTierDesc, prometheus.GaugeValue, float64(delta), tk.ns, tk.tier)
 	}
 
-	if s.disablePerTaskSeries {
-		return
+	var expiredKeys []string
+	if !s.disablePerTaskSeries {
+		for key, e := range s.recentPerTask {
+			if e.isTerminal && e.hasCompletionTime && now.Sub(e.completionTime) > terminalSeriesRetention {
+				expiredKeys = append(expiredKeys, key)
+				continue
+			}
+			sec := e.persistedMeteredSec
+			gpuSec := e.persistedMeteredGPU
+			if e.hasOpenSegment {
+				openSec := max(int64(now.Sub(e.openSegmentStart).Seconds()), 0)
+				sec += openSec
+				gpuSec += openSec * e.openSegmentTotalGPUs
+			}
+			rid := runIDLabel(e.runID)
+			ch <- prometheus.MustNewConstMetric(meteredSecondsDesc, prometheus.GaugeValue, float64(sec), e.namespace, e.name, rid)
+			ch <- prometheus.MustNewConstMetric(meteredGPUSecondsDesc, prometheus.GaugeValue, float64(gpuSec), e.namespace, e.name, rid)
+		}
 	}
+	s.mu.RUnlock()
 
-	for _, e := range s.tasks {
-		if e.isTerminal && e.hasCompletionTime && now.Sub(e.completionTime) > terminalSeriesRetention {
-			continue
+	if len(expiredKeys) > 0 {
+		s.mu.Lock()
+		for _, k := range expiredKeys {
+			if cur, ok := s.recentPerTask[k]; ok && cur.isTerminal && cur.hasCompletionTime &&
+				now.Sub(cur.completionTime) > terminalSeriesRetention {
+				delete(s.recentPerTask, k)
+			}
 		}
-		sec := e.persistedMeteredSec
-		gpuSec := e.persistedMeteredGPU
-		if e.hasOpenSegment {
-			openSec := max(int64(now.Sub(e.openSegmentStart).Seconds()), 0)
-			sec += openSec
-			gpuSec += openSec * e.openSegmentTotalGPUs
-		}
-		rid := runIDLabel(e.runID)
-		ch <- prometheus.MustNewConstMetric(meteredSecondsDesc, prometheus.GaugeValue, float64(sec), e.namespace, e.name, rid)
-		ch <- prometheus.MustNewConstMetric(meteredGPUSecondsDesc, prometheus.GaugeValue, float64(gpuSec), e.namespace, e.name, rid)
+		s.mu.Unlock()
 	}
 }

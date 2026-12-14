@@ -18,12 +18,14 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -33,14 +35,14 @@ import (
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
 )
 
-// The controller registers watches on TrainTask, TrainJob, TrainingRuntime and
-// JobSet. A type missing from the manager scheme fails at runtime, after the
-// manager has started, so guard it here instead.
 func TestManagerSchemeCoversWatchedTypes(t *testing.T) {
 	for _, obj := range []runtime.Object{
 		&corev1.Node{},
 		&corev1.Pod{},
+		&corev1.Service{},
+		&networkingv1.NetworkPolicy{},
 		&trainjobv1alpha1.TrainTask{},
+		&trainjobv1alpha1.TrainTaskGroup{},
 		&trainerv1alpha1.TrainJob{},
 		&trainerv1alpha1.TrainingRuntime{},
 		&jobsetv1alpha2.JobSet{},
@@ -113,6 +115,66 @@ func TestManagerCacheTransformsStripHeavyUnusedFields(t *testing.T) {
 	}
 }
 
+func TestManagerCacheServiceAndNetworkPolicyTransforms(t *testing.T) {
+	opts := managerCacheOptions()
+
+	// Service & NetworkPolicy must have managed label selector AND strip unused fields.
+	var foundSvc, foundNP bool
+	for k, v := range opts.ByObject {
+		switch k.(type) {
+		case *corev1.Service:
+			foundSvc = true
+			if v.Label == nil || v.Label.Empty() {
+				t.Fatal("Service cache must filter by managed-by label selector")
+			}
+			svc := &corev1.Service{}
+			svc.Name = "s"
+			svc.Annotations = map[string]string{lastAppliedConfigAnnotation: "{}"}
+			out, err := v.Transform(svc)
+			if err != nil || len(out.(*corev1.Service).Annotations) != 0 {
+				t.Fatalf("Service transform failed: %+v %v", out, err)
+			}
+		case *networkingv1.NetworkPolicy:
+			foundNP = true
+			if v.Label == nil || v.Label.Empty() {
+				t.Fatal("NetworkPolicy cache must filter by managed-by label selector")
+			}
+			np := &networkingv1.NetworkPolicy{}
+			np.Name = "np"
+			np.Annotations = map[string]string{lastAppliedConfigAnnotation: "{}"}
+			out, err := v.Transform(np)
+			if err != nil || len(out.(*networkingv1.NetworkPolicy).Annotations) != 0 {
+				t.Fatalf("NetworkPolicy transform failed: %+v %v", out, err)
+			}
+		}
+	}
+	if !foundSvc || !foundNP {
+		t.Fatalf("expected Service and NetworkPolicy in cache ByObject: svc=%v np=%v", foundSvc, foundNP)
+	}
+}
+
+func TestManagerCacheWatchNamespacesAndShardSelector(t *testing.T) {
+	opts, err := buildManagerCacheOptions([]string{"ns-a", "ns-b"}, "trainjob.scclabs.dev/shard=0")
+	if err != nil {
+		t.Fatalf("buildManagerCacheOptions: %v", err)
+	}
+	if len(opts.DefaultNamespaces) != 2 {
+		t.Fatalf("DefaultNamespaces = %v, want 2 namespaces", opts.DefaultNamespaces)
+	}
+	var hasTaskSel bool
+	for k, v := range opts.ByObject {
+		if _, ok := k.(*trainjobv1alpha1.TrainTask); ok && v.Label != nil && !v.Label.Empty() {
+			hasTaskSel = true
+		}
+	}
+	if !hasTaskSel {
+		t.Fatal("shard-label-selector must apply to TrainTask Informer")
+	}
+	if _, err := buildManagerCacheOptions(nil, "invalid===selector"); err == nil {
+		t.Fatal("invalid shard-label-selector must return error")
+	}
+}
+
 func TestManagerCacheDefaultTransformPreservesLastAppliedConfig(t *testing.T) {
 	opts := managerCacheOptions()
 	if opts.DefaultTransform == nil {
@@ -148,7 +210,7 @@ func TestManagerCacheDefaultTransformPreservesLastAppliedConfig(t *testing.T) {
 	}
 }
 
-func TestRBACLeastPrivilegeOnNodeReportsAndNodes(t *testing.T) {
+func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "charts", "trainjob", "templates", "rbac.yaml"))
 	if err != nil {
 		t.Fatalf("read helm rbac.yaml: %v", err)
@@ -159,13 +221,82 @@ func TestRBACLeastPrivilegeOnNodeReportsAndNodes(t *testing.T) {
 	if idx < 0 {
 		t.Fatal("nodereports rule missing from helm rbac.yaml")
 	}
-	section := text[idx:min(len(text), idx+120)]
-	if strings.Contains(section, "- get") || strings.Contains(section, "- list") ||
-		strings.Contains(section, "- update") || strings.Contains(section, "- patch") ||
-		strings.Contains(section, "- delete") {
-		t.Fatalf("nodereports RBAC violates least privilege:\n%s", section)
+	section := text[idx:min(len(text), idx+140)]
+	for _, forbidden := range []string{"- get", "- list", "- update", "- patch", "- delete"} {
+		if strings.Contains(section, forbidden) {
+			t.Fatalf("nodereports RBAC violates least privilege (%s):\n%s", forbidden, section)
+		}
 	}
 	if !strings.Contains(section, "- create") {
 		t.Fatalf("nodereports RBAC missing create:\n%s", section)
+	}
+	if strings.Contains(text, "finalizers") || strings.Contains(text, "- configmaps") {
+		t.Fatalf("helm rbac.yaml still contains dead finalizers or configmaps rules")
+	}
+
+	// If helm is available on PATH, render both standalone and full-integration modes.
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		return
+	}
+	chartDir := filepath.Join("..", "charts", "trainjob")
+	standaloneOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/rbac.yaml").CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template standalone rbac failed: %v\n%s", err, standaloneOut)
+	}
+	standalone := string(standaloneOut)
+	for _, absent := range []string{
+		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev",
+		"networking.k8s.io", "finalizers", "secrets", "configmaps",
+	} {
+		if strings.Contains(standalone, absent) {
+			t.Fatalf("default standalone RBAC must NOT grant %q:\n%s", absent, standalone)
+		}
+	}
+
+	fullOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/rbac.yaml",
+		"--set", "controller.enableWorkspaceIntegration=true",
+		"--set", "controller.enableModelHubIntegration=true",
+		"--set", "controller.enableNodeReporting=true",
+		"--set", "controller.enableTaskNetworkPolicy=true",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template full rbac failed: %v\n%s", err, fullOut)
+	}
+	full := string(fullOut)
+	for _, present := range []string{
+		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev", "networking.k8s.io",
+	} {
+		if !strings.Contains(full, present) {
+			t.Fatalf("opt-in RBAC missing %q:\n%s", present, full)
+		}
+	}
+}
+
+func TestHelmDeploymentFlagsMatchMainCLI(t *testing.T) {
+	mainSrc, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	deploySrc, err := os.ReadFile(filepath.Join("..", "charts", "trainjob", "templates", "deployment.yaml"))
+	if err != nil {
+		t.Fatalf("read deployment.yaml: %v", err)
+	}
+	mainText := string(mainSrc)
+	for line := range strings.SplitSeq(string(deploySrc), "\n") {
+		trimmed := strings.TrimSpace(line)
+		trimmed = strings.TrimPrefix(trimmed, "- ")
+		trimmed = strings.Trim(trimmed, `"`)
+		if !strings.HasPrefix(trimmed, "--") {
+			continue
+		}
+		flagName, _, _ := strings.Cut(strings.TrimPrefix(trimmed, "--"), "=")
+		flagName = strings.TrimSpace(flagName)
+		if flagName == "" || strings.Contains(flagName, "{{") {
+			continue
+		}
+		if !strings.Contains(mainText, `"`+flagName+`"`) {
+			t.Errorf("Helm deployment.yaml passes flag --%s which is not defined in cmd/main.go", flagName)
+		}
 	}
 }

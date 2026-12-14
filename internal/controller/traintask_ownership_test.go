@@ -234,7 +234,7 @@ func TestLeftoverPodDoesNotPreempt(t *testing.T) {
 	stale.Labels["trainjob.scclabs.dev/run-id"] = "1"
 	deletedAt := metav1.NewTime(fixedNow)
 	stale.DeletionTimestamp = &deletedAt
-	stale.Finalizers = []string{"test/hold"}
+	stale.Finalizers = []string{testHoldFinalizer}
 	stale.Status.Phase = corev1.PodSucceeded
 
 	r, c := newReconciler(t, tk, own, js, gpuNode("gn-a", 0), pod, stale)

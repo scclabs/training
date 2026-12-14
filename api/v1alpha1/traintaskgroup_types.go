@@ -206,6 +206,7 @@ type GroupFailurePolicy struct {
 
 // TrainTaskGroupSpec defines a batch of explicit member TrainTasks sharing a template
 // with concurrency limiting and fail-fast controls.
+// +kubebuilder:validation:XValidation:rule="self.members.all(m, self.members.exists_one(x, x.name == m.name))",message="spec.members names must be unique"
 type TrainTaskGroupSpec struct {
 	// Template provides default TrainTaskSpec fields inherited by every member.
 	// +optional

@@ -18,12 +18,12 @@ package controller
 
 import (
 	"context"
+	"hash/fnv"
 	"maps"
-	"strings"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -44,7 +44,7 @@ const (
 	// PodTaskRoundIndexField indexes Pods by "<task>/<round>".
 	PodTaskRoundIndexField = "metadata.labels.task-round"
 
-	// TaskLabelIndexField indexes TrainJobs and TrainingRuntimes by task label.
+	// TaskLabelIndexField indexes TrainJobs, TrainingRuntimes, and Services by task label.
 	TaskLabelIndexField = "metadata.labels.task"
 
 	// JobSetNameIndexField indexes batch Jobs by jobset-name label.
@@ -53,6 +53,19 @@ const (
 	// GroupIndexField indexes child TrainTasks by TrainTaskGroup label.
 	GroupIndexField = "metadata.labels.group"
 )
+
+// OwnsShard deterministically assigns <namespace>/<name> to a shard via FNV-32a.
+// Shared across TrainTaskReconciler, TrainTaskGroupReconciler, and MetricsStore.
+func OwnsShard(namespace, name string, shardCount, shardID int) bool {
+	if shardCount <= 1 {
+		return true
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(namespace))
+	_, _ = h.Write([]byte{'/'})
+	_, _ = h.Write([]byte(name))
+	return int(h.Sum32()%uint32(shardCount)) == shardID
+}
 
 // ExtractModelCacheRefs returns "<namespace>/<modelCache>" keys for every modelMount.
 func ExtractModelCacheRefs(rawObj client.Object) []string {
@@ -124,20 +137,38 @@ func ExtractGroupLabel(rawObj client.Object) []string {
 	return nil
 }
 
-// RegisterTrainTaskFieldIndexes registers all O(1) field indexes used by TrainTaskReconciler.
-func RegisterTrainTaskFieldIndexes(ctx context.Context, indexer client.FieldIndexer) error {
+// RegisterTrainTaskFieldIndexes registers O(1) field indexes used by TrainTaskReconciler,
+// skipping optional adapter indexes when those integrations are disabled.
+func RegisterTrainTaskFieldIndexes(
+	ctx context.Context,
+	indexer client.FieldIndexer,
+	enableFlavorIndex, enableModelIndex bool,
+) error {
 	entries := []struct {
 		obj   client.Object
 		field string
 		fn    client.IndexerFunc
 	}{
-		{&trainjobv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef},
-		{&trainjobv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs},
 		{&trainjobv1alpha1.TrainTask{}, WorkerNodeIndexField, ExtractActiveWorkerNodes},
 		{&corev1.Pod{}, PodTaskRoundIndexField, ExtractPodTaskRound},
+		{&corev1.Service{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&trainerv1alpha1.TrainJob{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&trainerv1alpha1.TrainingRuntime{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&batchv1.Job{}, JobSetNameIndexField, ExtractJobSetName},
+	}
+	if enableFlavorIndex {
+		entries = append(entries, struct {
+			obj   client.Object
+			field string
+			fn    client.IndexerFunc
+		}{&trainjobv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef})
+	}
+	if enableModelIndex {
+		entries = append(entries, struct {
+			obj   client.Object
+			field string
+			fn    client.IndexerFunc
+		}{&trainjobv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs})
 	}
 	for _, e := range entries {
 		if err := indexer.IndexField(ctx, e.obj, e.field, e.fn); err != nil {
@@ -147,8 +178,8 @@ func RegisterTrainTaskFieldIndexes(ctx context.Context, indexer client.FieldInde
 	return nil
 }
 
-// trainTaskEventPredicate triggers TrainTask reconciliation on spec/label/deletion changes,
-// suppressing self-induced status-update reconcile storms.
+// trainTaskEventPredicate triggers TrainTask reconciliation on spec, label,
+// allowlisted Kueue annotation, or deletion changes, suppressing status churn.
 func trainTaskEventPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return true },
@@ -163,10 +194,27 @@ func trainTaskEventPredicate() predicate.Predicate {
 			if e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() {
 				return true
 			}
-			return !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+			if !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
+				return true
+			}
+			return kueueAnnotationsChanged(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations())
 		},
-		GenericFunc: func(_ event.GenericEvent) bool { return false },
+		GenericFunc: func(_ event.GenericEvent) bool { return true },
 	}
+}
+
+func kueueAnnotationsChanged(oldAnn, newAnn map[string]string) bool {
+	for k, v := range oldAnn {
+		if render.IsAllowedKueueAnnotation(k) && newAnn[k] != v {
+			return true
+		}
+	}
+	for k, v := range newAnn {
+		if render.IsAllowedKueueAnnotation(k) && oldAnn[k] != v {
+			return true
+		}
+	}
+	return false
 }
 
 // trainJobEventPredicate triggers only when Suspend, Conditions, or DeletionTimestamp change.
@@ -190,6 +238,23 @@ func trainJobEventPredicate() predicate.Predicate {
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}
+}
+
+func equalConditions(a, b []metav1.Condition) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ca, cb := &a[i], &b[i]
+		if ca.Type != cb.Type ||
+			ca.Status != cb.Status ||
+			ca.Reason != cb.Reason ||
+			ca.Message != cb.Message ||
+			ca.ObservedGeneration != cb.ObservedGeneration {
+			return false
+		}
+	}
+	return true
 }
 
 // podEventPredicate filters Pod updates down to lifecycle/readiness/node-placement changes.
@@ -242,8 +307,7 @@ func containerWaitOrTermChanged(a, b []corev1.ContainerStatus) bool {
 	return false
 }
 
-// deleteOrDeletingPredicate ignores Create/Update noise for immutable owned resources
-// like TrainingRuntime, firing only on deletion.
+// deleteOrDeletingPredicate ignores Create/Update noise for immutable owned resources.
 func deleteOrDeletingPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return false },
@@ -270,37 +334,7 @@ func deleteOrCreateOrDeletingPredicate() predicate.Predicate {
 	}
 }
 
-// modelCacheEventPredicate wakes TrainTasks only when a ModelCache's mountSpec,
-// sharedFilesystem PVC, phase, or deletion changes.
-func modelCacheEventPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(_ event.CreateEvent) bool { return true },
-		DeleteFunc: func(_ event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldU, ok1 := e.ObjectOld.(*unstructured.Unstructured)
-			newU, ok2 := e.ObjectNew.(*unstructured.Unstructured)
-			if !ok1 || !ok2 {
-				return true
-			}
-			if oldU.GetDeletionTimestamp().IsZero() != newU.GetDeletionTimestamp().IsZero() {
-				return true
-			}
-			return modelCacheFingerprint(oldU) != modelCacheFingerprint(newU)
-		},
-		GenericFunc: func(_ event.GenericEvent) bool { return false },
-	}
-}
-
-func modelCacheFingerprint(u *unstructured.Unstructured) string {
-	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
-	claim, _, _ := unstructured.NestedString(u.Object, "status", "mountSpec", "claimName")
-	subPath, _, _ := unstructured.NestedString(u.Object, "status", "mountSpec", "subPath")
-	pvc, _, _ := unstructured.NestedString(u.Object, "spec", "sharedFilesystem", "pvcName")
-	return strings.Join([]string{phase, claim, subPath, pvc}, "\x00")
-}
-
-// specOrDeletionPredicate fires on Create, Delete, Generation change, or DeletionTimestamp change,
-// eliminating status-update self-triggers for TrainTaskGroup.
+// specOrDeletionPredicate fires on Create, Delete, Generation, or DeletionTimestamp change.
 func specOrDeletionPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return true },
@@ -329,12 +363,11 @@ func groupChildEventPredicate() predicate.Predicate {
 				return true
 			}
 			return classifyPhase(oldTK) != classifyPhase(newTK) ||
-				oldTK.Status.Phase != newTK.Status.Phase && (oldTK.Status.Phase == trainjobv1alpha1.PhaseStopped || newTK.Status.Phase == trainjobv1alpha1.PhaseStopped) ||
+				(oldTK.Status.Phase != newTK.Status.Phase &&
+					(oldTK.Status.Phase == trainjobv1alpha1.PhaseStopped || newTK.Status.Phase == trainjobv1alpha1.PhaseStopped)) ||
 				oldTK.Spec.WantsRunning() != newTK.Spec.WantsRunning() ||
 				oldTK.DeletionTimestamp.IsZero() != newTK.DeletionTimestamp.IsZero()
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}
 }
-
-var _ = render.TaskLabel

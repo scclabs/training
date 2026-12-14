@@ -11,7 +11,7 @@ imagePullSecrets: []
 
 replicaCount: 2
 
-# Leader election keeps one active reconciler.
+# Leader election keeps one active reconciler per shard.
 leaderElection: true
 
 serviceAccount:
@@ -22,11 +22,11 @@ serviceAccount:
 rbac:
   create: true
 
-# Operator-wide render options, mirroring the manager flags.
+# Operator-wide render and controller options, mirroring manager CLI flags.
 controller:
   # Node label carrying the accelerator type; used for node selection.
   gpuNodeLabel: nvidia.com/gpu.product
-  # Extended resource name requested for GPUs when not overridden by InstanceType.
+  # Extended resource name requested for GPUs when not overridden by a flavor.
   gpuResourceName: nvidia.com/gpu
   # Taint keys the worker pods tolerate, comma-separated.
   gpuTolerationKeys: nvidia.com/gpu
@@ -51,45 +51,56 @@ controller:
   # Drop all container capabilities (preserving IPC_LOCK when RDMA is enabled) and
   # set allowPrivilegeEscalation=false on worker containers.
   strictWorkerSecurity: true
-  # Comma-separated non-Kueue label prefixes propagated to child objects (e.g. "workspace.scclabs.dev/").
+  # Create a per-TrainTask NetworkPolicy restricting ingress and blocking metadata egress.
+  enableTaskNetworkPolicy: false
+  # Comma-separated additional namespaces allowed to access exposed service ports.
+  exposedPortIngressNamespaces: ""
+  # Comma-separated non-Kueue label prefixes propagated to child objects.
   passthroughLabelPrefixes: ""
-  # Comma-separated namespaces permitted for cross-namespace ModelCache mounts.
+  # Comma-separated namespaces permitted for cross-namespace model catalog mounts.
   allowedModelNamespaces: ""
   # Extended resource name and count per worker when RDMA is enabled.
   rdmaResourceName: rdma/hca
   rdmaPerWorker: 1
-  # CSI driver name used for spec.datasetMounts[].uri volumes.
-  datasetCSIDriver: csi.s3.scclabs.dev
+  # CSI driver name used for spec.datasetMounts[].uri volumes (empty disables CSI URI mounts).
+  datasetCSIDriver: ""
+  # Comma-separated URI schemes permitted in spec.datasetMounts[].uri.
+  allowedDatasetURISchemes: "s3,tos,oss,gs,cos"
   # Default torch rendezvous port injected as MASTER_PORT.
   defaultMasterPort: 29500
   # Default terminationGracePeriodSeconds when spec.checkpoint is configured.
   defaultCheckpointGraceSeconds: 120
-  # Create a per-TrainTask NetworkPolicy restricting worker ingress to peer workers and exposed ports.
-  enableTaskNetworkPolicy: false
   # Seconds after CompletionTime to clean up finished round objects (-1 disables).
   defaultTTLSecondsAfterFinished: -1
+  # Omit Ready worker pods from status.workers[] while keeping counts in status.workerSummary.
+  compactWorkerStatus: false
   # Comma-separated NodeConditions marking a node unhealthy, beyond NodeReady.
   unhealthyNodeConditions: ""
   # Comma-separated Node taint keys or key=value pairs marking a node unhealthy.
   unhealthyNodeTaints: ""
-  # Submit Suspected NodeReports to nodehealth.scclabs.dev on grey faults / user exclusions.
-  enableNodeReporting: true
-  # Enable workspace.scclabs.dev InstanceType resolution and watch.
-  enableWorkspaceIntegration: true
-  # Enable modelhub.scclabs.dev ModelCache resolution and watch.
-  enableModelHubIntegration: true
-  # Optional Prometheus/VictoriaMetrics HTTP base URL for DCGM_FI_DEV_GPU_UTIL idle detection.
+  # Optional external ecosystem adapters (all disabled by default for zero-coupling installs).
+  enableNodeReporting: false
+  enableWorkspaceIntegration: false
+  enableModelHubIntegration: false
+  # Optional Prometheus/VictoriaMetrics HTTP base URL for batch DCGM_FI_DEV_GPU_UTIL idle detection.
   prometheusURL: ""
-  # Expose per-task metered gauges; set false on very large clusters for O(namespaces) cardinality.
-  enablePerTaskMetrics: true
+  prometheusCAFile: ""
+  prometheusBearerTokenFile: ""
+  # Expose per-task metered gauges; disabled by default to keep Prometheus cardinality O(namespaces).
+  enablePerTaskMetrics: false
+  # Optional comma-separated namespace filter for unitized multi-tenant deployments.
+  watchNamespaces: ""
   # Horizontal sharding across replicas (shardCount=1 disables sharding).
   shardCount: 1
   shardID: 0
+  # Optional label selector (e.g. "trainjob.scclabs.dev/shard=0") for cache-level sharding.
+  shardLabelSelector: ""
   # Kubernetes API client rate limits and per-controller concurrency.
   kubeAPIQPS: 50
   kubeAPIBurst: 100
   concurrentTrainTaskReconciles: 16
   concurrentGroupReconciles: 4
+  groupCreateQPS: 20
   extraArgs: []
 
 metrics:
@@ -100,6 +111,9 @@ metrics:
     enabled: false
     interval: 30s
     scrapeTimeout: 10s
+    insecureSkipVerify: true
+    serverName: ""
+    caSecret: {}
     additionalLabels: {}
   prometheusRule:
     enabled: false
@@ -107,7 +121,7 @@ metrics:
 
 webhook:
   enabled: true
-  failurePolicy: Ignore
+  failurePolicy: Fail
   timeoutSeconds: 10
   port: 9443
   certDir: /tmp/k8s-webhook-server/serving-certs

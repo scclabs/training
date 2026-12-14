@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
 	"strings"
 
@@ -27,6 +28,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -36,6 +38,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -46,10 +49,16 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	modelhubadapter "github.com/scclabs/trainjob/internal/adapters/modelhub"
+	nodehealthadapter "github.com/scclabs/trainjob/internal/adapters/nodehealth"
+	workspaceadapter "github.com/scclabs/trainjob/internal/adapters/workspace"
 	"github.com/scclabs/trainjob/internal/controller"
+	"github.com/scclabs/trainjob/internal/core"
 	"github.com/scclabs/trainjob/internal/metrics"
 	"github.com/scclabs/trainjob/internal/render"
 	webhookv1alpha1 "github.com/scclabs/trainjob/internal/webhook/v1alpha1"
+	"github.com/scclabs/trainjob/pkg/naming"
+	"github.com/scclabs/trainjob/pkg/validation"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -69,217 +78,247 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
+type managerFlags struct {
+	metricsAddr                   string
+	metricsCertPath               string
+	metricsCertName               string
+	metricsCertKey                string
+	webhookCertPath               string
+	webhookCertName               string
+	webhookCertKey                string
+	webhookPort                   int
+	enableLeaderElection          bool
+	probeAddr                     string
+	secureMetrics                 bool
+	enableHTTP2                   bool
+	gpuLabel                      string
+	gpuResourceName               string
+	gpuTolerationKeys             string
+	spotTolerationKeys            string
+	spotPriorityClass             string
+	guaranteedPriorityClass       string
+	sharedMemoryRatio             float64
+	workerServiceAccount          string
+	allowCustomServiceAccount     bool
+	defaultQueueName              string
+	enforceDefaultQueue           bool
+	allowHostNetwork              bool
+	strictWorkerSecurity          bool
+	enableTaskNetworkPolicy       bool
+	exposedPortIngressNamespaces  string
+	passthroughLabelPrefixes      string
+	allowedModelNamespaces        string
+	rdmaResourceName              string
+	rdmaPerWorker                 int
+	datasetCSIDriver              string
+	allowedDatasetURISchemes      string
+	defaultMasterPort             int
+	defaultCheckpointGraceSeconds int64
+	defaultTTLSeconds             int
+	compactWorkerStatus           bool
+	unhealthyNodeConditions       string
+	unhealthyNodeTaints           string
+	enableNodeReporting           bool
+	enableWorkspaceIntegration    bool
+	enableModelHubIntegration     bool
+	prometheusURL                 string
+	prometheusCAFile              string
+	prometheusBearerTokenFile     string
+	enablePerTaskMetrics          bool
+	watchNamespaces               string
+	shardCount                    int
+	shardID                       int
+	shardLabelSelector            string
+	enableWebhook                 bool
+	kubeAPIQPS                    float64
+	kubeAPIBurst                  int
+	concurrentTrainTaskReconciles int
+	concurrentGroupReconciles     int
+	groupCreateQPS                float64
+}
+
+func bindFlags(fs *flag.FlagSet) *managerFlags {
+	f := &managerFlags{}
+	fs.StringVar(&f.metricsAddr, "metrics-bind-address", "0",
+		"The address the metrics endpoint binds to (:8443 HTTPS, :8080 HTTP, or 0 to disable).")
+	fs.StringVar(&f.probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	fs.BoolVar(&f.enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
+	fs.BoolVar(&f.secureMetrics, "metrics-secure", true, "Serve the metrics endpoint securely via HTTPS.")
+	fs.StringVar(&f.webhookCertPath, "webhook-cert-path", "", "Directory containing the webhook TLS certificate.")
+	fs.StringVar(&f.webhookCertName, "webhook-cert-name", "tls.crt", "Webhook TLS certificate file name.")
+	fs.StringVar(&f.webhookCertKey, "webhook-cert-key", "tls.key", "Webhook TLS key file name.")
+	fs.IntVar(&f.webhookPort, "webhook-port", 9443, "Port the webhook server listens on (-1 to disable).")
+	fs.StringVar(&f.metricsCertPath, "metrics-cert-path", "", "Directory containing the metrics TLS certificate.")
+	fs.StringVar(&f.metricsCertName, "metrics-cert-name", "tls.crt", "Metrics TLS certificate file name.")
+	fs.StringVar(&f.metricsCertKey, "metrics-cert-key", "tls.key", "Metrics TLS key file name.")
+	fs.BoolVar(&f.enableHTTP2, "enable-http2", false, "Enable HTTP/2 for the metrics and webhook servers.")
+	fs.StringVar(&f.gpuLabel, "gpu-node-label", render.GPULabel, "Node label carrying the GPU model.")
+	fs.StringVar(&f.gpuResourceName, "gpu-resource-name", string(render.GPUKey), "Default GPU extended resource name.")
+	fs.StringVar(&f.gpuTolerationKeys, "gpu-toleration-keys", "nvidia.com/gpu", "Comma-separated GPU taint keys.")
+	fs.StringVar(&f.spotTolerationKeys, "spot-toleration-keys", "", "Comma-separated taint keys for Spot tasks.")
+	fs.StringVar(&f.spotPriorityClass, "spot-priority-class", "", "Kueue WorkloadPriorityClass for Spot tasks.")
+	fs.StringVar(&f.guaranteedPriorityClass, "guaranteed-priority-class", "",
+		"Kueue WorkloadPriorityClass for Guaranteed tasks.")
+	fs.Float64Var(&f.sharedMemoryRatio, "shared-memory-ratio", 0.5, "Fraction of memory limit mounted as /dev/shm.")
+	fs.StringVar(&f.workerServiceAccount, "worker-service-account", "", "Default ServiceAccount for worker pods.")
+	fs.BoolVar(&f.allowCustomServiceAccount, "allow-custom-service-account", false,
+		"Allow TrainTasks to specify custom spec.serviceAccountName.")
+	fs.StringVar(&f.defaultQueueName, "default-queue-name", "", "Default Kueue LocalQueue when label is unset.")
+	fs.BoolVar(&f.enforceDefaultQueue, "enforce-default-queue", false,
+		"Reject kueue.x-k8s.io/queue-name=none opt-out when --default-queue-name is set.")
+	fs.BoolVar(&f.allowHostNetwork, "allow-host-network", true, "Allow hostNetwork when RDMA mode is HostNetwork.")
+	fs.BoolVar(&f.strictWorkerSecurity, "strict-worker-security", true,
+		"Drop all capabilities (keeping IPC_LOCK for RDMA) and disallow privilege escalation.")
+	fs.BoolVar(&f.enableTaskNetworkPolicy, "enable-task-network-policy", false,
+		"Create per-TrainTask NetworkPolicy isolating ingress and blocking metadata egress.")
+	fs.StringVar(&f.exposedPortIngressNamespaces, "exposed-port-ingress-namespaces", "",
+		"Comma-separated additional namespaces allowed to reach exposed task service ports.")
+	fs.StringVar(&f.passthroughLabelPrefixes, "passthrough-label-prefixes", "",
+		"Comma-separated non-Kueue label key prefixes propagated to rendered child objects.")
+	fs.StringVar(&f.allowedModelNamespaces, "allowed-model-namespaces", "",
+		"Comma-separated namespaces permitted for cross-namespace model catalog mounts.")
+	fs.StringVar(&f.rdmaResourceName, "rdma-resource-name", string(render.RDMAKey), "Default RDMA extended resource name.")
+	fs.IntVar(&f.rdmaPerWorker, "rdma-per-worker", 1, "Default RDMA devices requested per worker.")
+	fs.StringVar(&f.datasetCSIDriver, "dataset-csi-driver", "",
+		"CSI driver name used when rendering spec.datasetMounts[].uri volumes (empty disables CSI URI mounts).")
+	fs.StringVar(&f.allowedDatasetURISchemes, "allowed-dataset-uri-schemes",
+		strings.Join(naming.DefaultAllowedDatasetSchemes, ","),
+		"Comma-separated URI schemes permitted in spec.datasetMounts[].uri.")
+	fs.IntVar(&f.defaultMasterPort, "default-master-port", 29500, "Default rendezvous port for MASTER_PORT.")
+	fs.Int64Var(&f.defaultCheckpointGraceSeconds, "default-checkpoint-grace-seconds",
+		render.DefaultCheckpointGraceSeconds, "Default terminationGracePeriodSeconds when checkpoint is set.")
+	fs.IntVar(&f.defaultTTLSeconds, "default-ttl-seconds-after-finished", -1,
+		"Default seconds after completion before round resources are cleaned up (-1 disables).")
+	fs.BoolVar(&f.compactWorkerStatus, "compact-worker-status", false,
+		"Omit healthy Ready workers from status.workers[] while keeping full counts in status.workerSummary.")
+	fs.StringVar(&f.unhealthyNodeConditions, "unhealthy-node-conditions", "",
+		"Comma-separated NodeConditions marking a node unhealthy (e.g. 'GPUXidError,GPUHealthy=False').")
+	fs.StringVar(&f.unhealthyNodeTaints, "unhealthy-node-taints", "",
+		"Comma-separated Node taint keys or key=value pairs marking a node unhealthy.")
+	fs.BoolVar(&f.enableNodeReporting, "enable-node-reporting", false,
+		"Enable optional external nodehealth.scclabs.dev NodeReport submission.")
+	fs.BoolVar(&f.enableWorkspaceIntegration, "enable-workspace-integration", false,
+		"Enable optional external workspace.scclabs.dev InstanceType resolution and watch.")
+	fs.BoolVar(&f.enableModelHubIntegration, "enable-modelhub-integration", false,
+		"Enable optional external modelhub.scclabs.dev ModelCache resolution and watch.")
+	fs.StringVar(&f.prometheusURL, "prometheus-url", "",
+		"Optional Prometheus/VictoriaMetrics HTTP base URL for batch DCGM_FI_DEV_GPU_UTIL idle detection.")
+	fs.StringVar(&f.prometheusCAFile, "prometheus-ca-file", "", "Optional PEM CA bundle file for --prometheus-url.")
+	fs.StringVar(&f.prometheusBearerTokenFile, "prometheus-bearer-token-file", "",
+		"Optional bearer token file for --prometheus-url.")
+	fs.BoolVar(&f.enablePerTaskMetrics, "enable-per-task-metrics", false,
+		"Expose per-task metered gauges (disabled by default to keep Prometheus cardinality O(namespaces)).")
+	fs.StringVar(&f.watchNamespaces, "watch-namespaces", "",
+		"Optional comma-separated namespace list restricting informer watches for unitized deployments.")
+	fs.IntVar(&f.shardCount, "shard-count", 1, "Total number of horizontal controller shards (1 disables sharding).")
+	fs.IntVar(&f.shardID, "shard-id", 0, "Zero-based shard index owned by this replica when --shard-count > 1.")
+	fs.StringVar(&f.shardLabelSelector, "shard-label-selector", "",
+		"Optional label selector (e.g. 'trainjob.scclabs.dev/shard=0') applied to TrainTask/TrainTaskGroup caches.")
+	fs.BoolVar(&f.enableWebhook, "enable-webhook", true, "Serve TrainTask and TrainTaskGroup admission webhooks.")
+	fs.Float64Var(&f.kubeAPIQPS, "kube-api-qps", 50, "QPS limit for Kubernetes API client calls.")
+	fs.IntVar(&f.kubeAPIBurst, "kube-api-burst", 100, "Burst limit for Kubernetes API client calls.")
+	fs.IntVar(&f.concurrentTrainTaskReconciles, "concurrent-traintask-reconciles", 16,
+		"Maximum concurrent reconciles for TrainTask.")
+	fs.IntVar(&f.concurrentGroupReconciles, "concurrent-group-reconciles", 4,
+		"Maximum concurrent reconciles for TrainTaskGroup.")
+	fs.Float64Var(&f.groupCreateQPS, "group-create-qps", 20,
+		"Maximum child TrainTask creations per second per TrainTaskGroup reconciler (0 disables limit).")
+	return f
+}
+
 // nolint:gocyclo
 func main() {
-	var metricsAddr string
-	var metricsCertPath, metricsCertName, metricsCertKey string
-	var webhookCertPath, webhookCertName, webhookCertKey string
-	var webhookPort int
-	var enableLeaderElection bool
-	var probeAddr string
-	var secureMetrics bool
-	var enableHTTP2 bool
-	var gpuLabel string
-	var gpuResourceName string
-	var gpuTolerationKeys string
-	var spotTolerationKeys string
-	var spotPriorityClass string
-	var guaranteedPriorityClass string
-	var sharedMemoryRatio float64
-	var workerServiceAccount string
-	var allowCustomServiceAccount bool
-	var defaultQueueName string
-	var enforceDefaultQueue bool
-	var allowHostNetwork bool
-	var strictWorkerSecurity bool
-	var enableTaskNetworkPolicy bool
-	var passthroughLabelPrefixes string
-	var allowedModelNamespaces string
-	var rdmaResourceName string
-	var rdmaPerWorker int
-	var datasetCSIDriver string
-	var defaultMasterPort int
-	var defaultCheckpointGraceSeconds int64
-	var defaultTTLSeconds int
-	var unhealthyNodeConditions string
-	var unhealthyNodeTaints string
-	var enableNodeReporting bool
-	var enableWorkspaceIntegration bool
-	var enableModelHubIntegration bool
-	var prometheusURL string
-	var enablePerTaskMetrics bool
-	var shardCount int
-	var shardID int
-	var enableWebhook bool
-	var kubeAPIQPS float64
-	var kubeAPIBurst int
-	var concurrentTrainTaskReconciles int
-	var concurrentGroupReconciles int
-	var tlsOpts []func(*tls.Config)
-
-	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
-		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
-	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
-	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
-		"Enable leader election for controller manager.")
-	flag.BoolVar(&secureMetrics, "metrics-secure", true,
-		"If set, the metrics endpoint is served securely via HTTPS.")
-	flag.StringVar(&webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
-	flag.StringVar(&webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
-	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
-	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port the webhook server listens on. Set -1 to disable.")
-	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
-		"The directory that contains the metrics server certificate.")
-	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
-	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
-	flag.BoolVar(&enableHTTP2, "enable-http2", false,
-		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
-	flag.StringVar(&gpuLabel, "gpu-node-label", "nvidia.com/gpu.product",
-		"Node label that carries the GPU type; used for worker node selection.")
-	flag.StringVar(&gpuResourceName, "gpu-resource-name", string(render.GPUKey),
-		"Extended resource name requested for GPUs when not overridden by InstanceType.")
-	flag.StringVar(&gpuTolerationKeys, "gpu-toleration-keys", "nvidia.com/gpu",
-		"Comma-separated taint keys tolerated on GPU nodes.")
-	flag.StringVar(&spotTolerationKeys, "spot-toleration-keys", "",
-		"Comma-separated taint keys additionally tolerated by Spot TrainTasks.")
-	flag.StringVar(&spotPriorityClass, "spot-priority-class", "",
-		"Kueue WorkloadPriorityClass applied to queued Spot TrainTasks when unset by users.")
-	flag.StringVar(&guaranteedPriorityClass, "guaranteed-priority-class", "",
-		"Kueue WorkloadPriorityClass applied to queued Guaranteed TrainTasks when unset by users.")
-	flag.Float64Var(&sharedMemoryRatio, "shared-memory-ratio", 0.5,
-		"Fraction of a worker's memory limit mounted as /dev/shm.")
-	flag.StringVar(&workerServiceAccount, "worker-service-account", "",
-		"ServiceAccount name for worker pods; empty keeps the namespace default.")
-	flag.BoolVar(&allowCustomServiceAccount, "allow-custom-service-account", false,
-		"Allow TrainTasks to specify a custom spec.serviceAccountName.")
-	flag.StringVar(&defaultQueueName, "default-queue-name", "",
-		"Kueue LocalQueue admitting tasks without kueue.x-k8s.io/queue-name label; empty disables queueing.")
-	flag.BoolVar(&enforceDefaultQueue, "enforce-default-queue", false,
-		"Disallow kueue.x-k8s.io/queue-name=none opt-out when --default-queue-name is configured.")
-	flag.BoolVar(&allowHostNetwork, "allow-host-network", true,
-		"Allow worker pods to enable hostNetwork when RDMA mode is HostNetwork.")
-	flag.BoolVar(&strictWorkerSecurity, "strict-worker-security", true,
-		"Drop all container capabilities (preserving IPC_LOCK for RDMA) and disallow privilege escalation on workers.")
-	flag.BoolVar(&enableTaskNetworkPolicy, "enable-task-network-policy", false,
-		"Create a per-TrainTask NetworkPolicy restricting worker ingress to peer workers and exposed ports.")
-	flag.StringVar(&passthroughLabelPrefixes, "passthrough-label-prefixes", "",
-		"Comma-separated non-Kueue label key prefixes propagated to rendered child objects (e.g. 'workspace.scclabs.dev/').")
-	flag.StringVar(&allowedModelNamespaces, "allowed-model-namespaces", "",
-		"Comma-separated namespaces permitted for cross-namespace ModelCache mounts; empty allows same-namespace only.")
-	flag.StringVar(&rdmaResourceName, "rdma-resource-name", string(render.RDMAKey),
-		"Extended resource name requested on worker pods when RDMA is enabled.")
-	flag.IntVar(&rdmaPerWorker, "rdma-per-worker", 1,
-		"Number of RDMA devices requested per worker pod when RDMA is enabled.")
-	flag.StringVar(&datasetCSIDriver, "dataset-csi-driver", render.DefaultDatasetCSIDriver,
-		"CSI driver name used when rendering spec.datasetMounts[].uri volumes.")
-	flag.IntVar(&defaultMasterPort, "default-master-port", 29500,
-		"Default rendezvous port injected as MASTER_PORT when spec.masterPort is unset.")
-	flag.Int64Var(&defaultCheckpointGraceSeconds, "default-checkpoint-grace-seconds", render.DefaultCheckpointGraceSeconds,
-		"Default terminationGracePeriodSeconds when spec.checkpoint is configured.")
-	flag.IntVar(&defaultTTLSeconds, "default-ttl-seconds-after-finished", -1,
-		"Default seconds after completion before finished round resources are cleaned up; negative disables.")
-	flag.StringVar(&unhealthyNodeConditions, "unhealthy-node-conditions", "",
-		"Comma-separated NodeConditions marking a node unhealthy (e.g. 'GPUXidError,GPUHealthy=False').")
-	flag.StringVar(&unhealthyNodeTaints, "unhealthy-node-taints", "",
-		"Comma-separated Node taint keys or key=value pairs marking a node unhealthy (e.g. 'scclabs.dev/node-unhealthy').")
-	flag.BoolVar(&enableNodeReporting, "enable-node-reporting", true,
-		"Submit Suspected NodeReports to nodehealth.scclabs.dev when grey faults or user node exclusions occur.")
-	flag.BoolVar(&enableWorkspaceIntegration, "enable-workspace-integration", true,
-		"Enable workspace.scclabs.dev InstanceType resolution and watch.")
-	flag.BoolVar(&enableModelHubIntegration, "enable-modelhub-integration", true,
-		"Enable modelhub.scclabs.dev ModelCache resolution and watch.")
-	flag.StringVar(&prometheusURL, "prometheus-url", "",
-		"Optional Prometheus/VictoriaMetrics HTTP base URL used to query DCGM_FI_DEV_GPU_UTIL for GPU-idle governance.")
-	flag.BoolVar(&enablePerTaskMetrics, "enable-per-task-metrics", true,
-		"Expose per-task metered gauges; disable on very large clusters to keep Prometheus cardinality O(namespaces).")
-	flag.IntVar(&shardCount, "shard-count", 1,
-		"Total number of horizontal controller shards (1 disables sharding).")
-	flag.IntVar(&shardID, "shard-id", 0,
-		"Zero-based shard index owned by this replica when --shard-count > 1.")
-	flag.BoolVar(&enableWebhook, "enable-webhook", true,
-		"Serve TrainTask admission validation. Disable when the cluster cannot reach the webhook.")
-	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50,
-		"QPS limit for Kubernetes API client calls.")
-	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100,
-		"Burst limit for Kubernetes API client calls.")
-	flag.IntVar(&concurrentTrainTaskReconciles, "concurrent-traintask-reconciles", 16,
-		"Maximum concurrent reconciles for TrainTask.")
-	flag.IntVar(&concurrentGroupReconciles, "concurrent-group-reconciles", 4,
-		"Maximum concurrent reconciles for TrainTaskGroup.")
-	opts := zap.Options{
-		Development: false,
-	}
+	f := bindFlags(flag.CommandLine)
+	opts := zap.Options{Development: false}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	disableHTTP2 := func(c *tls.Config) {
-		setupLog.Info("Disabling HTTP/2")
-		c.NextProtos = []string{"http/1.1"}
+	if f.shardCount < 1 || f.shardID < 0 || f.shardID >= f.shardCount {
+		setupLog.Error(fmt.Errorf("invalid shard configuration"), "Invalid shard flags",
+			"shardCount", f.shardCount, "shardID", f.shardID)
+		os.Exit(1)
+	}
+	if err := controller.ValidatePrometheusURL(f.prometheusURL); err != nil {
+		setupLog.Error(err, "Invalid flag", "flag", "prometheus-url")
+		os.Exit(1)
 	}
 
-	if !enableHTTP2 {
-		tlsOpts = append(tlsOpts, disableHTTP2)
+	var tlsOpts []func(*tls.Config)
+	if !f.enableHTTP2 {
+		tlsOpts = append(tlsOpts, func(c *tls.Config) {
+			setupLog.Info("Disabling HTTP/2")
+			c.NextProtos = []string{"http/1.1"}
+		})
 	}
 
 	var webhookServer webhook.Server
-	if enableWebhook && webhookPort >= 0 {
-		webhookServerOptions := webhook.Options{
-			TLSOpts: tlsOpts,
-			Port:    webhookPort,
-		}
-		if len(webhookCertPath) > 0 {
-			setupLog.Info("Initializing webhook certificate watcher using provided certificates",
-				"webhook-cert-path", webhookCertPath, "webhook-cert-name", webhookCertName, "webhook-cert-key", webhookCertKey)
-			webhookServerOptions.CertDir = webhookCertPath
-			webhookServerOptions.CertName = webhookCertName
-			webhookServerOptions.KeyName = webhookCertKey
+	if f.enableWebhook && f.webhookPort >= 0 {
+		webhookServerOptions := webhook.Options{TLSOpts: tlsOpts, Port: f.webhookPort}
+		if len(f.webhookCertPath) > 0 {
+			webhookServerOptions.CertDir = f.webhookCertPath
+			webhookServerOptions.CertName = f.webhookCertName
+			webhookServerOptions.KeyName = f.webhookCertKey
 		}
 		webhookServer = webhook.NewServer(webhookServerOptions)
 	}
 
 	metricsServerOptions := metricsserver.Options{
-		BindAddress:   metricsAddr,
-		SecureServing: secureMetrics,
+		BindAddress:   f.metricsAddr,
+		SecureServing: f.secureMetrics,
 		TLSOpts:       tlsOpts,
 	}
-	if secureMetrics {
+	if f.secureMetrics {
 		metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
-	if len(metricsCertPath) > 0 {
-		setupLog.Info("Initializing metrics certificate watcher using provided certificates",
-			"metrics-cert-path", metricsCertPath, "metrics-cert-name", metricsCertName, "metrics-cert-key", metricsCertKey)
-		metricsServerOptions.CertDir = metricsCertPath
-		metricsServerOptions.CertName = metricsCertName
-		metricsServerOptions.KeyName = metricsCertKey
+	if len(f.metricsCertPath) > 0 {
+		metricsServerOptions.CertDir = f.metricsCertPath
+		metricsServerOptions.CertName = f.metricsCertName
+		metricsServerOptions.KeyName = f.metricsCertKey
+	}
+
+	cacheOpts, err := buildManagerCacheOptions(splitList(f.watchNamespaces), strings.TrimSpace(f.shardLabelSelector))
+	if err != nil {
+		setupLog.Error(err, "Invalid cache configuration")
+		os.Exit(1)
 	}
 
 	restCfg := ctrl.GetConfigOrDie()
-	if kubeAPIQPS > 0 {
-		restCfg.QPS = float32(kubeAPIQPS)
+	if f.kubeAPIQPS > 0 {
+		restCfg.QPS = float32(f.kubeAPIQPS)
 	}
-	if kubeAPIBurst > 0 {
-		restCfg.Burst = kubeAPIBurst
+	if f.kubeAPIBurst > 0 {
+		restCfg.Burst = f.kubeAPIBurst
+	}
+
+	leaderID := "trainjob.scclabs.dev"
+	if f.shardCount > 1 {
+		leaderID = fmt.Sprintf("trainjob.scclabs.dev-shard-%d", f.shardID)
 	}
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsServerOptions,
 		WebhookServer:                 webhookServer,
-		HealthProbeBindAddress:        probeAddr,
-		LeaderElection:                enableLeaderElection,
-		LeaderElectionID:              "trainjob.scclabs.dev",
+		HealthProbeBindAddress:        f.probeAddr,
+		LeaderElection:                f.enableLeaderElection,
+		LeaderElectionID:              leaderID,
 		LeaderElectionReleaseOnCancel: true,
-		Cache:                         managerCacheOptions(),
+		Cache:                         cacheOpts,
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
 		os.Exit(1)
 	}
 
-	enforceQueue := enforceDefaultQueue && defaultQueueName != "" && defaultQueueName != render.NoQueue
-	metricsStore := metrics.NewStore(!enablePerTaskMetrics)
+	enforceQueue := f.enforceDefaultQueue && f.defaultQueueName != "" && f.defaultQueueName != render.NoQueue
+	metricsStore := metrics.NewStore(!f.enablePerTaskMetrics)
+	if f.shardCount > 1 {
+		metricsStore.ShardFilter = func(ns, name string) bool {
+			return controller.OwnsShard(ns, name, f.shardCount, f.shardID)
+		}
+	}
 	metrics.RegisterWithCollector(metricsStore)
 
 	taskInformer, infErr := mgr.GetCache().GetInformer(context.Background(), &trainjobv1alpha1.TrainTask{})
@@ -293,87 +332,158 @@ func main() {
 	}
 
 	var defaultTTLPtr *int32
-	if defaultTTLSeconds >= 0 {
-		v := int32(defaultTTLSeconds)
+	if f.defaultTTLSeconds >= 0 {
+		v := int32(f.defaultTTLSeconds)
 		defaultTTLPtr = &v
 	}
 
-	unhealthyConditionRules, err := controller.ParseNodeConditionRules(splitList(unhealthyNodeConditions))
+	unhealthyConditionRules, err := controller.ParseNodeConditionRules(splitList(f.unhealthyNodeConditions))
 	if err != nil {
 		setupLog.Error(err, "Invalid flag", "flag", "unhealthy-node-conditions")
 		os.Exit(1)
 	}
-	unhealthyTaintRules, err := controller.ParseNodeTaintRules(splitList(unhealthyNodeTaints))
+	unhealthyTaintRules, err := controller.ParseNodeTaintRules(splitList(f.unhealthyNodeTaints))
 	if err != nil {
 		setupLog.Error(err, "Invalid flag", "flag", "unhealthy-node-taints")
 		os.Exit(1)
 	}
-	kubeClient, err := kubernetes.NewForConfig(mgr.GetConfig())
+
+	// Enable Protobuf wire format on built-in Kubernetes clientset to reduce CPU & allocations.
+	kubeCfg := *mgr.GetConfig()
+	kubeCfg.ContentType = "application/vnd.kubernetes.protobuf"
+	kubeClient, err := kubernetes.NewForConfig(&kubeCfg)
 	if err != nil {
 		setupLog.Error(err, "Failed to create kubernetes clientset")
 		os.Exit(1)
 	}
 
 	var gpuReader controller.GPUUtilizationReader
-	if strings.TrimSpace(prometheusURL) != "" {
-		gpuReader = &controller.PrometheusGPUReader{BaseURL: strings.TrimSpace(prometheusURL)}
+	if strings.TrimSpace(f.prometheusURL) != "" {
+		gpuReader = &controller.PrometheusGPUReader{
+			BaseURL:         strings.TrimSpace(f.prometheusURL),
+			CAFile:          strings.TrimSpace(f.prometheusCAFile),
+			BearerTokenFile: strings.TrimSpace(f.prometheusBearerTokenFile),
+		}
 	}
-	passthroughPrefixes := splitList(passthroughLabelPrefixes)
+
+	telemetryCh := make(chan event.GenericEvent, 1024)
+	prober := &controller.TelemetryProber{
+		Client:     mgr.GetClient(),
+		LogReader:  &controller.KubeLogTimestampReader{Client: kubeClient},
+		GPUReader:  gpuReader,
+		Events:     telemetryCh,
+		ShardCount: f.shardCount,
+		ShardID:    f.shardID,
+	}
+	if err := mgr.Add(prober); err != nil {
+		setupLog.Error(err, "Failed to register telemetry prober")
+		os.Exit(1)
+	}
+
+	// Wire optional external ecosystem adapters ONLY when explicitly enabled.
+	var flavorResolver core.FlavorResolver
+	if f.enableWorkspaceIntegration {
+		flavorResolver = &workspaceadapter.Resolver{Client: mgr.GetClient()}
+	}
+	var modelResolver core.ModelMountResolver
+	if f.enableModelHubIntegration {
+		modelResolver = &modelhubadapter.Resolver{
+			Client:            mgr.GetClient(),
+			AllowedNamespaces: splitList(f.allowedModelNamespaces),
+		}
+	}
+	var faultSink core.FaultSink = core.NoopFaultSink{}
+	if f.enableNodeReporting {
+		faultSink = &nodehealthadapter.Sink{Client: mgr.GetClient()}
+	}
+
+	passthroughPrefixes := splitList(f.passthroughLabelPrefixes)
+	allowedSchemes := splitList(f.allowedDatasetURISchemes)
+	datasetCSI := strings.TrimSpace(f.datasetCSIDriver)
 
 	if err := (&controller.TrainTaskReconciler{
 		Client:                         mgr.GetClient(),
 		Scheme:                         mgr.GetScheme(),
-		GPULabel:                       gpuLabel,
-		GPUResourceName:                gpuResourceName,
-		GPUTolerationKeys:              splitList(gpuTolerationKeys),
-		SpotTolerationKeys:             splitList(spotTolerationKeys),
-		SpotPriorityClass:              strings.TrimSpace(spotPriorityClass),
-		GuaranteedPriorityClass:        strings.TrimSpace(guaranteedPriorityClass),
-		SharedMemoryRatio:              sharedMemoryRatio,
-		ServiceAccountName:             workerServiceAccount,
-		AllowCustomServiceAccount:      allowCustomServiceAccount,
-		RDMAResourceName:               rdmaResourceName,
-		RDMAPerWorker:                  int32(rdmaPerWorker),
-		DatasetCSIDriver:               strings.TrimSpace(datasetCSIDriver),
-		DefaultMasterPort:              int32(defaultMasterPort),
-		DefaultCheckpointGraceSeconds:  defaultCheckpointGraceSeconds,
-		DefaultQueueName:               defaultQueueName,
+		GPULabel:                       f.gpuLabel,
+		GPUResourceName:                f.gpuResourceName,
+		GPUTolerationKeys:              splitList(f.gpuTolerationKeys),
+		SpotTolerationKeys:             splitList(f.spotTolerationKeys),
+		SpotPriorityClass:              strings.TrimSpace(f.spotPriorityClass),
+		GuaranteedPriorityClass:        strings.TrimSpace(f.guaranteedPriorityClass),
+		SharedMemoryRatio:              f.sharedMemoryRatio,
+		ServiceAccountName:             f.workerServiceAccount,
+		AllowCustomServiceAccount:      f.allowCustomServiceAccount,
+		RDMAResourceName:               f.rdmaResourceName,
+		RDMAPerWorker:                  int32(f.rdmaPerWorker),
+		DatasetCSIDriver:               datasetCSI,
+		AllowedDatasetSchemes:          allowedSchemes,
+		DefaultMasterPort:              int32(f.defaultMasterPort),
+		DefaultCheckpointGraceSeconds:  f.defaultCheckpointGraceSeconds,
+		DefaultQueueName:               f.defaultQueueName,
 		EnforceDefaultQueue:            enforceQueue,
-		DisallowHostNetwork:            !allowHostNetwork,
-		RelaxedWorkerSecurity:          !strictWorkerSecurity,
-		EnableTaskNetworkPolicy:        enableTaskNetworkPolicy,
+		DisallowHostNetwork:            !f.allowHostNetwork,
+		RelaxedWorkerSecurity:          !f.strictWorkerSecurity,
+		EnableTaskNetworkPolicy:        f.enableTaskNetworkPolicy,
+		ExposedPortIngressNamespaces:   splitList(f.exposedPortIngressNamespaces),
 		PassthroughLabelPrefixes:       passthroughPrefixes,
-		AllowedModelNamespaces:         splitList(allowedModelNamespaces),
 		DefaultTTLSecondsAfterFinished: defaultTTLPtr,
+		CompactWorkerStatus:            f.compactWorkerStatus,
 		UnhealthyNodeConditions:        unhealthyConditionRules,
 		UnhealthyNodeTaints:            unhealthyTaintRules,
-		DisableNodeReporting:           !enableNodeReporting,
-		DisableWorkspaceIntegration:    !enableWorkspaceIntegration,
-		DisableModelHubIntegration:     !enableModelHubIntegration,
-		ShardCount:                     shardCount,
-		ShardID:                        shardID,
-		LogTimestampReader:             &controller.KubeLogTimestampReader{Client: kubeClient},
-		GPUUtilizationReader:           gpuReader,
-		MaxConcurrentReconciles:        concurrentTrainTaskReconciles,
+		FlavorResolver:                 flavorResolver,
+		ModelMountResolver:             modelResolver,
+		FaultSink:                      faultSink,
+		ShardCount:                     f.shardCount,
+		ShardID:                        f.shardID,
+		TelemetryProber:                prober,
+		TelemetryEvents:                telemetryCh,
+		MaxConcurrentReconciles:        f.concurrentTrainTaskReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "traintask")
 		os.Exit(1)
 	}
+
+	valOpts := validation.Options{
+		EnforceDefaultQueue:       enforceQueue,
+		AllowCustomServiceAccount: f.allowCustomServiceAccount,
+		AllowedDatasetSchemes:     allowedSchemes,
+		RequireDatasetCSIDriver:   true,
+		DatasetCSIDriver:          datasetCSI,
+	}
+
 	if err := (&controller.TrainTaskGroupReconciler{
 		Client:                   mgr.GetClient(),
 		Scheme:                   mgr.GetScheme(),
 		PassthroughLabelPrefixes: passthroughPrefixes,
-		MaxConcurrentReconciles:  concurrentGroupReconciles,
+		ValidationOptions:        valOpts,
+		MaxConcurrentReconciles:  f.concurrentGroupReconciles,
+		ShardCount:               f.shardCount,
+		ShardID:                  f.shardID,
+		GroupCreateQPS:           f.groupCreateQPS,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "traintaskgroup")
 		os.Exit(1)
 	}
-	if enableWebhook {
+
+	if f.enableWebhook {
 		if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
 			EnforceDefaultQueue:       enforceQueue,
-			AllowCustomServiceAccount: allowCustomServiceAccount,
+			AllowCustomServiceAccount: f.allowCustomServiceAccount,
+			AllowedDatasetSchemes:     allowedSchemes,
+			RequireDatasetCSIDriver:   true,
+			DatasetCSIDriver:          datasetCSI,
 		}); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "TrainTask")
+			os.Exit(1)
+		}
+		if err := webhookv1alpha1.SetupTrainTaskGroupWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskGroupWebhook{
+			EnforceDefaultQueue:       enforceQueue,
+			AllowCustomServiceAccount: f.allowCustomServiceAccount,
+			AllowedDatasetSchemes:     allowedSchemes,
+			RequireDatasetCSIDriver:   true,
+			DatasetCSIDriver:          datasetCSI,
+		}); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "TrainTaskGroup")
 			os.Exit(1)
 		}
 	}
@@ -388,7 +498,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("Starting manager", "gpuLabel", gpuLabel, "webhook", enableWebhook)
+	setupLog.Info("Starting manager", "gpuLabel", f.gpuLabel, "webhook", f.enableWebhook,
+		"shardCount", f.shardCount, "shardID", f.shardID)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
@@ -396,37 +507,67 @@ func main() {
 }
 
 func managerCacheOptions() cache.Options {
+	opts, _ := buildManagerCacheOptions(nil, "")
+	return opts
+}
+
+func buildManagerCacheOptions(watchNamespaces []string, shardSelectorRaw string) (cache.Options, error) {
 	managedSel := labels.SelectorFromSet(labels.Set{render.ManagedByLabel: render.ManagedByValue})
-	return cache.Options{
-		// Only strip ManagedFields globally so read-write CRDs (TrainTask,
-		// TrainTaskGroup) preserve last-applied-configuration across Update().
-		DefaultTransform: cache.TransformStripManagedFields(),
-		ByObject: map[client.Object]cache.ByObject{
-			&corev1.Pod{}: {
-				Label:     managedSel,
-				Transform: transformPod,
-			},
-			&corev1.Node{}: {
-				Transform: transformNode,
-			},
-			&batchv1.Job{}: {
-				Label:     managedSel,
-				Transform: transformJob,
-			},
-			&jobsetv1alpha2.JobSet{}: {
-				Label:     managedSel,
-				Transform: transformJobSet,
-			},
-			&trainerv1alpha1.TrainingRuntime{}: {
-				Label:     managedSel,
-				Transform: transformTrainingRuntime,
-			},
-			&trainerv1alpha1.TrainJob{}: {
-				Label:     managedSel,
-				Transform: transformTrainJob,
-			},
+	byObj := map[client.Object]cache.ByObject{
+		&corev1.Pod{}: {
+			Label:     managedSel,
+			Transform: transformPod,
+		},
+		&corev1.Service{}: {
+			Label:     managedSel,
+			Transform: transformService,
+		},
+		&networkingv1.NetworkPolicy{}: {
+			Label:     managedSel,
+			Transform: transformNetworkPolicy,
+		},
+		&corev1.Node{}: {
+			Transform: transformNode,
+		},
+		&batchv1.Job{}: {
+			Label:     managedSel,
+			Transform: transformJob,
+		},
+		&jobsetv1alpha2.JobSet{}: {
+			Label:     managedSel,
+			Transform: transformJobSet,
+		},
+		&trainerv1alpha1.TrainingRuntime{}: {
+			Label:     managedSel,
+			Transform: transformTrainingRuntime,
+		},
+		&trainerv1alpha1.TrainJob{}: {
+			Label:     managedSel,
+			Transform: transformTrainJob,
 		},
 	}
+
+	if shardSelectorRaw != "" {
+		sel, err := labels.Parse(shardSelectorRaw)
+		if err != nil {
+			return cache.Options{}, fmt.Errorf("parse --shard-label-selector: %w", err)
+		}
+		byObj[&trainjobv1alpha1.TrainTask{}] = cache.ByObject{Label: sel}
+		byObj[&trainjobv1alpha1.TrainTaskGroup{}] = cache.ByObject{Label: sel}
+	}
+
+	opts := cache.Options{
+		DefaultTransform: cache.TransformStripManagedFields(),
+		ByObject:         byObj,
+	}
+	if len(watchNamespaces) > 0 {
+		nsMap := make(map[string]cache.Config, len(watchNamespaces))
+		for _, ns := range watchNamespaces {
+			nsMap[ns] = cache.Config{}
+		}
+		opts.DefaultNamespaces = nsMap
+	}
+	return opts, nil
 }
 
 func stripReadOnlyMetadata(obj any) (any, error) {
@@ -461,8 +602,15 @@ func transformPod(obj any) (any, error) {
 		return stripReadOnlyMetadata(obj)
 	}
 	p.ManagedFields = nil
+	keepAnns := make(map[string]string, 2)
 	if idx, exists := p.Annotations["batch.kubernetes.io/job-completion-index"]; exists {
-		p.Annotations = map[string]string{"batch.kubernetes.io/job-completion-index": idx}
+		keepAnns["batch.kubernetes.io/job-completion-index"] = idx
+	}
+	if dh, exists := p.Annotations[render.DebugHoldAnnotation]; exists {
+		keepAnns[render.DebugHoldAnnotation] = dh
+	}
+	if len(keepAnns) > 0 {
+		p.Annotations = keepAnns
 	} else {
 		p.Annotations = nil
 	}
@@ -482,6 +630,32 @@ func transformPod(obj any) (any, error) {
 		InitContainerStatuses: p.Status.InitContainerStatuses,
 	}
 	return p, nil
+}
+
+func transformService(obj any) (any, error) {
+	s, ok := obj.(*corev1.Service)
+	if !ok {
+		return stripReadOnlyMetadata(obj)
+	}
+	s.ManagedFields = nil
+	s.Annotations = nil
+	s.Spec = corev1.ServiceSpec{
+		Type:     s.Spec.Type,
+		Selector: s.Spec.Selector,
+		Ports:    s.Spec.Ports,
+	}
+	s.Status = corev1.ServiceStatus{}
+	return s, nil
+}
+
+func transformNetworkPolicy(obj any) (any, error) {
+	np, ok := obj.(*networkingv1.NetworkPolicy)
+	if !ok {
+		return stripReadOnlyMetadata(obj)
+	}
+	np.ManagedFields = nil
+	np.Annotations = nil
+	return np, nil
 }
 
 func transformJob(obj any) (any, error) {

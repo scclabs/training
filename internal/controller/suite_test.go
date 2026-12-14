@@ -37,6 +37,9 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	"github.com/scclabs/trainjob/internal/adapters/modelhub"
+	"github.com/scclabs/trainjob/internal/adapters/nodehealth"
+	"github.com/scclabs/trainjob/internal/adapters/workspace"
 	"github.com/scclabs/trainjob/internal/render"
 )
 
@@ -47,17 +50,15 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(trainjobv1alpha1.AddToScheme(s))
 	utilruntime.Must(trainerv1alpha1.AddToScheme(s))
-	// The workspace InstanceType is read as an unstructured object so the
-	// operator keeps working when that CRD is absent.
-	s.AddKnownTypeWithName(render.InstanceTypeGVK, &unstructured.Unstructured{})
+	// External adapter CRDs are registered as unstructured for unit tests.
+	s.AddKnownTypeWithName(workspace.InstanceTypeGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(
-		render.InstanceTypeGVK.GroupVersion().WithKind("InstanceTypeList"), &unstructured.UnstructuredList{})
-	// ModelHub caches behind spec.modelMounts are read as unstructured too.
+		workspace.InstanceTypeGVK.GroupVersion().WithKind("InstanceTypeList"), &unstructured.UnstructuredList{})
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
-	s.AddKnownTypeWithName(ModelCacheGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(ModelCacheGVK.GroupVersion().WithKind("ModelCacheList"), &unstructured.UnstructuredList{})
-	s.AddKnownTypeWithName(NodeReportGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(NodeReportGVK.GroupVersion().WithKind("NodeReportList"), &unstructured.UnstructuredList{})
+	s.AddKnownTypeWithName(modelhub.ModelCacheGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(modelhub.ModelCacheGVK.GroupVersion().WithKind("ModelCacheList"), &unstructured.UnstructuredList{})
+	s.AddKnownTypeWithName(nodehealth.NodeReportGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"), &unstructured.UnstructuredList{})
 	return s
 }
 
@@ -115,12 +116,15 @@ func newReconciler(t *testing.T, objs ...client.Object) (*TrainTaskReconciler, c
 		WithObjects(objs...).
 		Build()
 	return &TrainTaskReconciler{
-		Client:            c,
-		Scheme:            s,
-		GPULabel:          "nvidia.com/gpu.product",
-		GPUTolerationKeys: []string{"nvidia.com/gpu"},
-		SharedMemoryRatio: 0.5,
-		Now:               func() time.Time { return fixedNow },
+		Client:             c,
+		Scheme:             s,
+		GPULabel:           "nvidia.com/gpu.product",
+		GPUTolerationKeys:  []string{"nvidia.com/gpu"},
+		SharedMemoryRatio:  0.5,
+		FlavorResolver:     &workspace.Resolver{Client: c},
+		ModelMountResolver: &modelhub.Resolver{Client: c},
+		FaultSink:          &nodehealth.Sink{Client: c},
+		Now:                func() time.Time { return fixedNow },
 	}, c
 }
 

@@ -32,6 +32,8 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	"github.com/scclabs/trainjob/internal/adapters/modelhub"
+	"github.com/scclabs/trainjob/internal/adapters/nodehealth"
 	"github.com/scclabs/trainjob/internal/render"
 )
 
@@ -65,7 +67,7 @@ func TestCrossNamespaceModelCacheBlockedUnlessAllowlisted(t *testing.T) {
 	}
 
 	// Explicitly allowlisting "tenant-b" permits the mount.
-	r.AllowedModelNamespaces = []string{"tenant-b"}
+	r.ModelMountResolver = &modelhub.Resolver{Client: c, AllowedNamespaces: []string{"tenant-b"}}
 	reconcileOnce(t, r, tk.Name)
 	got = getTask(t, c, tk.Name)
 	cond = meta.FindStatusCondition(got.Status.Conditions, ConditionModelMountsReady)
@@ -110,7 +112,7 @@ func TestDeclarativeExcludedNodesDoesNotReportUnrelatedClusterNode(t *testing.T)
 		t.Fatalf("nodeFailureCount = %d, want 0", got.Status.NodeFailureCount)
 	}
 	var reports unstructured.UnstructuredList
-	reports.SetGroupVersionKind(NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
+	reports.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
 	if err := c.List(context.Background(), &reports); err != nil {
 		t.Fatalf("list nodereports: %v", err)
 	}
@@ -144,11 +146,11 @@ func TestNodeReportsDoNotCollideAcrossNamespaces(t *testing.T) {
 
 	r, c := newReconciler(t)
 	round := render.Round{RunID: 1, Round: 1}
-	r.fileSuspectedNodeReport(context.Background(), tkA, round, "gn-1", "trainjob", "NCCL", "err")
-	r.fileSuspectedNodeReport(context.Background(), tkB, round, "gn-1", "trainjob", "NCCL", "err")
+	r.reportSuspectedNode(context.Background(), tkA, round, "gn-1", "trainjob", "NCCL", "err")
+	r.reportSuspectedNode(context.Background(), tkB, round, "gn-1", "trainjob", "NCCL", "err")
 
 	var reports unstructured.UnstructuredList
-	reports.SetGroupVersionKind(NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
+	reports.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
 	if err := c.List(context.Background(), &reports); err != nil {
 		t.Fatalf("list nodereports: %v", err)
 	}
@@ -163,8 +165,8 @@ func TestGroupRejectsReservedEnv(t *testing.T) {
 		Name: "bad-group", Namespace: testNamespace, UID: "u1",
 		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
 			Template: trainjobv1alpha1.TrainTaskSpec{
-				Image:   "busybox:1.36",
-				Command: []string{"echo hi"},
+				Image:   testFeatureBusybox,
+				Command: []string{testFeatureEchoCmd},
 			},
 			Members: []trainjobv1alpha1.TrainTaskGroupMember{{
 				Name: "m1",
