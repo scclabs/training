@@ -23,7 +23,15 @@ spec:
       scheme: https
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
-        insecureSkipVerify: true
+        insecureSkipVerify: {{ if hasKey .Values.metrics.serviceMonitor "insecureSkipVerify" }}{{ .Values.metrics.serviceMonitor.insecureSkipVerify }}{{ else }}true{{ end }}
+        {{- if .Values.metrics.serviceMonitor.serverName }}
+        serverName: {{ .Values.metrics.serviceMonitor.serverName | quote }}
+        {{- end }}
+        {{- with .Values.metrics.serviceMonitor.caSecret }}
+        ca:
+          secret:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
       {{- else }}
       scheme: http
       {{- end }}

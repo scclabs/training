@@ -36,6 +36,7 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	"github.com/scclabs/trainjob/internal/adapters/nodehealth"
 	"github.com/scclabs/trainjob/internal/render"
 )
 
@@ -99,9 +100,9 @@ func TestStallDetectionLogic(t *testing.T) {
 			},
 		},
 	}
-	stalled, _, _, requeue := r.checkStall(context.Background(), task, pods, base.Add(180*time.Second))
-	if stalled || requeue <= 0 {
-		t.Fatalf("expected peer activity to prevent stall, got stalled=%v requeue=%v", stalled, requeue)
+	out := r.evaluateStall(context.Background(), task, pods, base.Add(180*time.Second))
+	if out.detected || out.requeueAfter <= 0 {
+		t.Fatalf("expected peer activity to prevent stall, got detected=%v requeue=%v", out.detected, out.requeueAfter)
 	}
 
 	// 2. Both workers silent past threshold triggers stall detection.
@@ -113,9 +114,9 @@ func TestStallDetectionLogic(t *testing.T) {
 			},
 		},
 	}
-	stalled, reason, summary, _ := r2.checkStall(context.Background(), task, pods, base.Add(200*time.Second))
-	if !stalled || reason != trainjobv1alpha1.ReasonStallDetected || summary == "" {
-		t.Fatalf("expected stall detection to trigger, got stalled=%v reason=%q summary=%q", stalled, reason, summary)
+	out2 := r2.evaluateStall(context.Background(), task, pods, base.Add(200*time.Second))
+	if !out2.detected || out2.reason != trainjobv1alpha1.ReasonStallDetected || out2.summary == "" {
+		t.Fatalf("expected stall detection to trigger, got detected=%v reason=%q summary=%q", out2.detected, out2.reason, out2.summary)
 	}
 }
 
@@ -159,14 +160,14 @@ func TestGPUIdleGovernanceAndPrometheusReader(t *testing.T) {
 	r := &TrainTaskReconciler{GPUUtilizationReader: reader}
 
 	// First probe starts idle window.
-	detected, _, _, rq := r.checkStall(context.Background(), tk, pods, base.Add(10*time.Second))
-	if detected || rq <= 0 {
-		t.Fatalf("first probe should start idle window, got detected=%v rq=%v", detected, rq)
+	out := r.evaluateStall(context.Background(), tk, pods, base.Add(10*time.Second))
+	if out.detected || out.requeueAfter <= 0 {
+		t.Fatalf("first probe should start idle window, got detected=%v rq=%v", out.detected, out.requeueAfter)
 	}
 	// After 130s (> 120s threshold) still at 2.5% -> triggers ReasonGPUIdleDetected.
-	detected, reason, summary, _ := r.checkStall(context.Background(), tk, pods, base.Add(140*time.Second))
-	if !detected || reason != trainjobv1alpha1.ReasonGPUIdleDetected || summary == "" {
-		t.Fatalf("expected GPUIdleDetected, got detected=%v reason=%q summary=%q", detected, reason, summary)
+	out2 := r.evaluateStall(context.Background(), tk, pods, base.Add(140*time.Second))
+	if !out2.detected || out2.reason != trainjobv1alpha1.ReasonGPUIdleDetected || out2.summary == "" {
+		t.Fatalf("expected GPUIdleDetected, got detected=%v reason=%q summary=%q", out2.detected, out2.reason, out2.summary)
 	}
 }
 
@@ -215,7 +216,7 @@ func TestPreflightFailureUsesNodeFailureBudgetAndExcludesNode(t *testing.T) {
 		t.Fatalf("excludedNodes = %v, want [gn-bad-rdma]", got.Status.ExcludedNodes)
 	}
 	var reports unstructured.UnstructuredList
-	reports.SetGroupVersionKind(NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
+	reports.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
 	if err := c.List(context.Background(), &reports); err != nil {
 		t.Fatalf("list nodereports: %v", err)
 	}

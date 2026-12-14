@@ -18,26 +18,69 @@ package naming
 
 import "regexp"
 
-var secretPatterns = []*regexp.Regexp{
-	// Authorization / Bearer tokens
-	regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*`),
-	// AWS Access Key IDs
-	regexp.MustCompile(`\b(AKIA|ASIA)[0-9A-Z]{16}\b`),
-	// GitHub / OpenAI / Anthropic / common API token prefixes
-	regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9\-_]{20,})\b`),
-	// Key-value assignments for common secret names
-	regexp.MustCompile(`(?i)\b((?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*["']?)([^\s"',;}{]+)`),
+type redactRule struct {
+	re   *regexp.Regexp
+	repl string
+}
+
+var secretRules = []redactRule{
+	// PEM private key blocks (multi-line or single-line headers).
+	{
+		re: regexp.MustCompile(
+			`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`,
+		),
+		repl: "[REDACTED_PRIVATE_KEY]",
+	},
+	{
+		re:   regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*`),
+		repl: "[REDACTED_PRIVATE_KEY]",
+	},
+	// Authorization Bearer and Basic tokens.
+	{
+		re:   regexp.MustCompile(`(?i)\b(bearer\s+|basic\s+)[A-Za-z0-9\-._~+/]+=*`),
+		repl: "${1}[REDACTED]",
+	},
+	// URL embedded credentials: scheme://user:pass@host.
+	{
+		re: regexp.MustCompile(
+			`(?i)\b((?:https?|s3|tos|oss|gs|cos|redis|postgres|postgresql|mysql|mongodb)://` +
+				`[^:\s/@]+:)([^@\s/]+)(@)`,
+		),
+		repl: "${1}[REDACTED]${3}",
+	},
+	// JSON Web Tokens (3 base64url segments starting with eyJ).
+	{
+		re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
+		repl: "[REDACTED]",
+	},
+	// Cloud & ML provider tokens (AWS, Aliyun, GitHub, GitLab, OpenAI/Anthropic, HF, W&B).
+	{
+		re: regexp.MustCompile(
+			`\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|LTAI[0-9A-Za-z]{12,24}|` +
+				`gh[pousr]_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9\-_]{20,}|` +
+				`sk-[A-Za-z0-9\-_]{20,}|hf_[A-Za-z0-9]{20,}|wandb_v1_[A-Za-z0-9_]{20,})\b`,
+		),
+		repl: "[REDACTED]",
+	},
+	// Key-value & query-parameter secret assignments.
+	{
+		re: regexp.MustCompile(
+			`(?i)(^|[\s?&;,{"'])((?:password|passwd|secret(?:[_-]?key)?|client[_-]?secret|` +
+				`token|api[_-]?key|x-api-key|access[_-]?key|sig|signature)\s*[:=]\s*["']?)([^\s"',;}{&]+)`,
+		),
+		repl: "${1}${2}[REDACTED]",
+	},
 }
 
 // RedactSecrets masks credential-like tokens from diagnostic strings before
-// storing them in status fields or exposing them via the read-only dashboard.
+// storing them in TrainTask status fields, events, or external fault reports.
 func RedactSecrets(s string) string {
 	if s == "" {
 		return s
 	}
-	out := secretPatterns[0].ReplaceAllString(s, "${1}[REDACTED]")
-	out = secretPatterns[1].ReplaceAllString(out, "[REDACTED]")
-	out = secretPatterns[2].ReplaceAllString(out, "[REDACTED]")
-	out = secretPatterns[3].ReplaceAllString(out, "${1}[REDACTED]")
+	out := s
+	for _, r := range secretRules {
+		out = r.re.ReplaceAllString(out, r.repl)
+	}
 	return out
 }

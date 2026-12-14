@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package naming provides deterministic Kubernetes object name truncation and
-// container mount-path overlap helpers shared across render, sweep, benchmark,
-// controller, and admission packages.
+// Package naming provides deterministic Kubernetes object name truncation,
+// shell escaping, secret redaction, and container mount-path validation helpers
+// shared across render, batch, controller, CLI, and admission packages.
 package naming
 
 import (
@@ -85,7 +85,16 @@ func Sanitize(s string) string {
 
 // PathOverlaps reports whether two absolute mount paths equal or nest inside each other.
 func PathOverlaps(a, b string) bool {
-	ca := path.Clean(strings.TrimSuffix(a, "/"))
-	cb := path.Clean(strings.TrimSuffix(b, "/"))
+	ca := path.Clean(a)
+	cb := path.Clean(b)
+	if ca == "/" || cb == "/" {
+		return true
+	}
 	return ca == cb || strings.HasPrefix(ca, cb+"/") || strings.HasPrefix(cb, ca+"/")
+}
+
+// ShellSingleQuote safely quotes s as a POSIX single-quoted literal so no
+// shell variable expansion, command substitution, or globbing can occur.
+func ShellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

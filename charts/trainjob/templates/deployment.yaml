@@ -65,6 +65,10 @@ spec:
             - --enforce-default-queue={{ .Values.controller.enforceDefaultQueue | default false }}
             - --allow-host-network={{ if hasKey .Values.controller "allowHostNetwork" }}{{ .Values.controller.allowHostNetwork }}{{ else }}true{{ end }}
             - --strict-worker-security={{ if hasKey .Values.controller "strictWorkerSecurity" }}{{ .Values.controller.strictWorkerSecurity }}{{ else }}true{{ end }}
+            - --enable-task-network-policy={{ .Values.controller.enableTaskNetworkPolicy | default false }}
+            {{- if .Values.controller.exposedPortIngressNamespaces }}
+            - {{ printf "--exposed-port-ingress-namespaces=%s" .Values.controller.exposedPortIngressNamespaces | quote }}
+            {{- end }}
             {{- if .Values.controller.passthroughLabelPrefixes }}
             - {{ printf "--passthrough-label-prefixes=%s" .Values.controller.passthroughLabelPrefixes | quote }}
             {{- end }}
@@ -73,32 +77,50 @@ spec:
             {{- end }}
             - --rdma-resource-name={{ .Values.controller.rdmaResourceName }}
             - --rdma-per-worker={{ .Values.controller.rdmaPerWorker }}
-            - --dataset-csi-driver={{ .Values.controller.datasetCSIDriver | default "csi.s3.scclabs.dev" }}
+            {{- if .Values.controller.datasetCSIDriver }}
+            - {{ printf "--dataset-csi-driver=%s" .Values.controller.datasetCSIDriver | quote }}
+            {{- end }}
+            {{- if .Values.controller.allowedDatasetURISchemes }}
+            - {{ printf "--allowed-dataset-uri-schemes=%s" .Values.controller.allowedDatasetURISchemes | quote }}
+            {{- end }}
             - --default-master-port={{ .Values.controller.defaultMasterPort }}
             - --default-checkpoint-grace-seconds={{ .Values.controller.defaultCheckpointGraceSeconds | default 120 }}
-            - --enable-task-network-policy={{ .Values.controller.enableTaskNetworkPolicy | default false }}
             {{- if ge (int .Values.controller.defaultTTLSecondsAfterFinished) 0 }}
             - --default-ttl-seconds-after-finished={{ .Values.controller.defaultTTLSecondsAfterFinished }}
             {{- end }}
+            - --compact-worker-status={{ .Values.controller.compactWorkerStatus | default false }}
             {{- if .Values.controller.unhealthyNodeConditions }}
             - {{ printf "--unhealthy-node-conditions=%s" .Values.controller.unhealthyNodeConditions | quote }}
             {{- end }}
             {{- if .Values.controller.unhealthyNodeTaints }}
             - {{ printf "--unhealthy-node-taints=%s" .Values.controller.unhealthyNodeTaints | quote }}
             {{- end }}
-            - --enable-node-reporting={{ if hasKey .Values.controller "enableNodeReporting" }}{{ .Values.controller.enableNodeReporting }}{{ else }}true{{ end }}
-            - --enable-workspace-integration={{ if hasKey .Values.controller "enableWorkspaceIntegration" }}{{ .Values.controller.enableWorkspaceIntegration }}{{ else }}true{{ end }}
-            - --enable-modelhub-integration={{ if hasKey .Values.controller "enableModelHubIntegration" }}{{ .Values.controller.enableModelHubIntegration }}{{ else }}true{{ end }}
+            - --enable-node-reporting={{ .Values.controller.enableNodeReporting | default false }}
+            - --enable-workspace-integration={{ .Values.controller.enableWorkspaceIntegration | default false }}
+            - --enable-modelhub-integration={{ .Values.controller.enableModelHubIntegration | default false }}
             {{- if .Values.controller.prometheusURL }}
             - {{ printf "--prometheus-url=%s" .Values.controller.prometheusURL | quote }}
             {{- end }}
-            - --enable-per-task-metrics={{ if hasKey .Values.controller "enablePerTaskMetrics" }}{{ .Values.controller.enablePerTaskMetrics }}{{ else }}true{{ end }}
+            {{- if .Values.controller.prometheusCAFile }}
+            - {{ printf "--prometheus-ca-file=%s" .Values.controller.prometheusCAFile | quote }}
+            {{- end }}
+            {{- if .Values.controller.prometheusBearerTokenFile }}
+            - {{ printf "--prometheus-bearer-token-file=%s" .Values.controller.prometheusBearerTokenFile | quote }}
+            {{- end }}
+            - --enable-per-task-metrics={{ .Values.controller.enablePerTaskMetrics | default false }}
+            {{- if .Values.controller.watchNamespaces }}
+            - {{ printf "--watch-namespaces=%s" .Values.controller.watchNamespaces | quote }}
+            {{- end }}
             - --shard-count={{ .Values.controller.shardCount | default 1 }}
             - --shard-id={{ .Values.controller.shardID | default 0 }}
+            {{- if .Values.controller.shardLabelSelector }}
+            - {{ printf "--shard-label-selector=%s" .Values.controller.shardLabelSelector | quote }}
+            {{- end }}
             - --kube-api-qps={{ .Values.controller.kubeAPIQPS | default 50 }}
             - --kube-api-burst={{ .Values.controller.kubeAPIBurst | default 100 }}
             - --concurrent-traintask-reconciles={{ .Values.controller.concurrentTrainTaskReconciles | default 16 }}
             - --concurrent-group-reconciles={{ .Values.controller.concurrentGroupReconciles | default 4 }}
+            - --group-create-qps={{ if hasKey .Values.controller "groupCreateQPS" }}{{ .Values.controller.groupCreateQPS }}{{ else }}20{{ end }}
             {{- if .Values.metrics.enabled }}
             - --metrics-bind-address=:{{ .Values.metrics.port }}
             - --metrics-secure={{ .Values.metrics.secure }}

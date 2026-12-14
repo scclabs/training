@@ -30,6 +30,7 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	"github.com/scclabs/trainjob/internal/adapters/workspace"
 	"github.com/scclabs/trainjob/internal/render"
 )
 
@@ -56,7 +57,7 @@ func flavorWithSpec(name string, spec map[string]any) *unstructured.Unstructured
 		"metadata":   map[string]any{testNameKey: name},
 		"spec":       spec,
 	}}
-	obj.SetGroupVersionKind(render.InstanceTypeGVK)
+	obj.SetGroupVersionKind(workspace.InstanceTypeGVK)
 	return obj
 }
 
@@ -228,11 +229,11 @@ func TestTasksForInstanceType(t *testing.T) {
 	tk.Spec.InstanceTypeRef = testFlavorName
 	r, c := newReconciler(t, tk)
 
-	reqs := r.tasksForInstanceType(context.Background(), flavor(testFlavorName))
+	reqs := r.tasksForFlavor(context.Background(), flavor(testFlavorName))
 	if len(reqs) != 1 || reqs[0].Name != tk.Name || reqs[0].Namespace != testNamespace {
 		t.Fatalf("requests = %+v", reqs)
 	}
-	if reqs := r.tasksForInstanceType(context.Background(), flavor("other")); len(reqs) != 0 {
+	if reqs := r.tasksForFlavor(context.Background(), flavor("other")); len(reqs) != 0 {
 		t.Fatalf("requests = %+v, want none for an unreferenced flavor", reqs)
 	}
 	_ = c

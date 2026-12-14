@@ -1,0 +1,756 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+)
+
+// TrainFramework selects the distributed runtime topology and injected coordination variables.
+// +kubebuilder:validation:Enum=PyTorch;Ray;MPI;Plain
+type TrainFramework string
+
+const (
+	FrameworkPyTorch TrainFramework = "PyTorch"
+	FrameworkRay     TrainFramework = "Ray"
+	FrameworkMPI     TrainFramework = "MPI"
+	FrameworkPlain   TrainFramework = "Plain"
+)
+
+// CompletionPolicy controls which roles determine round success.
+// +kubebuilder:validation:Enum=All;Leader
+type CompletionPolicy string
+
+const (
+	// CompletionPolicyAll requires all roles / workers to exit 0.
+	CompletionPolicyAll CompletionPolicy = "All"
+	// CompletionPolicyLeader marks the round Succeeded as soon as the leader role (first role) exits 0.
+	CompletionPolicyLeader CompletionPolicy = "Leader"
+)
+
+// CapacityType identifies the compute billing & preemption tier of a TrainTask.
+// +kubebuilder:validation:Enum=Guaranteed;Spot
+type CapacityType string
+
+const (
+	CapacityGuaranteed CapacityType = "Guaranteed"
+	CapacitySpot       CapacityType = "Spot"
+)
+
+// WorkerResources describes the per-worker compute shape.
+type WorkerResources struct {
+	// GPUsPerWorker is the number of GPUs attached to every worker.
+	// +optional
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=0
+	GPUsPerWorker int32 `json:"gpusPerWorker"`
+
+	// CPU is the CPU request/limit per worker, e.g. "16".
+	// +kubebuilder:default="8"
+	CPU string `json:"cpu,omitempty"`
+
+	// Memory is the memory request/limit per worker, e.g. "64Gi".
+	// +kubebuilder:default="32Gi"
+	Memory string `json:"memory,omitempty"`
+}
+
+// ContainerPortSpec exposes a container port on workers and optionally creates a Service
+// targeting the leader / rank-0 pod for TensorBoard, Ray Dashboard, or profiling.
+type ContainerPortSpec struct {
+	// Name uniquely identifies the port within the task (RFC-1123 label, <=15 chars).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=15
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// ContainerPort is the TCP/UDP port number inside the container (1-65535).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	ContainerPort int32 `json:"containerPort"`
+
+	// Protocol defaults to TCP.
+	// +optional
+	// +kubebuilder:validation:Enum=TCP;UDP
+	Protocol corev1.Protocol `json:"protocol,omitempty"`
+
+	// Expose creates a ClusterIP Service pointing at the rank-0 / leader pod of this role.
+	// +optional
+	Expose bool `json:"expose,omitempty"`
+}
+
+// RoleSpec defines one heterogeneous role inside a multi-role TrainTask (e.g. head/worker,
+// actor/rollout/reference, launcher/worker, ps/worker).
+// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','TOTAL_WORKERS','LEADER_ADDR']) && !e.name.startsWith('PET_'))",message="role.env cannot override reserved platform variables or PET_* variables"
+type RoleSpec struct {
+	// Name uniquely identifies the role (e.g. "head", "worker", "actor", "rollout").
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Replicas is the number of pods for this role (1-256).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=256
+	Replicas int32 `json:"replicas"`
+
+	// Image overrides spec.image for this role.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Image string `json:"image,omitempty"`
+
+	// Command overrides spec.command for this role.
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	Command []string `json:"command,omitempty"`
+
+	// Resources overrides spec.resources for this role.
+	// +optional
+	Resources *WorkerResources `json:"resources,omitempty"`
+
+	// GPUType overrides spec.gpuType for this role.
+	// +optional
+	GPUType string `json:"gpuType,omitempty"`
+
+	// InstanceTypeRef overrides spec.instanceTypeRef for this role.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	InstanceTypeRef string `json:"instanceTypeRef,omitempty"`
+
+	// RDMA overrides spec.rdma for this role.
+	// +optional
+	RDMA *bool `json:"rdma,omitempty"`
+
+	// Ports exposes ports on this role's containers.
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	Ports []ContainerPortSpec `json:"ports,omitempty"`
+
+	// Env appends/overrides role-specific environment variables.
+	// +optional
+	// +kubebuilder:validation:MaxItems=128
+	Env []corev1.EnvVar `json:"env,omitempty"`
+
+	// NodeSelector merges role-specific node selector constraints.
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
+	// Tolerations appends role-specific tolerations.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+}
+
+// SidecarSpec defines a restricted native Kubernetes sidecar container (restartPolicy=Always
+// initContainer) that runs alongside the worker and terminates cleanly when the main container exits.
+// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','TOTAL_WORKERS','LEADER_ADDR']) && !e.name.startsWith('PET_'))",message="sidecar.env cannot override reserved platform variables or PET_* variables"
+type SidecarSpec struct {
+	// Name identifies the sidecar container within the pod.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Image is the container image for the sidecar.
+	// +kubebuilder:validation:MinLength=1
+	Image string `json:"image"`
+
+	// Command is the startup command lines executed via the image's POSIX shell.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	Command []string `json:"command"`
+
+	// Ports optionally exposes ports served by the sidecar (e.g. TensorBoard :6006).
+	// +optional
+	// +kubebuilder:validation:MaxItems=8
+	Ports []ContainerPortSpec `json:"ports,omitempty"`
+
+	// Env injects extra environment variables into the sidecar container.
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	Env []corev1.EnvVar `json:"env,omitempty"`
+
+	// EnvFrom populates environment variables from ConfigMaps or Secrets.
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
+
+	// CPU optionally caps CPU limit (default "1", max "8").
+	// +optional
+	CPU string `json:"cpu,omitempty"`
+
+	// Memory optionally caps memory limit (default "2Gi", max "32Gi").
+	// +optional
+	Memory string `json:"memory,omitempty"`
+
+	// LeaderOnly runs this sidecar only on the leader / rank-0 role when multi-role is configured.
+	// +optional
+	LeaderOnly bool `json:"leaderOnly,omitempty"`
+}
+
+// DebugSpec configures failure inspection ("hold-on-failure") behavior.
+type DebugSpec struct {
+	// RetainOnFailureSeconds keeps a failed worker container alive for up to this
+	// duration (0 or 60-14400s) so engineers can exec in to inspect core dumps, logs, or GPU state.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=14400
+	// +kubebuilder:validation:XValidation:rule="self == 0 || (self >= 60 && self <= 14400)",message="retainOnFailureSeconds must be 0 or between 60 and 14400"
+	RetainOnFailureSeconds int64 `json:"retainOnFailureSeconds,omitempty"`
+
+	// Release ends an active DebugHolding window early and transitions the failed round
+	// into normal recovery or terminal failure handling.
+	// +optional
+	Release bool `json:"release,omitempty"`
+}
+
+// PreflightCheckSpec runs lightweight environment checks before executing the training command.
+// Failures during preflight are attributed to infrastructure (NodeFailure) rather than user restarts.
+type PreflightCheckSpec struct {
+	// Enabled turns on the pre-start environment verification init container.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// CheckGPU verifies GPU device visibility matches requested gpusPerWorker (defaults true when gpus > 0).
+	// +optional
+	CheckGPU *bool `json:"checkGPU,omitempty"`
+
+	// CheckRDMA verifies RDMA HCA device presence under /sys/class/infiniband (defaults true when RDMA enabled).
+	// +optional
+	CheckRDMA *bool `json:"checkRDMA,omitempty"`
+
+	// CheckStorage verifies sharedStorage and checkpoint mount paths are accessible and writable as configured.
+	// +optional
+	CheckStorage *bool `json:"checkStorage,omitempty"`
+
+	// CustomCommand executes an additional user-supplied POSIX shell preflight command.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	CustomCommand string `json:"customCommand,omitempty"`
+
+	// TimeoutSeconds bounds preflight execution duration (10-600s, default 120s).
+	// +optional
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=600
+	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
+}
+
+// ElasticSpec enables elastic worker scaling (minWorkers..maxWorkers) for PyTorch c10d jobs.
+// +kubebuilder:validation:XValidation:rule="self.maxWorkers >= self.minWorkers",message="spec.elastic.maxWorkers must be >= spec.elastic.minWorkers"
+type ElasticSpec struct {
+	// MinWorkers is the minimum healthy worker count required to continue training.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=256
+	MinWorkers int32 `json:"minWorkers"`
+
+	// MaxWorkers is the target initial and maximum worker count.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=256
+	MaxWorkers int32 `json:"maxWorkers"`
+}
+
+// DatasetMountSpec mounts an object-storage dataset (S3/TOS URI via CSI) or PVC read-only by default.
+// +kubebuilder:validation:XValidation:rule="(has(self.uri) && size(self.uri) > 0) != (has(self.claimName) && size(self.claimName) > 0)",message="exactly one of uri or claimName must be set"
+// +kubebuilder:validation:XValidation:rule="!has(self.mountPath) || (self.mountPath != '/' && self.mountPath != '/dev/shm' && !self.mountPath.startsWith('/dev/shm/') && !self.mountPath.contains('..'))",message="mountPath must be non-root, non-/dev/shm without '..'"
+// +kubebuilder:validation:XValidation:rule="!has(self.subPath) || (!self.subPath.startsWith('/') && !self.subPath.contains('..'))",message="subPath must be relative without '..'"
+type DatasetMountSpec struct {
+	// Name uniquely identifies the dataset mount (default mountPath becomes /datasets/<name>).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// URI is an object-storage location (e.g. s3://bucket/prefix or tos://bucket/prefix) mounted via CSI.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9+.-]*://[^\s/@]+(/[^\s]*)?$`
+	URI string `json:"uri,omitempty"`
+
+	// ClaimName references a PVC directly when datasets are backed by a PersistentVolumeClaim.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	ClaimName string `json:"claimName,omitempty"`
+
+	// MountPath inside worker containers; defaults to /datasets/<name>.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^/[^ ]*$`
+	MountPath string `json:"mountPath,omitempty"`
+
+	// SubPath is an optional relative sub-directory inside the dataset volume.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	SubPath string `json:"subPath,omitempty"`
+
+	// ReadOnly mounts the dataset read-only (defaults to true).
+	// +optional
+	ReadOnly *bool `json:"readOnly,omitempty"`
+
+	// SecretRef names a same-namespace Secret passed to the CSI driver via nodePublishSecretRef.
+	// The controller never reads this Secret directly.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	SecretRef string `json:"secretRef,omitempty"`
+}
+
+// ModelMountSpec references an external model cache to mount read-only when the optional
+// model catalog adapter is enabled.
+// +kubebuilder:validation:XValidation:rule="!has(self.mountPath) || (self.mountPath != '/' && self.mountPath != '/dev/shm' && !self.mountPath.startsWith('/dev/shm/') && !self.mountPath.contains('..'))",message="mountPath must be non-root, non-/dev/shm without '..'"
+type ModelMountSpec struct {
+	// ModelCache is the model cache resource name to mount.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ModelCache string `json:"modelCache"`
+
+	// MountPath is where the cache is mounted; defaults to /models/<modelCache>.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^/[^ ]*$`
+	MountPath string `json:"mountPath,omitempty"`
+
+	// Namespace of the model cache; defaults to the TrainTask namespace.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// StorageMount mounts a PVC into every worker.
+// +kubebuilder:validation:XValidation:rule="self.mountPath != '/' && self.mountPath != '/dev/shm' && !self.mountPath.startsWith('/dev/shm/') && !self.mountPath.contains('..')",message="mountPath must be non-root, non-/dev/shm without '..'"
+// +kubebuilder:validation:XValidation:rule="!has(self.subPath) || (!self.subPath.startsWith('/') && !self.subPath.contains('..'))",message="subPath must be relative without '..'"
+type StorageMount struct {
+	// ClaimName is the PVC to mount.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ClaimName string `json:"claimName"`
+
+	// MountPath must be an absolute path.
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^/[^ ]*$`
+	MountPath string `json:"mountPath"`
+
+	// ReadOnly mounts the volume read-only.
+	// +kubebuilder:default=false
+	ReadOnly bool `json:"readOnly,omitempty"`
+
+	// SubPath is an optional sub-directory of the volume.
+	// +kubebuilder:validation:MaxLength=512
+	SubPath string `json:"subPath,omitempty"`
+}
+
+// TopologySpec controls rack/block/switch-level co-location for multi-worker jobs.
+// +kubebuilder:validation:XValidation:rule="!(has(self.required) && size(self.required) > 0 && has(self.preferred) && size(self.preferred) > 0)",message="spec.topology.required and spec.topology.preferred are mutually exclusive"
+type TopologySpec struct {
+	// Required enforces strict placement within a single topology domain label,
+	// e.g. "topology.kubernetes.io/zone" or "cloud.provider.com/topology-block".
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	Required string `json:"required,omitempty"`
+
+	// Preferred expresses a soft preference for co-location within a topology domain.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	Preferred string `json:"preferred,omitempty"`
+}
+
+// StallDetectionSpec configures active hang and low-GPU-utilization detection while Running.
+type StallDetectionSpec struct {
+	// Enabled turns on active hang / GPU-idle detection while the task is Running.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// LogInactivitySeconds triggers recovery when workers produce no log output
+	// for this duration (minimum 60s, default 1800s).
+	// +optional
+	// +kubebuilder:default=1800
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=86400
+	LogInactivitySeconds int64 `json:"logInactivitySeconds,omitempty"`
+
+	// MinGPUUtilizationPercent optionally enables DCGM/Prometheus GPU idle governance:
+	// if all task GPUs remain strictly below this SM utilization percentage (1-100) for
+	// GPUIdleDurationSeconds, the configured Action is taken.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	MinGPUUtilizationPercent *int32 `json:"minGPUUtilizationPercent,omitempty"`
+
+	// GPUIdleDurationSeconds is the sustained low-utilization window before triggering
+	// GPU idle action (minimum 60s, default 1800s).
+	// +optional
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=86400
+	GPUIdleDurationSeconds int64 `json:"gpuIdleDurationSeconds,omitempty"`
+
+	// Action controls how a confirmed stall or GPU idle condition is handled:
+	// "Restart" (default), "Fail", or "Warn" (emits condition & Warning event only).
+	// +optional
+	// +kubebuilder:default="Restart"
+	// +kubebuilder:validation:Enum=Warn;Restart;Fail
+	Action string `json:"action,omitempty"`
+}
+
+// CheckpointSpec coordinates graceful checkpoint flushing on preemption or stop.
+// +kubebuilder:validation:XValidation:rule="self.dir != '/' && self.dir != '/dev/shm' && !self.dir.startsWith('/dev/shm/') && !self.dir.contains('..')",message="checkpoint.dir must be non-root, non-/dev/shm without '..'"
+type CheckpointSpec struct {
+	// Dir is the checkpoint directory inside the container (must fall under a
+	// writable sharedStorage mountPath). Injected as CHECKPOINT_DIR env var.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^/[^ ]*$`
+	Dir string `json:"dir"`
+
+	// PreStopCommand is an optional shell command executed by kubelet's preStop
+	// lifecycle hook before SIGTERM.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	PreStopCommand string `json:"preStopCommand,omitempty"`
+}
+
+// ConfigMount mounts a ConfigMap or Secret as read-only files in every worker.
+// +kubebuilder:validation:XValidation:rule="(has(self.configMapName) && size(self.configMapName) > 0) != (has(self.secretName) && size(self.secretName) > 0)",message="exactly one of configMapName or secretName must be set"
+// +kubebuilder:validation:XValidation:rule="self.mountPath != '/' && self.mountPath != '/dev/shm' && !self.mountPath.startsWith('/dev/shm/') && !self.mountPath.contains('..')",message="mountPath must be non-root, non-/dev/shm without '..'"
+type ConfigMount struct {
+	// ConfigMapName references a ConfigMap in the same namespace.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	ConfigMapName string `json:"configMapName,omitempty"`
+
+	// SecretName references a Secret in the same namespace (mounted read-only, default mode 0400).
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	SecretName string `json:"secretName,omitempty"`
+
+	// MountPath must be an absolute path.
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^/[^ ]*$`
+	MountPath string `json:"mountPath"`
+
+	// Items optionally projects specific keys to relative paths.
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	Items []corev1.KeyToPath `json:"items,omitempty"`
+
+	// DefaultMode sets file permissions (0-0777). Defaults to 0400 for Secrets and 0444 for ConfigMaps.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=511
+	DefaultMode *int32 `json:"defaultMode,omitempty"`
+}
+
+// ScratchMount mounts a per-pod EmptyDir volume for local ephemeral data.
+// +kubebuilder:validation:XValidation:rule="self.mountPath != '/' && self.mountPath != '/dev/shm' && !self.mountPath.startsWith('/dev/shm/') && !self.mountPath.contains('..')",message="mountPath must be non-root, non-/dev/shm without '..'"
+type ScratchMount struct {
+	// MountPath must be an absolute path.
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^/[^ ]*$`
+	MountPath string `json:"mountPath"`
+
+	// Medium selects "" (node disk/NVMe) or "Memory".
+	// +optional
+	// +kubebuilder:validation:Enum="";Memory
+	Medium corev1.StorageMedium `json:"medium,omitempty"`
+
+	// SizeLimit optionally caps the scratch volume size.
+	// +optional
+	SizeLimit *resource.Quantity `json:"sizeLimit,omitempty"`
+}
+
+// InitContainerSpec defines a restricted pre-start container that shares the worker's volumes.
+// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','TOTAL_WORKERS','LEADER_ADDR']) && !e.name.startsWith('PET_'))",message="initContainer.env cannot override reserved platform variables or PET_* variables"
+type InitContainerSpec struct {
+	// Name identifies the init container within the pod.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Image is the container image for the init container.
+	// +kubebuilder:validation:MinLength=1
+	Image string `json:"image"`
+
+	// Command is the startup command lines executed via the image's POSIX shell.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	Command []string `json:"command"`
+
+	// Env injects extra environment variables into the init container.
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	Env []corev1.EnvVar `json:"env,omitempty"`
+
+	// EnvFrom populates environment variables from ConfigMaps or Secrets.
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
+}
+
+// FaultTolerance captures the automatic restart configuration.
+type FaultTolerance struct {
+	// AutoRestart restarts the task after process failures, startup check failures
+	// and node failures.
+	// +optional
+	// +kubebuilder:default=true
+	AutoRestart bool `json:"autoRestart"`
+
+	// MaxRestarts bounds failure-class automatic restarts (0-100, default 10).
+	// Preemptions do not consume this budget.
+	// +optional
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	MaxRestarts int32 `json:"maxRestarts"`
+
+	// MaxPreemptions is the platform-side re-queue budget consumed by preemptions
+	// (default 40).
+	// +optional
+	// +kubebuilder:default=40
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000
+	MaxPreemptions *int32 `json:"maxPreemptions,omitempty"`
+
+	// MaxNodeFailures is the infrastructure node-failure restart budget
+	// (default 20). Node failures do not consume the user restart budget.
+	// +optional
+	// +kubebuilder:default=20
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000
+	MaxNodeFailures *int32 `json:"maxNodeFailures,omitempty"`
+
+	// QueueTimeoutSeconds bounds a single wait in the queue (default 24h).
+	// +kubebuilder:default=86400
+	// +kubebuilder:validation:Minimum=60
+	QueueTimeoutSeconds int64 `json:"queueTimeoutSeconds,omitempty"`
+
+	// MaxRuntimeSeconds bounds the accumulated metered time of one run
+	// (1-720 hours, default 168h).
+	// +kubebuilder:default=604800
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=2592000
+	MaxRuntimeSeconds int64 `json:"maxRuntimeSeconds,omitempty"`
+
+	// StallDetection configures active hang and GPU-idle detection while the task is Running.
+	// +optional
+	StallDetection *StallDetectionSpec `json:"stallDetection,omitempty"`
+}
+
+// TrainTaskSpec defines the desired state of TrainTask.
+type TrainTaskSpec struct {
+	// Description is a free-form note, at most 200 characters.
+	// +kubebuilder:validation:MaxLength=200
+	Description string `json:"description,omitempty"`
+
+	// Framework selects distributed topology and coordination env conventions
+	// (PyTorch default, Ray, MPI, Plain).
+	// +optional
+	Framework TrainFramework `json:"framework,omitempty"`
+
+	// CompletionPolicy controls whether all roles or only the leader role must
+	// exit 0 to mark the task Succeeded (defaults to All).
+	// +optional
+	CompletionPolicy CompletionPolicy `json:"completionPolicy,omitempty"`
+
+	// CapacityType selects Guaranteed (default) or Spot/idle capacity tier,
+	// driving Kueue priority class mapping and per-segment billing tags.
+	// +optional
+	CapacityType CapacityType `json:"capacityType,omitempty"`
+
+	// Image is the default training container image (required unless every role specifies its own).
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Image string `json:"image,omitempty"`
+
+	// Command is the default startup command. Joined and run by POSIX shell / bash -lc.
+	// Required unless every role specifies its own command.
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	Command []string `json:"command,omitempty"`
+
+	// Workers is the number of workers (>= 1) for single-role jobs.
+	// Ignored when Roles or Elastic is set.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=256
+	Workers int32 `json:"workers,omitempty"`
+
+	// Elastic enables elastic worker scaling (minWorkers..maxWorkers) for symmetric PyTorch jobs.
+	// Mutually exclusive with Roles.
+	// +optional
+	Elastic *ElasticSpec `json:"elastic,omitempty"`
+
+	// Roles defines a heterogeneous multi-role distributed job (e.g. Ray head+worker,
+	// RLHF actor+rollout+ref, MPI launcher+worker). Mutually exclusive with Elastic.
+	// +optional
+	// +kubebuilder:validation:MaxItems=8
+	Roles []RoleSpec `json:"roles,omitempty"`
+
+	// Resources is the default per-worker compute shape.
+	// +kubebuilder:default={}
+	Resources WorkerResources `json:"resources,omitempty"`
+
+	// GPUType pins workers to nodes exposing this GPU type, matched against --gpu-node-label.
+	GPUType string `json:"gpuType,omitempty"`
+
+	// InstanceTypeRef names an optional cluster-scoped compute flavor resolved via the
+	// pluggable flavor adapter in memory without mutating spec.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	InstanceTypeRef string `json:"instanceTypeRef,omitempty"`
+
+	// WorkingDir sets the container's working directory.
+	// +kubebuilder:validation:MaxLength=512
+	WorkingDir string `json:"workingDir,omitempty"`
+
+	// ImagePullSecrets references secrets in the same namespace for pulling private images.
+	// +kubebuilder:validation:MaxItems=16
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
+	// NodeSelector is merged into the worker node selector.
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
+	// Tolerations are applied to every worker pod.
+	// +kubebuilder:validation:MaxItems=32
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
+	// Env is injected into every worker pod as-is; never place plaintext credentials here.
+	// +kubebuilder:validation:MaxItems=256
+	Env []corev1.EnvVar `json:"env,omitempty"`
+
+	// EnvFrom populates environment variables from ConfigMaps or Secrets.
+	// +kubebuilder:validation:MaxItems=64
+	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
+
+	// Ports exposes container ports on single-role workers and optionally creates a Service.
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	Ports []ContainerPortSpec `json:"ports,omitempty"`
+
+	// SharedStorage mounts PVCs into every worker (read-write or read-only).
+	// +kubebuilder:validation:MaxItems=32
+	SharedStorage []StorageMount `json:"sharedStorage,omitempty"`
+
+	// DatasetMounts mounts object-storage CSI datasets or dataset PVCs into every worker (read-only by default).
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	DatasetMounts []DatasetMountSpec `json:"datasetMounts,omitempty"`
+
+	// ModelMounts mounts external cached models read-only via the optional model catalog adapter.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	ModelMounts []ModelMountSpec `json:"modelMounts,omitempty"`
+
+	// ConfigMounts mounts ConfigMaps or Secrets as read-only files into every worker.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	ConfigMounts []ConfigMount `json:"configMounts,omitempty"`
+
+	// ScratchMounts mounts per-pod EmptyDir volumes for local ephemeral data.
+	// +optional
+	// +kubebuilder:validation:MaxItems=8
+	ScratchMounts []ScratchMount `json:"scratchMounts,omitempty"`
+
+	// InitContainers defines restricted pre-start containers sharing the worker's volumes.
+	// +optional
+	// +kubebuilder:validation:MaxItems=4
+	InitContainers []InitContainerSpec `json:"initContainers,omitempty"`
+
+	// Sidecars defines restricted native Kubernetes sidecar containers (e.g. TensorBoard)
+	// sharing task volumes and automatically stopping when the main container exits.
+	// +optional
+	// +kubebuilder:validation:MaxItems=4
+	Sidecars []SidecarSpec `json:"sidecars,omitempty"`
+
+	// PreflightCheck optionally validates GPU, RDMA, and storage health before launching training.
+	// +optional
+	PreflightCheck *PreflightCheckSpec `json:"preflightCheck,omitempty"`
+
+	// Debug configures failure retention (hold-on-failure) for live container inspection.
+	// +optional
+	Debug *DebugSpec `json:"debug,omitempty"`
+
+	// Topology configures rack/block/switch-level co-location for multi-worker jobs.
+	// +optional
+	Topology *TopologySpec `json:"topology,omitempty"`
+
+	// Checkpoint configures CHECKPOINT_DIR injection and optional preStop flushing.
+	// +optional
+	Checkpoint *CheckpointSpec `json:"checkpoint,omitempty"`
+
+	// ServiceAccountName overrides the worker pod ServiceAccount (requires operator opt-in).
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+
+	// RuntimeClassName sets the Kubernetes RuntimeClass for worker pods.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	RuntimeClassName string `json:"runtimeClassName,omitempty"`
+
+	// RDMA explicitly enables or disables RDMA devices and networking.
+	// Nil inherits from flavor RDMA (or auto-enables for standalone workers > 1 && gpusPerWorker >= 8).
+	// +optional
+	RDMA *bool `json:"rdma,omitempty"`
+
+	// MasterPort overrides the rendezvous port injected as MASTER_PORT (default 29500).
+	// +optional
+	// +kubebuilder:validation:Minimum=1024
+	// +kubebuilder:validation:Maximum=65535
+	MasterPort *int32 `json:"masterPort,omitempty"`
+
+	// TerminationGracePeriodSeconds sets the pod graceful shutdown window
+	// (default 30s; 120s when checkpoint is set) to flush checkpoints on preemption or stop.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3600
+	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
+
+	// TTLSecondsAfterFinished cleans up finished round resources (TrainJob,
+	// TrainingRuntime, JobSet, Pods, Services, NetworkPolicy) this many seconds after
+	// CompletionTime while keeping the TrainTask status.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
+
+	// FaultTolerance configures automatic restarts, stall/GPU-idle governance, and runtime limits.
+	// +kubebuilder:default={}
+	FaultTolerance FaultTolerance `json:"faultTolerance,omitempty"`
+
+	// ExcludedNodes declares user-excluded node hostnames (mutable within a runID).
+	// Newly added nodes hosting active pods trigger a NodeFailure reschedule and optional
+	// user-sourced fault report.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	ExcludedNodes []string `json:"excludedNodes,omitempty"`
+
+	// ResumeToken declaratively continues a terminal task (Failed/Interrupted/Succeeded)
+	// within the same RunID, preserving accumulated metering while resetting fault budgets
+	// and auto-excluded nodes. Set to any new non-empty value different from status.observedResumeToken.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	ResumeToken string `json:"resumeToken,omitempty"`
+
+	// RunID is the user-facing run identifier. It starts at 1, stays unchanged
+	// across automatic restarts and continue operations, and increments on re-run.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	RunID int32 `json:"runID,omitempty"`
+
+	// Suspend stops the underlying TrainJob and releases workers without deleting
+	// the task; clearing Suspend resumes execution under the same RunID.
+	Suspend bool `json:"suspend,omitempty"`
+}

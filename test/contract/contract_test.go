@@ -48,6 +48,7 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	"github.com/scclabs/trainjob/internal/adapters/workspace"
 	"github.com/scclabs/trainjob/internal/render"
 )
 
@@ -394,11 +395,11 @@ func TestWorkspaceInstanceTypeContract(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := &unstructured.Unstructured{}
-			got.SetGroupVersionKind(render.InstanceTypeGVK)
+			got.SetGroupVersionKind(workspace.InstanceTypeGVK)
 			if err := k8sClient.Get(ctx(t), client.ObjectKey{Name: tc.flavorName}, got); err != nil {
 				t.Fatalf("get InstanceType %s: %v", tc.flavorName, err)
 			}
-			shape, err := render.ParseInstanceType(got)
+			shape, err := workspace.ParseInstanceType(got)
 			if err != nil {
 				t.Fatalf("ParseInstanceType(%s): %v", tc.flavorName, err)
 			}
@@ -406,7 +407,7 @@ func TestWorkspaceInstanceTypeContract(t *testing.T) {
 				tk.Spec.InstanceTypeRef = tc.flavorName
 				tk.Spec.RDMA = tc.rdmaSpec
 			})
-			eff := render.ApplyInstanceTypeShape(tk, shape)
+			eff := render.ApplyFlavorShape(tk, shape)
 			round := render.Round{RunID: 1, Round: 1, Flavor: &shape}
 			rt := render.TrainingRuntime(eff, round, opts)
 			if err := k8sClient.Create(ctx(t), rt); err != nil {
@@ -471,6 +472,23 @@ func TestTrainTaskCELValidation(t *testing.T) {
 		{"instanceTypeRef slash", func(s map[string]any) {
 			s["instanceTypeRef"] = "ns/flavor"
 		}},
+		{"debug retainOnFailureSeconds too low", func(s map[string]any) {
+			s["debug"] = map[string]any{"retainOnFailureSeconds": int64(30)}
+		}},
+		{"datasetMount URI with credentials", func(s map[string]any) {
+			s["datasetMounts"] = []any{map[string]any{
+				"name": "ds",
+				"uri":  "s3://ak:sk@bucket/prefix",
+			}}
+		}},
+		{"role reserved env", func(s map[string]any) {
+			s["roles"] = []any{map[string]any{
+				"name":     "head",
+				"replicas": int64(1),
+				"command":  []any{"echo hi"},
+				"env":      []any{map[string]any{"name": "TASK_ID", "value": "bad"}},
+			}}
+		}},
 	}
 	for i, tc := range createRejects {
 		t.Run(tc.name, func(t *testing.T) {
@@ -531,6 +549,12 @@ func TestTrainTaskCELValidation(t *testing.T) {
 		{"envFrom", func(x *trainjobv1alpha1.TrainTask) {
 			x.Spec.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{Name: "cm"}}}
 		}},
+		{"terminationGracePeriodSeconds", func(x *trainjobv1alpha1.TrainTask) {
+			x.Spec.TerminationGracePeriodSeconds = new(int64(120))
+		}},
+		{"debug.retainOnFailureSeconds", func(x *trainjobv1alpha1.TrainTask) {
+			x.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
+		}},
 	} {
 		t.Run("freeze-"+tc.name, func(t *testing.T) {
 			cur := &trainjobv1alpha1.TrainTask{}
@@ -544,7 +568,7 @@ func TestTrainTaskCELValidation(t *testing.T) {
 		})
 	}
 
-	// Updating lifecycle/mutable fields at the same runID must be allowed.
+	// Updating lifecycle/mutable fields at the same runID must be allowed (debug.release stays mutable).
 	cur := &trainjobv1alpha1.TrainTask{}
 	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(tk), cur); err != nil {
 		t.Fatalf("get: %v", err)
@@ -554,7 +578,7 @@ func TestTrainTaskCELValidation(t *testing.T) {
 	cur.Spec.FaultTolerance.MaxRestarts = 5
 	cur.Spec.ResumeToken = "resume-1"
 	cur.Spec.ExcludedNodes = []string{"gn-bad-01"}
-	cur.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300, Release: true}
+	cur.Spec.Debug = &trainjobv1alpha1.DebugSpec{Release: true}
 	if err := k8sClient.Update(ctx(t), cur); err != nil {
 		t.Fatalf("mutable field update rejected: %v", err)
 	}
@@ -680,6 +704,15 @@ func TestTrainTaskGroupCELValidation(t *testing.T) {
 	// Verify apiserver did NOT inject CRD defaults onto member.spec.faultTolerance!
 	if fetched.Spec.Members[0].Spec.FaultTolerance != nil || fetched.Spec.Members[0].Spec.Workers != nil {
 		t.Fatalf("apiserver injected unexpected defaults on TrainTaskSpecOverride: %+v", fetched.Spec.Members[0].Spec)
+	}
+
+	// Duplicate member names must be rejected by TrainTaskGroup CEL.
+	dup := valid.DeepCopy()
+	dup.Name = "cel-grp-dup"
+	dup.ResourceVersion = ""
+	dup.Spec.Members = append(dup.Spec.Members, trainjobv1alpha1.TrainTaskGroupMember{Name: "m1"})
+	if err := k8sClient.Create(ctx(t), dup); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("group with duplicate member names: got %v, want Invalid", err)
 	}
 }
 

@@ -109,13 +109,6 @@ rules:
 - apiGroups:
   - trainjob.scclabs.dev
   resources:
-  - traintaskgroups/finalizers
-  - traintasks/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - trainjob.scclabs.dev
-  resources:
   - traintaskgroups/status
   - traintasks/status
   verbs:
@@ -131,6 +124,7 @@ rules:
   - delete
   - get
   - list
+  - patch
   - update
   - watch
 - apiGroups:

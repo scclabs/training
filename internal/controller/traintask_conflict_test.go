@@ -97,6 +97,16 @@ func conflictClient(t *testing.T, objs ...client.Object) client.Client {
 				}
 				return cl.SubResource(sub).Update(ctx, obj, opts...)
 			},
+			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string,
+				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {
+					conflicted = true
+					return apierrors.NewConflict(
+						schema.GroupResource{Group: trainjobv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+						obj.GetName(), errors.New("injected conflict"))
+				}
+				return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
+			},
 		}).
 		Build()
 }
@@ -207,6 +217,15 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 						obj.GetName(), errors.New("injected conflict"))
 				}
 				return cl.SubResource(sub).Update(ctx, obj, opts...)
+			},
+			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {
+					conflicted = true
+					return apierrors.NewConflict(
+						schema.GroupResource{Group: trainjobv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+						obj.GetName(), errors.New("injected conflict"))
+				}
+				return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
 			},
 		}).
 		Build()
@@ -409,6 +428,15 @@ func injectOneStatusConflict(t *testing.T, s *runtime.Scheme, objs ...client.Obj
 						obj.GetName(), errors.New("injected conflict"))
 				}
 				return cl.SubResource(sub).Update(ctx, obj, opts...)
+			},
+			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {
+					conflicted = true
+					return apierrors.NewConflict(
+						schema.GroupResource{Group: trainjobv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+						obj.GetName(), errors.New("injected conflict"))
+				}
+				return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
 			},
 		}).
 		Build()

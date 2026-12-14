@@ -32,16 +32,15 @@ kubectl -n trainjob-demo patch traintask hello --type=merge -p '{"spec":{"exclud
 # 提前释放失败保留现场（DebugHolding）
 kubectl -n trainjob-demo patch traintask hello --type=merge -p '{"spec":{"debug":{"release":true}}}'
 
-# 使用 kubectl-trainjob 插件（等价于上述声明式 patch，并支持日志查看与从 Workspace 生成任务）
+# 使用 kubectl-trainjob 插件（等价于上述声明式 patch，并支持多角色日志查看与从标准 Pod 生成任务）
 kubectl trainjob list -n trainjob-demo
 kubectl trainjob stop hello -n trainjob-demo
 kubectl trainjob continue hello -n trainjob-demo
 kubectl trainjob rerun hello -n trainjob-demo
-kubectl trainjob report-worker hello 0 -n trainjob-demo
+kubectl trainjob report-worker hello 0 --role worker -n trainjob-demo
 kubectl trainjob release-debug hello -n trainjob-demo
 kubectl trainjob logs hello --role head --rank 0 -f -n trainjob-demo
-kubectl trainjob from-workspace dev-llm --command "torchrun train.py" --workers 2
-kubectl trainjob from-devbox gpu-jupyter-dev --command "torchrun train.py" --workers 2 -n default
+kubectl trainjob from-pod gpu-notebook --command "torchrun train.py" --workers 2 -n default
 ```
 
 ## 常见故障速查

@@ -3,15 +3,17 @@
 ## 目录结构
 
 ```text
-cmd/main.go                           trainjob 控制器入口（TrainTask + TrainTaskGroup + Webhook + Metrics）
-cmd/kubectl-trainjob/                 声明式 CLI 插件（含 from-workspace / release-debug / logs）
-api/v1alpha1/                         TrainTask、TrainTaskGroup Schema 与 CEL 校验
-internal/controller/                  TrainTask / TrainTaskGroup 调谐器、预检/保留现场、日志与 DCGM 空转检测
-internal/render/                      TrainingRuntime / TrainJob / Service / NetworkPolicy 渲染与 InstanceType 展开
-internal/webhook/v1alpha1/            TrainTask 准入校验
-internal/metrics/                     O(1) 增量 Prometheus MetricsStore（含分档计量）
-pkg/{naming,batch}/                   共享命名截断、校验脱敏与批量成员零默认值覆盖展开
-charts/trainjob/                      Helm Chart
+cmd/main.go                           trainjob 控制器入口（TrainTask + TrainTaskGroup + TelemetryProber + Webhook + Metrics）
+cmd/kubectl-trainjob/                 零外部耦合声明式 CLI 插件（含 from-pod / release-debug / report-worker --role / logs）
+api/v1alpha1/                         TrainTask（traintask_spec.go / traintask_status.go / traintask_types.go）、TrainTaskGroup Schema 与 CEL 校验
+internal/core/                        零外部依赖 SPI 抽象接口（FlavorResolver / ModelMountResolver / FaultSink）
+internal/adapters/{workspace,modelhub,nodehealth}/  可选外部生态适配器（默认全部关闭）
+internal/controller/                  模块化调谐器（reconcile / lifecycle / fault_diagnosis / adapters_bridge / cleanup / stall / metering / indexes / delta / queries）与 TrainTaskGroup 控制器
+internal/render/                      模块化渲染引擎（types / runtime / pod / preflight_debug / mounts / scheduling / network）
+internal/webhook/v1alpha1/            TrainTask 与 TrainTaskGroup 准入校验（复用 pkg/validation）
+internal/metrics/                     精确 int64 O(1) 增量 Prometheus MetricsStore（含分片过滤与分档计量）
+pkg/{naming,validation,batch}/        共享命名截断、凭据脱敏、单源校验引擎与惰性批量成员展开
+charts/trainjob/                      Helm Chart（条件最小权限 RBAC、Fail 策略 Webhook）
 ```
 
 研发红线与自动生成文件规范见 [`AGENTS.md`](../AGENTS.md)。

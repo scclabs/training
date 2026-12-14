@@ -31,6 +31,7 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	"github.com/scclabs/trainjob/internal/adapters/nodehealth"
 	"github.com/scclabs/trainjob/internal/render"
 )
 
@@ -284,7 +285,7 @@ func TestFailureSummaryPrefersEarliestFailure(t *testing.T) {
 		mk("RuntimeError: CUDA error: an illegal memory access", 1, base),
 		mk("terminated", 137, time.Time{}),
 	}
-	if got := extractFailureSummary(pods); got != "RuntimeError: CUDA error: an illegal memory access" {
+	if got, _ := extractFirstFailure(pods); got != "RuntimeError: CUDA error: an illegal memory access" {
 		t.Fatalf("summary = %q, want the earliest failure", got)
 	}
 }
@@ -347,7 +348,7 @@ func TestGreyFaultFilesSuspectedNodeReportAndExcludesNode(t *testing.T) {
 		t.Fatalf("excludedNodes = %v, want [gn-suspect]", got.Status.ExcludedNodes)
 	}
 	var reports unstructured.UnstructuredList
-	reports.SetGroupVersionKind(NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
+	reports.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
 	if err := c.List(context.Background(), &reports); err != nil {
 		t.Fatalf("list nodereports: %v", err)
 	}
@@ -390,7 +391,7 @@ func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
 	}
 
 	var reports unstructured.UnstructuredList
-	reports.SetGroupVersionKind(NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
+	reports.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
 	if err := c.List(context.Background(), &reports); err != nil {
 		t.Fatalf("list nodereports: %v", err)
 	}

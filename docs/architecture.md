@@ -24,18 +24,17 @@ Operator 为每一轮运行渲染独立的 `TrainingRuntime`（不复用外部�
 
 | 能力 | 实现机制 |
 | --- | --- |
-| 多角色异构与多框架 | 支持 `spec.roles[]`、`spec.framework`（`PyTorch`/`Ray`/`MPI`/`Plain`）与 `spec.completionPolicy`（`All`/`Leader`），自动注入 `ROLE_NAME`/`ROLE_INDEX`/`LEADER_ADDR`/`RAY_HEAD_ADDR`/`MPI_HOSTLIST` 与各角色 `*_HOST`/`*_REPLICAS` |
-| 排队与拓扑感知调度 | `TrainJob` 打 `kueue.x-k8s.io/queue-name` 并以 `spec.suspend: true` 创建；支持 `spec.topology`（Kueue TAS 注解，无队列降级为 `podAffinity`）与排队超时（`queueTimeoutSeconds`） |
+| 多角色异构与多框架 | 支持 `spec.roles[]`、`spec.framework`（`PyTorch`/`Ray`/`MPI`/`Plain`）与 `spec.completionPolicy`（`All`/`Leader`），自动注入 `ROLE_NAME`/`ROLE_INDEX`/`LEADER_ADDR`/`RAY_HEAD_ADDR`/`MPI_HOSTLIST` 与各角色 `*_HOST`/`*_REPLICAS`，按角色独立配置 `PodAntiAffinity` 打散 |
+| 排队与拓扑感知调度 | `TrainJob` 打 `kueue.x-k8s.io/queue-name` 并以 `spec.suspend: true` 创建；支持 `spec.topology`（Kueue TAS 注解，无队列降级为 `podAffinity`）与精确事件驱动排队超时（`queueTimeoutSeconds`，无轮询风暴） |
 | 弹性伸缩与 Spot 分层 | `spec.elastic`（`minWorkers..maxWorkers`）注入 `RDZV_BACKEND=c10d`，遇 `NodeFailure`/`PreflightFailed`/`Preempted` 自动降级缩容至 `>= minWorkers`；`spec.capacityType`（`Guaranteed`/`Spot`）映射 Kueue 优先级与 Spot 容忍并在 `RunSegment` 记录算力档位 |
-| 三本独立容错预算 | `maxRestarts`（默认 10，用户退出/启动失败/僵死）、`maxPreemptions`（默认 40，抢占/驱逐）、`maxNodeFailures`（默认 20，节点失健/预检失败/人工摘除）互不侵占 |
-| 启动前预检（`preflightCheck`） | 注入 `trainjob-preflight` initContainer 验证存储读写、GPU 可见数、RDMA 设备与自定义探针；失败归因 `PreflightFailed`（计入 `maxNodeFailures`、排除节点并上报 `NodeReport`） |
-| 失败保留现场（`debug`） | `spec.debug.retainOnFailureSeconds` 包装主命令，非 0 退出时写标志文件使 `readinessProbe` 变 `False` 但保持容器 `Running`，控制器进入 `DebugHolding` 供 `kubectl exec` 排查；支持 `spec.debug.release=true` 提前释放 |
-| 硬件空转与僵死检测 | `stallDetection` 同时支持日志静默检测与基于 `--prometheus-url` 的 `DCGM_FI_DEV_GPU_UTIL` 低利用率检测，支持 `Warn` / `Restart` / `Fail` 三种处置动作 |
-| 节点故障隔离与异构灰故障上报 | `status.excludedNodes` + 声明式 `spec.excludedNodes`；监听 `Node` 失健边沿；最先失败容器命中 NVIDIA(NCCL/Xid/ECC/RDMA)、AMD(RCCL/HIP) 或 Ascend(HCCL/AICore) 灰故障特征时自动排除节点并提交 `Suspected` `NodeReport` |
-| 端口暴露与原生 Sidecar | `spec.ports[]` / `role.ports[]` / `sidecars[].ports[]` 标记 `expose: true` 时创建指向 Rank-0 的 ClusterIP Service 并回写 `status.endpoints[]`；`sidecars[]` 渲染为 K8s 1.28+ 原生 Sidecar（`restartPolicy=Always` initContainer），主容器退出自动回收 |
-| 机型目录与多轨 RDMA | 内存只读展开 `InstanceType`（支持顶层及每角色独立引用、多轨 RDMA 资源与通信调优 `rdma.env`、异构加速器厂商）；RDMA 单轨优先级：`spec.rdma` > `InstanceType.rdma` > 独立任务自动规则 |
-| 模型缓存与数据集直挂 | `modelMounts` 只读挂载 `ModelCache`；`datasetMounts` 支持 S3/TOS CSI 驱动（`--dataset-csi-driver` + `nodePublishSecretRef`）或 PVC，默认只读 |
-| 声明式生命周期与纯内核 | 统一通过 `spec.suspend`、`spec.resumeToken`、`spec.runID`、`spec.excludedNodes`、`spec.debug.release` 驱动；移除内置 UI、外呼通知与计费推送，聚焦 CRD `status.segments[]`、Events 与鉴权 Prometheus 指标（`:8443`） |
+| 三本独立容错预算 | `maxRestarts`（默认 10，用户退出/启动失败/僵死）、`maxPreemptions`（默认 40，抢占/驱逐）、`maxNodeFailures`（默认 20，节点失健/预检失败/人工摘除）互不侵占，均支持指数退避防雪崩 |
+| 启动前预检（`preflightCheck`） | 注入 `trainjob-preflight` initContainer 验证存储读写、GPU 可见数、RDMA 设备与自定义探针（POSIX 单引号转义、内置探针不继承 Secret `envFrom`）；失败归因 `PreflightFailed`（计入 `maxNodeFailures`、排除节点并可选上报 `NodeReport`） |
+| 失败保留现场（`debug`） | `spec.debug.retainOnFailureSeconds` 包装主命令，非 0 退出时写标志文件使 `readinessProbe` 变 `False` 但保持容器 `Running`，控制器进入 `DebugHolding` 供 `kubectl exec` 排查；支持 `spec.debug.release=true` 提前释放（同 `runID` 内 `retainOnFailureSeconds` 冻结、`release` 可变） |
+| 异步批量硬件空转与僵死检测 | 后台 `TelemetryProber` 异步执行日志静默探测与单次批量 HTTP POST PromQL 查询 `DCGM_FI_DEV_GPU_UTIL`（不阻塞 Reconcile 热路径），支持 `Warn` / `Restart` / `Fail` 与 GPU 恢复自动清除 `GPUUtilizationLow` |
+| 节点故障隔离与异构灰故障上报 | `status.excludedNodes`（用户与自动独立池）+ 声明式 `spec.excludedNodes`；监听 `Node` 失健边沿；最先失败容器命中上下文精确匹配的 NVIDIA/AMD/Ascend 灰故障特征时自动排除节点并（开启适配器时）强制脱敏提交 `Suspected` `NodeReport` |
+| 端口暴露与原生 Sidecar | `spec.ports[]` / `role.ports[]` / `sidecars[].ports[]` 标记 `expose: true` 时创建指向 Rank-0 的 ClusterIP Service 并回写 `status.endpoints[]`（终态自动回收 Service/NetworkPolicy）；`sidecars[]` 渲染为 K8s 1.28+ 原生 Sidecar（`restartPolicy=Always` initContainer），主容器退出自动回收 |
+| 可选 SPI 外部适配器 | 核心零耦合外部项目；按需通过 `internal/adapters/*` 启用 `InstanceType`（只读展开与单轨 RDMA）、`ModelCache`（就绪后只读挂载）与 `NodeReport`（脱敏上报）；`datasetMounts` 支持管理员显式配置的 CSI 驱动（`--dataset-csi-driver`）或标准 PVC |
+| 声明式生命周期与高扩展纯内核 | 统一通过 `spec.suspend`、`spec.resumeToken`、`spec.runID`、`spec.excludedNodes`、`spec.debug.release` 驱动；采用 `Status().Patch` 乐观锁增量补丁、精确整数 `O(1)` `MetricsStore`、受管缓存裁剪与全栈分片，聚焦 CRD `status.segments[]`、Events 与鉴权 Prometheus 指标（`:8443`） |
 
 ## 状态机与阶段流转
 
@@ -68,7 +67,7 @@ Queued → Starting → Running ────────────────
 
 ## Conditions 与 Prometheus 指标
 
-- `TrainTask` Conditions：`Queued`、`WorkersReady`、`Stopped`、`DebugHolding`、`GPUUtilizationLow`、`InstanceTypeReady`、`ModelMountsReady`。
+- `TrainTask` Conditions：`SpecValid`、`Queued`、`WorkersReady`、`Stopped`、`DebugHolding`、`GPUUtilizationLow`、`InstanceTypeReady`、`ModelMountsReady`。
 - `TrainTaskGroup` Condition：`Ready`。
 - Prometheus 指标（端口 `8443`，默认 HTTPS+TokenReview/SAR 鉴权）：
   - `trainjob_round_terminations_total{reason}`
@@ -80,4 +79,4 @@ Queued → Starting → Running ────────────────
   - `trainjob_excluded_nodes`
   - `trainjob_namespace_metered_gpu_seconds{namespace}`
   - `trainjob_namespace_metered_gpu_seconds_by_tier{namespace,capacity_type}`
-  - `trainjob_task_metered_seconds{namespace,name,run_id}`、`trainjob_task_metered_gpu_seconds{namespace,name,run_id}`（终态保留 1h，可通过 `--enable-per-task-metrics=false` 关闭）
+  - `trainjob_task_metered_seconds{namespace,name,run_id}`、`trainjob_task_metered_gpu_seconds{namespace,name,run_id}`（默认关闭，开启 `--enable-per-task-metrics=true` 后终态保留 1h）

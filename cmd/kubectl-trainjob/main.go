@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command kubectl-trainjob is a kubectl plugin for managing TrainTask resources
-// via declarative spec operations and Workspace-to-TrainTask conversion.
+// Command kubectl-trainjob is a standalone kubectl plugin for managing TrainTask
+// resources via declarative spec operations and standard Kubernetes Pod conversion.
 package main
 
 import (
@@ -31,9 +31,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -43,15 +41,7 @@ import (
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
 	"github.com/scclabs/trainjob/internal/render"
-)
-
-var (
-	workspaceGVK = schema.GroupVersionKind{
-		Group: "workspace.scclabs.dev", Version: "v1alpha1", Kind: "Workspace",
-	}
-	devboxGVK = schema.GroupVersionKind{
-		Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBox",
-	}
+	"github.com/scclabs/trainjob/pkg/naming"
 )
 
 func main() {
@@ -113,8 +103,11 @@ func parseSubcmdFlags(subcmd string, args []string, stderr io.Writer) (cliOption
 		fs.BoolVar(&opts.follow, "f", false, "Follow log stream")
 		fs.Int64Var(&opts.tailLines, "tail", 200, "Number of lines from the end of logs")
 	}
-	if subcmd == "from-workspace" || subcmd == "from-devbox" {
-		fs.StringVar(&opts.taskName, "name", "", "Name of the generated TrainTask (defaults to <source>-train)")
+	if subcmd == "report-worker" {
+		fs.StringVar(&opts.role, "role", "", "Role name of the worker (for multi-role tasks)")
+	}
+	if subcmd == "from-pod" {
+		fs.StringVar(&opts.taskName, "name", "", "Name of the generated TrainTask (defaults to <pod>-train)")
 		fs.StringVar(&opts.commandStr, "command", "python train.py", "Training startup command")
 		fs.IntVar(&opts.workers, "workers", 1, "Number of training workers")
 	}
@@ -167,34 +160,29 @@ func dispatchSubcmd(
 		return cmdExcludeNode(ctx, c, ns, pos[0], pos[1], stdout)
 	case "report-worker":
 		if len(pos) < 2 {
-			return fmt.Errorf("usage: kubectl trainjob report-worker <name> <worker-index> [-n namespace]")
+			return fmt.Errorf(
+				"usage: kubectl trainjob report-worker <name> <worker-index> [--role name] [-n namespace]",
+			)
 		}
 		idx, err := strconv.Atoi(pos[1])
 		if err != nil || idx < 0 {
 			return fmt.Errorf("invalid worker index %q", pos[1])
 		}
-		return cmdReportWorker(ctx, c, ns, pos[0], idx, stdout)
+		return cmdReportWorker(ctx, c, ns, pos[0], opts.role, idx, stdout)
 	case "logs":
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: kubectl trainjob logs <name> [--role name] [--rank 0] [-f] [-n namespace]")
+			return fmt.Errorf(
+				"usage: kubectl trainjob logs <name> [--role name] [--rank 0] [-f] [-n namespace]",
+			)
 		}
 		return cmdLogs(ctx, c, kubeClient, ns, pos[0], opts.role, opts.rank, opts.follow, opts.tailLines, stdout)
-	case "from-workspace":
+	case "from-pod":
 		if len(pos) < 1 {
 			return fmt.Errorf(
-				"usage: kubectl trainjob from-workspace <workspace> [--name task] [--command '...'] [--workers 1] [-n ns]",
+				"usage: kubectl trainjob from-pod <pod> [--name task] [--command '...'] [--workers 1] [-n ns]",
 			)
 		}
-		return cmdFromWorkspace(
-			ctx, c, ns, pos[0], opts.taskName, opts.commandStr, int32(max(opts.workers, 1)), stdout,
-		)
-	case "from-devbox":
-		if len(pos) < 1 {
-			return fmt.Errorf(
-				"usage: kubectl trainjob from-devbox <devbox> [--name task] [--command '...'] [--workers 1] [-n ns]",
-			)
-		}
-		return cmdFromDevBox(
+		return cmdFromPod(
 			ctx, c, ns, pos[0], opts.taskName, opts.commandStr, int32(max(opts.workers, 1)), stdout,
 		)
 	default:
@@ -250,10 +238,7 @@ func cmdList(ctx context.Context, c client.Client, namespace string, out io.Writ
 		if workers <= 0 {
 			workers = t.Spec.DesiredTotalWorkers()
 		}
-		gpus := render.TotalGPUsForRound(t, render.Round{EffectiveWorkers: workers})
-		if len(t.Spec.Roles) == 0 && t.Status.Resources != nil {
-			gpus = workers * t.Status.Resources.GPUsPerWorker
-		}
+		gpus := displayTaskGPUs(t, workers)
 		sec, _ := t.Status.LiveMeteredTotals(now)
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%d/%d\t%d\t%d\t%d\t%ds\n",
 			t.Namespace, t.Name, t.Status.Phase, t.Spec.EffectiveCapacityType(), workers, gpus,
@@ -261,6 +246,21 @@ func cmdList(ctx context.Context, c client.Client, namespace string, out io.Writ
 			t.Status.NodeFailureCount, sec)
 	}
 	return tw.Flush()
+}
+
+func displayTaskGPUs(t *trainjobv1alpha1.TrainTask, workers int32) int32 {
+	if t.Status.ResolvedTotalGPUs > 0 {
+		return t.Status.ResolvedTotalGPUs
+	}
+	if n := len(t.Status.Segments); n > 0 {
+		if g := t.Status.Segments[n-1].EffectiveTotalGPUs(); g > 0 {
+			return int32(g)
+		}
+	}
+	if len(t.Spec.Roles) == 0 && t.Status.Resources != nil {
+		return workers * t.Status.Resources.GPUsPerWorker
+	}
+	return render.TotalGPUsForRound(t, render.Round{EffectiveWorkers: workers})
 }
 
 func cmdStop(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
@@ -346,7 +346,7 @@ func cmdExcludeNode(ctx context.Context, c client.Client, namespace, name, nodeN
 }
 
 func cmdReportWorker(
-	ctx context.Context, c client.Client, namespace, name string, workerIndex int, out io.Writer,
+	ctx context.Context, c client.Client, namespace, name, role string, workerIndex int, out io.Writer,
 ) error {
 	var task trainjobv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
@@ -354,19 +354,27 @@ func cmdReportWorker(
 	}
 	var nodeName string
 	for _, w := range task.Status.Workers {
+		if role != "" && w.Role != role {
+			continue
+		}
 		if int(w.WorkerIndex) == workerIndex && w.Node != "" {
 			nodeName = w.Node
 			break
 		}
 	}
 	if nodeName == "" {
-		return fmt.Errorf("worker index %d has no scheduled node on TrainTask %s/%s", workerIndex, namespace, name)
+		return fmt.Errorf(
+			"worker role=%q index=%d has no scheduled node on TrainTask %s/%s",
+			role, workerIndex, namespace, name,
+		)
 	}
 	return cmdExcludeNode(ctx, c, namespace, name, nodeName, out)
 }
 
-func cmdLogs(ctx context.Context, c client.Client, kc kubernetes.Interface, namespace, name, role string,
-	rank int, follow bool, tailLines int64, out io.Writer) error {
+func cmdLogs(
+	ctx context.Context, c client.Client, kc kubernetes.Interface,
+	namespace, name, role string, rank int, follow bool, tailLines int64, out io.Writer,
+) error {
 	var task trainjobv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
@@ -386,6 +394,12 @@ func cmdLogs(ctx context.Context, c client.Client, kc kubernetes.Interface, name
 		match := client.MatchingLabels{render.TaskLabel: name}
 		if role != "" {
 			match[render.RoleLabel] = role
+		}
+		if task.Status.RunID > 0 {
+			match[render.RunIDLabel] = strconv.Itoa(int(task.Status.RunID))
+		}
+		if task.Status.Round > 0 {
+			match[render.RoundLabel] = strconv.Itoa(int(task.Status.Round))
 		}
 		if err := c.List(ctx, &pods, client.InNamespace(namespace), match); err != nil {
 			return err
@@ -420,125 +434,80 @@ func cmdLogs(ctx context.Context, c client.Client, kc kubernetes.Interface, name
 	return err
 }
 
-func cmdFromWorkspace(
+// cmdFromPod converts any standard Kubernetes Pod into a TrainTask manifest
+// without coupling to any third-party workspace or devbox CRD.
+func cmdFromPod(
 	ctx context.Context,
 	c client.Client,
-	namespace, wsName, taskName, commandStr string,
+	namespace, podName, taskName, commandStr string,
 	workers int32,
 	out io.Writer,
 ) error {
-	ws := &unstructured.Unstructured{}
-	ws.SetGroupVersionKind(workspaceGVK)
-	// Workspace CRDs in scclabs are cluster-scoped; fall back to namespaced lookup for flexibility.
-	if err := c.Get(ctx, types.NamespacedName{Name: wsName}, ws); err != nil {
-		if errNS := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: wsName}, ws); errNS != nil {
-			return fmt.Errorf("read Workspace %s: %w", wsName, err)
+	var pod corev1.Pod
+	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: podName}, &pod); err != nil {
+		return fmt.Errorf("read Pod %s/%s: %w", namespace, podName, err)
+	}
+	if len(pod.Spec.Containers) == 0 {
+		return fmt.Errorf("pod %s/%s has no containers", namespace, podName)
+	}
+	main := pod.Spec.Containers[0]
+	pvcByVol := make(map[string]string, len(pod.Spec.Volumes))
+	for _, v := range pod.Spec.Volumes {
+		if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName != "" {
+			pvcByVol[v.Name] = v.PersistentVolumeClaim.ClaimName
 		}
 	}
-	targetNS := namespace
-	if statusNS, _, _ := unstructured.NestedString(ws.Object, "status", "namespace"); statusNS != "" {
-		targetNS = statusNS
-	}
-	image, _, _ := unstructured.NestedString(ws.Object, "spec", "image")
-	instanceType := firstNonEmpty(
-		nestedString(ws.Object, "spec", "compute", "defaultInstanceType"),
-		nestedString(ws.Object, "spec", "instanceTypeRef"),
-		nestedString(ws.Object, "spec", "instanceType"),
-	)
-	queueName := firstNonEmpty(
-		nestedString(ws.Object, "status", "localQueue"),
-		nestedString(ws.Object, "spec", "compute", "defaultQueue"),
-	)
-	workingDir, _, _ := unstructured.NestedString(ws.Object, "spec", "workingDir")
-	storage := extractStorageMounts(ws.Object)
-	return writeGeneratedTask(
-		"Workspace "+wsName, targetNS, wsName, taskName, image, commandStr,
-		instanceType, workingDir, queueName, workers, storage, out,
-	)
-}
-
-func cmdFromDevBox(
-	ctx context.Context,
-	c client.Client,
-	namespace, dbName, taskName, commandStr string,
-	workers int32,
-	out io.Writer,
-) error {
-	db := &unstructured.Unstructured{}
-	db.SetGroupVersionKind(devboxGVK)
-	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: dbName}, db); err != nil {
-		return fmt.Errorf("read DevBox %s/%s: %w", namespace, dbName, err)
-	}
-	image := firstNonEmpty(
-		nestedString(db.Object, "spec", "image"),
-		nestedString(db.Object, "status", "activeImage"),
-	)
-	labels := db.GetLabels()
-	instanceType := firstNonEmpty(
-		nestedString(db.Object, "spec", "scheduling", "instanceType"),
-		nestedString(db.Object, "spec", "instanceTypeRef"),
-		labels[render.LabelInstanceType],
-	)
-	queueName := labels[render.QueueNameLabel]
-	workingDir, _, _ := unstructured.NestedString(db.Object, "spec", "workingDir")
-	storage := extractStorageMounts(db.Object)
-	return writeGeneratedTask(
-		"DevBox "+dbName, namespace, dbName, taskName, image, commandStr,
-		instanceType, workingDir, queueName, workers, storage, out,
-	)
-}
-
-func nestedString(obj map[string]any, fields ...string) string {
-	v, _, _ := unstructured.NestedString(obj, fields...)
-	return v
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-func extractStorageMounts(obj map[string]any) []trainjobv1alpha1.StorageMount {
 	var storage []trainjobv1alpha1.StorageMount
-	vols, found, _ := unstructured.NestedSlice(obj, "spec", "volumes")
-	if !found {
-		return nil
-	}
-	for _, item := range vols {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		claim, _ := m["claimName"].(string)
-		if claim == "" {
-			if pvc, ok := m["persistentVolumeClaim"].(map[string]any); ok {
-				claim, _ = pvc["claimName"].(string)
-			}
-		}
-		mp, _ := m["mountPath"].(string)
-		ro, _ := m["readOnly"].(bool)
-		sp, _ := m["subPath"].(string)
-		if claim != "" && mp != "" {
+	for _, vm := range main.VolumeMounts {
+		if claim, ok := pvcByVol[vm.Name]; ok && vm.MountPath != "" {
 			storage = append(storage, trainjobv1alpha1.StorageMount{
-				ClaimName: claim, MountPath: mp, ReadOnly: ro, SubPath: sp,
+				ClaimName: claim,
+				MountPath: vm.MountPath,
+				ReadOnly:  vm.ReadOnly,
+				SubPath:   vm.SubPath,
 			})
 		}
 	}
-	return storage
+	queueName := pod.Labels[render.QueueNameLabel]
+	res := extractPodResources(main.Resources)
+	return writeGeneratedTask(
+		"Pod "+podName, namespace, podName, taskName, main.Image, commandStr,
+		main.WorkingDir, queueName, workers, res, storage, out,
+	)
+}
+
+func extractPodResources(req corev1.ResourceRequirements) trainjobv1alpha1.WorkerResources {
+	var out trainjobv1alpha1.WorkerResources
+	pick := func(name corev1.ResourceName) (string, int64, bool) {
+		if q, ok := req.Limits[name]; ok && !q.IsZero() {
+			return q.String(), q.Value(), true
+		}
+		if q, ok := req.Requests[name]; ok && !q.IsZero() {
+			return q.String(), q.Value(), true
+		}
+		return "", 0, false
+	}
+	if s, _, ok := pick(corev1.ResourceCPU); ok {
+		out.CPU = s
+	}
+	if s, _, ok := pick(corev1.ResourceMemory); ok {
+		out.Memory = s
+	}
+	if _, v, ok := pick(corev1.ResourceName("nvidia.com/gpu")); ok && v > 0 {
+		out.GPUsPerWorker = int32(v)
+	}
+	return out
 }
 
 func writeGeneratedTask(
-	sourceDesc, namespace, srcName, taskName, image, commandStr, instanceType, workingDir, queueName string,
+	sourceDesc, namespace, srcName, taskName, image, commandStr, workingDir, queueName string,
 	workers int32,
+	res trainjobv1alpha1.WorkerResources,
 	storage []trainjobv1alpha1.StorageMount,
 	out io.Writer,
 ) error {
 	if taskName == "" {
-		taskName = srcName + "-train"
+		taskName = naming.QualifiedName(srcName, "train")
 	}
 	var labels map[string]string
 	if queueName != "" {
@@ -551,13 +520,13 @@ func writeGeneratedTask(
 		Namespace:  namespace,
 		Labels:     labels,
 		Spec: trainjobv1alpha1.TrainTaskSpec{
-			Description:     "Generated from " + sourceDesc,
-			Image:           image,
-			Command:         []string{commandStr},
-			Workers:         workers,
-			InstanceTypeRef: instanceType,
-			WorkingDir:      workingDir,
-			SharedStorage:   storage,
+			Description:   "Generated from " + sourceDesc,
+			Image:         image,
+			Command:       []string{commandStr},
+			Workers:       workers,
+			Resources:     res,
+			WorkingDir:    workingDir,
+			SharedStorage: storage,
 			FaultTolerance: trainjobv1alpha1.FaultTolerance{
 				AutoRestart: true,
 				MaxRestarts: 10,
@@ -583,10 +552,9 @@ func printUsage(out io.Writer) {
 		"  kubectl trainjob rerun <name> [-n namespace]",
 		"  kubectl trainjob release-debug <name> [-n namespace]",
 		"  kubectl trainjob exclude-node <name> <node-name> [-n namespace]",
-		"  kubectl trainjob report-worker <name> <worker-index> [-n namespace]",
+		"  kubectl trainjob report-worker <name> <worker-index> [--role name] [-n namespace]",
 		"  kubectl trainjob logs <name> [--role name] [--rank 0] [-f] [--tail 200] [-n namespace]",
-		"  kubectl trainjob from-workspace <workspace> [--name task] [--command '...'] [--workers 1] [-n namespace]",
-		"  kubectl trainjob from-devbox <devbox> [--name task] [--command '...'] [--workers 1] [-n namespace]",
+		"  kubectl trainjob from-pod <pod> [--name task] [--command '...'] [--workers 1] [-n namespace]",
 	}
 	_, _ = fmt.Fprintln(out, strings.Join(lines, "\n"))
 }

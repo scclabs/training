@@ -59,10 +59,8 @@ func TestGroupMergePreservesTemplateAutoRestartFalse(t *testing.T) {
 
 func TestDecoupledIntegrationSwitchesAndSharding(t *testing.T) {
 	r := &TrainTaskReconciler{
-		DisableWorkspaceIntegration: true,
-		DisableModelHubIntegration:  true,
-		ShardCount:                  4,
-		ShardID:                     1,
+		ShardCount: 4,
+		ShardID:    1,
 	}
 	task := &trainjobv1alpha1.TrainTask{
 		Name: "decoupled", Namespace: "ml",
@@ -71,19 +69,18 @@ func TestDecoupledIntegrationSwitchesAndSharding(t *testing.T) {
 			ModelMounts:     []trainjobv1alpha1.ModelMountSpec{{ModelCache: "qwen"}},
 		},
 	}
-	if _, _, _, err := r.resolveInstanceType(context.Background(), task); err == nil {
-		t.Fatalf("expected error when workspace integration is disabled")
+	if _, _, _, err := r.resolveFlavor(context.Background(), task); err == nil {
+		t.Fatalf("expected error when flavor resolver is nil")
 	}
 	if ok := r.resolveModelMounts(context.Background(), task, task.DeepCopy()); ok {
-		t.Fatalf("expected modelMounts pending when modelhub integration is disabled")
+		t.Fatalf("expected modelMounts pending when model mount resolver is nil")
 	}
 
 	// Verify sharding partitions tasks deterministically across shards.
 	counts := make([]int, 4)
 	for i := range 400 {
 		for s := range 4 {
-			r.ShardID = s
-			if r.ownsShard("ml", fmt.Sprintf("task-%03d", i)) {
+			if OwnsShard("ml", fmt.Sprintf("task-%03d", i), 4, s) {
 				counts[s]++
 			}
 		}
@@ -119,9 +116,9 @@ func TestStallTrackerNodeCircuitBreaker(t *testing.T) {
 		Name: "p-cb",
 		Spec: corev1.PodSpec{NodeName: "bad-kubelet-node"},
 	}}
-	stalled, _, _, requeue := r.checkStall(context.Background(), task, pods, now)
-	if stalled || requeue <= 0 {
-		t.Fatalf("expected transient kubelet error to back off, got stalled=%v requeue=%v", stalled, requeue)
+	out := r.evaluateStall(context.Background(), task, pods, now)
+	if out.detected || out.requeueAfter <= 0 {
+		t.Fatalf("expected transient kubelet error to back off, got detected=%v requeue=%v", out.detected, out.requeueAfter)
 	}
 	if !r.stall.isNodeOpen("bad-kubelet-node", now.Add(5*time.Second)) {
 		t.Fatalf("expected node circuit breaker to be open after probe error")

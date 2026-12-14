@@ -1,0 +1,154 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	"github.com/scclabs/trainjob/internal/metrics"
+	"github.com/scclabs/trainjob/internal/render"
+)
+
+type deferredEvent struct {
+	eventType string
+	reason    string
+	message   string
+}
+
+type queueWaitObs struct {
+	queue   string
+	seconds float64
+}
+
+type startupObs struct {
+	instanceType string
+	seconds      float64
+}
+
+type terminalKey struct {
+	phase  string
+	reason string
+}
+
+type roundMetricDelta struct {
+	roundTerminations map[string]int
+	taskTerminal      map[terminalKey]int
+	deletions         []render.Round
+	cleanupNetwork    bool
+	events            []deferredEvent
+	queueWaits        []queueWaitObs
+	startups          []startupObs
+}
+
+func (d *roundMetricDelta) deferDelete(round render.Round) {
+	d.deletions = append(d.deletions, round)
+}
+
+func (d *roundMetricDelta) deferNetworkCleanup() {
+	d.cleanupNetwork = true
+}
+
+func (d *roundMetricDelta) deferEvent(eventType, reason, message string) {
+	d.events = append(d.events, deferredEvent{eventType: eventType, reason: reason, message: message})
+}
+
+func (d *roundMetricDelta) observeQueueWait(queue string, seconds float64) {
+	d.queueWaits = append(d.queueWaits, queueWaitObs{queue: queue, seconds: seconds})
+}
+
+func (d *roundMetricDelta) observeStartup(instanceType string, seconds float64) {
+	d.startups = append(d.startups, startupObs{instanceType: instanceType, seconds: seconds})
+}
+
+func (d *roundMetricDelta) roundTermination(reason string) {
+	if d.roundTerminations == nil {
+		d.roundTerminations = map[string]int{}
+	}
+	d.roundTerminations[reason]++
+}
+
+func (d *roundMetricDelta) terminalTransition(phase trainjobv1alpha1.TrainTaskPhase, reason string) {
+	if d.taskTerminal == nil {
+		d.taskTerminal = map[terminalKey]int{}
+	}
+	d.taskTerminal[terminalKey{phase: string(phase), reason: reason}]++
+}
+
+func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainjobv1alpha1.TrainTask) {
+	for reason, n := range d.roundTerminations {
+		metrics.RoundTerminationsTotal.WithLabelValues(reason).Add(float64(n))
+	}
+	for key, n := range d.taskTerminal {
+		metrics.TaskTerminalTotal.WithLabelValues(key.phase, key.reason).Add(float64(n))
+	}
+	for _, obs := range d.queueWaits {
+		metrics.QueueWaitSeconds.WithLabelValues(obs.queue).Observe(obs.seconds)
+	}
+	for _, obs := range d.startups {
+		metrics.StartupSeconds.WithLabelValues(obs.instanceType).Observe(obs.seconds)
+	}
+	for _, ev := range d.events {
+		r.event(task, ev.eventType, ev.reason, ev.message)
+	}
+	clear(d.roundTerminations)
+	clear(d.taskTerminal)
+	d.events = nil
+	d.queueWaits = nil
+	d.startups = nil
+}
+
+func (r *TrainTaskReconciler) runDeferredDeletes(
+	ctx context.Context,
+	task *trainjobv1alpha1.TrainTask,
+	delta *roundMetricDelta,
+) {
+	for _, round := range delta.deletions {
+		r.deleteRound(ctx, task, round)
+	}
+	delta.deletions = nil
+	if delta.cleanupNetwork {
+		r.cleanupTaskNetworkResources(ctx, task)
+		delta.cleanupNetwork = false
+	}
+}
+
+func (r *TrainTaskReconciler) setCondition(
+	task *trainjobv1alpha1.TrainTask,
+	condType string,
+	status metav1.ConditionStatus,
+	reason, message string,
+) {
+	meta.SetStatusCondition(&task.Status.Conditions, metav1.Condition{
+		Type:               condType,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: task.Generation,
+		LastTransitionTime: metav1.NewTime(r.now()),
+	})
+}
+
+func (r *TrainTaskReconciler) event(task *trainjobv1alpha1.TrainTask, eventType, reason, message string) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(task, nil, eventType, reason, reason, "%s", message)
+}

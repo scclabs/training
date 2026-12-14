@@ -18,20 +18,18 @@ limitations under the License.
 package metrics
 
 import (
-	"context"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
 )
 
 // terminalSeriesRetention bounds how long completed tasks emit per-task metered
-// series so large hyperparameter sweeps do not inflate Prometheus cardinality.
+// series when per-task metrics are explicitly enabled.
 const terminalSeriesRetention = time.Hour
 
 var (
@@ -64,18 +62,8 @@ var (
 	registerOnce sync.Once
 )
 
-// Register registers counters and the live TrainTask collector on the
-// controller-runtime Prometheus registry.
-func Register(reader client.Reader) {
-	var col prometheus.Collector
-	if reader != nil {
-		col = &TaskCollector{reader: reader}
-	}
-	RegisterWithCollector(col)
-}
-
-// RegisterWithCollector registers counters and an optional custom collector
-// (such as the O(1) incremental Store) on the controller-runtime registry.
+// RegisterWithCollector registers counters, histograms, and the O(1) incremental
+// metrics Store on the controller-runtime Prometheus registry.
 func RegisterWithCollector(collector prometheus.Collector) {
 	registerOnce.Do(func() {
 		ctrlmetrics.Registry.MustRegister(
@@ -115,12 +103,6 @@ func runIDLabel(id int32) string {
 		return smallRunIDs[id]
 	}
 	return strconv.Itoa(int(id))
-}
-
-// TaskCollector emits point-in-time gauges from the manager's informer cache.
-type TaskCollector struct {
-	reader client.Reader
-	Now    func() time.Time
 }
 
 const labelNamespace = "namespace"
@@ -168,110 +150,14 @@ var (
 	)
 )
 
-// Describe implements prometheus.Collector.
-func (c *TaskCollector) Describe(ch chan<- *prometheus.Desc) {
-	ch <- tasksDesc
-	ch <- activeGPUsDesc
-	ch <- excludedNodesDesc
-	ch <- meteredSecondsDesc
-	ch <- meteredGPUSecondsDesc
-	ch <- namespaceMeteredGPUSecondsDesc
-	ch <- namespaceMeteredGPUSecondsByTierDesc
-	ch <- activeGPUsByNamespaceDesc
-}
-
-// Collect implements prometheus.Collector.
-func (c *TaskCollector) Collect(ch chan<- prometheus.Metric) {
-	var list trainjobv1alpha1.TrainTaskList
-	if err := c.reader.List(context.Background(), &list); err != nil {
-		return
-	}
-
-	now := time.Now()
-	if c.Now != nil {
-		now = c.Now()
-	}
-
-	type nsGPUKey struct {
-		ns      string
-		gpuType string
-	}
-	phaseCounts := make(map[trainjobv1alpha1.TrainTaskPhase]float64, len(allPhases))
-	nsGPUSeconds := make(map[string]float64, 16)
-	type nsTierKey struct {
-		ns   string
-		tier string
-	}
-	nsTierGPUSeconds := make(map[nsTierKey]float64, 16)
-	activeGPUsByNS := make(map[nsGPUKey]float64, 16)
-	var activeGPUs float64
-	var excludedNodes float64
-
-	for i := range list.Items {
-		t := &list.Items[i]
-		phase := t.Status.Phase
-		if phase == "" {
-			phase = trainjobv1alpha1.PhaseQueued
-		}
-		phaseCounts[phase]++
-		if phase == trainjobv1alpha1.PhaseRunning || phase == trainjobv1alpha1.PhaseDebugHolding {
-			gpus := float64(taskActiveGPUs(t))
-			activeGPUs += gpus
-			if gpus > 0 {
-				gpuType := t.Status.GPUType
-				if gpuType == "" {
-					gpuType = t.Spec.GPUType
-				}
-				if gpuType == "" {
-					gpuType = "unknown"
-				}
-				activeGPUsByNS[nsGPUKey{ns: t.Namespace, gpuType: gpuType}] += gpus
-			}
-		}
-		if !phase.IsTerminal() {
-			excludedNodes += float64(len(t.Status.ExcludedNodes))
-		}
-
-		meteredSec, meteredGPUSec := t.Status.LiveMeteredTotals(now)
-		nsGPUSeconds[t.Namespace] += float64(meteredGPUSec)
-		tier := string(t.Spec.EffectiveCapacityType())
-		nsTierGPUSeconds[nsTierKey{ns: t.Namespace, tier: tier}] += float64(meteredGPUSec)
-
-		if !phase.IsTerminal() || t.Status.CompletionTime == nil ||
-			now.Sub(t.Status.CompletionTime.Time) <= terminalSeriesRetention {
-			runID := runIDLabel(max(t.Status.RunID, t.Spec.RunID))
-			ch <- prometheus.MustNewConstMetric(
-				meteredSecondsDesc, prometheus.GaugeValue, float64(meteredSec),
-				t.Namespace, t.Name, runID,
-			)
-			ch <- prometheus.MustNewConstMetric(
-				meteredGPUSecondsDesc, prometheus.GaugeValue, float64(meteredGPUSec),
-				t.Namespace, t.Name, runID,
-			)
-		}
-	}
-
-	for _, p := range allPhases {
-		ch <- prometheus.MustNewConstMetric(tasksDesc, prometheus.GaugeValue, phaseCounts[p], string(p))
-	}
-	for ns, total := range nsGPUSeconds {
-		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsDesc, prometheus.GaugeValue, total, ns)
-	}
-	for k, total := range nsTierGPUSeconds {
-		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsByTierDesc, prometheus.GaugeValue, total, k.ns, k.tier)
-	}
-	for k, total := range activeGPUsByNS {
-		ch <- prometheus.MustNewConstMetric(activeGPUsByNamespaceDesc, prometheus.GaugeValue, total, k.ns, k.gpuType)
-	}
-	ch <- prometheus.MustNewConstMetric(activeGPUsDesc, prometheus.GaugeValue, activeGPUs)
-	ch <- prometheus.MustNewConstMetric(excludedNodesDesc, prometheus.GaugeValue, excludedNodes)
-}
-
 func taskActiveGPUs(t *trainjobv1alpha1.TrainTask) int64 {
 	if n := len(t.Status.Segments); n > 0 && t.Status.Segments[n-1].EndedAt == nil {
 		if g := t.Status.Segments[n-1].EffectiveTotalGPUs(); g > 0 {
 			return g
 		}
+	}
+	if t.Status.ResolvedTotalGPUs > 0 {
+		return int64(t.Status.ResolvedTotalGPUs)
 	}
 	if len(t.Spec.Roles) > 0 {
 		var total int64

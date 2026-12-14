@@ -34,4 +34,6 @@ const (
 	testLR1e3          = "1e-3"
 	testLR3e4          = "3e-4"
 	testPriorityKey    = "kueue.x-k8s.io/priority"
+	testHoldFinalizer  = "test/hold"
+	testUserPinnedNode = "user-pinned-1"
 )

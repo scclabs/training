@@ -19,18 +19,25 @@ package controller
 import (
 	"container/list"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
 	"github.com/scclabs/trainjob/internal/render"
@@ -38,9 +45,12 @@ import (
 
 const (
 	stallLRUCapacity      = 4096
+	nodeCoolDownCapacity  = 4096
 	stallLogProbeTimeout  = 2 * time.Second
 	nodeCircuitOpenWindow = 30 * time.Second
 	promCircuitKey        = "__prometheus__"
+	proberTickInterval    = 15 * time.Second
+	proberWorkerCount     = 16
 )
 
 // LogTimestampReader fetches the timestamp of the latest log line produced by a pod container.
@@ -54,64 +64,150 @@ type GPUUtilizationReader interface {
 	MaxGPUUtilization(ctx context.Context, namespace string, podNames []string) (float64, bool, error)
 }
 
-// PrometheusGPUReader queries a Prometheus-compatible HTTP API (e.g. VictoriaMetrics / Prometheus)
-// for DCGM_FI_DEV_GPU_UTIL with strict timeouts so telemetry hiccups never stall reconciles.
+// BatchGPUUtilizationReader optionally fetches DCGM SM utilization for all pods
+// in a single cluster-wide PromQL query (10,000x fewer HTTP queries at scale).
+type BatchGPUUtilizationReader interface {
+	BatchPodGPUUtilization(ctx context.Context) (map[string]float64, error)
+}
+
+// PrometheusGPUReader queries a Prometheus/VictoriaMetrics HTTP API for
+// DCGM_FI_DEV_GPU_UTIL using a reused HTTP transport, HTTP POST form encoding
+// (avoiding HTTP 414 URL length limits), optional TLS CA / Bearer auth, and
+// strict no-redirect SSRF protection.
 type PrometheusGPUReader struct {
-	BaseURL    string
-	HTTPClient *http.Client
+	BaseURL         string
+	CAFile          string
+	BearerTokenFile string
+	HTTPClient      *http.Client
+
+	initOnce    sync.Once
+	initErr     error
+	sharedHTTP  *http.Client
+	bearerToken string
+}
+
+// ValidatePrometheusURL ensures baseURL uses http or https with a valid host.
+func ValidatePrometheusURL(baseURL string) error {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("prometheus URL %q must use http:// or https:// with a host", baseURL)
+	}
+	return nil
+}
+
+func (p *PrometheusGPUReader) httpClient() (*http.Client, error) {
+	if p.HTTPClient != nil {
+		return p.HTTPClient, nil
+	}
+	p.initOnce.Do(func() {
+		if err := ValidatePrometheusURL(p.BaseURL); err != nil {
+			p.initErr = err
+			return
+		}
+		tr := &http.Transport{
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     90 * time.Second,
+		}
+		if strings.TrimSpace(p.CAFile) != "" {
+			pemBytes, err := os.ReadFile(strings.TrimSpace(p.CAFile))
+			if err != nil {
+				p.initErr = fmt.Errorf("read prometheus CA file: %w", err)
+				return
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(pemBytes) {
+				p.initErr = fmt.Errorf("parse prometheus CA file: no valid PEM certificates")
+				return
+			}
+			tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		}
+		if strings.TrimSpace(p.BearerTokenFile) != "" {
+			tok, err := os.ReadFile(strings.TrimSpace(p.BearerTokenFile))
+			if err != nil {
+				p.initErr = fmt.Errorf("read prometheus bearer token file: %w", err)
+				return
+			}
+			p.bearerToken = strings.TrimSpace(string(tok))
+		}
+		p.sharedHTTP = &http.Client{
+			Timeout:   stallLogProbeTimeout,
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	})
+	return p.sharedHTTP, p.initErr
 }
 
 type promQueryResponse struct {
 	Status string `json:"status"`
 	Data   struct {
 		Result []struct {
-			Value []any `json:"value"`
+			Metric map[string]string `json:"metric"`
+			Value  []any             `json:"value"`
 		} `json:"result"`
 	} `json:"data"`
 }
 
-// MaxGPUUtilization queries max(DCGM_FI_DEV_GPU_UTIL{namespace=...,pod=~...}).
-func (p *PrometheusGPUReader) MaxGPUUtilization(ctx context.Context, namespace string, podNames []string) (float64, bool, error) {
-	if p == nil || strings.TrimSpace(p.BaseURL) == "" || len(podNames) == 0 {
-		return 0, false, nil
+func (p *PrometheusGPUReader) query(ctx context.Context, expr string) (*promQueryResponse, error) {
+	hc, err := p.httpClient()
+	if err != nil {
+		return nil, err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, stallLogProbeTimeout)
 	defer cancel()
 
-	// Escape pod names into a safe exact alternation regex (K8s pod names only contain [a-z0-9-.]).
+	endpoint := strings.TrimRight(p.BaseURL, "/") + "/api/v1/query"
+	form := url.Values{"query": {expr}}.Encode()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, endpoint, strings.NewReader(form))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if p.bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+p.bearerToken)
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("prometheus query HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	var parsed promQueryResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	if parsed.Status != "success" {
+		return nil, fmt.Errorf("prometheus query returned status %q", parsed.Status)
+	}
+	return &parsed, nil
+}
+
+// MaxGPUUtilization queries max(DCGM_FI_DEV_GPU_UTIL{namespace=...,pod=~...}) via HTTP POST.
+func (p *PrometheusGPUReader) MaxGPUUtilization(ctx context.Context, namespace string, podNames []string) (float64, bool, error) {
+	if p == nil || strings.TrimSpace(p.BaseURL) == "" || len(podNames) == 0 {
+		return 0, false, nil
+	}
 	escaped := make([]string, 0, len(podNames))
 	for _, name := range podNames {
 		escaped = append(escaped, strings.ReplaceAll(name, ".", `\.`))
 	}
 	expr := fmt.Sprintf(`max(DCGM_FI_DEV_GPU_UTIL{namespace=%q,pod=~%q})`, namespace, strings.Join(escaped, "|"))
-
-	endpoint := strings.TrimRight(p.BaseURL, "/") + "/api/v1/query?query=" + url.QueryEscape(expr)
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
+	parsed, err := p.query(ctx, expr)
+	if err != nil || len(parsed.Data.Result) == 0 || len(parsed.Data.Result[0].Value) < 2 {
 		return 0, false, err
-	}
-	hc := p.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: stallLogProbeTimeout}
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return 0, false, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return 0, false, fmt.Errorf("prometheus query HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return 0, false, err
-	}
-	var parsed promQueryResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return 0, false, err
-	}
-	if parsed.Status != "success" || len(parsed.Data.Result) == 0 || len(parsed.Data.Result[0].Value) < 2 {
-		return 0, false, nil
 	}
 	valStr, ok := parsed.Data.Result[0].Value[1].(string)
 	if !ok {
@@ -119,9 +215,36 @@ func (p *PrometheusGPUReader) MaxGPUUtilization(ctx context.Context, namespace s
 	}
 	val, err := strconv.ParseFloat(valStr, 64)
 	if err != nil {
-		return 0, false, err
+		return 0, false, nil
 	}
 	return val, true, nil
+}
+
+// BatchPodGPUUtilization fetches per-pod max SM utilization across the cluster in ONE query.
+func (p *PrometheusGPUReader) BatchPodGPUUtilization(ctx context.Context) (map[string]float64, error) {
+	if p == nil || strings.TrimSpace(p.BaseURL) == "" {
+		return nil, nil
+	}
+	parsed, err := p.query(ctx, `max by (namespace, pod) (DCGM_FI_DEV_GPU_UTIL)`)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]float64, len(parsed.Data.Result))
+	for _, r := range parsed.Data.Result {
+		ns := r.Metric["namespace"]
+		pod := r.Metric["pod"]
+		if ns == "" || pod == "" || len(r.Value) < 2 {
+			continue
+		}
+		valStr, ok := r.Value[1].(string)
+		if !ok {
+			continue
+		}
+		if val, err := strconv.ParseFloat(valStr, 64); err == nil {
+			out[ns+"/"+pod] = val
+		}
+	}
+	return out, nil
 }
 
 // KubeLogTimestampReader implements LogTimestampReader using a Kubernetes Clientset.
@@ -130,7 +253,7 @@ type KubeLogTimestampReader struct {
 }
 
 // LastLogTimestamp requests the single most recent log line with RFC3339 timestamps
-// under a strict 2s timeout so an unresponsive kubelet never stalls reconcile workers.
+// under a strict 2s timeout.
 func (k *KubeLogTimestampReader) LastLogTimestamp(ctx context.Context, namespace, podName, container string) (time.Time, bool, error) {
 	if k == nil || k.Client == nil {
 		return time.Time{}, false, nil
@@ -175,10 +298,23 @@ type stallProbeEntry struct {
 	lastGPUProbed    time.Time
 	gpuIdleSince     time.Time
 	lastObservedUtil float64
+	gpuRecovered     bool
+	logStalled       bool
+	logSummary       string
+	gpuIdle          bool
+	gpuSummary       string
 }
 
-// stallTracker is a bounded O(1) LRU cache for stall & GPU-idle probe state plus a
-// per-node / Prometheus short-circuit breaker.
+type stallOutcome struct {
+	detected     bool
+	reason       string
+	summary      string
+	gpuRecovered bool
+	requeueAfter time.Duration
+}
+
+// stallTracker is a bounded O(1) LRU cache for stall & GPU-idle probe state plus
+// a bounded per-node / Prometheus short-circuit breaker.
 type stallTracker struct {
 	mu           sync.Mutex
 	entries      map[string]*list.Element
@@ -261,7 +397,172 @@ func (s *stallTracker) tripNode(node string, now time.Time) {
 	if s.nodeCoolDown == nil {
 		s.nodeCoolDown = make(map[string]time.Time, 16)
 	}
+	if len(s.nodeCoolDown) >= nodeCoolDownCapacity {
+		for k, until := range s.nodeCoolDown {
+			if now.After(until) {
+				delete(s.nodeCoolDown, k)
+			}
+		}
+		if len(s.nodeCoolDown) >= nodeCoolDownCapacity {
+			clear(s.nodeCoolDown)
+		}
+	}
 	s.nodeCoolDown[node] = now.Add(nodeCircuitOpenWindow)
+}
+
+// TelemetryProber runs log-inactivity and batch DCGM GPU-idle polling off the
+// Reconcile hot path, pushing GenericEvents only when a task transitions.
+type TelemetryProber struct {
+	Client       client.Reader
+	LogReader    LogTimestampReader
+	GPUReader    GPUUtilizationReader
+	Events       chan<- event.GenericEvent
+	ShardCount   int
+	ShardID      int
+	TickInterval time.Duration
+	Now          func() time.Time
+
+	tracker      stallTracker
+	batchSnap    atomic.Pointer[map[string]float64]
+	batchChecked atomic.Int64
+}
+
+// Start implements manager.Runnable so controller-runtime manages graceful shutdown.
+func (p *TelemetryProber) Start(ctx context.Context) error {
+	interval := p.TickInterval
+	if interval <= 0 {
+		interval = proberTickInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			p.sweepOnce(ctx)
+		}
+	}
+}
+
+func (p *TelemetryProber) now() time.Time {
+	if p.Now != nil {
+		return p.Now()
+	}
+	return time.Now()
+}
+
+func (p *TelemetryProber) sweepOnce(ctx context.Context) {
+	if p.Client == nil {
+		return
+	}
+	now := p.now()
+	var tasks trainjobv1alpha1.TrainTaskList
+	if err := p.Client.List(ctx, &tasks); err != nil {
+		log.FromContext(ctx).V(1).Info("TelemetryProber failed to list TrainTasks", "err", err)
+		return
+	}
+
+	var candidates []*trainjobv1alpha1.TrainTask
+	needGPU := false
+	for i := range tasks.Items {
+		tk := &tasks.Items[i]
+		if !OwnsShard(tk.Namespace, tk.Name, p.ShardCount, p.ShardID) {
+			continue
+		}
+		cfg := tk.Spec.FaultTolerance.StallDetection
+		if tk.Status.Phase != trainjobv1alpha1.PhaseRunning || cfg == nil || !cfg.Enabled {
+			p.tracker.delete(tk.Namespace + "/" + tk.Name)
+			continue
+		}
+		candidates = append(candidates, tk)
+		if minUtil, _ := effectiveGPUIdleThreshold(cfg); minUtil > 0 {
+			needGPU = true
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	if needGPU {
+		if batchReader, ok := p.GPUReader.(BatchGPUUtilizationReader); ok && !p.tracker.isNodeOpen(promCircuitKey, now) {
+			snap, err := batchReader.BatchPodGPUUtilization(ctx)
+			if err != nil {
+				p.tracker.tripNode(promCircuitKey, now)
+			} else if snap != nil {
+				p.batchSnap.Store(&snap)
+				p.batchChecked.Store(now.UnixNano())
+			}
+		}
+	}
+
+	_ = runBounded(ctx, len(candidates), proberWorkerCount, func(ctx context.Context, idx int) error {
+		tk := candidates[idx]
+		p.probeTask(ctx, tk, now)
+		return nil
+	})
+}
+
+func (p *TelemetryProber) probeTask(ctx context.Context, tk *trainjobv1alpha1.TrainTask, now time.Time) {
+	taskKey := tk.Namespace + "/" + tk.Name
+	roundKey := fmt.Sprintf("%d-%d", tk.Spec.RunID, tk.Status.Round)
+	prev, hadPrev := p.tracker.get(taskKey, roundKey)
+
+	var pods corev1.PodList
+	roundStr := strconv.Itoa(int(tk.Status.Round))
+	if err := p.Client.List(ctx, &pods, client.InNamespace(tk.Namespace), client.MatchingLabels{
+		taskLabel:  tk.Name,
+		roundLabel: roundStr,
+	}); err != nil || len(pods.Items) == 0 {
+		return
+	}
+
+	entry := prev
+	if !hadPrev {
+		base := now
+		if tk.Status.SegmentStartedAt != nil {
+			base = tk.Status.SegmentStartedAt.Time
+		}
+		entry = stallProbeEntry{roundKey: roundKey, lastActive: base}
+	}
+
+	probeLogStallInto(ctx, &p.tracker, p.LogReader, tk, pods.Items, now, &entry)
+	probeGPUIdleInto(ctx, &p.tracker, p.GPUReader, p.batchSnap.Load(), tk, pods.Items, now, &entry)
+	p.tracker.set(taskKey, entry)
+
+	shouldWake := (entry.logStalled && !prev.logStalled) ||
+		(entry.gpuIdle && !prev.gpuIdle) ||
+		(entry.gpuRecovered && !prev.gpuRecovered)
+	if shouldWake && p.Events != nil {
+		select {
+		case p.Events <- event.GenericEvent{Object: tk.DeepCopy()}:
+		default:
+		}
+	}
+}
+
+// Snapshot returns the latest asynchronous probe outcome in O(1) without blocking Reconcile.
+func (p *TelemetryProber) Snapshot(task *trainjobv1alpha1.TrainTask) stallOutcome {
+	taskKey := task.Namespace + "/" + task.Name
+	roundKey := fmt.Sprintf("%d-%d", task.Spec.RunID, task.Status.Round)
+	entry, ok := p.tracker.get(taskKey, roundKey)
+	if !ok {
+		return stallOutcome{}
+	}
+	out := stallOutcome{gpuRecovered: entry.gpuRecovered}
+	if entry.logStalled {
+		out.detected = true
+		out.reason = trainjobv1alpha1.ReasonStallDetected
+		out.summary = entry.logSummary
+		return out
+	}
+	if entry.gpuIdle {
+		out.detected = true
+		out.reason = trainjobv1alpha1.ReasonGPUIdleDetected
+		out.summary = entry.gpuSummary
+		return out
+	}
+	return out
 }
 
 func effectiveStallThreshold(spec *trainjobv1alpha1.StallDetectionSpec) time.Duration {
@@ -286,140 +587,24 @@ func effectiveGPUIdleThreshold(spec *trainjobv1alpha1.StallDetectionSpec) (float
 	return float64(*spec.MinGPUUtilizationPercent), time.Duration(sec) * time.Second
 }
 
-// checkStall evaluates both log-inactivity stall and DCGM GPU-idle governance.
-// Returns (detected, reason, summary, nextRequeueAfter).
-func (r *TrainTaskReconciler) checkStall(ctx context.Context, task *trainjobv1alpha1.TrainTask,
-	pods []corev1.Pod, now time.Time) (bool, string, string, time.Duration) {
+// evaluateStall reads the O(1) async TelemetryProber snapshot when configured,
+// or falls back to synchronous evaluation for direct unit-test injection.
+func (r *TrainTaskReconciler) evaluateStall(
+	ctx context.Context,
+	task *trainjobv1alpha1.TrainTask,
+	pods []corev1.Pod,
+	now time.Time,
+) stallOutcome {
 	cfg := task.Spec.FaultTolerance.StallDetection
 	if cfg == nil || !cfg.Enabled || len(pods) == 0 {
-		return false, "", "", 0
+		return stallOutcome{}
 	}
-
-	var nextRequeue time.Duration
-	updateRequeue := func(d time.Duration) {
-		if d > 0 && (nextRequeue == 0 || d < nextRequeue) {
-			nextRequeue = d
-		}
-	}
-
-	if stalled, summary, rq := r.checkLogStall(ctx, task, pods, now); stalled {
-		return true, trainjobv1alpha1.ReasonStallDetected, summary, 0
-	} else {
-		updateRequeue(rq)
-	}
-
-	if idle, summary, rq := r.checkGPUIdle(ctx, task, pods, now); idle {
-		return true, trainjobv1alpha1.ReasonGPUIdleDetected, summary, 0
-	} else {
-		updateRequeue(rq)
-	}
-
-	return false, "", "", nextRequeue
-}
-
-func (r *TrainTaskReconciler) checkLogStall(ctx context.Context, task *trainjobv1alpha1.TrainTask,
-	pods []corev1.Pod, now time.Time) (bool, string, time.Duration) {
-	cfg := task.Spec.FaultTolerance.StallDetection
-	threshold := effectiveStallThreshold(cfg)
-	if threshold <= 0 || r.LogTimestampReader == nil || len(pods) == 0 {
-		return false, "", 0
+	if r.TelemetryProber != nil {
+		return r.TelemetryProber.Snapshot(task)
 	}
 
 	taskKey := task.Namespace + "/" + task.Name
 	roundKey := fmt.Sprintf("%d-%d", task.Spec.RunID, task.Status.Round)
-	probeInterval := min(max(threshold/3, 15*time.Second), 5*time.Minute)
-
-	baseActive := now
-	if task.Status.SegmentStartedAt != nil {
-		baseActive = task.Status.SegmentStartedAt.Time
-	}
-
-	entry, hasEntry := r.stall.get(taskKey, roundKey)
-	if !hasEntry {
-		entry = stallProbeEntry{roundKey: roundKey, lastActive: baseActive}
-	}
-
-	if !entry.lastProbed.IsZero() && now.Sub(entry.lastProbed) < probeInterval && now.Sub(entry.lastActive) < threshold {
-		remaining := threshold - now.Sub(entry.lastActive)
-		return false, "", min(probeInterval, max(remaining, time.Second))
-	}
-
-	var newest time.Time
-	var anyFound bool
-	rank0 := selectRank0Pod(pods)
-	if rank0 != nil {
-		if r.stall.isNodeOpen(rank0.Spec.NodeName, now) {
-			return false, "", probeInterval
-		}
-		ts, ok, err := r.LogTimestampReader.LastLogTimestamp(ctx, task.Namespace, rank0.Name, render.NodeContainerName)
-		if err != nil {
-			r.stall.tripNode(rank0.Spec.NodeName, now)
-			return false, "", probeInterval
-		}
-		if ok {
-			newest = ts
-			anyFound = true
-		}
-	}
-
-	refTime := baseActive
-	if anyFound && newest.After(refTime) {
-		refTime = newest
-	}
-	if entry.lastActive.After(refTime) {
-		refTime = entry.lastActive
-	}
-
-	if now.Sub(refTime) >= threshold {
-		for i := range pods {
-			p := &pods[i]
-			if rank0 != nil && p.Name == rank0.Name {
-				continue
-			}
-			if r.stall.isNodeOpen(p.Spec.NodeName, now) {
-				return false, "", probeInterval
-			}
-			ts, ok, err := r.LogTimestampReader.LastLogTimestamp(ctx, task.Namespace, p.Name, render.NodeContainerName)
-			if err != nil {
-				r.stall.tripNode(p.Spec.NodeName, now)
-				return false, "", probeInterval
-			}
-			if ok && ts.After(refTime) {
-				refTime = ts
-			}
-		}
-	}
-
-	entry.lastProbed = now
-	entry.lastActive = refTime
-	r.stall.set(taskKey, entry)
-
-	idle := now.Sub(refTime)
-	if idle >= threshold {
-		if cfg.Action != stallActionWarn {
-			r.stall.delete(taskKey)
-		}
-		summary := fmt.Sprintf("stall detected: no worker log output for %s (threshold %s)",
-			idle.Truncate(time.Second), threshold)
-		return true, summary, 0
-	}
-
-	remaining := threshold - idle
-	return false, "", min(probeInterval, max(remaining, time.Second))
-}
-
-func (r *TrainTaskReconciler) checkGPUIdle(ctx context.Context, task *trainjobv1alpha1.TrainTask,
-	pods []corev1.Pod, now time.Time) (bool, string, time.Duration) {
-	cfg := task.Spec.FaultTolerance.StallDetection
-	minUtil, idleWindow := effectiveGPUIdleThreshold(cfg)
-	if minUtil <= 0 || idleWindow <= 0 || r.GPUUtilizationReader == nil {
-		return false, "", 0
-	}
-
-	taskKey := task.Namespace + "/" + task.Name
-	roundKey := fmt.Sprintf("%d-%d", task.Spec.RunID, task.Status.Round)
-	probeInterval := min(max(idleWindow/3, 15*time.Second), 5*time.Minute)
-
 	entry, hasEntry := r.stall.get(taskKey, roundKey)
 	if !hasEntry {
 		base := now
@@ -429,58 +614,193 @@ func (r *TrainTaskReconciler) checkGPUIdle(ctx context.Context, task *trainjobv1
 		entry = stallProbeEntry{roundKey: roundKey, lastActive: base}
 	}
 
-	if !entry.lastGPUProbed.IsZero() && now.Sub(entry.lastGPUProbed) < probeInterval {
-		if entry.gpuIdleSince.IsZero() {
-			return false, "", probeInterval
-		}
-		rem := idleWindow - now.Sub(entry.gpuIdleSince)
-		if rem > 0 {
-			return false, "", min(probeInterval, rem)
-		}
-	}
-
-	if r.stall.isNodeOpen(promCircuitKey, now) {
-		return false, "", probeInterval
-	}
-
-	podNames := make([]string, 0, len(pods))
-	for i := range pods {
-		podNames = append(podNames, pods[i].Name)
-	}
-	util, found, err := r.GPUUtilizationReader.MaxGPUUtilization(ctx, task.Namespace, podNames)
-	if err != nil {
-		r.stall.tripNode(promCircuitKey, now)
-		return false, "", probeInterval
-	}
-	entry.lastGPUProbed = now
-	if !found {
-		r.stall.set(taskKey, entry)
-		return false, "", probeInterval
-	}
-	entry.lastObservedUtil = util
-
-	if util >= minUtil {
-		entry.gpuIdleSince = time.Time{}
-		r.stall.set(taskKey, entry)
-		return false, "", probeInterval
-	}
-
-	if entry.gpuIdleSince.IsZero() {
-		entry.gpuIdleSince = now
-	}
+	rqLog := probeLogStallInto(ctx, &r.stall, r.LogTimestampReader, task, pods, now, &entry)
+	rqGPU := probeGPUIdleInto(ctx, &r.stall, r.GPUUtilizationReader, nil, task, pods, now, &entry)
 	r.stall.set(taskKey, entry)
 
-	idleDur := now.Sub(entry.gpuIdleSince)
-	if idleDur >= idleWindow {
+	out := stallOutcome{gpuRecovered: entry.gpuRecovered}
+	if rqLog > 0 {
+		out.requeueAfter = rqLog
+	}
+	if rqGPU > 0 && (out.requeueAfter == 0 || rqGPU < out.requeueAfter) {
+		out.requeueAfter = rqGPU
+	}
+
+	if entry.logStalled {
 		if cfg.Action != stallActionWarn {
 			r.stall.delete(taskKey)
 		}
-		summary := fmt.Sprintf("GPU idle detected: max SM utilization %.1f%% < %.0f%% for %s",
-			util, minUtil, idleDur.Truncate(time.Second))
-		return true, summary, 0
+		out.detected = true
+		out.reason = trainjobv1alpha1.ReasonStallDetected
+		out.summary = entry.logSummary
+		return out
+	}
+	if entry.gpuIdle {
+		if cfg.Action != stallActionWarn {
+			r.stall.delete(taskKey)
+		}
+		out.detected = true
+		out.reason = trainjobv1alpha1.ReasonGPUIdleDetected
+		out.summary = entry.gpuSummary
+		return out
+	}
+	return out
+}
+
+func probeLogStallInto(
+	ctx context.Context,
+	tracker *stallTracker,
+	reader LogTimestampReader,
+	task *trainjobv1alpha1.TrainTask,
+	pods []corev1.Pod,
+	now time.Time,
+	entry *stallProbeEntry,
+) time.Duration {
+	cfg := task.Spec.FaultTolerance.StallDetection
+	threshold := effectiveStallThreshold(cfg)
+	if threshold <= 0 || reader == nil || len(pods) == 0 {
+		return 0
+	}
+	probeInterval := min(max(threshold/3, 15*time.Second), 5*time.Minute)
+	if !entry.lastProbed.IsZero() && now.Sub(entry.lastProbed) < probeInterval && now.Sub(entry.lastActive) < threshold {
+		remaining := threshold - now.Sub(entry.lastActive)
+		return min(probeInterval, max(remaining, time.Second))
 	}
 
-	return false, "", min(probeInterval, max(idleWindow-idleDur, time.Second))
+	baseActive := entry.lastActive
+	if baseActive.IsZero() {
+		baseActive = now
+	}
+	refTime := baseActive
+
+	rank0 := selectRank0Pod(pods)
+	if rank0 != nil {
+		if tracker.isNodeOpen(rank0.Spec.NodeName, now) {
+			return probeInterval
+		}
+		ts, ok, err := reader.LastLogTimestamp(ctx, task.Namespace, rank0.Name, render.NodeContainerName)
+		if err != nil {
+			tracker.tripNode(rank0.Spec.NodeName, now)
+			return probeInterval
+		}
+		if ok && ts.After(refTime) {
+			refTime = ts
+		}
+	}
+
+	if now.Sub(refTime) >= threshold {
+		for i := range pods {
+			p := &pods[i]
+			if rank0 != nil && p.Name == rank0.Name {
+				continue
+			}
+			if tracker.isNodeOpen(p.Spec.NodeName, now) {
+				return probeInterval
+			}
+			ts, ok, err := reader.LastLogTimestamp(ctx, task.Namespace, p.Name, render.NodeContainerName)
+			if err != nil {
+				tracker.tripNode(p.Spec.NodeName, now)
+				return probeInterval
+			}
+			if ok && ts.After(refTime) {
+				refTime = ts
+			}
+		}
+	}
+
+	entry.lastProbed = now
+	entry.lastActive = refTime
+	idle := now.Sub(refTime)
+	if idle >= threshold {
+		entry.logStalled = true
+		entry.logSummary = fmt.Sprintf("stall detected: no worker log output for %s (threshold %s)",
+			idle.Truncate(time.Second), threshold)
+		return 0
+	}
+	entry.logStalled = false
+	entry.logSummary = ""
+	return min(probeInterval, max(threshold-idle, time.Second))
+}
+
+func probeGPUIdleInto(
+	ctx context.Context,
+	tracker *stallTracker,
+	reader GPUUtilizationReader,
+	batchSnap *map[string]float64,
+	task *trainjobv1alpha1.TrainTask,
+	pods []corev1.Pod,
+	now time.Time,
+	entry *stallProbeEntry,
+) time.Duration {
+	cfg := task.Spec.FaultTolerance.StallDetection
+	minUtil, idleWindow := effectiveGPUIdleThreshold(cfg)
+	if minUtil <= 0 || idleWindow <= 0 || (reader == nil && batchSnap == nil) {
+		return 0
+	}
+	probeInterval := min(max(idleWindow/3, 15*time.Second), 5*time.Minute)
+	if !entry.lastGPUProbed.IsZero() && now.Sub(entry.lastGPUProbed) < probeInterval {
+		if entry.gpuIdleSince.IsZero() {
+			return probeInterval
+		}
+		if rem := idleWindow - now.Sub(entry.gpuIdleSince); rem > 0 {
+			return min(probeInterval, rem)
+		}
+	}
+
+	var util float64
+	var found bool
+	if batchSnap != nil {
+		for i := range pods {
+			if v, ok := (*batchSnap)[task.Namespace+"/"+pods[i].Name]; ok {
+				if !found || v > util {
+					util = v
+					found = true
+				}
+			}
+		}
+	} else {
+		if tracker.isNodeOpen(promCircuitKey, now) {
+			return probeInterval
+		}
+		podNames := make([]string, 0, len(pods))
+		for i := range pods {
+			podNames = append(podNames, pods[i].Name)
+		}
+		var err error
+		util, found, err = reader.MaxGPUUtilization(ctx, task.Namespace, podNames)
+		if err != nil {
+			tracker.tripNode(promCircuitKey, now)
+			return probeInterval
+		}
+	}
+
+	entry.lastGPUProbed = now
+	if !found {
+		return probeInterval
+	}
+	entry.lastObservedUtil = util
+	if util >= minUtil {
+		entry.gpuRecovered = !entry.gpuIdleSince.IsZero() || entry.gpuIdle
+		entry.gpuIdleSince = time.Time{}
+		entry.gpuIdle = false
+		entry.gpuSummary = ""
+		return probeInterval
+	}
+
+	entry.gpuRecovered = false
+	if entry.gpuIdleSince.IsZero() {
+		entry.gpuIdleSince = now
+	}
+	idleDur := now.Sub(entry.gpuIdleSince)
+	if idleDur >= idleWindow {
+		entry.gpuIdle = true
+		entry.gpuSummary = fmt.Sprintf("GPU idle detected: max SM utilization %.1f%% < %.0f%% for %s",
+			util, minUtil, idleDur.Truncate(time.Second))
+		return 0
+	}
+	entry.gpuIdle = false
+	entry.gpuSummary = ""
+	return min(probeInterval, max(idleWindow-idleDur, time.Second))
 }
 
 func selectRank0Pod(pods []corev1.Pod) *corev1.Pod {

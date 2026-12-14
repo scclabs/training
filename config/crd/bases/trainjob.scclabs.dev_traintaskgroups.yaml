@@ -269,6 +269,7 @@ spec:
                                   s3://bucket/prefix or tos://bucket/prefix) mounted
                                   via CSI.
                                 maxLength: 512
+                                pattern: ^[a-z][a-z0-9+.-]*://[^\s/@]+(/[^\s]*)?$
                                 type: string
                             required:
                             - name
@@ -299,11 +300,15 @@ spec:
                             retainOnFailureSeconds:
                               description: |-
                                 RetainOnFailureSeconds keeps a failed worker container alive for up to this
-                                duration (60-14400s) so engineers can exec in to inspect core dumps, logs, or GPU state.
+                                duration (0 or 60-14400s) so engineers can exec in to inspect core dumps, logs, or GPU state.
                               format: int64
                               maximum: 14400
                               minimum: 0
                               type: integer
+                              x-kubernetes-validations:
+                              - message: retainOnFailureSeconds must be 0 or between
+                                  60 and 14400
+                                rule: self == 0 || (self >= 60 && self <= 14400)
                           type: object
                         description:
                           maxLength: 200
@@ -898,6 +903,12 @@ spec:
                             - image
                             - name
                             type: object
+                            x-kubernetes-validations:
+                            - message: initContainer.env cannot override reserved
+                                platform variables or PET_* variables
+                              rule: '!has(self.env) || self.env.all(e, !(e.name in
+                                [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR''])
+                                && !e.name.startsWith(''PET_''))'
                           maxItems: 4
                           type: array
                         instanceTypeRef:
@@ -910,12 +921,13 @@ spec:
                           type: integer
                         modelMounts:
                           items:
-                            description: ModelMountSpec references a warmed ModelHub
-                              cache to mount read-only.
+                            description: |-
+                              ModelMountSpec references an external model cache to mount read-only when the optional
+                              model catalog adapter is enabled.
                             properties:
                               modelCache:
-                                description: ModelCache is the ModelCache name to
-                                  mount.
+                                description: ModelCache is the model cache resource
+                                  name to mount.
                                 maxLength: 253
                                 minLength: 1
                                 type: string
@@ -926,7 +938,7 @@ spec:
                                 pattern: ^/[^ ]*$
                                 type: string
                               namespace:
-                                description: Namespace of the ModelCache; defaults
+                                description: Namespace of the model cache; defaults
                                   to the TrainTask namespace.
                                 maxLength: 63
                                 type: string
@@ -1354,6 +1366,12 @@ spec:
                             - name
                             - replicas
                             type: object
+                            x-kubernetes-validations:
+                            - message: role.env cannot override reserved platform
+                                variables or PET_* variables
+                              rule: '!has(self.env) || self.env.all(e, !(e.name in
+                                [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR''])
+                                && !e.name.startsWith(''PET_''))'
                           maxItems: 8
                           type: array
                         runtimeClassName:
@@ -1733,6 +1751,12 @@ spec:
                             - image
                             - name
                             type: object
+                            x-kubernetes-validations:
+                            - message: sidecar.env cannot override reserved platform
+                                variables or PET_* variables
+                              rule: '!has(self.env) || self.env.all(e, !(e.name in
+                                [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR''])
+                                && !e.name.startsWith(''PET_''))'
                           maxItems: 4
                           type: array
                         terminationGracePeriodSeconds:
@@ -1963,8 +1987,8 @@ spec:
                     maxItems: 32
                     type: array
                   datasetMounts:
-                    description: DatasetMounts mounts S3/TOS CSI datasets or dataset
-                      PVCs into every worker (read-only by default).
+                    description: DatasetMounts mounts object-storage CSI datasets
+                      or dataset PVCs into every worker (read-only by default).
                     items:
                       description: DatasetMountSpec mounts an object-storage dataset
                         (S3/TOS URI via CSI) or PVC read-only by default.
@@ -2006,6 +2030,7 @@ spec:
                           description: URI is an object-storage location (e.g. s3://bucket/prefix
                             or tos://bucket/prefix) mounted via CSI.
                           maxLength: 512
+                          pattern: ^[a-z][a-z0-9+.-]*://[^\s/@]+(/[^\s]*)?$
                           type: string
                       required:
                       - name
@@ -2036,11 +2061,15 @@ spec:
                       retainOnFailureSeconds:
                         description: |-
                           RetainOnFailureSeconds keeps a failed worker container alive for up to this
-                          duration (60-14400s) so engineers can exec in to inspect core dumps, logs, or GPU state.
+                          duration (0 or 60-14400s) so engineers can exec in to inspect core dumps, logs, or GPU state.
                         format: int64
                         maximum: 14400
                         minimum: 0
                         type: integer
+                        x-kubernetes-validations:
+                        - message: retainOnFailureSeconds must be 0 or between 60
+                            and 14400
+                          rule: self == 0 || (self >= 60 && self <= 14400)
                     type: object
                   description:
                     description: Description is a free-form note, at most 200 characters.
@@ -2287,7 +2316,7 @@ spec:
                     description: |-
                       ExcludedNodes declares user-excluded node hostnames (mutable within a runID).
                       Newly added nodes hosting active pods trigger a NodeFailure reschedule and optional
-                      user-sourced Suspected NodeReport.
+                      user-sourced fault report.
                     items:
                       type: string
                     maxItems: 32
@@ -2676,12 +2705,17 @@ spec:
                       - image
                       - name
                       type: object
+                      x-kubernetes-validations:
+                      - message: initContainer.env cannot override reserved platform
+                          variables or PET_* variables
+                        rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR''])
+                          && !e.name.startsWith(''PET_''))'
                     maxItems: 4
                     type: array
                   instanceTypeRef:
                     description: |-
-                      InstanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1 InstanceType flavor.
-                      Resolved in memory without mutating spec; effective shape is recorded in status.
+                      InstanceTypeRef names an optional cluster-scoped compute flavor resolved via the
+                      pluggable flavor adapter in memory without mutating spec.
                     maxLength: 63
                     type: string
                   masterPort:
@@ -2692,14 +2726,16 @@ spec:
                     minimum: 1024
                     type: integer
                   modelMounts:
-                    description: ModelMounts mounts warmed ModelHub caches read-only
-                      into every worker.
+                    description: ModelMounts mounts external cached models read-only
+                      via the optional model catalog adapter.
                     items:
-                      description: ModelMountSpec references a warmed ModelHub cache
-                        to mount read-only.
+                      description: |-
+                        ModelMountSpec references an external model cache to mount read-only when the optional
+                        model catalog adapter is enabled.
                       properties:
                         modelCache:
-                          description: ModelCache is the ModelCache name to mount.
+                          description: ModelCache is the model cache resource name
+                            to mount.
                           maxLength: 253
                           minLength: 1
                           type: string
@@ -2710,7 +2746,7 @@ spec:
                           pattern: ^/[^ ]*$
                           type: string
                         namespace:
-                          description: Namespace of the ModelCache; defaults to the
+                          description: Namespace of the model cache; defaults to the
                             TrainTask namespace.
                           maxLength: 63
                           type: string
@@ -2804,7 +2840,7 @@ spec:
                   rdma:
                     description: |-
                       RDMA explicitly enables or disables RDMA devices and networking.
-                      Nil inherits from InstanceType.rdma (or auto-enables for standalone workers > 1 && gpusPerWorker >= 8).
+                      Nil inherits from flavor RDMA (or auto-enables for standalone workers > 1 && gpusPerWorker >= 8).
                     type: boolean
                   resources:
                     default: {}
@@ -3152,6 +3188,11 @@ spec:
                       - name
                       - replicas
                       type: object
+                      x-kubernetes-validations:
+                      - message: role.env cannot override reserved platform variables
+                          or PET_* variables
+                        rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR''])
+                          && !e.name.startsWith(''PET_''))'
                     maxItems: 8
                     type: array
                   runID:
@@ -3543,6 +3584,11 @@ spec:
                       - image
                       - name
                       type: object
+                      x-kubernetes-validations:
+                      - message: sidecar.env cannot override reserved platform variables
+                          or PET_* variables
+                        rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR''])
+                          && !e.name.startsWith(''PET_''))'
                     maxItems: 4
                     type: array
                   suspend:
@@ -3623,8 +3669,8 @@ spec:
                   ttlSecondsAfterFinished:
                     description: |-
                       TTLSecondsAfterFinished cleans up finished round resources (TrainJob,
-                      TrainingRuntime, JobSet, Pods, Services) this many seconds after CompletionTime
-                      while keeping the TrainTask status.
+                      TrainingRuntime, JobSet, Pods, Services, NetworkPolicy) this many seconds after
+                      CompletionTime while keeping the TrainTask status.
                     format: int32
                     minimum: 0
                     type: integer
@@ -3645,6 +3691,9 @@ spec:
             required:
             - members
             type: object
+            x-kubernetes-validations:
+            - message: spec.members names must be unique
+              rule: self.members.all(m, self.members.exists_one(x, x.name == m.name))
           status:
             description: TrainTaskGroupStatus summarizes progress across member TrainTasks.
             properties:

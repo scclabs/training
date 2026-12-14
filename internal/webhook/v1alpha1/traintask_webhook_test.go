@@ -267,6 +267,12 @@ func TestUpdateFreezesStructuralFieldsWithinARun(t *testing.T) {
 		"env": func(tk *trainjobv1alpha1.TrainTask) {
 			tk.Spec.Env = []corev1.EnvVar{{Name: "FOO", Value: "bar"}}
 		},
+		"terminationGracePeriodSeconds": func(tk *trainjobv1alpha1.TrainTask) {
+			tk.Spec.TerminationGracePeriodSeconds = new(int64(120))
+		},
+		"debug.retainOnFailureSeconds": func(tk *trainjobv1alpha1.TrainTask) {
+			tk.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
+		},
 	}
 	for name, fn := range mutators {
 		newTask := mkTask()
@@ -276,17 +282,19 @@ func TestUpdateFreezesStructuralFieldsWithinARun(t *testing.T) {
 		}
 	}
 
-	// Lifecycle and tolerance fields stay mutable within the same runID.
-	newTask := mkTask()
+	// Lifecycle and tolerance fields stay mutable within the same runID (including debug.release).
+	oldWithDebug := mkTask()
+	oldWithDebug.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
+	newTask := oldWithDebug.DeepCopy()
 	newTask.Spec.Description = "updated note"
 	newTask.Spec.Suspend = true
 	newTask.Spec.ResumeToken = "resume-1"
 	newTask.Spec.ExcludedNodes = []string{"gn-01"}
-	newTask.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300, Release: true}
+	newTask.Spec.Debug.Release = true
 	newTask.Spec.FaultTolerance.MaxRestarts = 5
 	ttl := int32(300)
 	newTask.Spec.TTLSecondsAfterFinished = &ttl
-	if _, err := w.ValidateUpdate(context.Background(), oldTask, newTask); err != nil {
+	if _, err := w.ValidateUpdate(context.Background(), oldWithDebug, newTask); err != nil {
 		t.Fatalf("mutable lifecycle/tolerance update rejected: %v", err)
 	}
 }

@@ -21,7 +21,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const (
@@ -30,111 +29,12 @@ const (
 	testFlavorPool   = "bare-metal"
 	testGPUModel     = "NVIDIA-GeForce-RTX-5090"
 	testCPUKey       = "cpu"
-	testMemKey       = "memory"
-	testGPUKey       = "gpu"
-	testRDMAKey      = "rdma"
-	testModeKey      = "mode"
 	testPoolKey      = "scclabs.dev/pool"
 	testEphemeral2Ti = "2Ti"
 	testMem61Gi      = "61Gi"
-	testMem64Gi      = "64Gi"
 )
 
-func flavorObject(spec map[string]any) *unstructured.Unstructured {
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "workspace.scclabs.dev/v1alpha1",
-		"kind":       "InstanceType",
-		"metadata":   map[string]any{"name": testFlavorName},
-		"spec":       spec,
-	}}
-}
-
-func TestParseInstanceType(t *testing.T) {
-	shape, err := ParseInstanceType(flavorObject(map[string]any{
-		testCPUKey:         "125",
-		testMemKey:         testFlavorMemory,
-		testGPUKey:         int64(8),
-		"gpuModel":         testGPUModel,
-		"ephemeralStorage": testEphemeral2Ti,
-		testRDMAKey: map[string]any{
-			testModeKey: RDMAModeHostNetwork,
-			"resources": map[string]any{
-				"rdma/hca": "1",
-			},
-		},
-		"nodeSelector": map[string]any{testPoolKey: testFlavorPool},
-		"tolerations": []any{
-			map[string]any{
-				"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule",
-			},
-			map[string]any{
-				"key": "pool", "operator": "Equal", "value": testGPUKey, "effect": "NoSchedule",
-			},
-		},
-	}))
-	if err != nil {
-		t.Fatalf("ParseInstanceType: %v", err)
-	}
-	if shape.CPU != "125" || shape.GPUs != 8 || shape.GPUModel != testGPUModel || shape.EphemeralStorage != testEphemeral2Ti {
-		t.Fatalf("shape = %+v", shape)
-	}
-	if shape.Memory != testFlavorMemory || shape.NodeSelector[testPoolKey] != testFlavorPool {
-		t.Fatalf("memory = %q selector = %v", shape.Memory, shape.NodeSelector)
-	}
-	if shape.RDMA == nil || shape.RDMA.Mode != RDMAModeHostNetwork {
-		t.Fatalf("rdma = %+v", shape.RDMA)
-	}
-	if q := shape.RDMA.Resources[RDMAKey]; q.Value() != 1 {
-		t.Fatalf("rdma resources = %+v", shape.RDMA.Resources)
-	}
-	if len(shape.Tolerations) != 2 || shape.Tolerations[0].Key != "nvidia.com/gpu" || shape.Tolerations[1].Value != testGPUKey {
-		t.Fatalf("tolerations = %+v", shape.Tolerations)
-	}
-}
-
-func TestParseInstanceTypeCPUOnly(t *testing.T) {
-	shape, err := ParseInstanceType(flavorObject(map[string]any{
-		testCPUKey: "16",
-		testMemKey: testMem61Gi,
-	}))
-	if err != nil {
-		t.Fatalf("ParseInstanceType CPU-only: %v", err)
-	}
-	if shape.CPU != "16" || shape.Memory != testMem61Gi || shape.GPUs != 0 || shape.GPUModel != "" || shape.RDMA != nil {
-		t.Fatalf("shape = %+v", shape)
-	}
-}
-
-func TestParseInstanceTypeRejectsInvalidFields(t *testing.T) {
-	cases := []struct {
-		name string
-		obj  *unstructured.Unstructured
-	}{
-		{"nil", nil},
-		{"missing cpu", flavorObject(map[string]any{testMemKey: testMem64Gi})},
-		{"invalid cpu", flavorObject(map[string]any{testCPUKey: "many", testMemKey: testMem64Gi})},
-		{"invalid memory", flavorObject(map[string]any{testCPUKey: "8", testMemKey: "lots"})},
-		{"negative gpu", flavorObject(map[string]any{testCPUKey: "8", testMemKey: testMem64Gi, testGPUKey: int64(-1)})},
-		{"legacy bool rdma", flavorObject(map[string]any{testCPUKey: "8", testMemKey: testMem64Gi, testRDMAKey: true})},
-		{"invalid rdma mode", flavorObject(map[string]any{
-			testCPUKey: "8", testMemKey: testMem64Gi,
-			testRDMAKey: map[string]any{testModeKey: "Warp", "resources": map[string]any{"rdma/hca": "1"}},
-		})},
-		{"empty rdma resources", flavorObject(map[string]any{
-			testCPUKey: "8", testMemKey: testMem64Gi,
-			testRDMAKey: map[string]any{testModeKey: RDMAModeHostNetwork},
-		})},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ParseInstanceType(tc.obj); err == nil {
-				t.Fatalf("case %q accepted invalid InstanceType", tc.name)
-			}
-		})
-	}
-}
-
-func TestApplyInstanceTypeShapeDoesNotMutateInputAndOverridesCPUZeroGPU(t *testing.T) {
+func TestApplyFlavorShapeDoesNotMutateInputAndOverridesCPUZeroGPU(t *testing.T) {
 	tk := task(4, 1)
 	tk.Spec.GPUType = "old-gpu"
 	tk.Spec.NodeSelector = map[string]string{testPoolKey: "explicit", "zone": "z1"}
@@ -142,7 +42,7 @@ func TestApplyInstanceTypeShapeDoesNotMutateInputAndOverridesCPUZeroGPU(t *testi
 
 	// Pure CPU flavor (gpu=0) must override the default 1 GPU and clear GPUType,
 	// without mutating the input task.
-	cpuOut := ApplyInstanceTypeShape(tk, InstanceTypeShape{
+	cpuOut := ApplyFlavorShape(tk, FlavorShape{
 		CPU:          "16",
 		Memory:       testMem61Gi,
 		GPUs:         0,
@@ -166,14 +66,14 @@ func TestApplyInstanceTypeShapeDoesNotMutateInputAndOverridesCPUZeroGPU(t *testi
 	}
 }
 
-func TestInstanceTypeRDMAAndEphemeralStorageRendering(t *testing.T) {
-	flavor := &InstanceTypeShape{
+func TestFlavorRDMAAndEphemeralStorageRendering(t *testing.T) {
+	flavor := &FlavorShape{
 		CPU:              "125",
 		Memory:           testFlavorMemory,
 		GPUs:             8,
 		GPUModel:         testGPUModel,
 		EphemeralStorage: testEphemeral2Ti,
-		RDMA: &InstanceTypeRDMA{
+		RDMA: &RDMAProfile{
 			Mode: RDMAModeMultus,
 			Resources: corev1.ResourceList{
 				"rdma/roce_hca": resource.MustParse("2"),
@@ -184,12 +84,12 @@ func TestInstanceTypeRDMAAndEphemeralStorageRendering(t *testing.T) {
 		},
 	}
 
-	// With single-source RDMA precedence: InstanceType.RDMA enables Multus RDMA
+	// With single-source RDMA precedence: flavor.RDMA enables Multus RDMA
 	// automatically when spec.rdma is nil, and explicit spec.rdma=false disables it.
 	tkNoRDMA := task(2, 1)
 	tkNoRDMA.Spec.InstanceTypeRef = testFlavorName
 	tkNoRDMA.Spec.RDMA = new(false)
-	effNoRDMA := ApplyInstanceTypeShape(tkNoRDMA, *flavor)
+	effNoRDMA := ApplyFlavorShape(tkNoRDMA, *flavor)
 	rtNoRDMA := TrainingRuntime(effNoRDMA, Round{RunID: 1, Round: 1, Flavor: flavor}, Options{})
 	podNoRDMA := rtNoRDMA.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template
 	if podNoRDMA.Spec.HostNetwork {
@@ -206,7 +106,7 @@ func TestInstanceTypeRDMAAndEphemeralStorageRendering(t *testing.T) {
 	// are injected automatically without enabling hostNetwork or requiring hidden labels.
 	tkRDMA := task(2, 1)
 	tkRDMA.Spec.InstanceTypeRef = testFlavorName
-	effRDMA := ApplyInstanceTypeShape(tkRDMA, *flavor)
+	effRDMA := ApplyFlavorShape(tkRDMA, *flavor)
 	rtRDMA := TrainingRuntime(effRDMA, Round{RunID: 1, Round: 1, Flavor: flavor}, Options{})
 	podRDMA := rtRDMA.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template
 	if podRDMA.Spec.HostNetwork {
