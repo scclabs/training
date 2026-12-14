@@ -21,6 +21,18 @@ rules:
   - get
 - apiGroups:
   - ""
+  resources:
+  - services
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
   - events.k8s.io
   resources:
   - events
@@ -89,7 +101,6 @@ rules:
 - apiGroups:
   - trainjob.scclabs.dev
   resources:
-  - benchmarksuites
   - traintaskgroups
   verbs:
   - get
@@ -98,7 +109,6 @@ rules:
 - apiGroups:
   - trainjob.scclabs.dev
   resources:
-  - benchmarksuites/finalizers
   - traintaskgroups/finalizers
   - traintasks/finalizers
   verbs:
@@ -106,7 +116,6 @@ rules:
 - apiGroups:
   - trainjob.scclabs.dev
   resources:
-  - benchmarksuites/status
   - traintaskgroups/status
   - traintasks/status
   verbs:

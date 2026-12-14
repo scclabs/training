@@ -1,0 +1,59 @@
+# 多角色异构 + Leader 完成策略 + 端口暴露 Service + 原生 Sidecar（leaderOnly）。
+# 期望：
+#   - head (1 replica) 暴露 8080，leaderOnly sidecar 暴露 8081；worker (2 replicas) 不带 sidecar 且一直 sleep
+#   - 控制器自动创建 ClusterIP Service 并回填 status.endpoints[]
+#   - head 15s 后以 0 退出，completionPolicy=Leader 触发整个任务 Succeeded（worker 与 sidecar 同步退出）
+apiVersion: trainjob.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: verify-multirole
+spec:
+  description: 多角色 Ray 拓扑 + Leader 完成 + 端口暴露 + leaderOnly 原生 Sidecar
+  framework: Ray
+  completionPolicy: Leader
+  image: busybox:1.36
+  roles:
+    - name: head
+      replicas: 1
+      command:
+        - |
+          set -eu
+          echo "role=${ROLE_NAME} idx=${ROLE_INDEX} total=${TOTAL_WORKERS} ray_role=${RAY_ROLE} ray_head=${RAY_HEAD_ADDR} head_rep=${HEAD_REPLICAS} worker_rep=${WORKER_REPLICAS}"
+          mkdir -p /tmp/www && echo "head-ok" > /tmp/www/index.html
+          httpd -p 8080 -h /tmp/www
+          sleep 20
+          echo "head-done"
+      resources:
+        gpusPerWorker: 0
+        cpu: "500m"
+        memory: 512Mi
+      ports:
+        - name: dash
+          containerPort: 8080
+          expose: true
+    - name: worker
+      replicas: 2
+      command:
+        - |
+          set -eu
+          echo "role=${ROLE_NAME} idx=${ROLE_INDEX} leader=${LEADER_ADDR} ray_role=${RAY_ROLE} ray_head=${RAY_HEAD_ADDR}"
+          sleep 300
+      resources:
+        gpusPerWorker: 0
+        cpu: "500m"
+        memory: 512Mi
+  sidecars:
+    - name: metrics-sidecar
+      image: busybox:1.36
+      command:
+        - |
+          mkdir -p /tmp/sc && echo "sidecar-ok" > /tmp/sc/index.html
+          exec httpd -f -p 8081 -h /tmp/sc
+      leaderOnly: true
+      ports:
+        - name: tb
+          containerPort: 8081
+          expose: true
+  faultTolerance:
+    autoRestart: false
+    maxRuntimeSeconds: 300

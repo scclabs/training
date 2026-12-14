@@ -89,15 +89,14 @@ func TestModelCacheUnsafeSubPathRejected(t *testing.T) {
 	}
 }
 
-func TestReportNodeBlockedForUnrelatedClusterNode(t *testing.T) {
+func TestDeclarativeExcludedNodesDoesNotReportUnrelatedClusterNode(t *testing.T) {
 	tk := task("tenant-a-job", 1, 0)
 	tk.Status.StartedRound = 2
 	tk.Status.Workers = []trainjobv1alpha1.WorkerPod{
 		{Name: tk.Name + "-node-0-0", WorkerIndex: 0, Node: "gn-tenant-a"},
 	}
-	tk.Annotations = map[string]string{
-		AnnotationAction: "report-node=gn-tenant-b-healthy:attack1",
-	}
+	// Spec excludes an unrelated node: it must NOT file a NodeReport or kill the running round.
+	tk.Spec.ExcludedNodes = []string{"gn-tenant-b-healthy"}
 	tj := &trainerv1alpha1.TrainJob{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
@@ -107,9 +106,6 @@ func TestReportNodeBlockedForUnrelatedClusterNode(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if len(got.Status.ExcludedNodes) != 0 {
-		t.Fatalf("unrelated node was excluded: %v", got.Status.ExcludedNodes)
-	}
 	if got.Status.NodeFailureCount != 0 {
 		t.Fatalf("nodeFailureCount = %d, want 0", got.Status.NodeFailureCount)
 	}
@@ -122,17 +118,21 @@ func TestReportNodeBlockedForUnrelatedClusterNode(t *testing.T) {
 		t.Fatalf("NodeReport created for unrelated cluster node: %+v", reports.Items)
 	}
 
-	// Reporting the task's own node still works.
-	got.Annotations = map[string]string{
-		AnnotationAction: "report-node=gn-tenant-a:legit1",
-	}
+	// Excluding the task's own active node files a user NodeReport and reschedules.
+	got.Spec.ExcludedNodes = append(got.Spec.ExcludedNodes, "gn-tenant-a")
 	if err := c.Update(context.Background(), got); err != nil {
 		t.Fatal(err)
 	}
 	reconcileOnce(t, r, tk.Name)
 	got = getTask(t, c, tk.Name)
-	if len(got.Status.ExcludedNodes) != 1 || got.Status.ExcludedNodes[0] != "gn-tenant-a" {
-		t.Fatalf("legit report-node failed: excluded=%v", got.Status.ExcludedNodes)
+	if got.Status.NodeFailureCount != 1 {
+		t.Fatalf("expected NodeFailureCount=1 after excluding hosting node, got %d", got.Status.NodeFailureCount)
+	}
+	if err := c.List(context.Background(), &reports); err != nil {
+		t.Fatalf("list nodereports: %v", err)
+	}
+	if len(reports.Items) != 1 {
+		t.Fatalf("expected 1 NodeReport for hosting node, got %d", len(reports.Items))
 	}
 }
 
@@ -157,31 +157,30 @@ func TestNodeReportsDoNotCollideAcrossNamespaces(t *testing.T) {
 	}
 }
 
-func TestGroupAndSuiteRejectReservedEnvAndTraversalMounts(t *testing.T) {
+func TestGroupRejectsReservedEnv(t *testing.T) {
 	s := testScheme(t)
 	grp := &trainjobv1alpha1.TrainTaskGroup{
+		Name: "bad-group", Namespace: testNamespace, UID: "u1",
 		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
 			Template: trainjobv1alpha1.TrainTaskSpec{
 				Image:   "busybox:1.36",
 				Command: []string{"echo hi"},
 			},
-			Sweep: &trainjobv1alpha1.TrainSweepSpec{
-				EnvKeys: []string{"TASK_ID"},
-				Values:  map[string][]string{"TASK_ID": {"override"}},
-			},
+			Members: []trainjobv1alpha1.TrainTaskGroupMember{{
+				Name: "m1",
+				Spec: trainjobv1alpha1.TrainTaskSpecOverride{
+					Env: []corev1.EnvVar{{Name: "TASK_ID", Value: "override"}},
+				},
+			}},
 		},
 	}
-	grp.Name = "bad-sweep"
-	grp.Namespace = testNamespace
-	grp.UID = "u1"
 	c := fake.NewClientBuilder().WithScheme(s).
-		WithStatusSubresource(&trainjobv1alpha1.TrainTaskGroup{}, &trainjobv1alpha1.BenchmarkSuite{}).
+		WithStatusSubresource(&trainjobv1alpha1.TrainTaskGroup{}).
 		WithObjects(grp).Build()
 	gr := &TrainTaskGroupReconciler{Client: c, Scheme: s}
-	var grpReq ctrl.Request
-	grpReq.Namespace = testNamespace
-	grpReq.Name = grp.Name
-	if _, err := gr.Reconcile(context.Background(), grpReq); err != nil {
+	if _, err := gr.Reconcile(context.Background(), ctrl.Request{
+		Namespace: testNamespace, Name: grp.Name,
+	}); err != nil {
 		t.Fatalf("reconcile group: %v", err)
 	}
 	var gotGrp trainjobv1alpha1.TrainTaskGroup
@@ -190,35 +189,5 @@ func TestGroupAndSuiteRejectReservedEnvAndTraversalMounts(t *testing.T) {
 	}
 	if gotGrp.Status.Phase != trainjobv1alpha1.GroupPhaseFailed {
 		t.Fatalf("group phase = %q, want Failed", gotGrp.Status.Phase)
-	}
-
-	suite := &trainjobv1alpha1.BenchmarkSuite{
-		Spec: trainjobv1alpha1.BenchmarkSuiteSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
-				Image: "busybox:1.36",
-				Env:   []corev1.EnvVar{{Name: "PET_NODE_RANK", Value: "0"}},
-			},
-			WorkerCounts: []int32{1},
-		},
-	}
-	suite.Name = "bad-suite"
-	suite.Namespace = testNamespace
-	suite.UID = "u2"
-	if err := c.Create(context.Background(), suite); err != nil {
-		t.Fatal(err)
-	}
-	sr := &BenchmarkSuiteReconciler{Client: c, Scheme: s}
-	var suiteReq ctrl.Request
-	suiteReq.Namespace = testNamespace
-	suiteReq.Name = suite.Name
-	if _, err := sr.Reconcile(context.Background(), suiteReq); err != nil {
-		t.Fatalf("reconcile suite: %v", err)
-	}
-	var gotSuite trainjobv1alpha1.BenchmarkSuite
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: suite.Name}, &gotSuite); err != nil {
-		t.Fatal(err)
-	}
-	if gotSuite.Status.Phase != trainjobv1alpha1.BenchmarkPhaseFailed {
-		t.Fatalf("suite phase = %q, want Failed", gotSuite.Status.Phase)
 	}
 }

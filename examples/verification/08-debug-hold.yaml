@@ -1,0 +1,26 @@
+# 失败保留现场（Debug Hold-on-Failure）与声明式提前释放（spec.debug.release=true）。
+# 期望：命令以退出码 42 失败后 Pod 保持 Running（Ready=False），任务进入 DebugHolding 且支持 kubectl exec；
+# 设置 spec.debug.release=true 后立即释放并进入 Failed (Reason=RestartsExhausted，segments[0].endReason=ExitCode)。
+apiVersion: trainjob.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: verify-debug-hold
+spec:
+  description: 失败保留现场 300s 并验证提前释放
+  image: busybox:1.36
+  command:
+    - |
+      echo "about to fail with 42"
+      sleep 3
+      exit 42
+  workers: 1
+  resources:
+    gpusPerWorker: 0
+    cpu: "500m"
+    memory: 512Mi
+  debug:
+    retainOnFailureSeconds: 300
+  faultTolerance:
+    autoRestart: false
+    maxRestarts: 0
+    maxRuntimeSeconds: 600

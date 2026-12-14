@@ -48,9 +48,7 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/metering"
 	"github.com/scclabs/trainjob/internal/metrics"
-	"github.com/scclabs/trainjob/internal/notify"
 	"github.com/scclabs/trainjob/internal/render"
 	"github.com/scclabs/trainjob/pkg/naming"
 )
@@ -62,19 +60,14 @@ const (
 	ConditionWorkersReady = "WorkersReady"
 	// ConditionStopped reports the user-requested stop.
 	ConditionStopped = "Stopped"
+	// ConditionDebugHolding reports an active hold-on-failure inspection window.
+	ConditionDebugHolding = "DebugHolding"
+	// ConditionGPUUtilizationLow reports sustained GPU idle / low utilization warnings.
+	ConditionGPUUtilizationLow = "GPUUtilizationLow"
 
 	// ConditionReasonAdmitted / NotAdmitted qualify ConditionQueued.
 	ConditionReasonAdmitted    = "Admitted"
 	ConditionReasonNotAdmitted = "NotAdmitted"
-
-	// AnnotationAction carries an idempotent edge-triggered user action request
-	// (stop=<id>, continue=<id>, rerun=<id>, report-worker=<idx>:<id>,
-	// report-node=<node>:<id>). Deduped solely via status.appliedAction.
-	AnnotationAction = "trainjob.scclabs.dev/action"
-
-	// MeteringFinalizer ensures open billing segments are flushed to MeteringSink
-	// before a TrainTask is deleted.
-	MeteringFinalizer = "trainjob.scclabs.dev/metering-finalizer"
 
 	taskLabel  = render.TaskLabel
 	roundLabel = render.RoundLabel
@@ -94,11 +87,15 @@ type TrainTaskReconciler struct {
 	GPULabel                       string
 	GPUResourceName                string
 	GPUTolerationKeys              []string
+	SpotTolerationKeys             []string
+	SpotPriorityClass              string
+	GuaranteedPriorityClass        string
 	SharedMemoryRatio              float64
 	ServiceAccountName             string
 	AllowCustomServiceAccount      bool
 	RDMAResourceName               string
 	RDMAPerWorker                  int32
+	DatasetCSIDriver               string
 	DefaultMasterPort              int32
 	DefaultCheckpointGraceSeconds  int64
 	DefaultQueueName               string
@@ -106,6 +103,7 @@ type TrainTaskReconciler struct {
 	DisallowHostNetwork            bool
 	RelaxedWorkerSecurity          bool
 	EnableTaskNetworkPolicy        bool
+	PassthroughLabelPrefixes       []string
 	AllowedModelNamespaces         []string
 	DefaultTTLSecondsAfterFinished *int32
 
@@ -126,11 +124,8 @@ type TrainTaskReconciler struct {
 	// LogTimestampReader reads worker container log timestamps for active stall detection.
 	LogTimestampReader LogTimestampReader
 
-	// Notifier dispatches asynchronous lifecycle webhooks.
-	Notifier *notify.Notifier
-
-	// MeteringSink persists closed run segments for durable billing audit.
-	MeteringSink metering.Sink
+	// GPUUtilizationReader queries DCGM/Prometheus SM utilization for hardware GPU-idle governance.
+	GPUUtilizationReader GPUUtilizationReader
 
 	// UseFieldIndex enables O(1) indexed lookups when registered with a Manager.
 	UseFieldIndex bool
@@ -154,6 +149,7 @@ type TrainTaskReconciler struct {
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
@@ -174,60 +170,24 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !task.DeletionTimestamp.IsZero() {
-		if controllerutil.ContainsFinalizer(&task, MeteringFinalizer) {
-			if seg := r.closeSegment(&task, r.now(), trainjobv1alpha1.ReasonUserStopped); seg != nil && r.MeteringSink != nil {
-				if err := r.MeteringSink.Emit(ctx, metering.NewRecord(&task, *seg)); err != nil {
-					logger.Error(err, "Failed to flush metering segment on TrainTask deletion", "trainTask", task.Name)
-				}
-			}
-			r.stall.delete(task.Namespace + "/" + task.Name)
-			controllerutil.RemoveFinalizer(&task, MeteringFinalizer)
-			if err := r.Update(ctx, &task); err != nil {
-				if apierrors.IsConflict(err) {
-					return ctrl.Result{RequeueAfter: time.Second}, nil
-				}
-				return ctrl.Result{}, err
-			}
-		}
+		r.stall.delete(task.Namespace + "/" + task.Name)
 		return ctrl.Result{}, nil
-	}
-
-	if r.MeteringSink != nil && !controllerutil.ContainsFinalizer(&task, MeteringFinalizer) {
-		controllerutil.AddFinalizer(&task, MeteringFinalizer)
-		if err := r.Update(ctx, &task); err != nil {
-			if apierrors.IsConflict(err) {
-				return ctrl.Result{RequeueAfter: time.Second}, nil
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
 	now := r.now()
 	origTask := task.DeepCopy()
 	origStatus := origTask.Status.DeepCopy()
 
-	// Spec-mutating actions (stop when running, continue when suspended, rerun)
-	// update spec first; pure status actions (continue from Failed/Succeeded,
-	// report-worker, report-node) proceed directly in a single reconcile pass.
-	if r.applySpecAction(&task) {
-		if err := r.Update(ctx, &task); err != nil {
-			if apierrors.IsConflict(err) {
-				return ctrl.Result{RequeueAfter: time.Second}, nil
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	}
-
 	delta := &roundMetricDelta{}
-	r.applyStatusAction(&task, delta)
 
 	if task.Spec.RunID != task.Status.RunID {
 		if err := r.beginRun(ctx, &task, delta); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
+
+	// Declarative continue from terminal states via spec.resumeToken.
+	r.applyResumeToken(&task)
 
 	task.Status.ObservedGeneration = task.Generation
 
@@ -243,7 +203,7 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			}
 			return ctrl.Result{}, err
 		}
-		delta.apply(ctx, r, &task)
+		delta.apply(r, &task)
 		logger.V(1).Info("Updated TrainTask status", "trainTask", task.Name, "phase", task.Status.Phase,
 			"run", task.Status.RunID, "round", task.Status.Round)
 	}
@@ -251,12 +211,20 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	return result, nil
 }
 
+func (r *TrainTaskReconciler) applyResumeToken(task *trainjobv1alpha1.TrainTask) {
+	token := strings.TrimSpace(task.Spec.ResumeToken)
+	if token == "" || token == task.Status.ObservedResumeToken {
+		return
+	}
+	task.Status.ObservedResumeToken = token
+	if task.Status.Phase.IsTerminal() && task.Spec.WantsRunning() {
+		r.resetForContinue(task, "Resumed", "continued via spec.resumeToken")
+	}
+}
+
 func (r *TrainTaskReconciler) reconcile(ctx context.Context, task *trainjobv1alpha1.TrainTask,
 	now time.Time, delta *roundMetricDelta) (ctrl.Result, error) {
 	if !task.Spec.WantsRunning() {
-		if raw := task.Annotations[AnnotationAction]; strings.HasPrefix(raw, "stop=") {
-			task.Status.AppliedAction = raw
-		}
 		if task.Status.Phase != trainjobv1alpha1.PhaseStopped {
 			r.stopRound(task, now, trainjobv1alpha1.ReasonUserStopped, delta)
 			task.Status.Phase = trainjobv1alpha1.PhaseStopped
@@ -265,6 +233,7 @@ func (r *TrainTaskReconciler) reconcile(ctx context.Context, task *trainjobv1alp
 			task.Status.CompletionTime = timePtr(now)
 			r.setCondition(task, ConditionStopped, metav1.ConditionTrue, "UserStopped", "stopped by the user")
 			r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, "Stopped", "task stopped by user")
+			meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
 			delta.terminalTransition(trainjobv1alpha1.PhaseStopped, trainjobv1alpha1.ReasonUserStopped)
 			delta.deferEvent(corev1.EventTypeNormal, "Stopped", "task stopped by user")
 		}
@@ -275,15 +244,21 @@ func (r *TrainTaskReconciler) reconcile(ctx context.Context, task *trainjobv1alp
 		r.resumeStopped(task)
 	}
 
-	round := render.Round{
-		RunID:         task.Spec.RunID,
-		Round:         max(task.Status.Round, 1),
-		RestartCount:  task.Status.RestartCount,
-		ExcludedNodes: task.Status.ExcludedNodes,
+	if task.Status.CurrentWorkers <= 0 {
+		task.Status.CurrentWorkers = task.Spec.DesiredTotalWorkers()
 	}
 
-	// Process user-reported faulty worker/node action even if task already entered a terminal phase.
-	if handled, res := r.applyReportAction(ctx, task, round, now, delta); handled {
+	round := render.Round{
+		RunID:            task.Spec.RunID,
+		Round:            max(task.Status.Round, 1),
+		RestartCount:     task.Status.RestartCount,
+		EffectiveWorkers: task.Status.CurrentWorkers,
+		ExcludedNodes:    task.Status.ExcludedNodes,
+	}
+
+	// Sync declarative spec.excludedNodes into status.excludedNodes and reschedule if
+	// a newly excluded node currently hosts an active worker pod.
+	if handled, res := r.syncSpecExcludedNodes(ctx, task, round, now, delta); handled {
 		return res, nil
 	}
 
@@ -291,7 +266,7 @@ func (r *TrainTaskReconciler) reconcile(ctx context.Context, task *trainjobv1alp
 		return r.maybeCleanupTTL(ctx, task, now), nil
 	}
 
-	effective, flavor, err := r.resolveInstanceType(ctx, task)
+	effective, flavor, roleFlavors, err := r.resolveInstanceType(ctx, task)
 	if err != nil {
 		r.markInstanceTypeFailed(task, err)
 		return ctrl.Result{}, nil
@@ -301,6 +276,7 @@ func (r *TrainTaskReconciler) reconcile(ctx context.Context, task *trainjobv1alp
 	}
 
 	round.Flavor = flavor
+	round.RoleFlavors = roleFlavors
 	round.ExcludedNodes = task.Status.ExcludedNodes
 	task.Status.Round = round.Round
 	task.Status.RunID = task.Spec.RunID
@@ -359,7 +335,42 @@ func (r *TrainTaskReconciler) reconcile(ctx context.Context, task *trainjobv1alp
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
-	return r.observeRound(ctx, task, &tj, round, now, delta)
+	return r.observeRound(ctx, task, effective, &tj, round, now, delta)
+}
+
+// syncSpecExcludedNodes merges declarative spec.excludedNodes into status.excludedNodes.
+// If any newly added node hosts an active worker pod, it reports a user Suspected NodeReport
+// and reschedules the current round under the NodeFailure budget.
+func (r *TrainTaskReconciler) syncSpecExcludedNodes(
+	ctx context.Context,
+	task *trainjobv1alpha1.TrainTask,
+	round render.Round,
+	now time.Time,
+	delta *roundMetricDelta,
+) (bool, ctrl.Result) {
+	if len(task.Spec.ExcludedNodes) == 0 {
+		return false, ctrl.Result{}
+	}
+	var affectedRunning bool
+	for _, rawNode := range task.Spec.ExcludedNodes {
+		nodeName := strings.TrimSpace(rawNode)
+		if nodeName == "" {
+			continue
+		}
+		if slices.Contains(task.Status.ExcludedNodes, nodeName) {
+			continue
+		}
+		r.excludeNode(task, nodeName, delta)
+		if taskHasWorkerOnNode(task, nodeName) {
+			r.fileSuspectedNodeReport(ctx, task, round, nodeName, "user", "UserExcludedNode",
+				fmt.Sprintf("user excluded node %s via spec.excludedNodes", nodeName))
+			affectedRunning = true
+		}
+	}
+	if affectedRunning && !task.Status.Phase.IsTerminal() {
+		return true, r.finishRound(ctx, task, round, now, trainjobv1alpha1.ReasonNodeFailure, "", delta)
+	}
+	return false, ctrl.Result{}
 }
 
 func (r *TrainTaskReconciler) roundNameAvailable(ctx context.Context,
@@ -423,6 +434,7 @@ func (r *TrainTaskReconciler) startOrQueue(ctx context.Context, task, effective 
 		return ctrl.Result{}, err
 	}
 	task.Status.StartedRound = round.Round
+	task.Status.CurrentWorkers = render.TotalWorkersForRound(effective, round)
 
 	if !suspended(tj) {
 		task.Status.Phase = trainjobv1alpha1.PhaseStarting
@@ -445,6 +457,9 @@ func (r *TrainTaskReconciler) renderOptions() render.Options {
 		GPULabel:                      r.GPULabel,
 		GPUResourceName:               r.GPUResourceName,
 		GPUTolerationKeys:             r.GPUTolerationKeys,
+		SpotTolerationKeys:            r.SpotTolerationKeys,
+		SpotPriorityClass:             r.SpotPriorityClass,
+		GuaranteedPriorityClass:       r.GuaranteedPriorityClass,
 		SharedMemoryRatio:             r.SharedMemoryRatio,
 		ServiceAccountName:            r.ServiceAccountName,
 		AllowCustomServiceAccount:     r.AllowCustomServiceAccount,
@@ -452,10 +467,12 @@ func (r *TrainTaskReconciler) renderOptions() render.Options {
 		EnforceDefaultQueue:           r.EnforceDefaultQueue,
 		RDMAResourceName:              r.RDMAResourceName,
 		RDMAPerWorker:                 r.RDMAPerWorker,
+		DatasetCSIDriver:              r.DatasetCSIDriver,
 		DefaultMasterPort:             r.DefaultMasterPort,
 		DefaultCheckpointGraceSeconds: r.DefaultCheckpointGraceSeconds,
 		DisallowHostNetwork:           r.DisallowHostNetwork,
 		RelaxedWorkerSecurity:         r.RelaxedWorkerSecurity,
+		PassthroughLabelPrefixes:      r.PassthroughLabelPrefixes,
 	}
 }
 
@@ -472,8 +489,6 @@ func (r *TrainTaskReconciler) queueExpired(task *trainjobv1alpha1.TrainTask,
 	task.Status.CompletionTime = timePtr(now)
 	r.setCondition(task, ConditionQueued, metav1.ConditionFalse, trainjobv1alpha1.ReasonQueueTimeout, "queue timeout")
 	delta.terminalTransition(trainjobv1alpha1.PhaseInterrupted, trainjobv1alpha1.ReasonQueueTimeout)
-	delta.deferNotification(string(trainjobv1alpha1.PhaseInterrupted))
-	delta.deferNotification(trainjobv1alpha1.ReasonQueueTimeout)
 	delta.deferEvent(corev1.EventTypeWarning, "QueueTimeout", "task waited longer than the queue timeout")
 	return true
 }
@@ -492,8 +507,44 @@ func (r *TrainTaskReconciler) ensureTaskNetworkPolicy(ctx context.Context, task 
 	return nil
 }
 
+func (r *TrainTaskReconciler) ensureTaskServices(ctx context.Context, task, effective *trainjobv1alpha1.TrainTask, round render.Round) error {
+	svcs, endpoints := render.TaskServices(effective, round)
+	if len(svcs) == 0 {
+		task.Status.Endpoints = nil
+		return nil
+	}
+	for _, desired := range svcs {
+		if err := controllerutil.SetControllerReference(task, desired, r.Scheme); err != nil {
+			return err
+		}
+		var existing corev1.Service
+		err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+		switch {
+		case apierrors.IsNotFound(err):
+			if err := r.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
+				return fmt.Errorf("create endpoint service %s: %w", desired.Name, err)
+			}
+		case err != nil:
+			return fmt.Errorf("get endpoint service %s: %w", desired.Name, err)
+		default:
+			if metav1.IsControlledBy(&existing, task) {
+				existing.Spec.Selector = desired.Spec.Selector
+				existing.Spec.Ports = desired.Spec.Ports
+				if err := r.Update(ctx, &existing); err != nil {
+					return fmt.Errorf("update endpoint service %s: %w", desired.Name, err)
+				}
+			}
+		}
+	}
+	task.Status.Endpoints = endpoints
+	return nil
+}
+
 func (r *TrainTaskReconciler) startRound(ctx context.Context, task, effective *trainjobv1alpha1.TrainTask, round render.Round) (*trainerv1alpha1.TrainJob, error) {
 	if err := r.ensureTaskNetworkPolicy(ctx, task); err != nil {
+		return nil, err
+	}
+	if err := r.ensureTaskServices(ctx, task, effective, round); err != nil {
 		return nil, err
 	}
 	opts := r.renderOptions()
@@ -535,7 +586,12 @@ func (r *TrainTaskReconciler) startRound(ctx context.Context, task, effective *t
 	return tj, nil
 }
 
-func (r *TrainTaskReconciler) observeRound(ctx context.Context, task *trainjobv1alpha1.TrainTask,
+const (
+	stallActionWarn = "Warn"
+	stallActionFail = "Fail"
+)
+
+func (r *TrainTaskReconciler) observeRound(ctx context.Context, task, effective *trainjobv1alpha1.TrainTask,
 	tj *trainerv1alpha1.TrainJob, round render.Round, now time.Time, delta *roundMetricDelta) (ctrl.Result, error) {
 
 	pods, err := r.roundPods(ctx, task, tj, round)
@@ -543,34 +599,8 @@ func (r *TrainTaskReconciler) observeRound(ctx context.Context, task *trainjobv1
 		return ctrl.Result{}, err
 	}
 
-	if task.Status.Phase == trainjobv1alpha1.PhaseQueued || task.Status.Phase == "" ||
-		(task.Status.Phase == trainjobv1alpha1.PhaseRecovering && suspended(tj)) {
-		if suspended(tj) {
-			if task.Status.QueuedSince == nil {
-				task.Status.QueuedSince = timePtr(now)
-			}
-			if r.queueExpired(task, now, delta) {
-				return r.maybeCleanupTTL(ctx, task, now), nil
-			}
-			task.Status.Phase = trainjobv1alpha1.PhaseQueued
-			task.Status.Message = "排队中：等待 Kueue 准入"
-			r.setCondition(task, ConditionQueued, metav1.ConditionFalse, ConditionReasonNotAdmitted, "waiting for Kueue admission")
-			return ctrl.Result{RequeueAfter: queueRequeue}, nil
-		}
-		if task.Status.QueuedSince != nil {
-			qName := render.QueueName(task, r.renderOptions())
-			if qName == "" {
-				qName = "none"
-			}
-			delta.observeQueueWait(qName, max(now.Sub(task.Status.QueuedSince.Time).Seconds(), 0))
-		}
-		task.Status.Phase = trainjobv1alpha1.PhaseStarting
-		task.Status.QueuedSince = nil
-		if task.Status.StartingSince == nil {
-			task.Status.StartingSince = timePtr(now)
-		}
-		r.setCondition(task, ConditionQueued, metav1.ConditionTrue, ConditionReasonAdmitted, "admitted by Kueue")
-		delta.deferEvent(corev1.EventTypeNormal, "Admitted", "Kueue admitted the TrainJob")
+	if res, handled := r.observeQueuedRound(ctx, task, tj, now, delta); handled {
+		return res, nil
 	}
 
 	if suspended(tj) {
@@ -579,62 +609,198 @@ func (r *TrainTaskReconciler) observeRound(ctx context.Context, task *trainjobv1
 	}
 
 	r.refreshWorkers(task, pods)
+	wantWorkers := int(render.TotalWorkersForRound(effective, round))
 
 	if task.Status.Phase == trainjobv1alpha1.PhaseStarting || task.Status.Phase == trainjobv1alpha1.PhaseRecovering {
-		if allRunning(pods, int(task.Spec.Workers)) {
-			if task.Status.StartingSince != nil {
-				it := task.Status.InstanceType
-				if it == "" {
-					it = "custom"
-				}
-				delta.observeStartup(it, max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0))
-			}
-			r.markRunning(task, pods, now)
-			delta.deferEvent(corev1.EventTypeNormal, "Running", "all workers are running")
-			return r.runningRequeueResult(task, now), nil
-		}
-		r.updateStartingStep(task, pods)
-		if stepFailed := r.detectStartupFailure(ctx, task, round, pods, now, delta); stepFailed != "" {
-			return r.finishRound(ctx, task, round, now, stepFailed, "", delta), nil
-		}
-		if done, reason := trainJobOutcome(tj); done {
-			reason = r.enrichTerminalFailure(ctx, task, round, pods, now, reason, delta)
-			r.openSegmentFromPods(task, pods, now)
-			return r.concludeRound(ctx, task, round, now, reason, delta), nil
-		}
-		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		return r.observeStartingRound(ctx, task, effective, tj, round, pods, wantWorkers, now, delta), nil
 	}
+	if task.Status.Phase == trainjobv1alpha1.PhaseDebugHolding {
+		return r.observeDebugHoldingRound(ctx, task, tj, round, pods, now, delta), nil
+	}
+	return r.observeRunningRound(ctx, task, tj, round, pods, now, delta), nil
+}
 
-	// Running: observe TrainJob / Pod / Node events without periodic status writes.
+func (r *TrainTaskReconciler) observeQueuedRound(ctx context.Context, task *trainjobv1alpha1.TrainTask,
+	tj *trainerv1alpha1.TrainJob, now time.Time, delta *roundMetricDelta) (ctrl.Result, bool) {
+	if task.Status.Phase != trainjobv1alpha1.PhaseQueued && task.Status.Phase != "" &&
+		(task.Status.Phase != trainjobv1alpha1.PhaseRecovering || !suspended(tj)) {
+		return ctrl.Result{}, false
+	}
+	if suspended(tj) {
+		if task.Status.QueuedSince == nil {
+			task.Status.QueuedSince = timePtr(now)
+		}
+		if r.queueExpired(task, now, delta) {
+			return r.maybeCleanupTTL(ctx, task, now), true
+		}
+		task.Status.Phase = trainjobv1alpha1.PhaseQueued
+		task.Status.Message = "排队中：等待 Kueue 准入"
+		r.setCondition(task, ConditionQueued, metav1.ConditionFalse, ConditionReasonNotAdmitted, "waiting for Kueue admission")
+		return ctrl.Result{RequeueAfter: queueRequeue}, true
+	}
+	if task.Status.QueuedSince != nil {
+		qName := render.QueueName(task, r.renderOptions())
+		if qName == "" {
+			qName = "none"
+		}
+		delta.observeQueueWait(qName, max(now.Sub(task.Status.QueuedSince.Time).Seconds(), 0))
+	}
+	task.Status.Phase = trainjobv1alpha1.PhaseStarting
+	task.Status.QueuedSince = nil
+	if task.Status.StartingSince == nil {
+		task.Status.StartingSince = timePtr(now)
+	}
+	r.setCondition(task, ConditionQueued, metav1.ConditionTrue, ConditionReasonAdmitted, "admitted by Kueue")
+	delta.deferEvent(corev1.EventTypeNormal, "Admitted", "Kueue admitted the TrainJob")
+	return ctrl.Result{}, false
+}
+
+func (r *TrainTaskReconciler) observeStartingRound(ctx context.Context, task, effective *trainjobv1alpha1.TrainTask,
+	tj *trainerv1alpha1.TrainJob, round render.Round, pods []corev1.Pod, wantWorkers int,
+	now time.Time, delta *roundMetricDelta) ctrl.Result {
+	if allRunning(pods, wantWorkers) {
+		if task.Status.StartingSince != nil {
+			it := task.Status.InstanceType
+			if it == "" {
+				it = "custom"
+			}
+			delta.observeStartup(it, max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0))
+		}
+		r.markRunning(task, effective, round, pods, now)
+		delta.deferEvent(corev1.EventTypeNormal, "Running", "all workers are running")
+		return r.runningRequeueResult(task, now)
+	}
+	// Fast-failing commands under hold-on-failure may flip Ready=False before the
+	// controller observes PhaseRunning; enter DebugHolding immediately.
+	if holdPod := detectDebugHoldPod(task, pods, now); holdPod != nil {
+		r.openSegmentFromPods(task, effective, round, pods, now)
+		return r.enterDebugHolding(task, holdPod, now, delta)
+	}
+	r.updateStartingStep(task, pods)
+	if stepFailed := r.detectStartupFailure(ctx, task, round, pods, now, delta); stepFailed != "" {
+		return r.finishRound(ctx, task, round, now, stepFailed, "", delta)
+	}
 	if done, reason := trainJobOutcome(tj); done {
 		reason = r.enrichTerminalFailure(ctx, task, round, pods, now, reason, delta)
-		return r.concludeRound(ctx, task, round, now, reason, delta), nil
+		r.openSegmentFromPods(task, effective, round, pods, now)
+		return r.concludeRound(ctx, task, round, now, reason, delta)
+	}
+	return ctrl.Result{RequeueAfter: 5 * time.Second}
+}
+
+func (r *TrainTaskReconciler) observeDebugHoldingRound(ctx context.Context, task *trainjobv1alpha1.TrainTask,
+	tj *trainerv1alpha1.TrainJob, round render.Round, pods []corev1.Pod,
+	now time.Time, delta *roundMetricDelta) ctrl.Result {
+	if done, reason := trainJobOutcome(tj); done {
+		reason = r.enrichTerminalFailure(ctx, task, round, pods, now, reason, delta)
+		return r.concludeRound(ctx, task, round, now, reason, delta)
+	}
+	if task.Spec.Debug != nil && task.Spec.Debug.Release {
+		delta.deferEvent(corev1.EventTypeNormal, "DebugHoldReleased", "debug hold released by user")
+		return r.finishRound(ctx, task, round, now, trainjobv1alpha1.ReasonExitCode, "", delta)
+	}
+	if task.Status.DebugHoldUntil != nil && !now.Before(task.Status.DebugHoldUntil.Time) {
+		return r.finishRound(ctx, task, round, now, trainjobv1alpha1.ReasonExitCode, "", delta)
 	}
 	if failed := r.detectWorkerFailure(ctx, task, round, pods, now, delta); failed != "" {
-		return r.finishRound(ctx, task, round, now, failed, "", delta), nil
+		return r.finishRound(ctx, task, round, now, failed, "", delta)
 	}
-	if stalled, summary, stallRequeue := r.checkStall(ctx, task, pods, now); stalled {
-		task.Status.LastFailureSummary = naming.RedactSecrets(summary)
-		if cfg := task.Spec.FaultTolerance.StallDetection; cfg != nil && cfg.Action == "Fail" {
-			r.endRun(task, now, trainjobv1alpha1.ReasonStallDetected, delta)
-			task.Status.Message = "失败：检测到训练僵死，任务终止"
-			return r.maybeCleanupTTL(ctx, task, now), nil
+	if task.Status.DebugHoldUntil != nil {
+		return ctrl.Result{RequeueAfter: max(task.Status.DebugHoldUntil.Sub(now), time.Second)}
+	}
+	return ctrl.Result{RequeueAfter: 10 * time.Second}
+}
+
+func (r *TrainTaskReconciler) observeRunningRound(ctx context.Context, task *trainjobv1alpha1.TrainTask,
+	tj *trainerv1alpha1.TrainJob, round render.Round, pods []corev1.Pod,
+	now time.Time, delta *roundMetricDelta) ctrl.Result {
+	if done, reason := trainJobOutcome(tj); done {
+		reason = r.enrichTerminalFailure(ctx, task, round, pods, now, reason, delta)
+		return r.concludeRound(ctx, task, round, now, reason, delta)
+	}
+	if holdPod := detectDebugHoldPod(task, pods, now); holdPod != nil {
+		return r.enterDebugHolding(task, holdPod, now, delta)
+	}
+	if failed := r.detectWorkerFailure(ctx, task, round, pods, now, delta); failed != "" {
+		return r.finishRound(ctx, task, round, now, failed, "", delta)
+	}
+	if detected, stallReason, summary, stallRequeue := r.checkStall(ctx, task, pods, now); detected {
+		redacted := naming.RedactSecrets(summary)
+		cfg := task.Spec.FaultTolerance.StallDetection
+		if cfg != nil && cfg.Action == stallActionWarn {
+			r.setCondition(task, ConditionGPUUtilizationLow, metav1.ConditionTrue, stallReason, redacted)
+			delta.deferEvent(corev1.EventTypeWarning, stallReason, redacted)
+			return r.runningRequeueResult(task, now)
 		}
-		return r.finishRound(ctx, task, round, now, trainjobv1alpha1.ReasonStallDetected, "", delta), nil
+		task.Status.LastFailureSummary = redacted
+		if cfg != nil && cfg.Action == stallActionFail {
+			r.endRun(task, now, stallReason, delta)
+			if stallReason == trainjobv1alpha1.ReasonGPUIdleDetected {
+				task.Status.Message = "失败：检测到 GPU 长期低利用率空转，任务终止"
+			} else {
+				task.Status.Message = "失败：检测到训练僵死，任务终止"
+			}
+			return r.maybeCleanupTTL(ctx, task, now)
+		}
+		return r.finishRound(ctx, task, round, now, stallReason, "", delta)
 	} else if stallRequeue > 0 {
 		res := r.runningRequeueResult(task, now)
 		if res.RequeueAfter == 0 || stallRequeue < res.RequeueAfter {
 			res.RequeueAfter = stallRequeue
 		}
-		return res, nil
+		return res
 	}
-
-	return r.runningRequeueResult(task, now), nil
+	return r.runningRequeueResult(task, now)
 }
 
-// runningRequeueResult schedules a single wakeup at MaxRuntimeSeconds deadline
-// (or the stall-detection probe interval when enabled) rather than polling
-// and writing status every 30s.
+func detectDebugHoldPod(task *trainjobv1alpha1.TrainTask, pods []corev1.Pod, now time.Time) *corev1.Pod {
+	if task.Spec.Debug == nil || task.Spec.Debug.RetainOnFailureSeconds <= 0 || task.Spec.Debug.Release {
+		return nil
+	}
+	for i := range pods {
+		p := &pods[i]
+		if p.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		for _, cs := range p.Status.ContainerStatuses {
+			if cs.Name != render.NodeContainerName {
+				continue
+			}
+			if cs.State.Running == nil || cs.Ready {
+				continue
+			}
+			// Require either we already observed Running or the container has been up
+			// long enough (>=5s) for its initial readiness probe to distinguish hold vs startup.
+			if task.Status.Phase == trainjobv1alpha1.PhaseRunning ||
+				(!cs.State.Running.StartedAt.IsZero() && now.Sub(cs.State.Running.StartedAt.Time) >= 5*time.Second) {
+				return p
+			}
+		}
+	}
+	return nil
+}
+
+func (r *TrainTaskReconciler) enterDebugHolding(
+	task *trainjobv1alpha1.TrainTask,
+	holdPod *corev1.Pod,
+	now time.Time,
+	delta *roundMetricDelta,
+) ctrl.Result {
+	retain := time.Duration(task.Spec.Debug.RetainOnFailureSeconds) * time.Second
+	until := now.Add(retain)
+	task.Status.Phase = trainjobv1alpha1.PhaseDebugHolding
+	task.Status.Reason = trainjobv1alpha1.ReasonDebugHolding
+	task.Status.DebugHoldUntil = timePtr(until)
+	task.Status.Message = fmt.Sprintf("保留现场中：worker %s 异常退出，容器保留至 %s 供排查（可 exec 排查或设置 spec.debug.release=true 提前释放）",
+		holdPod.Name, until.UTC().Format(time.RFC3339))
+	r.setCondition(task, ConditionDebugHolding, metav1.ConditionTrue, "RetainOnFailure",
+		fmt.Sprintf("pod %s held for inspection until %s", holdPod.Name, until.UTC().Format(time.RFC3339)))
+	r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, "DebugHolding", "worker container held on failure")
+	delta.deferEvent(corev1.EventTypeWarning, "DebugHolding",
+		fmt.Sprintf("worker pod %s exited non-zero and is retained for %s", holdPod.Name, retain))
+	return ctrl.Result{RequeueAfter: retain}
+}
+
 func (r *TrainTaskReconciler) runningRequeueResult(task *trainjobv1alpha1.TrainTask, now time.Time) ctrl.Result {
 	var requeue time.Duration
 	if limit := task.Spec.FaultTolerance.MaxRuntimeSeconds; limit > 0 {
@@ -644,6 +810,12 @@ func (r *TrainTaskReconciler) runningRequeueResult(task *trainjobv1alpha1.TrainT
 	}
 	if threshold := effectiveStallThreshold(task.Spec.FaultTolerance.StallDetection); threshold > 0 && r.LogTimestampReader != nil {
 		probe := min(max(threshold/3, 15*time.Second), 5*time.Minute)
+		if requeue == 0 || probe < requeue {
+			requeue = probe
+		}
+	}
+	if _, gpuWindow := effectiveGPUIdleThreshold(task.Spec.FaultTolerance.StallDetection); gpuWindow > 0 && r.GPUUtilizationReader != nil {
+		probe := min(max(gpuWindow/3, 15*time.Second), 5*time.Minute)
 		if requeue == 0 || probe < requeue {
 			requeue = probe
 		}
@@ -677,8 +849,6 @@ type roundMetricDelta struct {
 	events            []deferredEvent
 	queueWaits        []queueWaitObs
 	startups          []startupObs
-	notifications     []string
-	closedSegments    []trainjobv1alpha1.RunSegment
 }
 
 func (d *roundMetricDelta) deferDelete(round render.Round) {
@@ -695,18 +865,6 @@ func (d *roundMetricDelta) observeQueueWait(queue string, seconds float64) {
 
 func (d *roundMetricDelta) observeStartup(instanceType string, seconds float64) {
 	d.startups = append(d.startups, startupObs{instanceType: instanceType, seconds: seconds})
-}
-
-func (d *roundMetricDelta) deferNotification(event string) {
-	if event != "" {
-		d.notifications = append(d.notifications, event)
-	}
-}
-
-func (d *roundMetricDelta) recordClosedSegment(seg *trainjobv1alpha1.RunSegment) {
-	if seg != nil {
-		d.closedSegments = append(d.closedSegments, *seg)
-	}
 }
 
 func (r *TrainTaskReconciler) runDeferredDeletes(ctx context.Context, task *trainjobv1alpha1.TrainTask, delta *roundMetricDelta) {
@@ -735,7 +893,7 @@ func (d *roundMetricDelta) terminalTransition(phase trainjobv1alpha1.TrainTaskPh
 	d.taskTerminal[terminalKey{phase: string(phase), reason: reason}]++
 }
 
-func (d *roundMetricDelta) apply(ctx context.Context, r *TrainTaskReconciler, task *trainjobv1alpha1.TrainTask) {
+func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainjobv1alpha1.TrainTask) {
 	for reason, n := range d.roundTerminations {
 		metrics.RoundTerminationsTotal.WithLabelValues(reason).Add(float64(n))
 	}
@@ -751,59 +909,39 @@ func (d *roundMetricDelta) apply(ctx context.Context, r *TrainTaskReconciler, ta
 	for _, ev := range d.events {
 		r.event(task, ev.eventType, ev.reason, ev.message)
 	}
-	if r.Notifier != nil {
-		for _, ev := range d.notifications {
-			r.Notifier.Notify(task, ev)
-		}
-	}
-	if r.MeteringSink != nil {
-		logger := log.FromContext(ctx)
-		for _, seg := range d.closedSegments {
-			if err := r.MeteringSink.Emit(ctx, metering.NewRecord(task, seg)); err != nil {
-				logger.Error(err, "Failed to emit TrainTask metering record",
-					"trainTask", task.Name, "runID", seg.RunID, "round", seg.Round)
-			}
-		}
-	}
 	clear(d.roundTerminations)
 	clear(d.taskTerminal)
 	d.events = nil
 	d.queueWaits = nil
 	d.startups = nil
-	d.notifications = nil
-	d.closedSegments = nil
 }
 
-// finishRound closes the segment, computes budgets, and schedules round deletion
-// and events to run only after Reconcile persists the updated status.
+// finishRound closes the segment, computes budgets (including elastic scale-down on
+// infra failures), and schedules round deletion and events after status persistence.
 func (r *TrainTaskReconciler) finishRound(ctx context.Context, task *trainjobv1alpha1.TrainTask,
 	round render.Round, now time.Time, reason string, preemptNote string,
 	delta *roundMetricDelta) ctrl.Result {
 
-	delta.recordClosedSegment(r.closeSegment(task, now, reason))
+	r.closeSegment(task, now, reason)
 	delta.roundTermination(reason)
+	task.Status.DebugHoldUntil = nil
+	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
 
 	if reason == trainjobv1alpha1.ReasonSucceeded {
 		task.Status.Phase = trainjobv1alpha1.PhaseSucceeded
 		task.Status.Reason = reason
-		task.Status.Message = "成功：所有 worker 正常退出"
+		task.Status.Message = "成功：任务正常退出"
 		task.Status.CompletionTime = timePtr(now)
 		delta.terminalTransition(trainjobv1alpha1.PhaseSucceeded, reason)
-		delta.deferNotification(string(trainjobv1alpha1.PhaseSucceeded))
-		delta.deferEvent(corev1.EventTypeNormal, "Succeeded", "all workers exited successfully")
+		delta.deferEvent(corev1.EventTypeNormal, "Succeeded", "all target workers exited successfully")
 		return r.maybeCleanupTTL(ctx, task, now)
 	}
 
 	switch reason {
 	case trainjobv1alpha1.ReasonPreempted:
 		task.Status.PreemptionCount++
-		delta.deferNotification(trainjobv1alpha1.ReasonPreempted)
-	case trainjobv1alpha1.ReasonNodeFailure:
+	case trainjobv1alpha1.ReasonNodeFailure, trainjobv1alpha1.ReasonPreflightFailed:
 		task.Status.NodeFailureCount++
-		delta.deferNotification(trainjobv1alpha1.ReasonNodeFailure)
-	case trainjobv1alpha1.ReasonStallDetected:
-		task.Status.RestartCount++
-		delta.deferNotification(trainjobv1alpha1.ReasonStallDetected)
 	default:
 		task.Status.RestartCount++
 	}
@@ -829,6 +967,16 @@ func (r *TrainTaskReconciler) finishRound(ctx context.Context, task *trainjobv1a
 		terminalReason = trainjobv1alpha1.ReasonRestartsExhausted
 		r.terminal(task, now, trainjobv1alpha1.PhaseFailed, terminalReason, "失败：自动重启次数已达上限", delta)
 	default:
+		// Elastic shrink-on-infra-failure: step down workers toward minWorkers so training
+		// resumes immediately on remaining healthy capacity without stalling in queue.
+		if el := task.Spec.Elastic; el != nil &&
+			(reason == trainjobv1alpha1.ReasonNodeFailure || reason == trainjobv1alpha1.ReasonPreflightFailed || reason == trainjobv1alpha1.ReasonPreempted) &&
+			task.Status.CurrentWorkers > el.MinWorkers {
+			prev := task.Status.CurrentWorkers
+			task.Status.CurrentWorkers = max(prev-1, el.MinWorkers)
+			delta.deferEvent(corev1.EventTypeNormal, "ElasticScaleDown",
+				fmt.Sprintf("scaled elastic workers from %d to %d after %s", prev, task.Status.CurrentWorkers, reason))
+		}
 		backoff := time.Duration(min(10*int(task.Status.RestartCount)+5, 60)) * time.Second
 		task.Status.Phase = trainjobv1alpha1.PhaseRecovering
 		task.Status.Reason = reason
@@ -859,13 +1007,13 @@ func (r *TrainTaskReconciler) terminal(task *trainjobv1alpha1.TrainTask,
 	task.Status.Message = message
 	task.Status.CompletionTime = timePtr(now)
 	task.Status.NextRoundAfter = nil
+	task.Status.DebugHoldUntil = nil
 	delta.terminalTransition(phase, reason)
-	delta.deferNotification(string(phase))
 }
 
 func (r *TrainTaskReconciler) endRun(task *trainjobv1alpha1.TrainTask,
 	now time.Time, reason string, delta *roundMetricDelta) {
-	delta.recordClosedSegment(r.closeSegment(task, now, reason))
+	r.closeSegment(task, now, reason)
 	delta.roundTermination(reason)
 	round := render.Round{RunID: task.Spec.RunID, Round: max(task.Status.Round, 1)}
 	task.Status.StartedRound = 0
@@ -879,15 +1027,15 @@ func (r *TrainTaskReconciler) endRun(task *trainjobv1alpha1.TrainTask,
 	task.Status.Message = "失败：已达最长运行时长，任务终止"
 	task.Status.CompletionTime = timePtr(now)
 	task.Status.NextRoundAfter = nil
+	task.Status.DebugHoldUntil = nil
+	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
 	delta.terminalTransition(phase, reason)
-	delta.deferNotification(string(phase))
-	delta.deferNotification(reason)
 	delta.deferEvent(corev1.EventTypeWarning, reason, task.Status.Message)
 }
 
 func (r *TrainTaskReconciler) stopRound(task *trainjobv1alpha1.TrainTask,
 	now time.Time, reason string, delta *roundMetricDelta) {
-	delta.recordClosedSegment(r.closeSegment(task, now, reason))
+	r.closeSegment(task, now, reason)
 	delta.roundTermination(reason)
 	round := render.Round{RunID: task.Spec.RunID, Round: max(task.Status.Round, 1)}
 	task.Status.StartedRound = 0
@@ -897,6 +1045,7 @@ func (r *TrainTaskReconciler) stopRound(task *trainjobv1alpha1.TrainTask,
 	task.Status.QueuedSince = nil
 	task.Status.StartingSince = nil
 	task.Status.NextRoundAfter = nil
+	task.Status.DebugHoldUntil = nil
 }
 
 func (r *TrainTaskReconciler) maybeCleanupTTL(ctx context.Context, task *trainjobv1alpha1.TrainTask, now time.Time) ctrl.Result {
@@ -958,37 +1107,37 @@ func (r *TrainTaskReconciler) beginRun(ctx context.Context, task *trainjobv1alph
 		}
 	}
 
-	appliedRerun := ""
-	if raw := task.Annotations[AnnotationAction]; strings.HasPrefix(raw, "rerun=") {
-		appliedRerun = raw
-	}
-
 	task.Status.RunID = task.Spec.RunID
 	task.Status.Round = 1
 	task.Status.StartedRound = 0
+	task.Status.CurrentWorkers = task.Spec.DesiredTotalWorkers()
 	task.Status.RestartCount = 0
 	task.Status.PreemptionCount = 0
 	task.Status.NodeFailureCount = 0
 	task.Status.LastFailureSummary = ""
 	task.Status.ExcludedNodes = nil
+	task.Status.ObservedResumeToken = strings.TrimSpace(task.Spec.ResumeToken)
 	task.Status.MeteredSeconds = 0
 	task.Status.MeteredGPUSeconds = 0
 	task.Status.ArchivedMeteredSeconds = 0
 	task.Status.ArchivedMeteredGPUSeconds = 0
 	task.Status.Segments = nil
 	task.Status.Workers = nil
+	task.Status.Endpoints = nil
 	task.Status.StartedAt = nil
 	task.Status.CompletionTime = nil
 	task.Status.SegmentStartedAt = nil
 	task.Status.QueuedSince = nil
 	task.Status.StartingSince = nil
 	task.Status.NextRoundAfter = nil
+	task.Status.DebugHoldUntil = nil
 	task.Status.Reason = ""
 	task.Status.StartingStep = ""
-	task.Status.AppliedAction = appliedRerun
 	task.Status.Phase = trainjobv1alpha1.PhaseQueued
 	task.Status.Message = "排队中"
 	r.setCondition(task, ConditionStopped, metav1.ConditionFalse, "RunStarted", "run started")
+	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
+	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionGPUUtilizationLow)
 	if oldRun != 0 {
 		delta.deferEvent(corev1.EventTypeNormal, "RunStarted", fmt.Sprintf("run %d started", task.Spec.RunID))
 	}
@@ -1043,7 +1192,7 @@ func (r *TrainTaskReconciler) roundPods(ctx context.Context, task *trainjobv1alp
 				continue
 			}
 		}
-		if p.Labels[render.TrainerNodeLabel] == "trainer" {
+		if p.Labels[render.TrainerNodeLabel] == "trainer" || p.Labels[render.RoleLabel] != "" {
 			out = append(out, *p)
 		}
 	}
@@ -1078,6 +1227,11 @@ func (r *TrainTaskReconciler) updateStartingStep(task *trainjobv1alpha1.TrainTas
 		p := &pods[i]
 		switch p.Status.Phase {
 		case corev1.PodPending:
+			for _, ics := range p.Status.InitContainerStatuses {
+				if ics.Name == render.PreflightContainerName && (ics.State.Running != nil || ics.State.Waiting != nil) {
+					step = laterStep(step, trainjobv1alpha1.StepPreflightCheck)
+				}
+			}
 			for _, cs := range p.Status.ContainerStatuses {
 				if cs.State.Waiting == nil {
 					continue
@@ -1112,7 +1266,8 @@ var startingStepOrder = map[string]int{
 	trainjobv1alpha1.StepAllocatingResources: 0,
 	trainjobv1alpha1.StepMountingStorage:     1,
 	trainjobv1alpha1.StepPullingImage:        2,
-	trainjobv1alpha1.StepStartingContainers:  3,
+	trainjobv1alpha1.StepPreflightCheck:      3,
+	trainjobv1alpha1.StepStartingContainers:  4,
 }
 
 func laterStep(cur, next string) string {
@@ -1124,6 +1279,32 @@ func laterStep(cur, next string) string {
 
 func (r *TrainTaskReconciler) detectStartupFailure(ctx context.Context, task *trainjobv1alpha1.TrainTask,
 	round render.Round, pods []corev1.Pod, now time.Time, delta *roundMetricDelta) string {
+	// Detect preflight initContainer failures first: attribute to infrastructure (NodeFailure)
+	// and exclude the faulty node without burning user maxRestarts budget.
+	for i := range pods {
+		p := &pods[i]
+		for _, ics := range p.Status.InitContainerStatuses {
+			if ics.Name != render.PreflightContainerName {
+				continue
+			}
+			if term := ics.State.Terminated; term != nil && term.ExitCode != 0 {
+				msg := strings.TrimSpace(term.Message)
+				if msg == "" {
+					msg = fmt.Sprintf("preflight check exited with code %d on pod %s", term.ExitCode, p.Name)
+				}
+				redacted := naming.RedactSecrets(truncateSummary(msg))
+				task.Status.LastFailureSummary = redacted
+				task.Status.Message = "预检失败：" + redacted
+				if p.Spec.NodeName != "" {
+					r.excludeNode(task, p.Spec.NodeName, delta)
+					r.fileSuspectedNodeReport(ctx, task, round, p.Spec.NodeName,
+						"trainjob", "PreflightCheckFailed", redacted)
+				}
+				return trainjobv1alpha1.ReasonPreflightFailed
+			}
+		}
+	}
+
 	for i := range pods {
 		for _, cs := range pods[i].Status.ContainerStatuses {
 			if cs.State.Waiting == nil {
@@ -1267,7 +1448,18 @@ func (r *TrainTaskReconciler) excludeNode(task *trainjobv1alpha1.TrainTask, node
 		return
 	}
 	if len(task.Status.ExcludedNodes) >= maxExcludedNodes {
-		task.Status.ExcludedNodes = task.Status.ExcludedNodes[1:]
+		// Evict the oldest auto-excluded node that is not pinned in spec.excludedNodes.
+		evicted := false
+		for i, existing := range task.Status.ExcludedNodes {
+			if !slices.Contains(task.Spec.ExcludedNodes, existing) {
+				task.Status.ExcludedNodes = slices.Delete(task.Status.ExcludedNodes, i, i+1)
+				evicted = true
+				break
+			}
+		}
+		if !evicted && !slices.Contains(task.Spec.ExcludedNodes, node) {
+			return
+		}
 	}
 	task.Status.ExcludedNodes = append(task.Status.ExcludedNodes, node)
 	delta.deferEvent(corev1.EventTypeWarning, "NodeExcluded",
@@ -1301,6 +1493,7 @@ func (r *TrainTaskReconciler) refreshWorkers(task *trainjobv1alpha1.TrainTask, p
 		idx, _ := strconv.Atoi(p.Annotations["batch.kubernetes.io/job-completion-index"])
 		workers = append(workers, trainjobv1alpha1.WorkerPod{
 			Name:        p.Name,
+			Role:        p.Labels[render.RoleLabel],
 			WorkerIndex: int32(idx),
 			Node:        p.Spec.NodeName,
 			Phase:       string(p.Status.Phase),
@@ -1341,127 +1534,6 @@ func trainJobOutcome(tj *trainerv1alpha1.TrainJob) (bool, string) {
 	return false, ""
 }
 
-// applySpecAction handles actions that require mutating task.Spec without
-// writing back to metadata.annotations; status.appliedAction is the sole
-// idempotency watermark.
-func (r *TrainTaskReconciler) applySpecAction(task *trainjobv1alpha1.TrainTask) bool {
-	raw := task.Annotations[AnnotationAction]
-	if raw == "" || raw == task.Status.AppliedAction {
-		return false
-	}
-	verb, _, ok := strings.Cut(raw, "=")
-	if !ok {
-		return false
-	}
-	switch verb {
-	case "stop":
-		if !task.Spec.Suspend {
-			task.Spec.Suspend = true
-			return true
-		}
-	case "continue":
-		if task.Spec.Suspend {
-			task.Spec.Suspend = false
-			return true
-		}
-	case "rerun":
-		if task.Spec.RunID <= max(task.Status.RunID, 1) {
-			task.Spec.Suspend = false
-			task.Spec.RunID++
-			return true
-		}
-	}
-	return false
-}
-
-func (r *TrainTaskReconciler) applyStatusAction(task *trainjobv1alpha1.TrainTask, _ *roundMetricDelta) {
-	raw := task.Annotations[AnnotationAction]
-	if raw == "" || raw == task.Status.AppliedAction {
-		return
-	}
-	if verb, _, ok := strings.Cut(raw, "="); !ok || verb != "continue" {
-		return
-	}
-	task.Status.AppliedAction = raw
-	if task.Status.Phase.IsTerminal() {
-		r.resetForContinue(task, "Continued", "continued via action")
-	}
-}
-
-// applyReportAction handles user-initiated suspected worker/node fault reports
-// (`report-worker=<idx>:<id>` or `report-node=<node>:<id>`), excluding the node,
-// filing a Suspected NodeReport, and rescheduling active rounds under the
-// platform node-failure budget.
-func (r *TrainTaskReconciler) applyReportAction(
-	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
-	round render.Round,
-	now time.Time,
-	delta *roundMetricDelta,
-) (bool, ctrl.Result) {
-	raw := task.Annotations[AnnotationAction]
-	if raw == "" || raw == task.Status.AppliedAction {
-		return false, ctrl.Result{}
-	}
-	verb, arg, ok := parseActionVerbArg(raw)
-	if !ok {
-		return false, ctrl.Result{}
-	}
-
-	var nodeName string
-	switch verb {
-	case "report-node":
-		target, _, hasID := strings.Cut(arg, ":")
-		if !hasID || strings.TrimSpace(target) == "" {
-			return false, ctrl.Result{}
-		}
-		candidate := strings.TrimSpace(target)
-		if !taskHasWorkerOnNode(task, candidate) {
-			return false, ctrl.Result{}
-		}
-		nodeName = candidate
-	case "report-worker":
-		idxStr, _, hasID := strings.Cut(arg, ":")
-		if !hasID {
-			return false, ctrl.Result{}
-		}
-		idx, err := strconv.Atoi(strings.TrimSpace(idxStr))
-		if err != nil || idx < 0 {
-			return false, ctrl.Result{}
-		}
-		for _, w := range task.Status.Workers {
-			if int(w.WorkerIndex) == idx && w.Node != "" {
-				nodeName = w.Node
-				break
-			}
-		}
-		if nodeName == "" {
-			return false, ctrl.Result{}
-		}
-	default:
-		return false, ctrl.Result{}
-	}
-
-	task.Status.AppliedAction = raw
-	r.excludeNode(task, nodeName, delta)
-	r.fileSuspectedNodeReport(ctx, task, round, nodeName, "user", "UserReportedWorker",
-		fmt.Sprintf("user reported suspected faulty node %s via action %s", nodeName, raw))
-	if task.Status.Phase.IsTerminal() {
-		return false, ctrl.Result{}
-	}
-	return true, r.finishRound(ctx, task, round, now, trainjobv1alpha1.ReasonNodeFailure, "", delta)
-}
-
-func parseActionVerbArg(raw string) (string, string, bool) {
-	if verb, rest, ok := strings.Cut(raw, "="); ok {
-		return verb, rest, true
-	}
-	if verb, rest, ok := strings.Cut(raw, ":"); ok {
-		return verb, rest, true
-	}
-	return "", "", false
-}
-
 func (r *TrainTaskReconciler) resumeStopped(task *trainjobv1alpha1.TrainTask) {
 	r.resetForContinue(task, "Resumed", "resumed via spec")
 }
@@ -1471,7 +1543,8 @@ func (r *TrainTaskReconciler) resetForContinue(task *trainjobv1alpha1.TrainTask,
 	task.Status.PreemptionCount = 0
 	task.Status.NodeFailureCount = 0
 	task.Status.LastFailureSummary = ""
-	task.Status.ExcludedNodes = nil
+	task.Status.ExcludedNodes = slices.Clone(task.Spec.ExcludedNodes)
+	task.Status.CurrentWorkers = task.Spec.DesiredTotalWorkers()
 	task.Status.Round = max(task.Status.Round, 0) + 1
 	task.Status.StartedRound = 0
 	task.Status.Workers = nil
@@ -1483,7 +1556,10 @@ func (r *TrainTaskReconciler) resetForContinue(task *trainjobv1alpha1.TrainTask,
 	task.Status.QueuedSince = nil
 	task.Status.StartingSince = nil
 	task.Status.NextRoundAfter = nil
+	task.Status.DebugHoldUntil = nil
 	r.setCondition(task, ConditionStopped, metav1.ConditionFalse, condReason, condMsg)
+	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
+	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionGPUUtilizationLow)
 }
 
 func (r *TrainTaskReconciler) setCondition(task *trainjobv1alpha1.TrainTask, condType string,
@@ -1547,6 +1623,8 @@ func equalSegments(a, b []trainjobv1alpha1.RunSegment) bool {
 			sa.MeteredSeconds != sb.MeteredSeconds ||
 			sa.Workers != sb.Workers ||
 			sa.GPUsPerWorker != sb.GPUsPerWorker ||
+			sa.TotalGPUs != sb.TotalGPUs ||
+			sa.CapacityType != sb.CapacityType ||
 			!equalTimePtr(sa.StartedAt, sb.StartedAt) ||
 			!equalTimePtr(sa.EndedAt, sb.EndedAt) {
 			return false
@@ -1563,6 +1641,7 @@ func equalStatusScalars(a, b *trainjobv1alpha1.TrainTaskStatus) bool {
 		a.RunID == b.RunID &&
 		a.Round == b.Round &&
 		a.StartedRound == b.StartedRound &&
+		a.CurrentWorkers == b.CurrentWorkers &&
 		a.RestartCount == b.RestartCount &&
 		a.PreemptionCount == b.PreemptionCount &&
 		a.NodeFailureCount == b.NodeFailureCount &&
@@ -1570,7 +1649,7 @@ func equalStatusScalars(a, b *trainjobv1alpha1.TrainTaskStatus) bool {
 		a.MaxPreemptions == b.MaxPreemptions &&
 		a.MaxNodeFailures == b.MaxNodeFailures &&
 		a.LastFailureSummary == b.LastFailureSummary &&
-		a.AppliedAction == b.AppliedAction &&
+		a.ObservedResumeToken == b.ObservedResumeToken &&
 		a.MeteredSeconds == b.MeteredSeconds &&
 		a.MeteredGPUSeconds == b.MeteredGPUSeconds &&
 		a.ArchivedMeteredSeconds == b.ArchivedMeteredSeconds &&
@@ -1584,12 +1663,14 @@ func equalStatusTimesAndSlices(a, b *trainjobv1alpha1.TrainTaskStatus) bool {
 	return equalTimePtr(a.QueuedSince, b.QueuedSince) &&
 		equalTimePtr(a.StartingSince, b.StartingSince) &&
 		equalTimePtr(a.NextRoundAfter, b.NextRoundAfter) &&
+		equalTimePtr(a.DebugHoldUntil, b.DebugHoldUntil) &&
 		equalTimePtr(a.SegmentStartedAt, b.SegmentStartedAt) &&
 		equalTimePtr(a.StartedAt, b.StartedAt) &&
 		equalTimePtr(a.CompletionTime, b.CompletionTime) &&
 		equalResourcesPtr(a.Resources, b.Resources) &&
 		slices.Equal(a.ExcludedNodes, b.ExcludedNodes) &&
 		slices.Equal(a.Workers, b.Workers) &&
+		slices.Equal(a.Endpoints, b.Endpoints) &&
 		slices.Equal(a.ModelMounts, b.ModelMounts) &&
 		equalSegments(a.Segments, b.Segments) &&
 		equalConditions(a.Conditions, b.Conditions)

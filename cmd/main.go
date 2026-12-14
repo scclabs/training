@@ -47,11 +47,8 @@ import (
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
 	"github.com/scclabs/trainjob/internal/controller"
-	"github.com/scclabs/trainjob/internal/metering"
 	"github.com/scclabs/trainjob/internal/metrics"
-	"github.com/scclabs/trainjob/internal/notify"
 	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/internal/ui"
 	webhookv1alpha1 "github.com/scclabs/trainjob/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
@@ -85,6 +82,9 @@ func main() {
 	var gpuLabel string
 	var gpuResourceName string
 	var gpuTolerationKeys string
+	var spotTolerationKeys string
+	var spotPriorityClass string
+	var guaranteedPriorityClass string
 	var sharedMemoryRatio float64
 	var workerServiceAccount string
 	var allowCustomServiceAccount bool
@@ -93,9 +93,11 @@ func main() {
 	var allowHostNetwork bool
 	var strictWorkerSecurity bool
 	var enableTaskNetworkPolicy bool
+	var passthroughLabelPrefixes string
 	var allowedModelNamespaces string
 	var rdmaResourceName string
 	var rdmaPerWorker int
+	var datasetCSIDriver string
 	var defaultMasterPort int
 	var defaultCheckpointGraceSeconds int64
 	var defaultTTLSeconds int
@@ -104,28 +106,17 @@ func main() {
 	var enableNodeReporting bool
 	var enableWorkspaceIntegration bool
 	var enableModelHubIntegration bool
-	var notificationWebhookURL string
-	var notificationEvents string
-	var notificationAllowedHosts string
-	var notificationAllowPrivateIPs bool
-	var meteringAuditLog bool
-	var meteringWebhookURL string
+	var prometheusURL string
 	var enablePerTaskMetrics bool
-	var uiAuthToken string
-	var uiAllowedNamespaces string
 	var shardCount int
 	var shardID int
 	var enableWebhook bool
-	var uiBindAddress string
 	var kubeAPIQPS float64
 	var kubeAPIBurst int
 	var concurrentTrainTaskReconciles int
 	var concurrentGroupReconciles int
-	var concurrentBenchmarkReconciles int
 	var tlsOpts []func(*tls.Config)
 
-	flag.StringVar(&uiBindAddress, "ui-bind-address", ":8082",
-		"Address the read-only dashboard listens on. Empty disables it.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -149,6 +140,12 @@ func main() {
 		"Extended resource name requested for GPUs when not overridden by InstanceType.")
 	flag.StringVar(&gpuTolerationKeys, "gpu-toleration-keys", "nvidia.com/gpu",
 		"Comma-separated taint keys tolerated on GPU nodes.")
+	flag.StringVar(&spotTolerationKeys, "spot-toleration-keys", "",
+		"Comma-separated taint keys additionally tolerated by Spot TrainTasks.")
+	flag.StringVar(&spotPriorityClass, "spot-priority-class", "",
+		"Kueue WorkloadPriorityClass applied to queued Spot TrainTasks when unset by users.")
+	flag.StringVar(&guaranteedPriorityClass, "guaranteed-priority-class", "",
+		"Kueue WorkloadPriorityClass applied to queued Guaranteed TrainTasks when unset by users.")
 	flag.Float64Var(&sharedMemoryRatio, "shared-memory-ratio", 0.5,
 		"Fraction of a worker's memory limit mounted as /dev/shm.")
 	flag.StringVar(&workerServiceAccount, "worker-service-account", "",
@@ -164,13 +161,17 @@ func main() {
 	flag.BoolVar(&strictWorkerSecurity, "strict-worker-security", true,
 		"Drop all container capabilities (preserving IPC_LOCK for RDMA) and disallow privilege escalation on workers.")
 	flag.BoolVar(&enableTaskNetworkPolicy, "enable-task-network-policy", false,
-		"Create a per-TrainTask NetworkPolicy restricting worker ingress to peer workers of the same task.")
+		"Create a per-TrainTask NetworkPolicy restricting worker ingress to peer workers and exposed ports.")
+	flag.StringVar(&passthroughLabelPrefixes, "passthrough-label-prefixes", "",
+		"Comma-separated non-Kueue label key prefixes propagated to rendered child objects (e.g. 'workspace.scclabs.dev/').")
 	flag.StringVar(&allowedModelNamespaces, "allowed-model-namespaces", "",
 		"Comma-separated namespaces permitted for cross-namespace ModelCache mounts; empty allows same-namespace only.")
 	flag.StringVar(&rdmaResourceName, "rdma-resource-name", string(render.RDMAKey),
 		"Extended resource name requested on worker pods when RDMA is enabled.")
 	flag.IntVar(&rdmaPerWorker, "rdma-per-worker", 1,
 		"Number of RDMA devices requested per worker pod when RDMA is enabled.")
+	flag.StringVar(&datasetCSIDriver, "dataset-csi-driver", render.DefaultDatasetCSIDriver,
+		"CSI driver name used when rendering spec.datasetMounts[].uri volumes.")
 	flag.IntVar(&defaultMasterPort, "default-master-port", 29500,
 		"Default rendezvous port injected as MASTER_PORT when spec.masterPort is unset.")
 	flag.Int64Var(&defaultCheckpointGraceSeconds, "default-checkpoint-grace-seconds", render.DefaultCheckpointGraceSeconds,
@@ -182,29 +183,15 @@ func main() {
 	flag.StringVar(&unhealthyNodeTaints, "unhealthy-node-taints", "",
 		"Comma-separated Node taint keys or key=value pairs marking a node unhealthy (e.g. 'scclabs.dev/node-unhealthy').")
 	flag.BoolVar(&enableNodeReporting, "enable-node-reporting", true,
-		"Submit Suspected NodeReports to nodehealth.scclabs.dev when grey faults or user worker reports occur.")
+		"Submit Suspected NodeReports to nodehealth.scclabs.dev when grey faults or user node exclusions occur.")
 	flag.BoolVar(&enableWorkspaceIntegration, "enable-workspace-integration", true,
 		"Enable workspace.scclabs.dev InstanceType resolution and watch.")
 	flag.BoolVar(&enableModelHubIntegration, "enable-modelhub-integration", true,
 		"Enable modelhub.scclabs.dev ModelCache resolution and watch.")
-	flag.StringVar(&notificationWebhookURL, "notification-webhook-url", "",
-		"Global webhook URL receiving TrainTask lifecycle notifications; empty disables global webhook.")
-	flag.StringVar(&notificationEvents, "notification-events", "",
-		"Comma-separated lifecycle events sent to the global webhook; empty uses defaults.")
-	flag.StringVar(&notificationAllowedHosts, "notification-allowed-hosts", "",
-		"Comma-separated hostnames allowed for webhook notifications; empty allows any non-metadata host.")
-	flag.BoolVar(&notificationAllowPrivateIPs, "notification-allow-private-ips", false,
-		"Permit webhook delivery to private/loopback IPs (e.g. in-cluster relay services); metadata IPs remain blocked.")
-	flag.BoolVar(&meteringAuditLog, "metering-audit-log", false,
-		"Emit structured audit log records for every closed metering segment and guard deletion with a finalizer.")
-	flag.StringVar(&meteringWebhookURL, "metering-webhook-url", "",
-		"Optional HTTP endpoint receiving closed metering segment billing records.")
+	flag.StringVar(&prometheusURL, "prometheus-url", "",
+		"Optional Prometheus/VictoriaMetrics HTTP base URL used to query DCGM_FI_DEV_GPU_UTIL for GPU-idle governance.")
 	flag.BoolVar(&enablePerTaskMetrics, "enable-per-task-metrics", true,
 		"Expose per-task metered gauges; disable on very large clusters to keep Prometheus cardinality O(namespaces).")
-	flag.StringVar(&uiAuthToken, "ui-auth-token", os.Getenv("TRAINJOB_UI_AUTH_TOKEN"),
-		"Optional Bearer token required to access dashboard /api/* endpoints.")
-	flag.StringVar(&uiAllowedNamespaces, "ui-allowed-namespaces", "",
-		"Optional comma-separated namespaces visible in the read-only dashboard; empty shows all.")
 	flag.IntVar(&shardCount, "shard-count", 1,
 		"Total number of horizontal controller shards (1 disables sharding).")
 	flag.IntVar(&shardID, "shard-id", 0,
@@ -219,8 +206,6 @@ func main() {
 		"Maximum concurrent reconciles for TrainTask.")
 	flag.IntVar(&concurrentGroupReconciles, "concurrent-group-reconciles", 4,
 		"Maximum concurrent reconciles for TrainTaskGroup.")
-	flag.IntVar(&concurrentBenchmarkReconciles, "concurrent-benchmark-reconciles", 2,
-		"Maximum concurrent reconciles for BenchmarkSuite.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -297,21 +282,13 @@ func main() {
 	metricsStore := metrics.NewStore(!enablePerTaskMetrics)
 	metrics.RegisterWithCollector(metricsStore)
 
-	uiStore := ui.NewStore(render.Options{
-		DefaultQueueName:    defaultQueueName,
-		EnforceDefaultQueue: enforceQueue,
-	}, nil)
 	taskInformer, infErr := mgr.GetCache().GetInformer(context.Background(), &trainjobv1alpha1.TrainTask{})
 	if infErr != nil {
-		setupLog.Error(infErr, "Failed to get TrainTask informer for incremental stores")
+		setupLog.Error(infErr, "Failed to get TrainTask informer for incremental metrics store")
 		os.Exit(1)
 	}
 	if _, err := taskInformer.AddEventHandler(metricsStore.EventHandler()); err != nil {
 		setupLog.Error(err, "Failed to attach metrics store handler to TrainTask informer")
-		os.Exit(1)
-	}
-	if _, err := taskInformer.AddEventHandler(uiStore.EventHandler()); err != nil {
-		setupLog.Error(err, "Failed to attach UI store handler to TrainTask informer")
 		os.Exit(1)
 	}
 
@@ -336,45 +313,12 @@ func main() {
 		setupLog.Error(err, "Failed to create kubernetes clientset")
 		os.Exit(1)
 	}
-	podLogReader := func(ctx context.Context, namespace, podName, container string) (string, error) {
-		raw, err := kubeClient.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{
-			Container:  container,
-			TailLines:  new(int64(200)),
-			LimitBytes: new(int64(64 * 1024)),
-		}).DoRaw(ctx)
-		if err != nil {
-			return "", err
-		}
-		return string(raw), nil
-	}
 
-	notifier := notify.New(notify.Config{
-		GlobalWebhookURL: notificationWebhookURL,
-		GlobalEvents:     splitList(notificationEvents),
-		AllowedHosts:     splitList(notificationAllowedHosts),
-		AllowPrivateIPs:  notificationAllowPrivateIPs,
-		Reader:           mgr.GetAPIReader(),
-		Log:              ctrl.Log.WithName("notify"),
-	})
-	if err := mgr.Add(notifier); err != nil {
-		setupLog.Error(err, "Failed to add lifecycle notifier")
-		os.Exit(1)
+	var gpuReader controller.GPUUtilizationReader
+	if strings.TrimSpace(prometheusURL) != "" {
+		gpuReader = &controller.PrometheusGPUReader{BaseURL: strings.TrimSpace(prometheusURL)}
 	}
-
-	var sinks metering.MultiSink
-	if meteringAuditLog {
-		sinks = append(sinks, &metering.AuditLogSink{Log: ctrl.Log.WithName("metering")})
-	}
-	if strings.TrimSpace(meteringWebhookURL) != "" {
-		sinks = append(sinks, &metering.WebhookSink{
-			URL: strings.TrimSpace(meteringWebhookURL),
-			Log: ctrl.Log.WithName("metering"),
-		})
-	}
-	var meteringSink metering.Sink
-	if len(sinks) > 0 {
-		meteringSink = sinks
-	}
+	passthroughPrefixes := splitList(passthroughLabelPrefixes)
 
 	if err := (&controller.TrainTaskReconciler{
 		Client:                         mgr.GetClient(),
@@ -382,11 +326,15 @@ func main() {
 		GPULabel:                       gpuLabel,
 		GPUResourceName:                gpuResourceName,
 		GPUTolerationKeys:              splitList(gpuTolerationKeys),
+		SpotTolerationKeys:             splitList(spotTolerationKeys),
+		SpotPriorityClass:              strings.TrimSpace(spotPriorityClass),
+		GuaranteedPriorityClass:        strings.TrimSpace(guaranteedPriorityClass),
 		SharedMemoryRatio:              sharedMemoryRatio,
 		ServiceAccountName:             workerServiceAccount,
 		AllowCustomServiceAccount:      allowCustomServiceAccount,
 		RDMAResourceName:               rdmaResourceName,
 		RDMAPerWorker:                  int32(rdmaPerWorker),
+		DatasetCSIDriver:               strings.TrimSpace(datasetCSIDriver),
 		DefaultMasterPort:              int32(defaultMasterPort),
 		DefaultCheckpointGraceSeconds:  defaultCheckpointGraceSeconds,
 		DefaultQueueName:               defaultQueueName,
@@ -394,6 +342,7 @@ func main() {
 		DisallowHostNetwork:            !allowHostNetwork,
 		RelaxedWorkerSecurity:          !strictWorkerSecurity,
 		EnableTaskNetworkPolicy:        enableTaskNetworkPolicy,
+		PassthroughLabelPrefixes:       passthroughPrefixes,
 		AllowedModelNamespaces:         splitList(allowedModelNamespaces),
 		DefaultTTLSecondsAfterFinished: defaultTTLPtr,
 		UnhealthyNodeConditions:        unhealthyConditionRules,
@@ -404,29 +353,19 @@ func main() {
 		ShardCount:                     shardCount,
 		ShardID:                        shardID,
 		LogTimestampReader:             &controller.KubeLogTimestampReader{Client: kubeClient},
-		Notifier:                       notifier,
-		MeteringSink:                   meteringSink,
+		GPUUtilizationReader:           gpuReader,
 		MaxConcurrentReconciles:        concurrentTrainTaskReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "traintask")
 		os.Exit(1)
 	}
 	if err := (&controller.TrainTaskGroupReconciler{
-		Client:                  mgr.GetClient(),
-		Scheme:                  mgr.GetScheme(),
-		LogReader:               podLogReader,
-		MaxConcurrentReconciles: concurrentGroupReconciles,
+		Client:                   mgr.GetClient(),
+		Scheme:                   mgr.GetScheme(),
+		PassthroughLabelPrefixes: passthroughPrefixes,
+		MaxConcurrentReconciles:  concurrentGroupReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "traintaskgroup")
-		os.Exit(1)
-	}
-	if err := (&controller.BenchmarkSuiteReconciler{
-		Client:                  mgr.GetClient(),
-		Scheme:                  mgr.GetScheme(),
-		LogReader:               podLogReader,
-		MaxConcurrentReconciles: concurrentBenchmarkReconciles,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "benchmarksuite")
 		os.Exit(1)
 	}
 	if enableWebhook {
@@ -435,21 +374,6 @@ func main() {
 			AllowCustomServiceAccount: allowCustomServiceAccount,
 		}); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "TrainTask")
-			os.Exit(1)
-		}
-	}
-	if uiBindAddress != "" && uiBindAddress != "0" {
-		if err := mgr.Add(&ui.Server{
-			Addr:                uiBindAddress,
-			Reader:              mgr.GetClient(),
-			Store:               uiStore,
-			DefaultQueueName:    defaultQueueName,
-			EnforceDefaultQueue: enforceQueue,
-			AuthToken:           uiAuthToken,
-			AllowedNamespaces:   splitList(uiAllowedNamespaces),
-			Log:                 ctrl.Log.WithName("ui"),
-		}); err != nil {
-			setupLog.Error(err, "Failed to add dashboard server")
 			os.Exit(1)
 		}
 	}
@@ -475,7 +399,7 @@ func managerCacheOptions() cache.Options {
 	managedSel := labels.SelectorFromSet(labels.Set{render.ManagedByLabel: render.ManagedByValue})
 	return cache.Options{
 		// Only strip ManagedFields globally so read-write CRDs (TrainTask,
-		// TrainTaskGroup, BenchmarkSuite) preserve last-applied-configuration across Update().
+		// TrainTaskGroup) preserve last-applied-configuration across Update().
 		DefaultTransform: cache.TransformStripManagedFields(),
 		ByObject: map[client.Object]cache.ByObject{
 			&corev1.Pod{}: {
@@ -546,12 +470,16 @@ func transformPod(obj any) (any, error) {
 	for i := range p.Status.ContainerStatuses {
 		p.Status.ContainerStatuses[i].LastTerminationState = corev1.ContainerState{}
 	}
+	for i := range p.Status.InitContainerStatuses {
+		p.Status.InitContainerStatuses[i].LastTerminationState = corev1.ContainerState{}
+	}
 	p.Status = corev1.PodStatus{
-		Phase:             p.Status.Phase,
-		Reason:            p.Status.Reason,
-		StartTime:         p.Status.StartTime,
-		Conditions:        p.Status.Conditions,
-		ContainerStatuses: p.Status.ContainerStatuses,
+		Phase:                 p.Status.Phase,
+		Reason:                p.Status.Reason,
+		StartTime:             p.Status.StartTime,
+		Conditions:            p.Status.Conditions,
+		ContainerStatuses:     p.Status.ContainerStatuses,
+		InitContainerStatuses: p.Status.InitContainerStatuses,
 	}
 	return p, nil
 }

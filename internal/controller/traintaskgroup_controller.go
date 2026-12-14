@@ -19,11 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
-	"slices"
-	"strings"
 	"sync"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,8 +35,7 @@ import (
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
 	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/pkg/benchmark"
-	"github.com/scclabs/trainjob/pkg/sweep"
+	"github.com/scclabs/trainjob/pkg/batch"
 )
 
 const (
@@ -48,23 +44,22 @@ const (
 
 	condGroupReady    = "Ready"
 	groupFanoutWorker = 16
-	maxTopTrials      = 10
 )
 
-// TrainTaskGroupReconciler expands TrainTaskGroup objects into owned TrainTasks.
+// TrainTaskGroupReconciler expands TrainTaskGroup batch member lists into owned TrainTasks.
 type TrainTaskGroupReconciler struct {
 	client.Client
-	Scheme                  *runtime.Scheme
-	LogReader               PodLogReader
-	UseFieldIndex           bool
-	MaxConcurrentReconciles int
+	Scheme                   *runtime.Scheme
+	PassthroughLabelPrefixes []string
+	UseFieldIndex            bool
+	MaxConcurrentReconciles  int
 }
 
 // +kubebuilder:rbac:groups=trainjob.scclabs.dev,resources=traintaskgroups,verbs=get;list;watch
 // +kubebuilder:rbac:groups=trainjob.scclabs.dev,resources=traintaskgroups/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=trainjob.scclabs.dev,resources=traintaskgroups/finalizers,verbs=update
 
-// Reconcile materializes child TrainTasks, enforces MaxParallelism/Suspend, and summarizes group status.
+// Reconcile materializes child TrainTasks, enforces MaxParallelism/Suspend/FailurePolicy, and summarizes group status.
 func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var grp trainjobv1alpha1.TrainTaskGroup
 	if err := r.Get(ctx, req.NamespacedName, &grp); err != nil {
@@ -93,7 +88,7 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		existingByName[item.Name] = item
 	}
 
-	trials, err := sweep.ExpandGroupFiltered(&grp, func(name string) bool {
+	members, err := batch.ExpandGroupFiltered(&grp, func(name string) bool {
 		return existingByName[name] == nil
 	})
 	if err != nil {
@@ -111,9 +106,9 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	desiredNames := make(map[string]struct{}, len(trials))
-	for _, trial := range trials {
-		desiredNames[trial.Name] = struct{}{}
+	desiredNames := make(map[string]struct{}, len(members))
+	for _, member := range members {
+		desiredNames[member.Name] = struct{}{}
 	}
 	var toDelete []*trainjobv1alpha1.TrainTask
 	for name, cur := range existingByName {
@@ -126,7 +121,7 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		toDelete = append(toDelete, cur)
 		delete(existingByName, name)
 	}
-	if err := r.deleteExtraTrials(ctx, toDelete); err != nil {
+	if err := r.deleteExtraMembers(ctx, toDelete); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -139,29 +134,22 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	failThresholdReached := failureLimit > 0 && preFailed >= failureLimit
 
-	results, err := r.syncGroupTrials(ctx, &grp, trials, existingByName, failThresholdReached)
+	results, err := r.syncGroupMembers(ctx, &grp, members, existingByName, failThresholdReached)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	queued, running, succeeded, failed := countTrialPhases(results)
+	queued, running, succeeded, failed := countMemberPhases(results)
 	if failureLimit > 0 && failed >= failureLimit {
 		failThresholdReached = true
 	}
 
-	total := int32(len(trials))
+	total := int32(len(members))
 	grp.Status.TotalTasks = total
 	grp.Status.QueuedTasks = queued
 	grp.Status.RunningTasks = running
 	grp.Status.SucceededTasks = succeeded
 	grp.Status.FailedTasks = failed
-
-	if grp.Spec.Metric != nil {
-		r.updateGroupMetrics(ctx, &grp, results)
-	} else {
-		grp.Status.BestTrial = nil
-		grp.Status.TopTrials = nil
-	}
 
 	if failThresholdReached && !grp.Spec.Suspend {
 		grp.Status.Phase = trainjobv1alpha1.GroupPhaseFailed
@@ -169,7 +157,7 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			Type:               condGroupReady,
 			Status:             metav1.ConditionFalse,
 			Reason:             "FailureThresholdReached",
-			Message:            fmt.Sprintf("Stopped scheduling remaining trials after %d failures (limit %d)", failed, failureLimit),
+			Message:            fmt.Sprintf("Stopped scheduling remaining members after %d failures (limit %d)", failed, failureLimit),
 			ObservedGeneration: grp.Generation,
 		})
 	} else {
@@ -202,10 +190,10 @@ func effectiveMaxFailedTasks(policy *trainjobv1alpha1.GroupFailurePolicy) int32 
 	return limit
 }
 
-func (r *TrainTaskGroupReconciler) syncGroupTrials(
+func (r *TrainTaskGroupReconciler) syncGroupMembers(
 	ctx context.Context,
 	grp *trainjobv1alpha1.TrainTaskGroup,
-	trials []sweep.TrialSpec,
+	members []batch.MemberSpec,
 	existingByName map[string]*trainjobv1alpha1.TrainTask,
 	failThresholdReached bool,
 ) ([]*trainjobv1alpha1.TrainTask, error) {
@@ -215,8 +203,8 @@ func (r *TrainTaskGroupReconciler) syncGroupTrials(
 	}
 
 	var activeSlots int32
-	for _, trial := range trials {
-		cur, ok := existingByName[trial.Name]
+	for _, member := range members {
+		cur, ok := existingByName[member.Name]
 		if ok && !cur.Status.Phase.IsTerminal() && cur.Status.Phase != trainjobv1alpha1.PhaseStopped &&
 			cur.Spec.WantsRunning() {
 			activeSlots++
@@ -225,37 +213,36 @@ func (r *TrainTaskGroupReconciler) syncGroupTrials(
 
 	type syncOp struct {
 		idx            int
-		trial          sweep.TrialSpec
+		member         batch.MemberSpec
 		cur            *trainjobv1alpha1.TrainTask
 		desiredRunning bool
 	}
-	results := make([]*trainjobv1alpha1.TrainTask, len(trials))
+	results := make([]*trainjobv1alpha1.TrainTask, len(members))
 	var pending []syncOp
-	for i, trial := range trials {
-		cur := existingByName[trial.Name]
+	for i, member := range members {
+		cur := existingByName[member.Name]
 		if failThresholdReached {
 			if cur == nil {
-				// Do not materialize remaining trials once failure threshold is hit.
 				continue
 			}
 			if !cur.Status.Phase.IsTerminal() && cur.Spec.WantsRunning() {
-				pending = append(pending, syncOp{idx: i, trial: trial, cur: cur, desiredRunning: false})
+				pending = append(pending, syncOp{idx: i, member: member, cur: cur, desiredRunning: false})
 				continue
 			}
 			results[i] = cur
 			continue
 		}
-		desiredRunning := nextTrialDesiredState(grp, cur, maxParallel, &activeSlots)
+		desiredRunning := nextMemberDesiredState(grp, cur, maxParallel, &activeSlots)
 		if cur == nil || ((!cur.Status.Phase.IsTerminal() || cur.Status.Phase == trainjobv1alpha1.PhaseStopped) &&
 			cur.Spec.WantsRunning() != desiredRunning) {
-			pending = append(pending, syncOp{idx: i, trial: trial, cur: cur, desiredRunning: desiredRunning})
+			pending = append(pending, syncOp{idx: i, member: member, cur: cur, desiredRunning: desiredRunning})
 			continue
 		}
 		results[i] = cur
 	}
 
 	if len(pending) == 1 {
-		synced, err := r.syncTrialTask(ctx, grp, pending[0].trial, pending[0].cur, pending[0].desiredRunning)
+		synced, err := r.syncMemberTask(ctx, grp, pending[0].member, pending[0].cur, pending[0].desiredRunning)
 		if err != nil {
 			return nil, err
 		}
@@ -263,7 +250,7 @@ func (r *TrainTaskGroupReconciler) syncGroupTrials(
 	} else if len(pending) > 1 {
 		if err := runBounded(ctx, len(pending), groupFanoutWorker, func(ctx context.Context, i int) error {
 			op := pending[i]
-			synced, syncErr := r.syncTrialTask(ctx, grp, op.trial, op.cur, op.desiredRunning)
+			synced, syncErr := r.syncMemberTask(ctx, grp, op.member, op.cur, op.desiredRunning)
 			if syncErr != nil {
 				return syncErr
 			}
@@ -276,7 +263,7 @@ func (r *TrainTaskGroupReconciler) syncGroupTrials(
 	return results, nil
 }
 
-func countTrialPhases(results []*trainjobv1alpha1.TrainTask) (queued, running, succeeded, failed int32) {
+func countMemberPhases(results []*trainjobv1alpha1.TrainTask) (queued, running, succeeded, failed int32) {
 	for _, synced := range results {
 		switch classifyPhase(synced) {
 		case trainjobv1alpha1.PhaseSucceeded:
@@ -292,7 +279,7 @@ func countTrialPhases(results []*trainjobv1alpha1.TrainTask) (queued, running, s
 	return queued, running, succeeded, failed
 }
 
-func (r *TrainTaskGroupReconciler) deleteExtraTrials(ctx context.Context, items []*trainjobv1alpha1.TrainTask) error {
+func (r *TrainTaskGroupReconciler) deleteExtraMembers(ctx context.Context, items []*trainjobv1alpha1.TrainTask) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -352,7 +339,7 @@ func runBounded(ctx context.Context, count, workers int, fn func(context.Context
 	return firstErr
 }
 
-func nextTrialDesiredState(
+func nextMemberDesiredState(
 	grp *trainjobv1alpha1.TrainTaskGroup,
 	cur *trainjobv1alpha1.TrainTask,
 	maxParallel int32,
@@ -378,20 +365,20 @@ func nextTrialDesiredState(
 	return true
 }
 
-func (r *TrainTaskGroupReconciler) syncTrialTask(
+func (r *TrainTaskGroupReconciler) syncMemberTask(
 	ctx context.Context,
 	grp *trainjobv1alpha1.TrainTaskGroup,
-	trial sweep.TrialSpec,
+	member batch.MemberSpec,
 	cur *trainjobv1alpha1.TrainTask,
 	desiredRunning bool,
 ) (*trainjobv1alpha1.TrainTask, error) {
 	logger := log.FromContext(ctx)
 	if cur == nil {
-		spec := *trial.Spec.DeepCopy()
+		spec := *member.Spec.DeepCopy()
 		applyRunControl(&spec, desiredRunning)
-		labels, annotations := render.PropagateChildMetadata(&grp.ObjectMeta, map[string]string{GroupLabel: grp.Name})
+		labels, annotations := render.PropagateChildMetadata(&grp.ObjectMeta, map[string]string{GroupLabel: grp.Name}, r.PassthroughLabelPrefixes...)
 		child := &trainjobv1alpha1.TrainTask{
-			Name:        trial.Name,
+			Name:        member.Name,
 			Namespace:   grp.Namespace,
 			Labels:      labels,
 			Annotations: annotations,
@@ -405,7 +392,7 @@ func (r *TrainTaskGroupReconciler) syncTrialTask(
 				return nil, err
 			}
 			var refetch trainjobv1alpha1.TrainTask
-			if err := r.Get(ctx, types.NamespacedName{Namespace: grp.Namespace, Name: trial.Name}, &refetch); err != nil {
+			if err := r.Get(ctx, types.NamespacedName{Namespace: grp.Namespace, Name: member.Name}, &refetch); err != nil {
 				return nil, fmt.Errorf("get existing train task: %w", err)
 			}
 			return &refetch, nil
@@ -432,7 +419,7 @@ func classifyPhase(tk *trainjobv1alpha1.TrainTask) trainjobv1alpha1.TrainTaskPha
 		return trainjobv1alpha1.PhaseSucceeded
 	case trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.PhaseInterrupted:
 		return trainjobv1alpha1.PhaseFailed
-	case trainjobv1alpha1.PhaseRunning, trainjobv1alpha1.PhaseStarting, trainjobv1alpha1.PhaseRecovering:
+	case trainjobv1alpha1.PhaseRunning, trainjobv1alpha1.PhaseStarting, trainjobv1alpha1.PhaseRecovering, trainjobv1alpha1.PhaseDebugHolding:
 		return trainjobv1alpha1.PhaseRunning
 	default:
 		return trainjobv1alpha1.PhaseQueued
@@ -465,122 +452,10 @@ func (r *TrainTaskGroupReconciler) updateGroupStatus(
 	return r.Status().Update(ctx, grp)
 }
 
-func (r *TrainTaskGroupReconciler) updateGroupMetrics(
-	ctx context.Context,
-	grp *trainjobv1alpha1.TrainTaskGroup,
-	results []*trainjobv1alpha1.TrainTask,
-) {
-	if grp.Spec.Metric == nil {
-		return
-	}
-	cached := make(map[string]trainjobv1alpha1.BenchmarkMetric, len(grp.Status.TopTrials))
-	for _, t := range grp.Status.TopTrials {
-		cached[t.TaskName] = t.Metric
-	}
-
-	collected := make([]trainjobv1alpha1.TrialMetricResult, 0, len(results))
-	for _, tk := range results {
-		if tk == nil || tk.Status.Phase != trainjobv1alpha1.PhaseSucceeded {
-			continue
-		}
-		if m, ok := cached[tk.Name]; ok {
-			collected = append(collected, trainjobv1alpha1.TrialMetricResult{TaskName: tk.Name, Metric: m})
-			continue
-		}
-		m, ok := r.extractTrialMetric(ctx, tk, grp.Spec.Metric.Name)
-		if !ok {
-			continue
-		}
-		collected = append(collected, trainjobv1alpha1.TrialMetricResult{TaskName: tk.Name, Metric: *m})
-	}
-
-	if len(collected) == 0 {
-		grp.Status.BestTrial = nil
-		grp.Status.TopTrials = nil
-		return
-	}
-
-	minimize := strings.EqualFold(grp.Spec.Metric.Direction, "Minimize")
-	slices.SortStableFunc(collected, func(a, b trainjobv1alpha1.TrialMetricResult) int {
-		vi, oki := benchmark.ParseFloat(a.Metric.Value)
-		vj, okj := benchmark.ParseFloat(b.Metric.Value)
-		if oki != okj {
-			if oki {
-				return -1
-			}
-			return 1
-		}
-		if vi != vj {
-			if minimize {
-				if vi < vj {
-					return -1
-				}
-				return 1
-			}
-			if vi > vj {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.TaskName, b.TaskName)
-	})
-
-	if len(collected) > maxTopTrials {
-		collected = collected[:maxTopTrials]
-	}
-	best := collected[0]
-	grp.Status.BestTrial = &best
-	grp.Status.TopTrials = collected
-}
-
-func (r *TrainTaskGroupReconciler) extractTrialMetric(
-	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
-	wantName string,
-) (*trainjobv1alpha1.BenchmarkMetric, bool) {
-	if r.LogReader == nil {
-		return nil, false
-	}
-	var podName string
-	for _, w := range task.Status.Workers {
-		if w.WorkerIndex == 0 && w.Name != "" {
-			podName = w.Name
-			break
-		}
-	}
-	if podName == "" && len(task.Status.Workers) > 0 {
-		podName = task.Status.Workers[0].Name
-	}
-	if podName == "" {
-		var pods corev1.PodList
-		if err := r.List(ctx, &pods, client.InNamespace(task.Namespace),
-			client.MatchingLabels{render.TaskLabel: task.Name}); err == nil && len(pods.Items) > 0 {
-			podName = pods.Items[0].Name
-		}
-	}
-	if podName == "" {
-		return nil, false
-	}
-	out, err := r.LogReader(ctx, task.Namespace, podName, render.NodeContainerName)
-	if err != nil {
-		return nil, false
-	}
-	m, ok := benchmark.ParseMetric(out)
-	if !ok {
-		return nil, false
-	}
-	if wantName != "" && !strings.EqualFold(m.Name, wantName) {
-		return nil, false
-	}
-	return m, true
-}
-
 func equalGroupStatus(a, b *trainjobv1alpha1.TrainTaskGroupStatus) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	bestEqual := (a.BestTrial == nil && b.BestTrial == nil) ||
-		(a.BestTrial != nil && b.BestTrial != nil && *a.BestTrial == *b.BestTrial)
 	return a.Phase == b.Phase &&
 		a.TotalTasks == b.TotalTasks &&
 		a.QueuedTasks == b.QueuedTasks &&
@@ -588,8 +463,6 @@ func equalGroupStatus(a, b *trainjobv1alpha1.TrainTaskGroupStatus) bool {
 		a.SucceededTasks == b.SucceededTasks &&
 		a.FailedTasks == b.FailedTasks &&
 		a.ObservedGeneration == b.ObservedGeneration &&
-		bestEqual &&
-		slices.Equal(a.TopTrials, b.TopTrials) &&
 		equalConditions(a.Conditions, b.Conditions)
 }
 

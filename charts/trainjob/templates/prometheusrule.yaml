@@ -29,6 +29,22 @@ spec:
           annotations:
             summary: "TrainJob training stall detected"
             description: "At least one TrainTask was terminated or restarted due to log inactivity stall detection."
+        - alert: TrainJobGPUIdleDetected
+          expr: sum(increase(trainjob_round_terminations_total{reason="GPUIdleDetected"}[30m])) >= 1
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "TrainJob sustained GPU idle detected"
+            description: "At least one TrainTask was terminated or restarted due to sustained low GPU utilization."
+        - alert: TrainJobPreflightFailureSpike
+          expr: sum(increase(trainjob_round_terminations_total{reason="PreflightFailed"}[15m])) >= 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "TrainJob preflight check failures elevated"
+            description: "More than 3 training rounds failed pre-start node health/RDMA/storage preflight checks in the past 15m."
         - alert: TrainJobQueueWaitHigh
           expr: histogram_quantile(0.95, sum(rate(trainjob_queue_wait_seconds_bucket[30m])) by (le, queue)) > 21600
           for: 15m

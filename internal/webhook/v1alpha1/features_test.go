@@ -25,6 +25,8 @@ import (
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
 )
 
+const testBusyboxImage = "busybox"
+
 func baseValidTask() *trainjobv1alpha1.TrainTask {
 	return &trainjobv1alpha1.TrainTask{
 		Name:      "demo",
@@ -96,7 +98,7 @@ func TestWebhookNewFeatureValidations(t *testing.T) {
 	// 6. InitContainer named "node" rejected.
 	t6 := baseValidTask()
 	t6.Spec.InitContainers = []trainjobv1alpha1.InitContainerSpec{
-		{Name: "node", Image: "busybox", Command: []string{"true"}},
+		{Name: "node", Image: testBusyboxImage, Command: []string{"true"}},
 	}
 	if _, err := w.ValidateCreate(ctx, t6); err == nil {
 		t.Fatalf("expected initContainer named 'node' to be rejected")

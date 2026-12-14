@@ -26,13 +26,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/sweep"
+	"github.com/scclabs/trainjob/pkg/batch"
 )
 
 func TestGroupMergePreservesTemplateAutoRestartFalse(t *testing.T) {
 	grp := &trainjobv1alpha1.TrainTaskGroup{
-		Name:      "ff-preserve",
-		Namespace: "ml",
+		Name: "ff-preserve", Namespace: "ml",
 		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
 			Template: trainjobv1alpha1.TrainTaskSpec{
 				Image:          testFeatureBusybox,
@@ -42,26 +41,19 @@ func TestGroupMergePreservesTemplateAutoRestartFalse(t *testing.T) {
 			Members: []trainjobv1alpha1.TrainTaskGroupMember{
 				{
 					Name: "m1",
-					Spec: trainjobv1alpha1.TrainTaskSpec{
+					Spec: trainjobv1alpha1.TrainTaskSpecOverride{
 						Command: []string{"exit 1"},
-						// Simulate Kubernetes CRD defaulting on member.spec.faultTolerance.
-						FaultTolerance: trainjobv1alpha1.FaultTolerance{
-							AutoRestart:         true,
-							MaxRestarts:         10,
-							QueueTimeoutSeconds: 86400,
-							MaxRuntimeSeconds:   604800,
-						},
 					},
 				},
 			},
 		},
 	}
-	trials, err := sweep.ExpandGroup(grp)
+	members, err := batch.ExpandGroup(grp)
 	if err != nil {
 		t.Fatalf("ExpandGroup failed: %v", err)
 	}
-	if trials[0].Spec.FaultTolerance.AutoRestart {
-		t.Fatalf("expected template autoRestart=false to be preserved against CRD defaults")
+	if members[0].Spec.FaultTolerance.AutoRestart {
+		t.Fatalf("expected template autoRestart=false to be preserved when override omits faultTolerance")
 	}
 }
 
@@ -73,14 +65,13 @@ func TestDecoupledIntegrationSwitchesAndSharding(t *testing.T) {
 		ShardID:                     1,
 	}
 	task := &trainjobv1alpha1.TrainTask{
-		Name:      "decoupled",
-		Namespace: "ml",
+		Name: "decoupled", Namespace: "ml",
 		Spec: trainjobv1alpha1.TrainTaskSpec{
 			InstanceTypeRef: "h100-8x",
 			ModelMounts:     []trainjobv1alpha1.ModelMountSpec{{ModelCache: "qwen"}},
 		},
 	}
-	if _, _, err := r.resolveInstanceType(context.Background(), task); err == nil {
+	if _, _, _, err := r.resolveInstanceType(context.Background(), task); err == nil {
 		t.Fatalf("expected error when workspace integration is disabled")
 	}
 	if ok := r.resolveModelMounts(context.Background(), task, task.DeepCopy()); ok {
@@ -115,8 +106,7 @@ func TestStallTrackerNodeCircuitBreaker(t *testing.T) {
 		LogTimestampReader: &fakeLogTimestampReader{err: errors.New("kubelet timeout")},
 	}
 	task := &trainjobv1alpha1.TrainTask{
-		Name:      "cb-job",
-		Namespace: "ml",
+		Name: "cb-job", Namespace: "ml",
 		Spec: trainjobv1alpha1.TrainTaskSpec{
 			RunID: 1,
 			FaultTolerance: trainjobv1alpha1.FaultTolerance{
@@ -129,7 +119,7 @@ func TestStallTrackerNodeCircuitBreaker(t *testing.T) {
 		Name: "p-cb",
 		Spec: corev1.PodSpec{NodeName: "bad-kubelet-node"},
 	}}
-	stalled, _, requeue := r.checkStall(context.Background(), task, pods, now)
+	stalled, _, _, requeue := r.checkStall(context.Background(), task, pods, now)
 	if stalled || requeue <= 0 {
 		t.Fatalf("expected transient kubelet error to back off, got stalled=%v requeue=%v", stalled, requeue)
 	}

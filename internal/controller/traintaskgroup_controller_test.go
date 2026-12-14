@@ -61,15 +61,16 @@ func TestTrainTaskGroupMaxParallelismAndSuspend(t *testing.T) {
 				Command:         []string{testTrainCommand},
 				InstanceTypeRef: instanceType,
 			},
-			Sweep: &trainjobv1alpha1.TrainSweepSpec{
-				Strategy: trainjobv1alpha1.SweepStrategyGrid,
-				EnvKeys:  []string{"LR"},
-				Values:   map[string][]string{"LR": {"1e-4", "3e-4", "1e-3"}},
+			Members: []trainjobv1alpha1.TrainTaskGroupMember{
+				{Name: "m1"},
+				{Name: "m2"},
+				{Name: "m3"},
 			},
 		},
 	}
 
 	r, c := newGroupReconciler(t, grp)
+	r.PassthroughLabelPrefixes = []string{"workspace.scclabs.dev/"}
 	ctx := context.Background()
 	req := ctrl.Request{Namespace: testNamespace, Name: grpName}
 	if _, err := r.Reconcile(ctx, req); err != nil {

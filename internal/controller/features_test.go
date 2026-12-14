@@ -18,21 +18,24 @@ package controller
 
 import (
 	"context"
-	"fmt"
-	"sync"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
+
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/metering"
 	"github.com/scclabs/trainjob/internal/render"
 )
 
@@ -49,23 +52,10 @@ func (f *fakeLogTimestampReader) LastLogTimestamp(_ context.Context, _, podName,
 	return ts, ok, nil
 }
 
-type captureMeteringSink struct {
-	mu      sync.Mutex
-	records []metering.Record
-}
-
-func (c *captureMeteringSink) Emit(_ context.Context, rec metering.Record) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.records = append(c.records, rec)
-	return nil
-}
-
 const (
 	testJobCompletionIndexAnn = "batch.kubernetes.io/job-completion-index"
 	testIsoJobName            = "iso-job"
 	testFailFastGroupName     = "exp-ff"
-	testMetricGroupName       = "exp-metric"
 	testFeatureBusybox        = "busybox:1.36"
 	testFeatureEchoCmd        = "echo hi"
 )
@@ -74,8 +64,7 @@ func TestStallDetectionLogic(t *testing.T) {
 	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	segStart := metav1.NewTime(base)
 	task := &trainjobv1alpha1.TrainTask{
-		Name:      "stall-job",
-		Namespace: "ml",
+		Name: "stall-job", Namespace: "ml",
 		Spec: trainjobv1alpha1.TrainTaskSpec{
 			RunID:   1,
 			Workers: 2,
@@ -110,7 +99,7 @@ func TestStallDetectionLogic(t *testing.T) {
 			},
 		},
 	}
-	stalled, _, requeue := r.checkStall(context.Background(), task, pods, base.Add(180*time.Second))
+	stalled, _, _, requeue := r.checkStall(context.Background(), task, pods, base.Add(180*time.Second))
 	if stalled || requeue <= 0 {
 		t.Fatalf("expected peer activity to prevent stall, got stalled=%v requeue=%v", stalled, requeue)
 	}
@@ -124,44 +113,204 @@ func TestStallDetectionLogic(t *testing.T) {
 			},
 		},
 	}
-	stalled, summary, _ := r2.checkStall(context.Background(), task, pods, base.Add(200*time.Second))
-	if !stalled || summary == "" {
-		t.Fatalf("expected stall detection to trigger, got stalled=%v summary=%q", stalled, summary)
+	stalled, reason, summary, _ := r2.checkStall(context.Background(), task, pods, base.Add(200*time.Second))
+	if !stalled || reason != trainjobv1alpha1.ReasonStallDetected || summary == "" {
+		t.Fatalf("expected stall detection to trigger, got stalled=%v reason=%q summary=%q", stalled, reason, summary)
 	}
 }
 
-func TestTaskNetworkPolicyAndMeteringFinalizer(t *testing.T) {
+func TestGPUIdleGovernanceAndPrometheusReader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"value":[1734000000,"2.5"]}]}}`))
+	}))
+	defer srv.Close()
+
+	reader := &PrometheusGPUReader{BaseURL: srv.URL}
+	util, found, err := reader.MaxGPUUtilization(context.Background(), "ml", []string{"gpu-pod-0"})
+	if err != nil || !found || util != 2.5 {
+		t.Fatalf("PrometheusGPUReader = (%v, %v, %v), want (2.5, true, nil)", util, found, err)
+	}
+
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	segStart := metav1.NewTime(base)
+	tk := &trainjobv1alpha1.TrainTask{
+		Name: "idle-gpu", Namespace: "ml",
+		Spec: trainjobv1alpha1.TrainTaskSpec{
+			RunID:   1,
+			Workers: 1,
+			FaultTolerance: trainjobv1alpha1.FaultTolerance{
+				StallDetection: &trainjobv1alpha1.StallDetectionSpec{
+					Enabled:                  true,
+					LogInactivitySeconds:     3600,
+					MinGPUUtilizationPercent: new(int32(10)),
+					GPUIdleDurationSeconds:   120,
+					Action:                   "Restart",
+				},
+			},
+		},
+		Status: trainjobv1alpha1.TrainTaskStatus{
+			Phase:            trainjobv1alpha1.PhaseRunning,
+			Round:            1,
+			SegmentStartedAt: &segStart,
+		},
+	}
+	pods := []corev1.Pod{{Name: "gpu-pod-0"}}
+	r := &TrainTaskReconciler{GPUUtilizationReader: reader}
+
+	// First probe starts idle window.
+	detected, _, _, rq := r.checkStall(context.Background(), tk, pods, base.Add(10*time.Second))
+	if detected || rq <= 0 {
+		t.Fatalf("first probe should start idle window, got detected=%v rq=%v", detected, rq)
+	}
+	// After 130s (> 120s threshold) still at 2.5% -> triggers ReasonGPUIdleDetected.
+	detected, reason, summary, _ := r.checkStall(context.Background(), tk, pods, base.Add(140*time.Second))
+	if !detected || reason != trainjobv1alpha1.ReasonGPUIdleDetected || summary == "" {
+		t.Fatalf("expected GPUIdleDetected, got detected=%v reason=%q summary=%q", detected, reason, summary)
+	}
+}
+
+func TestPreflightFailureUsesNodeFailureBudgetAndExcludesNode(t *testing.T) {
+	tk := task("pf-job", 1, 0)
+	tk.Spec.PreflightCheck = &trainjobv1alpha1.PreflightCheckSpec{Enabled: true}
+	tk.Status.Phase = trainjobv1alpha1.PhaseStarting
+	tk.Status.Round = 1
+	tk.Status.StartedRound = 1
+	tj := &trainerv1alpha1.TrainJob{
+		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
+	}
+	pod := &corev1.Pod{
+		Name:      tk.Name + "-node-0-0",
+		Namespace: tk.Namespace,
+		Labels: map[string]string{
+			render.TaskLabel:        tk.Name,
+			render.RunIDLabel:       "1",
+			render.RoundLabel:       "1",
+			render.RoleLabel:        render.DefaultRoleName,
+			render.TrainerNodeLabel: render.TrainerNodeValue,
+		},
+		Spec: corev1.PodSpec{NodeName: "gn-bad-rdma"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{{
+				Name: render.PreflightContainerName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 1,
+						Message:  "preflight: no RDMA devices in /sys/class/infiniband",
+					},
+				},
+			}},
+		},
+	}
+	r, c := newReconciler(t, tk, tj, pod, gpuNode("gn-bad-rdma", 8))
+	reconcileOnce(t, r, tk.Name)
+
+	got := getTask(t, c, tk.Name)
+	if got.Status.NodeFailureCount != 1 || got.Status.RestartCount != 0 {
+		t.Fatalf("preflight failure must charge NodeFailureCount not RestartCount: nodeFail=%d restart=%d",
+			got.Status.NodeFailureCount, got.Status.RestartCount)
+	}
+	if len(got.Status.ExcludedNodes) != 1 || got.Status.ExcludedNodes[0] != "gn-bad-rdma" {
+		t.Fatalf("excludedNodes = %v, want [gn-bad-rdma]", got.Status.ExcludedNodes)
+	}
+	var reports unstructured.UnstructuredList
+	reports.SetGroupVersionKind(NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
+	if err := c.List(context.Background(), &reports); err != nil {
+		t.Fatalf("list nodereports: %v", err)
+	}
+	if len(reports.Items) != 1 {
+		t.Fatalf("expected 1 Suspected NodeReport on preflight failure, got %d", len(reports.Items))
+	}
+}
+
+func TestDebugHoldingAndDeclarativeRelease(t *testing.T) {
+	tk := task("dbg-job", 1, 0)
+	tk.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 600}
+	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Status.Round = 1
+	tk.Status.StartedRound = 1
+	tj := &trainerv1alpha1.TrainJob{
+		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
+	}
+	pod := workerPod(tk.Name, 1, "gn-1")
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  render.NodeContainerName,
+		Ready: false,
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(fixedNow.Add(-time.Minute))}},
+	}}
+	r, c := newReconciler(t, tk, tj, pod, gpuNode("gn-1", 8))
+
+	reconcileOnce(t, r, tk.Name)
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainjobv1alpha1.PhaseDebugHolding || got.Status.DebugHoldUntil == nil {
+		t.Fatalf("expected DebugHolding with deadline, got phase=%q until=%v", got.Status.Phase, got.Status.DebugHoldUntil)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionDebugHolding)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("expected DebugHolding=True condition, got %+v", cond)
+	}
+
+	// Releasing debug hold early ends the round and transitions to Recovering.
+	got.Spec.Debug.Release = true
+	if err := c.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, tk.Name)
+	got = getTask(t, c, tk.Name)
+	if got.Status.Phase != trainjobv1alpha1.PhaseRecovering || got.Status.Round != 2 {
+		t.Fatalf("after debug release expected Recovering/round=2, got phase=%q round=%d", got.Status.Phase, got.Status.Round)
+	}
+}
+
+func TestElasticScaleDownOnNodeFailure(t *testing.T) {
+	tk := task("elastic-job", 4, 0)
+	tk.Spec.Elastic = &trainjobv1alpha1.ElasticSpec{MinWorkers: 2, MaxWorkers: 4}
+	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Status.Round = 1
+	tk.Status.StartedRound = 1
+	tk.Status.CurrentWorkers = 4
+	tj := &trainerv1alpha1.TrainJob{
+		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
+	}
+	badNode := gpuNode("gn-dead", 8)
+	badNode.Status.Conditions[0].Status = corev1.ConditionFalse
+	pod := workerPod(tk.Name, 1, "gn-dead")
+	r, c := newReconciler(t, tk, tj, pod, badNode)
+
+	reconcileOnce(t, r, tk.Name)
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainjobv1alpha1.PhaseRecovering || got.Status.CurrentWorkers != 3 {
+		t.Fatalf("expected elastic scale-down 4->3 on NodeFailure, got phase=%q currentWorkers=%d",
+			got.Status.Phase, got.Status.CurrentWorkers)
+	}
+}
+
+func TestTaskNetworkPolicyAndEndpointServices(t *testing.T) {
 	scheme := testScheme(t)
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	task := &trainjobv1alpha1.TrainTask{
-		Name:      testIsoJobName,
-		Namespace: "ml",
-		UID:       "uid-iso",
+	tk := &trainjobv1alpha1.TrainTask{
+		Name: testIsoJobName, Namespace: "ml", UID: "uid-iso",
 		Spec: trainjobv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{testFeatureEchoCmd},
 			Workers: 1,
 			RunID:   1,
+			Ports:   []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(task).WithObjects(task).Build()
-	sink := &captureMeteringSink{}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tk).WithObjects(tk).Build()
 	r := &TrainTaskReconciler{
 		Client:                  c,
 		Scheme:                  scheme,
 		EnableTaskNetworkPolicy: true,
-		MeteringSink:            sink,
 		Now:                     func() time.Time { return now },
 	}
 	key := types.NamespacedName{Namespace: "ml", Name: testIsoJobName}
 
-	// First reconcile adds metering finalizer.
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
-		t.Fatalf("reconcile 1: %v", err)
-	}
-	// Second reconcile creates TrainingRuntime, TrainJob, and NetworkPolicy.
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
-		t.Fatalf("reconcile 2: %v", err)
+		t.Fatalf("reconcile: %v", err)
 	}
 	var npList networkingv1.NetworkPolicyList
 	if err := c.List(context.Background(), &npList, client.InNamespace("ml")); err != nil {
@@ -170,39 +319,27 @@ func TestTaskNetworkPolicyAndMeteringFinalizer(t *testing.T) {
 	if len(npList.Items) != 1 || npList.Items[0].Spec.PodSelector.MatchLabels[render.TaskLabel] != testIsoJobName {
 		t.Fatalf("expected 1 task NetworkPolicy, got %+v", npList.Items)
 	}
-
-	// Simulate an open segment, then delete task and verify finalizer flushes metering record.
+	var svcList corev1.ServiceList
+	if err := c.List(context.Background(), &svcList, client.InNamespace("ml")); err != nil {
+		t.Fatalf("list services: %v", err)
+	}
+	if len(svcList.Items) != 1 || svcList.Items[0].Spec.Ports[0].Port != 6006 {
+		t.Fatalf("expected 1 endpoint Service on port 6006, got %+v", svcList.Items)
+	}
 	var cur trainjobv1alpha1.TrainTask
 	if err := c.Get(context.Background(), key, &cur); err != nil {
 		t.Fatalf("get task: %v", err)
 	}
-	segStart := metav1.NewTime(now)
-	cur.Status.SegmentStartedAt = &segStart
-	cur.Status.Segments = []trainjobv1alpha1.RunSegment{{
-		RunID: 1, Round: 1, StartedAt: &segStart, Workers: 1, GPUsPerWorker: 2,
-	}}
-	if err := c.Status().Update(context.Background(), &cur); err != nil {
-		t.Fatalf("status update: %v", err)
-	}
-	now = now.Add(45 * time.Second)
-	if err := c.Delete(context.Background(), &cur); err != nil {
-		t.Fatalf("delete task: %v", err)
-	}
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
-		t.Fatalf("reconcile deletion: %v", err)
-	}
-	if len(sink.records) != 1 || sink.records[0].MeteredSeconds != 45 || sink.records[0].MeteredGPUSeconds != 90 {
-		t.Fatalf("expected flushed metering record (45s/90gpu-s), got %+v", sink.records)
+	if len(cur.Status.Endpoints) != 1 || cur.Status.Endpoints[0].Port != 6006 {
+		t.Fatalf("expected status.endpoints populated, got %+v", cur.Status.Endpoints)
 	}
 }
 
-func TestTrainTaskGroupFailFastAndMetrics(t *testing.T) {
+func TestTrainTaskGroupFailFast(t *testing.T) {
 	scheme := testScheme(t)
 	maxPar := int32(1)
 	grp := &trainjobv1alpha1.TrainTaskGroup{
-		Name:      testFailFastGroupName,
-		Namespace: "ml",
-		UID:       "uid-grp",
+		Name: testFailFastGroupName, Namespace: "ml", UID: "uid-grp",
 		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
 			Template: trainjobv1alpha1.TrainTaskSpec{
 				Image:   testFeatureBusybox,
@@ -248,63 +385,5 @@ func TestTrainTaskGroupFailFastAndMetrics(t *testing.T) {
 	}
 	if len(children.Items) != 1 {
 		t.Fatalf("expected failFast to prevent creating remaining members, got %d children", len(children.Items))
-	}
-
-	// Metric ranking (Minimize loss).
-	grpM := &trainjobv1alpha1.TrainTaskGroup{
-		Name:      testMetricGroupName,
-		Namespace: "ml",
-		UID:       "uid-gm",
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: grp.Spec.Template,
-			Members:  []trainjobv1alpha1.TrainTaskGroupMember{{Name: "a"}, {Name: "b"}},
-			Metric:   &trainjobv1alpha1.GroupMetricSpec{Name: "val_loss", Direction: "Minimize"},
-		},
-	}
-	tA := &trainjobv1alpha1.TrainTask{
-		Name:      testMetricGroupName + "-a",
-		Namespace: "ml",
-		Labels:    map[string]string{GroupLabel: testMetricGroupName},
-		Spec:      grp.Spec.Template,
-		Status: trainjobv1alpha1.TrainTaskStatus{
-			Phase:   trainjobv1alpha1.PhaseSucceeded,
-			Workers: []trainjobv1alpha1.WorkerPod{{Name: "pod-a", WorkerIndex: 0}},
-		},
-	}
-	tB := &trainjobv1alpha1.TrainTask{
-		Name:      testMetricGroupName + "-b",
-		Namespace: "ml",
-		Labels:    map[string]string{GroupLabel: testMetricGroupName},
-		Spec:      grp.Spec.Template,
-		Status: trainjobv1alpha1.TrainTaskStatus{
-			Phase:   trainjobv1alpha1.PhaseSucceeded,
-			Workers: []trainjobv1alpha1.WorkerPod{{Name: "pod-b", WorkerIndex: 0}},
-		},
-	}
-	c2 := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(grpM, tA, tB).WithObjects(grpM, tA, tB).Build()
-	r2 := &TrainTaskGroupReconciler{
-		Client: c2,
-		Scheme: scheme,
-		LogReader: func(_ context.Context, _, podName, _ string) (string, error) {
-			if podName == "pod-a" {
-				return `{"metric":{"name":"val_loss","value":0.42}}`, nil
-			}
-			if podName == "pod-b" {
-				return `{"metric":{"name":"val_loss","value":0.18}}`, nil
-			}
-			return "", fmt.Errorf("unknown pod")
-		},
-	}
-	if _, err := r2.Reconcile(context.Background(), ctrl.Request{
-		Namespace: "ml", Name: testMetricGroupName,
-	}); err != nil {
-		t.Fatalf("reconcile metric group: %v", err)
-	}
-	var updatedM trainjobv1alpha1.TrainTaskGroup
-	if err := c2.Get(context.Background(), types.NamespacedName{Namespace: "ml", Name: testMetricGroupName}, &updatedM); err != nil {
-		t.Fatalf("get metric group: %v", err)
-	}
-	if updatedM.Status.BestTrial == nil || updatedM.Status.BestTrial.TaskName != testMetricGroupName+"-b" || updatedM.Status.BestTrial.Metric.Value != "0.18" {
-		t.Fatalf("expected bestTrial %s-b (0.18), got %+v", testMetricGroupName, updatedM.Status.BestTrial)
 	}
 }

@@ -26,12 +26,14 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/sweep"
+	"github.com/scclabs/trainjob/pkg/batch"
 )
 
 func reconcileGroup(t *testing.T, r *TrainTaskGroupReconciler, name string) {
 	t.Helper()
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{Namespace: testNamespace, Name: name}); err != nil {
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		Namespace: testNamespace, Name: name,
+	}); err != nil {
 		t.Fatalf("reconcile group %s: %v", name, err)
 	}
 }
@@ -55,6 +57,7 @@ func listGroupTasks(t *testing.T, c client.Client) []trainjobv1alpha1.TrainTask 
 }
 
 func TestTrainTaskGroupExplicitMembers(t *testing.T) {
+	largeImg := "pytorch/pytorch:2.5.0"
 	grp := &trainjobv1alpha1.TrainTaskGroup{
 		ObjectMeta: metaObj("members-grp"),
 		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
@@ -64,8 +67,8 @@ func TestTrainTaskGroupExplicitMembers(t *testing.T) {
 				InstanceTypeRef: testInstanceType,
 			},
 			Members: []trainjobv1alpha1.TrainTaskGroupMember{
-				{Name: "baseline", Spec: trainjobv1alpha1.TrainTaskSpec{Command: []string{"python train.py --arch base"}}},
-				{Name: "large", Spec: trainjobv1alpha1.TrainTaskSpec{Image: "pytorch/pytorch:2.5.0", Command: []string{"python train.py --arch large"}}},
+				{Name: "baseline", Spec: trainjobv1alpha1.TrainTaskSpecOverride{Command: []string{"python train.py --arch base"}}},
+				{Name: "large", Spec: trainjobv1alpha1.TrainTaskSpecOverride{Image: &largeImg, Command: []string{"python train.py --arch large"}}},
 			},
 		},
 	}
@@ -80,7 +83,7 @@ func TestTrainTaskGroupExplicitMembers(t *testing.T) {
 	for _, tk := range tasks {
 		byName[tk.Name] = tk
 	}
-	baseline, ok := byName[sweep.MemberName("members-grp", "baseline")]
+	baseline, ok := byName[batch.MemberName("members-grp", "baseline")]
 	if !ok {
 		t.Fatalf("missing child for member baseline, have %v", byName)
 	}
@@ -90,11 +93,11 @@ func TestTrainTaskGroupExplicitMembers(t *testing.T) {
 	if baseline.Spec.Command[0] != "python train.py --arch base" {
 		t.Fatalf("baseline command = %v, want member override", baseline.Spec.Command)
 	}
-	large, ok := byName[sweep.MemberName("members-grp", "large")]
+	large, ok := byName[batch.MemberName("members-grp", "large")]
 	if !ok {
 		t.Fatalf("missing child for member large")
 	}
-	if large.Spec.Image != "pytorch/pytorch:2.5.0" {
+	if large.Spec.Image != largeImg {
 		t.Fatalf("large image = %q, want member override", large.Spec.Image)
 	}
 	if baseline.Labels[GroupLabel] != "members-grp" {
@@ -117,43 +120,24 @@ func TestTrainTaskGroupInvalidSpecFailsWithoutChildren(t *testing.T) {
 		spec trainjobv1alpha1.TrainTaskGroupSpec
 	}{
 		{
-			name: "neither members nor sweep",
+			name: "no members",
 			spec: trainjobv1alpha1.TrainTaskGroupSpec{Template: validTemplate},
-		},
-		{
-			name: "members and sweep both set",
-			spec: trainjobv1alpha1.TrainTaskGroupSpec{
-				Template: validTemplate,
-				Members:  []trainjobv1alpha1.TrainTaskGroupMember{{Name: "a", Spec: validTemplate}},
-				Sweep: &trainjobv1alpha1.TrainSweepSpec{
-					EnvKeys: []string{"LR"}, Values: map[string][]string{"LR": {testLR1e4}},
-				},
-			},
 		},
 		{
 			name: "duplicate member names",
 			spec: trainjobv1alpha1.TrainTaskGroupSpec{
 				Template: validTemplate,
 				Members: []trainjobv1alpha1.TrainTaskGroupMember{
-					{Name: "dup", Spec: validTemplate},
-					{Name: "dup", Spec: validTemplate},
+					{Name: "dup"},
+					{Name: "dup"},
 				},
-			},
-		},
-		{
-			name: "sweep key without values",
-			spec: trainjobv1alpha1.TrainTaskGroupSpec{
-				Template: validTemplate,
-				Sweep:    &trainjobv1alpha1.TrainSweepSpec{EnvKeys: []string{"LR"}, Values: map[string][]string{}},
 			},
 		},
 		{
 			name: "template without command",
 			spec: trainjobv1alpha1.TrainTaskGroupSpec{
 				Template: trainjobv1alpha1.TrainTaskSpec{Image: sweepImage},
-				Sweep: &trainjobv1alpha1.TrainSweepSpec{
-					EnvKeys: []string{"LR"}, Values: map[string][]string{"LR": {testLR1e4}},
-				},
+				Members:  []trainjobv1alpha1.TrainTaskGroupMember{{Name: "a"}},
 			},
 		},
 	}
@@ -178,74 +162,24 @@ func TestTrainTaskGroupInvalidSpecFailsWithoutChildren(t *testing.T) {
 	}
 }
 
-func TestTrainTaskGroupRandomSweepDeterministicAndCapped(t *testing.T) {
-	maxTrials := int32(3)
-	newGrp := func(name string) *trainjobv1alpha1.TrainTaskGroup {
-		return &trainjobv1alpha1.TrainTaskGroup{
-			ObjectMeta: metaObj(name),
-			Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-				Template: trainjobv1alpha1.TrainTaskSpec{Image: sweepImage, Command: []string{testTrainCommand}},
-				Sweep: &trainjobv1alpha1.TrainSweepSpec{
-					Strategy:  trainjobv1alpha1.SweepStrategyRandom,
-					EnvKeys:   []string{"LR", "WD"},
-					Values:    map[string][]string{"LR": {testLR1e4, testLR3e4, testLR1e3}, "WD": {"0.0", "0.01", "0.1"}},
-					MaxTrials: &maxTrials,
-					Seed:      7,
-				},
-			},
-		}
-	}
-
-	envByName := func(name string) map[string]string {
-		r, c := newGroupReconciler(t, newGrp(name))
-		reconcileGroup(t, r, name)
-		out := map[string]string{}
-		for _, tk := range listGroupTasks(t, c) {
-			env := map[string]string{}
-			for _, e := range tk.Spec.Env {
-				env[e.Name] = e.Value
-			}
-			out[tk.Name] = env["LR"] + "|" + env["WD"]
-		}
-		return out
-	}
-
-	first := envByName("rand-a")
-	second := envByName("rand-a")
-	if len(first) != int(maxTrials) {
-		t.Fatalf("created %d children, want capped at %d", len(first), maxTrials)
-	}
-	for name := range first {
-		if _, ok := second[name]; !ok || first[name] != second[name] {
-			t.Fatalf("child %s env differs across identical seeded reconciles: %q vs %q", name, first[name], second[name])
-		}
-	}
-	for i := range maxTrials {
-		name := sweep.TrialName("rand-a", int(i))
-		if _, ok := first[name]; !ok {
-			t.Fatalf("missing expected trial child %s", name)
-		}
-	}
-}
-
 func TestTrainTaskGroupChildFailureSummary(t *testing.T) {
 	grp := &trainjobv1alpha1.TrainTaskGroup{
 		ObjectMeta: metaObj("fail-grp"),
 		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
 			Template: trainjobv1alpha1.TrainTaskSpec{Image: sweepImage, Command: []string{testTrainCommand}},
-			Sweep: &trainjobv1alpha1.TrainSweepSpec{
-				Strategy: trainjobv1alpha1.SweepStrategyGrid,
-				EnvKeys:  []string{"LR"},
-				Values:   map[string][]string{"LR": {testLR1e4, testLR3e4, testLR1e3}},
+			Members: []trainjobv1alpha1.TrainTaskGroupMember{
+				{Name: "m0"},
+				{Name: "m1"},
+				{Name: "m2"},
 			},
 		},
 	}
 	r, c := newGroupReconciler(t, grp)
 	reconcileGroup(t, r, "fail-grp")
 
-	setChildPhase := func(idx int, phase trainjobv1alpha1.TrainTaskPhase) {
+	setChildPhase := func(member string, phase trainjobv1alpha1.TrainTaskPhase) {
 		t.Helper()
-		name := sweep.TrialName("fail-grp", idx)
+		name := batch.MemberName("fail-grp", member)
 		tk := getTask(t, c, name)
 		tk.Status.Phase = phase
 		if err := c.Status().Update(context.Background(), tk); err != nil {
@@ -253,10 +187,9 @@ func TestTrainTaskGroupChildFailureSummary(t *testing.T) {
 		}
 	}
 
-	// One child interrupted, one succeeded, one still running: group stays Running.
-	setChildPhase(0, trainjobv1alpha1.PhaseInterrupted)
-	setChildPhase(1, trainjobv1alpha1.PhaseSucceeded)
-	setChildPhase(2, trainjobv1alpha1.PhaseRunning)
+	setChildPhase("m0", trainjobv1alpha1.PhaseInterrupted)
+	setChildPhase("m1", trainjobv1alpha1.PhaseSucceeded)
+	setChildPhase("m2", trainjobv1alpha1.PhaseRunning)
 	reconcileGroup(t, r, "fail-grp")
 	g := getGroup(t, c, "fail-grp")
 	if g.Status.Phase != trainjobv1alpha1.GroupPhaseRunning {
@@ -266,12 +199,11 @@ func TestTrainTaskGroupChildFailureSummary(t *testing.T) {
 		t.Fatalf("counts = %+v, want failed=1 succeeded=1 running=1 queued=0", g.Status)
 	}
 
-	// Once the last child fails, all trials are terminal and the group is Failed.
-	setChildPhase(2, trainjobv1alpha1.PhaseFailed)
+	setChildPhase("m2", trainjobv1alpha1.PhaseFailed)
 	reconcileGroup(t, r, "fail-grp")
 	g = getGroup(t, c, "fail-grp")
 	if g.Status.Phase != trainjobv1alpha1.GroupPhaseFailed {
-		t.Fatalf("phase = %q, want Failed once all trials are terminal with a failure", g.Status.Phase)
+		t.Fatalf("phase = %q, want Failed once all members are terminal with a failure", g.Status.Phase)
 	}
 	if g.Status.FailedTasks != 2 || g.Status.SucceededTasks != 1 || g.Status.TotalTasks != 3 {
 		t.Fatalf("counts = %+v, want failed=2 succeeded=1 total=3", g.Status)
@@ -283,8 +215,8 @@ func TestTrainTaskGroupChildFailureSummary(t *testing.T) {
 }
 
 func TestTrainTaskGroupPruneRemovedMembers(t *testing.T) {
-	keepSpec := trainjobv1alpha1.TrainTaskSpec{Command: []string{"python train.py --arch keep"}}
-	dropSpec := trainjobv1alpha1.TrainTaskSpec{Command: []string{"python train.py --arch drop"}}
+	keepSpec := trainjobv1alpha1.TrainTaskSpecOverride{Command: []string{"python train.py --arch keep"}}
+	dropSpec := trainjobv1alpha1.TrainTaskSpecOverride{Command: []string{"python train.py --arch drop"}}
 	grp := &trainjobv1alpha1.TrainTaskGroup{
 		ObjectMeta: metaObj("prune-members"),
 		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
@@ -316,8 +248,8 @@ func TestTrainTaskGroupPruneRemovedMembers(t *testing.T) {
 	for _, tk := range listGroupTasks(t, c) {
 		names[tk.Name] = true
 	}
-	keepName := sweep.MemberName("prune-members", "keep")
-	dropName := sweep.MemberName("prune-members", "drop")
+	keepName := batch.MemberName("prune-members", "keep")
+	dropName := batch.MemberName("prune-members", "drop")
 	if !names[keepName] {
 		t.Fatalf("kept member child %s was pruned", keepName)
 	}
@@ -326,50 +258,6 @@ func TestTrainTaskGroupPruneRemovedMembers(t *testing.T) {
 	}
 	if n := len(names); n != 1 {
 		t.Fatalf("have %d children after prune, want 1", n)
-	}
-}
-
-func TestTrainTaskGroupPruneShrunkSweep(t *testing.T) {
-	grp := &trainjobv1alpha1.TrainTaskGroup{
-		ObjectMeta: metaObj("prune-sweep"),
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{Image: sweepImage, Command: []string{testTrainCommand}},
-			Sweep: &trainjobv1alpha1.TrainSweepSpec{
-				Strategy: trainjobv1alpha1.SweepStrategyGrid,
-				EnvKeys:  []string{"LR"},
-				Values:   map[string][]string{"LR": {testLR1e4, testLR3e4}},
-			},
-		},
-	}
-	r, c := newGroupReconciler(t, grp)
-	reconcileGroup(t, r, "prune-sweep")
-	if n := len(listGroupTasks(t, c)); n != 2 {
-		t.Fatalf("created %d TrainTasks, want 2", n)
-	}
-
-	one := int32(1)
-	g := getGroup(t, c, "prune-sweep")
-	g.Spec.Sweep.MaxTrials = &one
-	if err := c.Update(context.Background(), g); err != nil {
-		t.Fatalf("shrink sweep maxTrials: %v", err)
-	}
-	reconcileGroup(t, r, "prune-sweep")
-
-	names := map[string]bool{}
-	for _, tk := range listGroupTasks(t, c) {
-		names[tk.Name] = true
-	}
-	if !names[sweep.TrialName("prune-sweep", 0)] {
-		t.Fatalf("retained trial t-0 was pruned")
-	}
-	if names[sweep.TrialName("prune-sweep", 1)] {
-		t.Fatalf("trial t-1 still exists after shrinking the sweep")
-	}
-	if n := len(names); n != 1 {
-		t.Fatalf("have %d children after shrink, want 1", n)
-	}
-	if gg := getGroup(t, c, "prune-sweep"); gg.Status.TotalTasks != 1 {
-		t.Fatalf("status.totalTasks = %d, want 1", gg.Status.TotalTasks)
 	}
 }
 

@@ -50,7 +50,7 @@ func BenchmarkTrainingRuntimeAndTrainJob(b *testing.B) {
 	tk.Name = "bench-task"
 	tk.Namespace = "bench-ns"
 	tk.Labels = map[string]string{
-		QueueNameLabel:         "gpu-q",
+		QueueNameLabel:         testQueueGPU,
 		testWorkspaceNameLabel: "ws-1",
 	}
 	tk.Annotations = map[string]string{

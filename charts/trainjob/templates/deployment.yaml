@@ -45,6 +45,15 @@ spec:
             - --gpu-node-label={{ .Values.controller.gpuNodeLabel }}
             - --gpu-resource-name={{ .Values.controller.gpuResourceName | default "nvidia.com/gpu" }}
             - --gpu-toleration-keys={{ .Values.controller.gpuTolerationKeys }}
+            {{- if .Values.controller.spotTolerationKeys }}
+            - {{ printf "--spot-toleration-keys=%s" .Values.controller.spotTolerationKeys | quote }}
+            {{- end }}
+            {{- if .Values.controller.spotPriorityClass }}
+            - {{ printf "--spot-priority-class=%s" .Values.controller.spotPriorityClass | quote }}
+            {{- end }}
+            {{- if .Values.controller.guaranteedPriorityClass }}
+            - {{ printf "--guaranteed-priority-class=%s" .Values.controller.guaranteedPriorityClass | quote }}
+            {{- end }}
             - --shared-memory-ratio={{ .Values.controller.sharedMemoryRatio }}
             {{- if .Values.controller.workerServiceAccount }}
             - --worker-service-account={{ .Values.controller.workerServiceAccount }}
@@ -56,11 +65,15 @@ spec:
             - --enforce-default-queue={{ .Values.controller.enforceDefaultQueue | default false }}
             - --allow-host-network={{ if hasKey .Values.controller "allowHostNetwork" }}{{ .Values.controller.allowHostNetwork }}{{ else }}true{{ end }}
             - --strict-worker-security={{ if hasKey .Values.controller "strictWorkerSecurity" }}{{ .Values.controller.strictWorkerSecurity }}{{ else }}true{{ end }}
+            {{- if .Values.controller.passthroughLabelPrefixes }}
+            - {{ printf "--passthrough-label-prefixes=%s" .Values.controller.passthroughLabelPrefixes | quote }}
+            {{- end }}
             {{- if .Values.controller.allowedModelNamespaces }}
             - {{ printf "--allowed-model-namespaces=%s" .Values.controller.allowedModelNamespaces | quote }}
             {{- end }}
             - --rdma-resource-name={{ .Values.controller.rdmaResourceName }}
             - --rdma-per-worker={{ .Values.controller.rdmaPerWorker }}
+            - --dataset-csi-driver={{ .Values.controller.datasetCSIDriver | default "csi.s3.scclabs.dev" }}
             - --default-master-port={{ .Values.controller.defaultMasterPort }}
             - --default-checkpoint-grace-seconds={{ .Values.controller.defaultCheckpointGraceSeconds | default 120 }}
             - --enable-task-network-policy={{ .Values.controller.enableTaskNetworkPolicy | default false }}
@@ -76,19 +89,8 @@ spec:
             - --enable-node-reporting={{ if hasKey .Values.controller "enableNodeReporting" }}{{ .Values.controller.enableNodeReporting }}{{ else }}true{{ end }}
             - --enable-workspace-integration={{ if hasKey .Values.controller "enableWorkspaceIntegration" }}{{ .Values.controller.enableWorkspaceIntegration }}{{ else }}true{{ end }}
             - --enable-modelhub-integration={{ if hasKey .Values.controller "enableModelHubIntegration" }}{{ .Values.controller.enableModelHubIntegration }}{{ else }}true{{ end }}
-            {{- if .Values.controller.notificationWebhookURL }}
-            - {{ printf "--notification-webhook-url=%s" .Values.controller.notificationWebhookURL | quote }}
-            {{- end }}
-            {{- if .Values.controller.notificationEvents }}
-            - {{ printf "--notification-events=%s" .Values.controller.notificationEvents | quote }}
-            {{- end }}
-            {{- if .Values.controller.notificationAllowedHosts }}
-            - {{ printf "--notification-allowed-hosts=%s" .Values.controller.notificationAllowedHosts | quote }}
-            {{- end }}
-            - --notification-allow-private-ips={{ .Values.controller.notificationAllowPrivateIPs | default false }}
-            - --metering-audit-log={{ .Values.controller.meteringAuditLog | default false }}
-            {{- if .Values.controller.meteringWebhookURL }}
-            - {{ printf "--metering-webhook-url=%s" .Values.controller.meteringWebhookURL | quote }}
+            {{- if .Values.controller.prometheusURL }}
+            - {{ printf "--prometheus-url=%s" .Values.controller.prometheusURL | quote }}
             {{- end }}
             - --enable-per-task-metrics={{ if hasKey .Values.controller "enablePerTaskMetrics" }}{{ .Values.controller.enablePerTaskMetrics }}{{ else }}true{{ end }}
             - --shard-count={{ .Values.controller.shardCount | default 1 }}
@@ -97,23 +99,11 @@ spec:
             - --kube-api-burst={{ .Values.controller.kubeAPIBurst | default 100 }}
             - --concurrent-traintask-reconciles={{ .Values.controller.concurrentTrainTaskReconciles | default 16 }}
             - --concurrent-group-reconciles={{ .Values.controller.concurrentGroupReconciles | default 4 }}
-            - --concurrent-benchmark-reconciles={{ .Values.controller.concurrentBenchmarkReconciles | default 2 }}
             {{- if .Values.metrics.enabled }}
             - --metrics-bind-address=:{{ .Values.metrics.port }}
             - --metrics-secure={{ .Values.metrics.secure }}
             {{- else }}
             - --metrics-bind-address=0
-            {{- end }}
-            {{- if .Values.ui.enabled }}
-            - --ui-bind-address=:{{ .Values.ui.port }}
-            {{- if .Values.ui.authToken }}
-            - {{ printf "--ui-auth-token=%s" .Values.ui.authToken | quote }}
-            {{- end }}
-            {{- if .Values.ui.allowedNamespaces }}
-            - {{ printf "--ui-allowed-namespaces=%s" .Values.ui.allowedNamespaces | quote }}
-            {{- end }}
-            {{- else }}
-            - --ui-bind-address=
             {{- end }}
             {{- if .Values.webhook.enabled }}
             - --enable-webhook=true
@@ -134,11 +124,6 @@ spec:
             {{- if .Values.metrics.enabled }}
             - name: metrics
               containerPort: {{ .Values.metrics.port }}
-              protocol: TCP
-            {{- end }}
-            {{- if .Values.ui.enabled }}
-            - name: ui
-              containerPort: {{ .Values.ui.port }}
               protocol: TCP
             {{- end }}
             {{- if .Values.webhook.enabled }}

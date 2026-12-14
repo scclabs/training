@@ -427,10 +427,11 @@ func TestWorkspaceLabelsAndInstanceTypePropagation(t *testing.T) {
 	tk.Spec.InstanceTypeRef = instType
 
 	round := Round{RunID: 1, Round: 1}
-	rt := TrainingRuntime(tk, round, Options{})
+	opts := Options{PassthroughLabelPrefixes: []string{"workspace.scclabs.dev/"}}
+	rt := TrainingRuntime(tk, round, opts)
 	podMeta := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
 	if rt.Labels[testWorkspaceNameLabel] != wsName || rt.Labels[LabelInstanceType] != instType {
-		t.Fatalf("runtime labels missing workspace/instanceType: %+v", rt.Labels)
+		t.Fatalf("runtime labels missing passthrough/instanceType: %+v", rt.Labels)
 	}
 	if _, ok := rt.Labels["unrelated.example/key"]; ok {
 		t.Fatalf("unexpected unrelated label propagated: %+v", rt.Labels)
@@ -445,7 +446,7 @@ func TestWorkspaceLabelsAndInstanceTypePropagation(t *testing.T) {
 		t.Fatalf("unexpected unrelated annotation: %+v", podMeta.Annotations)
 	}
 
-	tj := TrainJob(tk, round, Options{})
+	tj := TrainJob(tk, round, opts)
 	if tj.Labels[QueueNameLabel] != "gpu-queue" || tj.Labels[LabelInstanceType] != instType {
 		t.Fatalf("TrainJob labels = %+v", tj.Labels)
 	}

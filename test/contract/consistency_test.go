@@ -34,7 +34,11 @@ func TestConsistencyAcrossCRDMetricsAndHelm(t *testing.T) {
 		t.Fatalf("read TrainTask CRD: %v", err)
 	}
 	crd := string(crdBytes)
-	for _, envName := range []string{"TASK_ID", "RUN_ID", "RESTART_COUNT", "NNODES", "NODE_RANK", "MASTER_ADDR", "MASTER_PORT", "CHECKPOINT_DIR"} {
+	for _, envName := range []string{
+		"TASK_ID", "RUN_ID", "RESTART_COUNT", "NNODES", "NODE_RANK",
+		"MASTER_ADDR", "MASTER_PORT", "CHECKPOINT_DIR",
+		"ROLE_NAME", "ROLE_INDEX", "ROLE_REPLICAS", "TOTAL_WORKERS", "LEADER_ADDR",
+	} {
 		if !naming.IsReservedEnv(envName) {
 			t.Errorf("pkg/naming.IsReservedEnv(%q) = false, want true", envName)
 		}

@@ -54,7 +54,3 @@ control-plane: controller-manager
 {{- define "trainjob.webhookCertName" -}}
 {{- printf "%s-webhook-cert" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
-
-{{- define "trainjob.uiServiceName" -}}
-{{- printf "%s-ui" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" -}}
-{{- end -}}

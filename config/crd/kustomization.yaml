@@ -4,7 +4,6 @@
 resources:
 - bases/trainjob.scclabs.dev_traintasks.yaml
 - bases/trainjob.scclabs.dev_traintaskgroups.yaml
-- bases/trainjob.scclabs.dev_benchmarksuites.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

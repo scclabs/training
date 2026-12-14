@@ -1,20 +1,21 @@
 # TrainJob
 
-基于 **Kubeflow Trainer v2** 与 **Kueue** 的分布式 GPU 训练任务算子（API Group：`trainjob.scclabs.dev/v1alpha1`），并与独立节点健康隔离与主动诊断组件 [`scclabs/nodehealth`](https://github.com/scclabs/nodehealth)（API Group：`nodehealth.scclabs.dev/v1alpha1`）协同联动。
+基于 **Kubeflow Trainer v2** 与 **Kueue** 的云原生分布式 GPU 训练任务执行内核（API Group：`trainjob.scclabs.dev/v1alpha1`），并与独立节点健康隔离与主动诊断组件 [`scclabs/nodehealth`](https://github.com/scclabs/nodehealth)（API Group：`nodehealth.scclabs.dev/v1alpha1`）协同联动。
 
 ## 核心能力与 CRD
 
 | CRD | API Group | 作用域 | 说明 |
 | --- | --- | --- | --- |
-| `TrainTask` | `trainjob.scclabs.dev/v1alpha1` | Namespace | 分布式训练任务：排队、成组调度、自动重启、抢占重排、节点故障隔离与按段计量 |
-| `TrainTaskGroup` | `trainjob.scclabs.dev/v1alpha1` | Namespace | 批量实验编排：支持显式 `members` 或 `Grid`/`Random` 超参扫描（上限 256）及并发限流 |
-| `BenchmarkSuite` | `trainjob.scclabs.dev/v1alpha1` | Namespace | 多节点扩展基准测试：复用 `spec.template` 按 `workerCounts` 顺序执行并计算扩展效率 |
+| `TrainTask` | `trainjob.scclabs.dev/v1alpha1` | Namespace | 分布式训练任务：单角色/多角色异构拓扑（PyTorch/Ray/MPI/Plain）、成组排队、弹性容错、启动预检、失败保留现场、硬件空转治理与分层按段计量 |
+| `TrainTaskGroup` | `trainjob.scclabs.dev/v1alpha1` | Namespace | 批量作业编排：显式 `members`（零默认值 `TrainTaskSpecOverride` 覆盖）、`maxParallelism` 并发限流、`suspend` 与 `failurePolicy` 快停 |
 
 关键特性：
-- **成组排队与三层诊断容错**：支持 Kueue 整任务准入、`maxRestarts` / `maxPreemptions` / `maxNodeFailures` 三类独立预算、默认注入 `TORCH_NCCL_ASYNC_ERROR_HANDLING=1`、最先失败容器灰故障自动提交 `NodeReport` 与故障节点自动排除（`status.excludedNodes`）。
-- **计量与生命周期控制**：按段记录 `status.segments[]` 与实时 `LiveMeteredTotals`；支持 `suspend` 及 `stop`/`continue`/`rerun`/`report-worker`/`report-node` 注解（单一状态水位 `status.appliedAction`）。
-- **平台目录集成**：支持 `instanceTypeRef`（内存展开 `workspace.scclabs.dev/v1alpha1` `InstanceType`）与 `modelMounts`（只读挂载同命名空间或跨命名空间 `ModelCache`）。
-- **可观测性**：内置只读看板（`:8082`，默认 `ingress.enabled=false` 安全不外露）与受 TokenReview/SubjectAccessReview 鉴权保护的 Prometheus 指标端点（`:8443`）。
+- **多角色异构与多框架编排**：支持 `spec.roles[]`（如 Ray Head + Worker、RLHF Actor + Rollout、MPI Launcher + Worker）与 `completionPolicy: All|Leader`，自动注入 `ROLE_NAME`、`ROLE_INDEX`、`LEADER_ADDR`、`RAY_HEAD_ADDR`、`MPI_HOSTLIST` 等拓扑变量。
+- **成组排队与三层诊断容错**：支持 Kueue 整任务准入与 TAS 拓扑感知调度、`maxRestarts` / `maxPreemptions` / `maxNodeFailures` 三类独立预算、启动前预检（`preflightCheck`）、DCGM/Prometheus 硬件级 GPU 低利用率治理与日志僵死看门狗、最先失败容器灰故障（含 NVIDIA/AMD/Ascend 特征）自动提交 `NodeReport` 与故障节点自动排除。
+- **弹性扩缩与分层计量**：支持 `spec.elastic`（`minWorkers..maxWorkers` 故障降级缩容续跑）与 `spec.capacityType`（`Guaranteed`/`Spot` 优先级映射与分档计费标签），按段记录 `status.segments[]`（精确统计异构多角色 `totalGPUs`）。
+- **失败保留现场与服务暴露**：支持 `spec.debug.retainOnFailureSeconds` 失败保留容器现场（进入 `DebugHolding` 供 `kubectl exec` 排查，支持 `spec.debug.release=true` 提前释放）、受控 `spec.ports[]` ClusterIP Service 暴露与原生 K8s `spec.sidecars[]`（如 TensorBoard）。
+- **纯声明式生命周期与平台目录集成**：统一由 `spec.suspend`、`spec.resumeToken`、`spec.runID`、`spec.excludedNodes`、`spec.debug.release` 控制生命周期（配套 `kubectl-trainjob` 插件，含 `from-workspace` 一键生成）；支持 `instanceTypeRef`、`modelMounts` 与 `datasetMounts`（S3/TOS CSI 或 PVC）。
+- **极简最小权限可观测性**：控制器不内嵌 Web UI、不读 `Secret`、不做外呼通知/计费推送，仅提供受 TokenReview/SubjectAccessReview 鉴权保护的 Prometheus 指标端点（`:8443`）与标准 Kubernetes Events。
 
 ## 快速开始
 
@@ -22,8 +23,7 @@
 
 ```bash
 helm upgrade --install trainjob oci://ghcr.io/scclabs/charts/trainjob \
-  --namespace trainjob-system --create-namespace \
-  --set ingress.host=trainjob.example.com
+  --namespace trainjob-system --create-namespace
 ```
 
 集群未安装 `cert-manager` 时：
@@ -31,7 +31,7 @@ helm upgrade --install trainjob oci://ghcr.io/scclabs/charts/trainjob \
 ```bash
 helm upgrade --install trainjob oci://ghcr.io/scclabs/charts/trainjob \
   --namespace trainjob-system --create-namespace \
-  --set webhook.enabled=false --set ingress.enabled=false
+  --set webhook.enabled=false
 ```
 
 提交示例任务并观察状态：
@@ -46,11 +46,11 @@ kubectl -n trainjob-demo get traintasks -w
 
 | 文档 | 内容 |
 | --- | --- |
-| [`docs/quickstart.md`](docs/quickstart.md) | 从安装到第一个多机任务的实战路径、运行期干预与排障速查 |
+| [`docs/quickstart.md`](docs/quickstart.md) | 从安装到第一个多机/多角色任务的实战路径、声明式干预与排障速查 |
 | [`docs/architecture.md`](docs/architecture.md) | 架构原理、核心能力实现机制、状态机、原因码、Conditions 与监控指标 |
-| [`docs/crd.md`](docs/crd.md) | 3 个核心 CRD 字段参考、数据与模型挂载、环境变量、`instanceTypeRef`、批量实验与示例索引 |
+| [`docs/crd.md`](docs/crd.md) | `TrainTask` / `TrainTaskGroup` 字段参考、多角色、预检、保留现场、数据集/模型挂载与示例索引 |
 | [`docs/deployment.md`](docs/deployment.md) | 前置条件、Helm 安装与参数、安全边界（含 Metrics Auth RBAC）与 `nodehealth` 组件部署 |
-| [`docs/operations.md`](docs/operations.md) | 常用检查命令、生命周期控制（`--overwrite` 注解）与常见故障速查 |
+| [`docs/operations.md`](docs/operations.md) | 常用检查命令、声明式生命周期控制（及 `kubectl-trainjob`）与常见故障速查 |
 | [`docs/development.md`](docs/development.md) | 代码结构、测试与契约测试、Lint 及发布流程 |
 
 ## 许可

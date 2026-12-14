@@ -1,0 +1,33 @@
+# 弹性伸缩（Elastic minWorkers=1, maxWorkers=2）与 Spot 分级计量。
+# 期望：第 1 轮以 2 workers (Spot) 启动；用户排障将 1 个节点加入 spec.excludedNodes 后，
+# 控制器触发 ElasticScaleDown 将 currentWorkers 缩至 1 并进入第 2 轮，第 2 轮检测到 NNODES=1 正常退出。
+apiVersion: trainjob.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: verify-elastic-spot
+spec:
+  description: 弹性缩容（2 -> 1）与 Spot 分级计量验证
+  capacityType: Spot
+  image: busybox:1.36
+  command:
+    - |
+      set -eu
+      echo "nnodes=${NNODES} min=${MIN_WORKERS} max=${MAX_WORKERS} rdzv=${RDZV_BACKEND} endpoint=${RDZV_ENDPOINT}"
+      if [ "${NNODES}" = "1" ]; then
+        echo "elastic-scaled-down-ok"
+        sleep 3
+        exit 0
+      fi
+      sleep 180
+  elastic:
+    minWorkers: 1
+    maxWorkers: 2
+  resources:
+    gpusPerWorker: 0
+    cpu: "500m"
+    memory: 512Mi
+  faultTolerance:
+    autoRestart: true
+    maxRestarts: 2
+    maxNodeFailures: 2
+    maxRuntimeSeconds: 300

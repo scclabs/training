@@ -29,6 +29,9 @@ const (
 	testFeatureImage   = "pytorch:latest"
 	testTopologyRack   = "cloud.provider.com/rack"
 	testCheckpointRoot = "/data"
+	testQueueGPU       = "gpu-q"
+	testRoleHead       = "head"
+	testRoleWorker     = "worker"
 )
 
 func TestTopologyKueueAndFallback(t *testing.T) {
@@ -46,7 +49,7 @@ func TestTopologyKueueAndFallback(t *testing.T) {
 	}
 
 	// With Kueue enabled, TAS annotation is injected and PodAffinity is omitted.
-	rtKueue := TrainingRuntime(task, Round{RunID: 1, Round: 1}, Options{DefaultQueueName: "gpu-q"})
+	rtKueue := TrainingRuntime(task, Round{RunID: 1, Round: 1}, Options{DefaultQueueName: testQueueGPU})
 	podMeta := rtKueue.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
 	podSpec := rtKueue.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
 	if got := podMeta.Annotations[KueueRequiredTopologyAnnotation]; got != testTopologyRack {
@@ -178,5 +181,176 @@ func TestConfigScratchInitAndServiceAccount(t *testing.T) {
 	np := TaskNetworkPolicy(task)
 	if np.Namespace != "ml" || np.Spec.PodSelector.MatchLabels[TaskLabel] != "ext-job" {
 		t.Fatalf("unexpected network policy: %+v", np)
+	}
+}
+
+func TestMultiRoleRayLeaderAndEndpointsRendering(t *testing.T) {
+	tk := &trainjobv1alpha1.TrainTask{
+		Spec: trainjobv1alpha1.TrainTaskSpec{
+			Framework:        trainjobv1alpha1.FrameworkRay,
+			CompletionPolicy: trainjobv1alpha1.CompletionPolicyLeader,
+			Image:            "rayproject/ray:2.40.0",
+			Roles: []trainjobv1alpha1.RoleSpec{
+				{
+					Name:      testRoleHead,
+					Replicas:  1,
+					Command:   []string{"ray start --head"},
+					Resources: &trainjobv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "4", Memory: "16Gi"},
+					Ports:     []trainjobv1alpha1.ContainerPortSpec{{Name: "dashboard", ContainerPort: 8265, Expose: true}},
+				},
+				{
+					Name:      testRoleWorker,
+					Replicas:  2,
+					Command:   []string{"ray start --address=${RAY_HEAD_ADDR}"},
+					Resources: &trainjobv1alpha1.WorkerResources{GPUsPerWorker: 4, CPU: "32", Memory: "128Gi"},
+				},
+			},
+			Sidecars: []trainjobv1alpha1.SidecarSpec{
+				{
+					Name:       "tensorboard",
+					Image:      "tensorflow/tensorflow:2.16.1",
+					Command:    []string{"tensorboard --logdir=/logs"},
+					Ports:      []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+					LeaderOnly: true,
+				},
+			},
+		},
+	}
+	tk.Name = "rlhf-ray"
+	tk.Namespace = "ml"
+
+	round := Round{RunID: 1, Round: 1}
+	rt := TrainingRuntime(tk, round, Options{})
+	if rt.Spec.MLPolicy != nil {
+		t.Fatalf("multi-role runtime must not set Torch MLPolicy, got %+v", rt.Spec.MLPolicy)
+	}
+	rjs := rt.Spec.Template.Spec.ReplicatedJobs
+	if len(rjs) != 2 || rjs[0].Name != testRoleHead || rjs[1].Name != testRoleWorker {
+		t.Fatalf("unexpected ReplicatedJobs: %+v", rjs)
+	}
+	if *rjs[0].Template.Spec.Parallelism != 1 || *rjs[1].Template.Spec.Parallelism != 2 {
+		t.Fatalf("unexpected role parallelism: %d / %d", *rjs[0].Template.Spec.Parallelism, *rjs[1].Template.Spec.Parallelism)
+	}
+	sp := rt.Spec.Template.Spec.SuccessPolicy
+	if sp == nil || len(sp.TargetReplicatedJobs) != 1 || sp.TargetReplicatedJobs[0] != testRoleHead {
+		t.Fatalf("Leader completion policy should target [head], got %+v", sp)
+	}
+
+	// LeaderOnly sidecar appears only on head role as a native K8s sidecar (restartPolicy=Always).
+	headPod := rjs[0].Template.Spec.Template.Spec
+	workerPod := rjs[1].Template.Spec.Template.Spec
+	if len(headPod.InitContainers) != 1 || headPod.InitContainers[0].Name != "tensorboard" ||
+		headPod.InitContainers[0].RestartPolicy == nil || *headPod.InitContainers[0].RestartPolicy != corev1.ContainerRestartPolicyAlways {
+		t.Fatalf("head pod missing native sidecar: %+v", headPod.InitContainers)
+	}
+	if len(workerPod.InitContainers) != 0 {
+		t.Fatalf("worker pod must not receive LeaderOnly sidecar: %+v", workerPod.InitContainers)
+	}
+
+	// Verify RAY_HEAD_ADDR and per-role discovery env vars.
+	envMap := map[string]string{}
+	for _, e := range workerPod.Containers[0].Env {
+		envMap[e.Name] = e.Value
+	}
+	if envMap["ROLE_NAME"] != testRoleWorker || envMap["TOTAL_WORKERS"] != "3" || envMap["RAY_ROLE"] != testRoleWorker ||
+		envMap["HEAD_REPLICAS"] != "1" || envMap["WORKER_REPLICAS"] != "2" {
+		t.Fatalf("unexpected role topology env: %+v", envMap)
+	}
+
+	// Total GPUs across heterogeneous roles: 1*0 + 2*4 = 8.
+	if gpus := TotalGPUsForRound(tk, round); gpus != 8 {
+		t.Fatalf("TotalGPUsForRound = %d, want 8", gpus)
+	}
+
+	// Services & endpoints expose both head:8265 and tensorboard:6006, and NetworkPolicy allows those ports.
+	svcs, endpoints := TaskServices(tk, round)
+	if len(svcs) != 1 || len(endpoints) != 2 {
+		t.Fatalf("svcs=%d endpoints=%+v, want 1 svc / 2 endpoints", len(svcs), endpoints)
+	}
+	np := TaskNetworkPolicy(tk)
+	if len(np.Spec.Ingress) != 2 || len(np.Spec.Ingress[1].Ports) != 2 {
+		t.Fatalf("NetworkPolicy must allow exposed ports on ingress: %+v", np.Spec.Ingress)
+	}
+}
+
+func TestPreflightDebugElasticSpotAndDatasetMounts(t *testing.T) {
+	tk := &trainjobv1alpha1.TrainTask{
+		Spec: trainjobv1alpha1.TrainTaskSpec{
+			Image:        testFeatureImage,
+			Command:      []string{"torchrun train.py"},
+			CapacityType: trainjobv1alpha1.CapacitySpot,
+			Elastic:      &trainjobv1alpha1.ElasticSpec{MinWorkers: 2, MaxWorkers: 4},
+			Resources:    trainjobv1alpha1.WorkerResources{GPUsPerWorker: 2, CPU: "8", Memory: "32Gi"},
+			PreflightCheck: &trainjobv1alpha1.PreflightCheckSpec{
+				Enabled:        true,
+				TimeoutSeconds: 90,
+			},
+			Debug: &trainjobv1alpha1.DebugSpec{
+				RetainOnFailureSeconds: 600,
+			},
+			DatasetMounts: []trainjobv1alpha1.DatasetMountSpec{
+				{Name: "imagenet", URI: "s3://ml-bucket/imagenet/v2", SecretRef: "s3-creds"},
+				{Name: "local-ds", ClaimName: "ds-pvc", MountPath: "/data/local"},
+			},
+		},
+	}
+	tk.Name = "elastic-spot"
+	tk.Namespace = "ml"
+
+	opts := Options{
+		DefaultQueueName:   testQueueGPU,
+		SpotPriorityClass:  "spot-low",
+		SpotTolerationKeys: []string{"scclabs.dev/spot"},
+		DatasetCSIDriver:   "csi.s3.example.com",
+	}
+	round := Round{RunID: 1, Round: 2, EffectiveWorkers: 3}
+	pod := WorkerPodSpec(tk, round, opts)
+	tj := TrainJob(tk, round, opts)
+
+	// Spot priority class & toleration + elastic shrunk workers=3.
+	if tj.Labels[KueueWorkloadPriorityClassLabel] != "spot-low" || tj.Labels[LabelCapacityType] != "Spot" {
+		t.Fatalf("TrainJob spot labels = %+v", tj.Labels)
+	}
+	if tj.Spec.Trainer == nil || *tj.Spec.Trainer.NumNodes != 3 {
+		t.Fatalf("TrainJob elastic NumNodes = %+v, want 3", tj.Spec.Trainer)
+	}
+	var hasSpotTol bool
+	for _, tol := range pod.Tolerations {
+		if tol.Key == "scclabs.dev/spot" {
+			hasSpotTol = true
+		}
+	}
+	if !hasSpotTol {
+		t.Fatalf("expected spot toleration in %+v", pod.Tolerations)
+	}
+
+	// Preflight initContainer created with GPU request.
+	if len(pod.InitContainers) != 1 || pod.InitContainers[0].Name != PreflightContainerName {
+		t.Fatalf("expected preflight initContainer, got %+v", pod.InitContainers)
+	}
+	if q := pod.InitContainers[0].Resources.Limits[GPUKey]; q.Value() != 2 {
+		t.Fatalf("preflight GPU limit = %v, want 2", q)
+	}
+
+	// Debug hold-on-failure readinessProbe & wrapper.
+	if pod.Containers[0].ReadinessProbe == nil {
+		t.Fatal("expected readinessProbe when debug.retainOnFailureSeconds > 0")
+	}
+
+	// DatasetMounts: one CSI volume with s3 bucket/prefix + nodePublishSecretRef, one PVC volume.
+	var foundCSI, foundPVC bool
+	for _, v := range pod.Volumes {
+		if v.CSI != nil && v.CSI.Driver == "csi.s3.example.com" &&
+			v.CSI.VolumeAttributes["bucket"] == "ml-bucket" &&
+			v.CSI.VolumeAttributes["prefix"] == "imagenet/v2" &&
+			v.CSI.NodePublishSecretRef != nil && v.CSI.NodePublishSecretRef.Name == "s3-creds" {
+			foundCSI = true
+		}
+		if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == "ds-pvc" {
+			foundPVC = true
+		}
+	}
+	if !foundCSI || !foundPVC {
+		t.Fatalf("dataset volumes missing: foundCSI=%v foundPVC=%v volumes=%+v", foundCSI, foundPVC, pod.Volumes)
 	}
 }
