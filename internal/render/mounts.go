@@ -18,6 +18,7 @@ package render
 
 import (
 	"fmt"
+	"maps"
 	"net/url"
 	"strings"
 
@@ -107,6 +108,9 @@ func appendDatasetMounts(
 				if p := strings.TrimPrefix(u.Path, "/"); p != "" {
 					attrs["prefix"] = p
 				}
+			}
+			if len(ds.VolumeAttributes) > 0 {
+				maps.Copy(attrs, ds.VolumeAttributes)
 			}
 			csiVol := &corev1.CSIVolumeSource{
 				Driver:           driver,

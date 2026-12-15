@@ -42,6 +42,8 @@ type WorkerResourcesOverride struct {
 	CPU *string `json:"cpu,omitempty"`
 	// +optional
 	Memory *string `json:"memory,omitempty"`
+	// +optional
+	EphemeralStorage *string `json:"ephemeralStorage,omitempty"`
 }
 
 // FaultToleranceOverride selectively overrides fields of FaultTolerance without CRD defaults.
@@ -113,6 +115,12 @@ type TrainTaskSpecOverride struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=16
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+	// +optional
+	// +kubebuilder:validation:Enum=Always;IfNotPresent;Never
+	ImagePullPolicy *corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
+	// +optional
+	// +kubebuilder:validation:MaxProperties=32
+	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 	// +optional

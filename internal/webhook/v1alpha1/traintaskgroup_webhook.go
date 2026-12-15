@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"context"
+	"reflect"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -75,9 +76,35 @@ func (w *TrainTaskGroupWebhook) ValidateCreate(
 // ValidateUpdate implements admission.Validator.
 func (w *TrainTaskGroupWebhook) ValidateUpdate(
 	_ context.Context,
-	_, newGrp *trainjobv1alpha1.TrainTaskGroup,
+	oldGrp, newGrp *trainjobv1alpha1.TrainTaskGroup,
 ) (admission.Warnings, error) {
-	return nil, w.validate(newGrp)
+	if err := w.validate(newGrp); err != nil {
+		return nil, err
+	}
+	return groupUpdateWarnings(oldGrp, newGrp), nil
+}
+
+func groupUpdateWarnings(oldGrp, newGrp *trainjobv1alpha1.TrainTaskGroup) admission.Warnings {
+	if oldGrp == nil || newGrp == nil {
+		return nil
+	}
+	var warnings admission.Warnings
+	if !reflect.DeepEqual(oldGrp.Spec.Template, newGrp.Spec.Template) {
+		warnings = append(warnings,
+			"spec.template changes only affect newly created members and do not retroactively mutate existing child TrainTasks")
+	}
+	oldMembers := make(map[string]*trainjobv1alpha1.TrainTaskSpecOverride, len(oldGrp.Spec.Members))
+	for i := range oldGrp.Spec.Members {
+		oldMembers[oldGrp.Spec.Members[i].Name] = &oldGrp.Spec.Members[i].Spec
+	}
+	for i := range newGrp.Spec.Members {
+		m := &newGrp.Spec.Members[i]
+		if prev, exists := oldMembers[m.Name]; exists && !reflect.DeepEqual(prev, &m.Spec) {
+			warnings = append(warnings,
+				"changes to existing member "+m.Name+" spec do not retroactively mutate its already-created child TrainTask")
+		}
+	}
+	return warnings
 }
 
 // ValidateDelete implements admission.Validator.

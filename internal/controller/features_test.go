@@ -301,7 +301,7 @@ func TestTaskNetworkPolicyAndEndpointServices(t *testing.T) {
 			Ports:   []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tk).WithObjects(tk).Build()
+	c := withControllerIndexes(fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tk).WithObjects(tk)).Build()
 	r := &TrainTaskReconciler{
 		Client:                  c,
 		Scheme:                  scheme,
@@ -364,9 +364,9 @@ func TestTrainTaskGroupFailFast(t *testing.T) {
 		Spec:      grp.Spec.Template,
 		Status:    trainjobv1alpha1.TrainTaskStatus{Phase: trainjobv1alpha1.PhaseFailed},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).
+	c := withControllerIndexes(fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(grp, failedChild).
-		WithObjects(grp, failedChild).Build()
+		WithObjects(grp, failedChild)).Build()
 	r := &TrainTaskGroupReconciler{Client: c, Scheme: scheme}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{
 		Namespace: "ml", Name: testFailFastGroupName,

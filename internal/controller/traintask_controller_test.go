@@ -785,10 +785,10 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 	tk.Spec.FaultTolerance.MaxRestarts = 0
 
 	s := testScheme(t)
-	c := fake.NewClientBuilder().
+	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&trainjobv1alpha1.TrainTask{}).
-		WithObjects(tk).
+		WithObjects(tk)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				// Simulate a cluster admission webhook (e.g. Kueue LocalQueue defaulting)

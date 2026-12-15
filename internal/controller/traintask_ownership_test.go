@@ -242,7 +242,12 @@ func TestLeftoverPodDoesNotPreempt(t *testing.T) {
 	if err := c.Get(t.Context(), client.ObjectKeyFromObject(own), gotTJ); err != nil {
 		t.Fatal(err)
 	}
-	pods, err := r.roundPods(t.Context(), tk, gotTJ, render.Round{RunID: 1, Round: 1})
+	round := render.Round{RunID: 1, Round: 1}
+	jsUID, err := r.roundBackend().ResolveJobSetUID(t.Context(), tk, roundHandle{uid: gotTJ.UID}, round)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pods, err := r.roundPods(t.Context(), tk, jsUID, round)
 	if err != nil {
 		t.Fatal(err)
 	}

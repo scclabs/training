@@ -24,8 +24,6 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -37,23 +35,18 @@ import (
 	"github.com/scclabs/trainjob/internal/render"
 )
 
-func (r *TrainTaskReconciler) taskListOpts(namespace, field, fieldVal string, fallback client.MatchingLabels) []client.ListOption {
+func indexedListOpts(namespace, field, fieldVal string) []client.ListOption {
 	opts := make([]client.ListOption, 0, 2)
 	if namespace != "" {
 		opts = append(opts, client.InNamespace(namespace))
 	}
-	if r.UseFieldIndex {
-		opts = append(opts, client.MatchingFields{field: fieldVal})
-	} else if len(fallback) > 0 {
-		opts = append(opts, fallback)
-	}
+	opts = append(opts, client.MatchingFields{field: fieldVal})
 	return opts
 }
 
 func (r *TrainTaskReconciler) listTaskTrainJobs(ctx context.Context, task *trainjobv1alpha1.TrainTask) ([]trainerv1alpha1.TrainJob, error) {
 	var list trainerv1alpha1.TrainJobList
-	opts := r.taskListOpts(task.Namespace, TaskLabelIndexField, task.Name, client.MatchingLabels{taskLabel: task.Name})
-	if err := r.List(ctx, &list, opts...); err != nil {
+	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
 		return nil, err
 	}
 	return list.Items, nil
@@ -61,8 +54,15 @@ func (r *TrainTaskReconciler) listTaskTrainJobs(ctx context.Context, task *train
 
 func (r *TrainTaskReconciler) listTaskTrainingRuntimes(ctx context.Context, task *trainjobv1alpha1.TrainTask) ([]trainerv1alpha1.TrainingRuntime, error) {
 	var list trainerv1alpha1.TrainingRuntimeList
-	opts := r.taskListOpts(task.Namespace, TaskLabelIndexField, task.Name, client.MatchingLabels{taskLabel: task.Name})
-	if err := r.List(ctx, &list, opts...); err != nil {
+	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+func (r *TrainTaskReconciler) listTaskJobSets(ctx context.Context, task *trainjobv1alpha1.TrainTask) ([]jobsetv1alpha2.JobSet, error) {
+	var list jobsetv1alpha2.JobSetList
+	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
 		return nil, err
 	}
 	return list.Items, nil
@@ -70,11 +70,7 @@ func (r *TrainTaskReconciler) listTaskTrainingRuntimes(ctx context.Context, task
 
 func (r *TrainTaskReconciler) listTaskServices(ctx context.Context, task *trainjobv1alpha1.TrainTask) ([]corev1.Service, error) {
 	var list corev1.ServiceList
-	opts := r.taskListOpts(task.Namespace, TaskLabelIndexField, task.Name, client.MatchingLabels{
-		taskLabel:             task.Name,
-		render.ManagedByLabel: render.ManagedByValue,
-	})
-	if err := r.List(ctx, &list, opts...); err != nil {
+	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
 		return nil, err
 	}
 	return list.Items, nil
@@ -82,9 +78,7 @@ func (r *TrainTaskReconciler) listTaskServices(ctx context.Context, task *trainj
 
 func (r *TrainTaskReconciler) listJobSetJobs(ctx context.Context, namespace, jobSetName string) ([]batchv1.Job, error) {
 	var list batchv1.JobList
-	opts := r.taskListOpts(namespace, JobSetNameIndexField, jobSetName,
-		client.MatchingLabels{"jobset.sigs.k8s.io/jobset-name": jobSetName})
-	if err := r.List(ctx, &list, opts...); err != nil {
+	if err := r.List(ctx, &list, indexedListOpts(namespace, JobSetNameIndexField, jobSetName)...); err != nil {
 		return nil, err
 	}
 	return list.Items, nil
@@ -93,29 +87,12 @@ func (r *TrainTaskReconciler) listJobSetJobs(ctx context.Context, namespace, job
 func (r *TrainTaskReconciler) roundPods(
 	ctx context.Context,
 	task *trainjobv1alpha1.TrainTask,
-	tj *trainerv1alpha1.TrainJob,
+	currentJobSet types.UID,
 	round render.Round,
 ) ([]corev1.Pod, error) {
-	var currentJobSet types.UID
-	var js jobsetv1alpha2.JobSet
-	switch err := r.Get(ctx, types.NamespacedName{
-		Namespace: task.Namespace, Name: render.Names(task.Name, round),
-	}, &js); {
-	case err == nil:
-		if owner := metav1.GetControllerOf(&js); owner != nil && owner.UID == tj.UID {
-			currentJobSet = js.UID
-		}
-	case !apierrors.IsNotFound(err):
-		return nil, err
-	}
-
 	roundStr := strconv.Itoa(int(round.Round))
 	var pods corev1.PodList
-	opts := r.taskListOpts(task.Namespace, PodTaskRoundIndexField, task.Name+"/"+roundStr, client.MatchingLabels{
-		taskLabel:  task.Name,
-		roundLabel: roundStr,
-	})
-	if err := r.List(ctx, &pods, opts...); err != nil {
+	if err := r.List(ctx, &pods, indexedListOpts(task.Namespace, PodTaskRoundIndexField, task.Name+"/"+roundStr)...); err != nil {
 		return nil, err
 	}
 	wantRun := strconv.Itoa(int(round.RunID))
@@ -143,16 +120,13 @@ func (r *TrainTaskReconciler) listTasksOnNode(ctx context.Context, nodeName stri
 		return nil
 	}
 	var list trainjobv1alpha1.TrainTaskList
-	if err := r.List(ctx, &list, r.taskListOpts("", WorkerNodeIndexField, nodeName, nil)...); err != nil {
+	if err := r.List(ctx, &list, indexedListOpts("", WorkerNodeIndexField, nodeName)...); err != nil {
 		return nil
 	}
 	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		tk := &list.Items[i]
 		if tk.Status.Phase.IsTerminal() || !OwnsShard(tk.Namespace, tk.Name, r.ShardCount, r.ShardID) {
-			continue
-		}
-		if !r.UseFieldIndex && !taskHasWorkerOnNode(tk, nodeName) {
 			continue
 		}
 		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tk)})
@@ -165,16 +139,13 @@ func (r *TrainTaskReconciler) listActiveTasksByFlavor(ctx context.Context, flavo
 		return nil
 	}
 	var list trainjobv1alpha1.TrainTaskList
-	if err := r.List(ctx, &list, r.taskListOpts("", InstanceTypeIndexField, flavorName, nil)...); err != nil {
+	if err := r.List(ctx, &list, indexedListOpts("", InstanceTypeIndexField, flavorName)...); err != nil {
 		return nil
 	}
 	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		tk := &list.Items[i]
 		if tk.Status.Phase.IsTerminal() || !OwnsShard(tk.Namespace, tk.Name, r.ShardCount, r.ShardID) {
-			continue
-		}
-		if !r.UseFieldIndex && !slices.Contains(ExtractInstanceTypeRef(tk), flavorName) {
 			continue
 		}
 		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tk)})
@@ -188,16 +159,13 @@ func (r *TrainTaskReconciler) listActiveTasksByModelCache(ctx context.Context, n
 	}
 	key := namespace + "/" + name
 	var list trainjobv1alpha1.TrainTaskList
-	if err := r.List(ctx, &list, r.taskListOpts("", ModelCacheIndexField, key, nil)...); err != nil {
+	if err := r.List(ctx, &list, indexedListOpts("", ModelCacheIndexField, key)...); err != nil {
 		return nil
 	}
 	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		tk := &list.Items[i]
 		if tk.Status.Phase.IsTerminal() || !OwnsShard(tk.Namespace, tk.Name, r.ShardCount, r.ShardID) {
-			continue
-		}
-		if !r.UseFieldIndex && !slices.Contains(ExtractModelCacheRefs(tk), key) {
 			continue
 		}
 		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tk)})

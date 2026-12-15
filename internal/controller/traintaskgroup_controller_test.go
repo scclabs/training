@@ -36,10 +36,10 @@ const sweepImage = "pytorch/pytorch:2.4.0"
 func newGroupReconciler(t *testing.T, objs ...client.Object) (*TrainTaskGroupReconciler, client.Client) {
 	t.Helper()
 	s := testScheme(t)
-	c := fake.NewClientBuilder().
+	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&trainjobv1alpha1.TrainTaskGroup{}, &trainjobv1alpha1.TrainTask{}).
-		WithObjects(objs...).
+		WithObjects(objs...)).
 		Build()
 	return &TrainTaskGroupReconciler{Client: c, Scheme: s}, c
 }
@@ -157,10 +157,10 @@ func TestTrainTaskGroupGetErrorAfterAlreadyExists(t *testing.T) {
 	s := testScheme(t)
 	getErr := errors.New("injected Get failure")
 	createHits, getHits := 0, 0
-	c := fake.NewClientBuilder().
+	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&trainjobv1alpha1.TrainTaskGroup{}, &trainjobv1alpha1.TrainTask{}).
-		WithObjects(grp).
+		WithObjects(grp)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok {

@@ -55,8 +55,12 @@ func rolePodSpec(
 		limits[gpuKey] = gpu
 		requests[gpuKey] = gpu.DeepCopy()
 	}
-	if rr.flavor != nil && rr.flavor.EphemeralStorage != "" {
-		if qty, err := resource.ParseQuantity(rr.flavor.EphemeralStorage); err == nil && qty.Sign() > 0 {
+	ephRaw := rr.resources.EphemeralStorage
+	if ephRaw == "" && rr.flavor != nil {
+		ephRaw = rr.flavor.EphemeralStorage
+	}
+	if ephRaw != "" {
+		if qty, err := resource.ParseQuantity(ephRaw); err == nil && qty.Sign() > 0 {
 			limits[corev1.ResourceEphemeralStorage] = qty
 			requests[corev1.ResourceEphemeralStorage] = qty.DeepCopy()
 		}
@@ -120,6 +124,7 @@ func rolePodSpec(
 	container := corev1.Container{
 		Name:                     NodeContainerName,
 		Image:                    rr.image,
+		ImagePullPolicy:          spec.ImagePullPolicy,
 		Command:                  command,
 		Env:                      env,
 		EnvFrom:                  spec.EnvFrom,

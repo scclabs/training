@@ -67,6 +67,10 @@ type WorkerResources struct {
 	// Memory is the memory request/limit per worker, e.g. "64Gi".
 	// +kubebuilder:default="32Gi"
 	Memory string `json:"memory,omitempty"`
+
+	// EphemeralStorage optionally sets the local ephemeral storage request/limit per worker, e.g. "50Gi".
+	// +optional
+	EphemeralStorage string `json:"ephemeralStorage,omitempty"`
 }
 
 // ContainerPortSpec exposes a container port on workers and optionally creates a Service
@@ -306,6 +310,12 @@ type DatasetMountSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
 	SecretRef string `json:"secretRef,omitempty"`
+
+	// VolumeAttributes optionally passes extra driver-specific CSI volumeAttributes
+	// merged on top of default URI attributes (uri/scheme/bucket/prefix) when uri is set.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=16
+	VolumeAttributes map[string]string `json:"volumeAttributes,omitempty"`
 }
 
 // ModelMountSpec references an external model cache to mount read-only when the optional
@@ -619,6 +629,17 @@ type TrainTaskSpec struct {
 	// ImagePullSecrets references secrets in the same namespace for pulling private images.
 	// +kubebuilder:validation:MaxItems=16
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
+	// ImagePullPolicy sets the image pull policy for worker containers (Always, IfNotPresent, Never).
+	// +optional
+	// +kubebuilder:validation:Enum=Always;IfNotPresent;Never
+	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
+
+	// PodAnnotations adds custom annotations to rendered worker pods.
+	// Reserved prefixes (kueue.x-k8s.io/, trainjob.scclabs.dev/) are forbidden.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=32
+	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`
 
 	// NodeSelector is merged into the worker node selector.
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`

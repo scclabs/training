@@ -271,6 +271,14 @@ spec:
                                 maxLength: 512
                                 pattern: ^[a-z][a-z0-9+.-]*://[^\s/@]+(/[^\s]*)?$
                                 type: string
+                              volumeAttributes:
+                                additionalProperties:
+                                  type: string
+                                description: |-
+                                  VolumeAttributes optionally passes extra driver-specific CSI volumeAttributes
+                                  merged on top of default URI attributes (uri/scheme/bucket/prefix) when uri is set.
+                                maxProperties: 16
+                                type: object
                             required:
                             - name
                             type: object
@@ -637,6 +645,14 @@ spec:
                         image:
                           minLength: 1
                           type: string
+                        imagePullPolicy:
+                          description: PullPolicy describes a policy for if/when to
+                            pull a container image
+                          enum:
+                          - Always
+                          - IfNotPresent
+                          - Never
+                          type: string
                         imagePullSecrets:
                           items:
                             description: |-
@@ -957,6 +973,11 @@ spec:
                           additionalProperties:
                             type: string
                           type: object
+                        podAnnotations:
+                          additionalProperties:
+                            type: string
+                          maxProperties: 32
+                          type: object
                         ports:
                           items:
                             description: |-
@@ -1037,6 +1058,8 @@ spec:
                             fields of WorkerResources without CRD defaults.
                           properties:
                             cpu:
+                              type: string
+                            ephemeralStorage:
                               type: string
                             gpusPerWorker:
                               format: int32
@@ -1307,6 +1330,11 @@ spec:
                                     default: "8"
                                     description: CPU is the CPU request/limit per
                                       worker, e.g. "16".
+                                    type: string
+                                  ephemeralStorage:
+                                    description: EphemeralStorage optionally sets
+                                      the local ephemeral storage request/limit per
+                                      worker, e.g. "50Gi".
                                     type: string
                                   gpusPerWorker:
                                     default: 1
@@ -2032,6 +2060,14 @@ spec:
                           maxLength: 512
                           pattern: ^[a-z][a-z0-9+.-]*://[^\s/@]+(/[^\s]*)?$
                           type: string
+                        volumeAttributes:
+                          additionalProperties:
+                            type: string
+                          description: |-
+                            VolumeAttributes optionally passes extra driver-specific CSI volumeAttributes
+                            merged on top of default URI attributes (uri/scheme/bucket/prefix) when uri is set.
+                          maxProperties: 16
+                          type: object
                       required:
                       - name
                       type: object
@@ -2440,6 +2476,14 @@ spec:
                       unless every role specifies its own).
                     minLength: 1
                     type: string
+                  imagePullPolicy:
+                    description: ImagePullPolicy sets the image pull policy for worker
+                      containers (Always, IfNotPresent, Never).
+                    enum:
+                    - Always
+                    - IfNotPresent
+                    - Never
+                    type: string
                   imagePullSecrets:
                     description: ImagePullSecrets references secrets in the same namespace
                       for pulling private images.
@@ -2766,6 +2810,14 @@ spec:
                       type: string
                     description: NodeSelector is merged into the worker node selector.
                     type: object
+                  podAnnotations:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      PodAnnotations adds custom annotations to rendered worker pods.
+                      Reserved prefixes (kueue.x-k8s.io/, trainjob.scclabs.dev/) are forbidden.
+                    maxProperties: 32
+                    type: object
                   ports:
                     description: Ports exposes container ports on single-role workers
                       and optionally creates a Service.
@@ -2850,6 +2902,10 @@ spec:
                         default: "8"
                         description: CPU is the CPU request/limit per worker, e.g.
                           "16".
+                        type: string
+                      ephemeralStorage:
+                        description: EphemeralStorage optionally sets the local ephemeral
+                          storage request/limit per worker, e.g. "50Gi".
                         type: string
                       gpusPerWorker:
                         default: 1
@@ -3129,6 +3185,10 @@ spec:
                               default: "8"
                               description: CPU is the CPU request/limit per worker,
                                 e.g. "16".
+                              type: string
+                            ephemeralStorage:
+                              description: EphemeralStorage optionally sets the local
+                                ephemeral storage request/limit per worker, e.g. "50Gi".
                               type: string
                             gpusPerWorker:
                               default: 1

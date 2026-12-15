@@ -214,7 +214,7 @@ func BenchmarkMapNodeToTasks(b *testing.B) {
 			s := benchScheme()
 			objs := makeScaleTasks(n)
 			cl := buildBenchTaskClient(s, objs)
-			r := &TrainTaskReconciler{Client: cl, Scheme: s, UseFieldIndex: true}
+			r := &TrainTaskReconciler{Client: cl, Scheme: s}
 			node := &corev1.Node{}
 			node.Name = "gpu-node-007"
 			ctx := context.Background()
@@ -237,7 +237,7 @@ func BenchmarkTasksForModelCache(b *testing.B) {
 			s := benchScheme()
 			objs := makeScaleTasks(n)
 			cl := buildBenchTaskClient(s, objs)
-			r := &TrainTaskReconciler{Client: cl, Scheme: s, UseFieldIndex: true}
+			r := &TrainTaskReconciler{Client: cl, Scheme: s}
 			cache := &unstructured.Unstructured{}
 			cache.SetGroupVersionKind(modelhub.ModelCacheGVK)
 			cache.SetNamespace("modelhub-public")
@@ -262,7 +262,7 @@ func BenchmarkTasksForInstanceType(b *testing.B) {
 			s := benchScheme()
 			objs := makeScaleTasks(n)
 			cl := buildBenchTaskClient(s, objs)
-			r := &TrainTaskReconciler{Client: cl, Scheme: s, UseFieldIndex: true}
+			r := &TrainTaskReconciler{Client: cl, Scheme: s}
 			flavor := &unstructured.Unstructured{}
 			flavor.SetGroupVersionKind(workspace.InstanceTypeGVK)
 			flavor.SetName("flavor-07")
@@ -303,7 +303,7 @@ func BenchmarkRoundPods(b *testing.B) {
 			ic.addIndexer(&corev1.Pod{}, toolscache.Indexers{
 				PodTaskRoundIndexField: wrapWithIndex(ExtractPodTaskRound),
 			}, objs)
-			r := &TrainTaskReconciler{Client: ic, Scheme: s, UseFieldIndex: true}
+			r := &TrainTaskReconciler{Client: ic, Scheme: s}
 			tk := &trainjobv1alpha1.TrainTask{}
 			tk.Name = "task-00005"
 			tk.Namespace = testBenchNS
@@ -315,7 +315,7 @@ func BenchmarkRoundPods(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				pods, err := r.roundPods(ctx, tk, tj, round)
+				pods, err := r.roundPods(ctx, tk, "", round)
 				if err != nil || len(pods) != 2 {
 					b.Fatalf("pods=%d err=%v", len(pods), err)
 				}
@@ -366,10 +366,10 @@ func BenchmarkTrainTaskGroupReconcileSteadyState(b *testing.B) {
 				}}
 				objs = append(objs, child)
 			}
-			cl := fake.NewClientBuilder().
+			cl := withControllerIndexes(fake.NewClientBuilder().
 				WithScheme(s).
 				WithStatusSubresource(&trainjobv1alpha1.TrainTaskGroup{}).
-				WithObjects(objs...).
+				WithObjects(objs...)).
 				Build()
 			r := &TrainTaskGroupReconciler{Client: cl, Scheme: s}
 			var req ctrl.Request

@@ -176,9 +176,9 @@ func TestGroupRejectsReservedEnv(t *testing.T) {
 			}},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).
+	c := withControllerIndexes(fake.NewClientBuilder().WithScheme(s).
 		WithStatusSubresource(&trainjobv1alpha1.TrainTaskGroup{}).
-		WithObjects(grp).Build()
+		WithObjects(grp)).Build()
 	gr := &TrainTaskGroupReconciler{Client: c, Scheme: s}
 	if _, err := gr.Reconcile(context.Background(), ctrl.Request{
 		Namespace: testNamespace, Name: grp.Name,

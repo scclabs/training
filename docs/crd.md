@@ -108,18 +108,20 @@ spec:
 
 | 字段 | 类型 | 默认 | 约束 / 说明 |
 | --- | --- | --- | --- |
-| `framework` | enum | `PyTorch` | `PyTorch` / `Ray` / `MPI` / `Plain` |
+| `framework` | enum | `PyTorch` | `PyTorch` / `Ray` / `MPI` / `Plain`（轻量分布式协调环境变量约定，非独立 KubeRay/MPIOperator 替代） |
 | `completionPolicy` | enum | `All` | `All`（所有角色退出 0）或 `Leader`（首个角色退出 0 即成功） |
 | `capacityType` | enum | `Guaranteed` | `Guaranteed` / `Spot`，用于 Kueue 优先级与 `RunSegment` 分档计量 |
 | `image` / `command` | string / []string | 单角色必填 | 多角色时可作为默认值，或由每个 `role` 单独指定 |
+| `imagePullPolicy` | enum | — | `Always` / `IfNotPresent` / `Never`（同 `runID` 内冻结） |
+| `podAnnotations` | map[string]string | — | 自定义 worker Pod 注解（最多 32 项，禁止 `kueue.x-k8s.io/` 与 `trainjob.scclabs.dev/` 保留前缀，同 `runID` 内冻结） |
 | `workers` | int32 | `1` | `1–256`（单角色静态规模） |
-| `elastic` | *ElasticSpec | — | `{minWorkers, maxWorkers}`，与 `roles` 互斥 |
+| `elastic` | *ElasticSpec | — | `{minWorkers, maxWorkers}`，与 `roles` 互斥；故障驱动降级缩容续跑（`continue`/`rerun` 恢复至 `maxWorkers`） |
 | `roles` | []RoleSpec | — | 最多 8 个异构角色，与 `elastic` 互斥 |
-| `resources` | WorkerResources | `{gpusPerWorker:1, cpu:"8", memory:"32Gi"}` | 每 worker 默认算力，`/dev/shm` 按 `--shared-memory-ratio` 挂载 |
+| `resources` | WorkerResources | `{gpusPerWorker:1, cpu:"8", memory:"32Gi"}` | 每 worker 默认算力，可选 `ephemeralStorage`（如 `"50Gi"`），`/dev/shm` 按 `--shared-memory-ratio` 挂载 |
 | `gpuType` / `instanceTypeRef` | string | — | 节点 GPU 标签筛选或集群级 `InstanceType` 只读展开 |
 | `ports` | []ContainerPortSpec | — | 最多 16 个端口，`expose: true` 自动创建指向 Rank-0 的 ClusterIP Service |
-| `sharedStorage` | []StorageMount | — | PVC 挂载 |
-| `datasetMounts` | []DatasetMountSpec | — | CSI URI（需配置 `--dataset-csi-driver` 且命中协议白名单、禁止内嵌凭据）或 PVC 数据集挂载，默认只读 |
+| `sharedStorage` | []StorageMount | — | PVC 挂载（常规只读/读写 PVC 优先使用本字段） |
+| `datasetMounts` | []DatasetMountSpec | — | CSI URI（需配置 `--dataset-csi-driver`，支持可选 `volumeAttributes` 适配不同 CSI 驱动）或兼容 PVC 数据集挂载，默认只读 |
 | `modelMounts` | []ModelMountSpec | — | 可选 `ModelCache` 只读挂载（需开启 `--enable-modelhub-integration=true`） |
 | `configMounts` / `scratchMounts` | []ConfigMount / []ScratchMount | — | ConfigMap/Secret 只读文件与 EmptyDir 临时盘 |
 | `initContainers` / `sidecars` | []InitContainerSpec / []SidecarSpec | — | 最多各 4 个；`sidecars` 为 K8s 原生 Sidecar（`restartPolicy=Always`），支持 `leaderOnly` |

@@ -153,7 +153,7 @@ func (r *TrainTaskReconciler) resolveFlavor(
 }
 
 func (r *TrainTaskReconciler) markFlavorFailed(task *trainjobv1alpha1.TrainTask, err error) {
-	task.Status.Message = "机型不可用：" + err.Error()
+	task.Status.Message = "Flavor unavailable: " + err.Error()
 	r.setCondition(task, ConditionInstanceTypeReady, metav1.ConditionFalse,
 		"InstanceTypeUnavailable", err.Error())
 }
@@ -228,7 +228,7 @@ func (r *TrainTaskReconciler) resolveModelMounts(
 
 func (r *TrainTaskReconciler) markModelMountsPending(task *trainjobv1alpha1.TrainTask, reason, message string) bool {
 	task.Status.ModelMounts = nil
-	task.Status.Message = "模型缓存不可用：" + message
+	task.Status.Message = "Model cache unavailable: " + message
 	r.setCondition(task, ConditionModelMountsReady, metav1.ConditionFalse, reason, message)
 	return false
 }

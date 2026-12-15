@@ -20,6 +20,7 @@ package batch
 
 import (
 	"fmt"
+	"maps"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -188,6 +189,9 @@ func mergeShapeOverride(out *trainjobv1alpha1.TrainTaskSpec, ov *trainjobv1alpha
 		if ov.Resources.Memory != nil {
 			out.Resources.Memory = *ov.Resources.Memory
 		}
+		if ov.Resources.EphemeralStorage != nil {
+			out.Resources.EphemeralStorage = *ov.Resources.EphemeralStorage
+		}
 	}
 	if ov.GPUType != nil {
 		out.GPUType = *ov.GPUType
@@ -203,6 +207,15 @@ func mergeRuntimeOverride(out *trainjobv1alpha1.TrainTaskSpec, ov *trainjobv1alp
 	}
 	if len(ov.ImagePullSecrets) > 0 {
 		out.ImagePullSecrets = ov.ImagePullSecrets
+	}
+	if ov.ImagePullPolicy != nil {
+		out.ImagePullPolicy = *ov.ImagePullPolicy
+	}
+	if len(ov.PodAnnotations) > 0 {
+		if out.PodAnnotations == nil {
+			out.PodAnnotations = make(map[string]string, len(ov.PodAnnotations))
+		}
+		maps.Copy(out.PodAnnotations, ov.PodAnnotations)
 	}
 	if len(ov.NodeSelector) > 0 {
 		out.NodeSelector = ov.NodeSelector

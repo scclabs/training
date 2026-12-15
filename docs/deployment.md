@@ -39,13 +39,18 @@ helm upgrade --install trainjob oci://ghcr.io/scclabs/charts/trainjob \
 | `controller.rdmaResourceName` / `rdmaPerWorker` | `rdma/hca` / `1` | 独立任务默认 RDMA 扩展资源名与数量（`InstanceType` 优先） |
 | `controller.datasetCSIDriver` | `""` | `spec.datasetMounts[].uri` 使用的 CSI 驱动名（留空时仅允许 PVC 挂载，避免私有硬编码） |
 | `controller.allowedDatasetURISchemes` | `s3,tos,oss,gs,cos` | `datasetMounts[].uri` 允许的协议白名单 |
-| `controller.prometheusURL` / `prometheusCAFile` / `prometheusBearerTokenFile` | `""` | 可选 Prometheus/VictoriaMetrics HTTP(S) 地址与认证配置，异步批量查询 DCGM GPU 利用率 |
+| `controller.prometheusURL` / `gpuUtilMetric` / `prometheusCAFile` / `prometheusBearerTokenFile` | `""` / `DCGM_FI_DEV_GPU_UTIL` | 可选 Prometheus/VictoriaMetrics 地址、异构 GPU/NPU 利用率指标名（支持 AMD ROCm / Ascend NPU）与自动热重载 CA/Bearer Token 认证 |
+| `controller.executionBackend` | `trainer` | 底层执行后端：`trainer`（Kubeflow Trainer v2，默认）或 `jobset`（零 Trainer 依赖的原生 JobSet，Helm RBAC 自动按后端切换） |
+| `controller.deleteFinishedTasksAfterSeconds` | `-1` | 可选终态 `TrainTask` CR 自动 GC 保留秒数（`-1` 关闭，默认仅按 `defaultTTLSecondsAfterFinished` 清理子资源） |
+| `controller.configFile` | `""` | 可选结构化 YAML 配置文件路径（搭配 `extraVolumes`/`extraVolumeMounts` 挂载，显式 CLI 参数优先生效） |
 | `controller.unhealthyNodeConditions` / `unhealthyNodeTaints` | `""` | 确认硬件故障的节点 Condition / 污点（如 `scclabs.dev/node-unhealthy`） |
 | `controller.enableNodeReporting` / `enableWorkspaceIntegration` / `enableModelHubIntegration` | `false` | 可选外部生态适配器开关（默认全部关闭，Helm RBAC 按开关条件渲染） |
 | `controller.enablePerTaskMetrics` | `false` | 是否暴露高基数任务级计量指标（默认 `false` 保持 O(namespaces) 常数基数） |
 | `controller.watchNamespaces` | `""` | 可选限制 Informer 监听的命名空间白名单（留空为全集群） |
 | `controller.shardCount` / `shardID` / `shardLabelSelector` | `1` / `0` / `""` | 水平分片与服务端 Informer 标签预过滤（含按分片独立选主 Lease） |
 | `controller.groupCreateQPS` | `20` | `TrainTaskGroup` 创建子任务的令牌桶 QPS 上限 |
+| `extraVolumes` / `extraVolumeMounts` / `topologySpreadConstraints` | `[]` | 控制器自定义卷挂载（如 Prometheus CA/Token Secret、YAML `--config`）与拓扑分布约束 |
+| `podDisruptionBudget.enabled` / `minAvailable` | `false` / `1` | 可选高可用 `PodDisruptionBudget` |
 | `metrics.enabled` / `metrics.secure` / `metrics.port` | `true` / `true` / `8443` | Prometheus 指标（自动配置 TokenReview/SAR RBAC；ServiceMonitor 支持自定义 CA 校验） |
 | `webhook.enabled` / `webhook.failurePolicy` | `true` / `Fail` | 准入校验 Webhook（覆盖 `TrainTask` 与 `TrainTaskGroup`，默认排除 `kube-system` 与自身命名空间防死锁） |
 | `crds.install` / `crds.keep` | `true` / `true` | 安装/升级 `TrainTask` 与 `TrainTaskGroup` CRD，`helm uninstall` 默认保留 |

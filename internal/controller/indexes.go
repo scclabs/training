@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
@@ -154,6 +155,7 @@ func RegisterTrainTaskFieldIndexes(
 		{&corev1.Service{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&trainerv1alpha1.TrainJob{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&trainerv1alpha1.TrainingRuntime{}, TaskLabelIndexField, ExtractTaskLabel},
+		{&jobsetv1alpha2.JobSet{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&batchv1.Job{}, JobSetNameIndexField, ExtractJobSetName},
 	}
 	if enableFlavorIndex {
@@ -235,6 +237,29 @@ func trainJobEventPredicate() predicate.Predicate {
 				return true
 			}
 			return !equalConditions(oldTJ.Status.Conditions, newTJ.Status.Conditions)
+		},
+		GenericFunc: func(_ event.GenericEvent) bool { return false },
+	}
+}
+
+// jobSetEventPredicate triggers when Suspend, Conditions, or DeletionTimestamp change.
+func jobSetEventPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(_ event.CreateEvent) bool { return true },
+		DeleteFunc: func(_ event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldJS, ok1 := e.ObjectOld.(*jobsetv1alpha2.JobSet)
+			newJS, ok2 := e.ObjectNew.(*jobsetv1alpha2.JobSet)
+			if !ok1 || !ok2 {
+				return true
+			}
+			if oldJS.DeletionTimestamp.IsZero() != newJS.DeletionTimestamp.IsZero() {
+				return true
+			}
+			if jobSetSuspended(oldJS) != jobSetSuspended(newJS) {
+				return true
+			}
+			return !equalConditions(oldJS.Status.Conditions, newJS.Status.Conditions)
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}

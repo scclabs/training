@@ -31,12 +31,17 @@ import (
 func debugRetainCommand(script string, retainSec int64) []string {
 	wrapper := fmt.Sprintf(
 		`rm -f %s %s; `+
-			`if command -v bash >/dev/null 2>&1; then bash -lc "$0"; else sh -c "$0"; fi; `+
-			`rc=$?; `+
-			`if [ "$rc" -ne 0 ]; then `+
+			`if command -v bash >/dev/null 2>&1; then bash -lc "$0" & else sh -c "$0" & fi; `+
+			`pid=$!; sig=""; `+
+			`trap 'sig=TERM; kill -TERM "$pid" 2>/dev/null || true' TERM; `+
+			`trap 'sig=INT; kill -INT "$pid" 2>/dev/null || true' INT; `+
+			`while true; do wait "$pid"; rc=$?; `+
+			`if [ -n "$sig" ] && kill -0 "$pid" 2>/dev/null; then continue; fi; `+
+			`break; done; `+
+			`if [ "$rc" -ne 0 ] && [ -z "$sig" ]; then `+
 			`printf '%%d\n' "$rc" > %s; `+
 			`echo "[trainjob-debug] command exited with code $rc; retaining container for %ds (touch %s to release early)" >&2; `+
-			`trap 'exit $rc' TERM INT; `+
+			`trap 'exit "$rc"' TERM INT; `+
 			`rem=%d; `+
 			`while [ "$rem" -gt 0 ] && [ ! -f %s ]; do sleep 2; rem=$((rem - 2)); done; `+
 			`fi; `+
