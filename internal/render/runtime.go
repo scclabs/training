@@ -144,19 +144,70 @@ func TotalWorkersForRound(task *trainjobv1alpha1.TrainTask, r Round) int32 {
 // TrainingRuntime renders the per-round runtime that fully describes all workers/roles.
 func TrainingRuntime(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *trainerv1alpha1.TrainingRuntime {
 	name := Names(task.Name, r)
+	runtimeLabels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
+	torchSingle := useTorchMLPolicy(task)
+	jsSpec := buildJobSetSpec(task, r, opts, torchSingle)
+
+	var mlPolicy *trainerv1alpha1.MLPolicy
+	if torchSingle {
+		eff := EffectiveWorkers(task, r)
+		mlPolicy = &trainerv1alpha1.MLPolicy{
+			NumNodes: &eff,
+			Torch:    &trainerv1alpha1.TorchMLPolicySource{},
+		}
+	}
+
+	return &trainerv1alpha1.TrainingRuntime{
+		Name:      name,
+		Namespace: task.Namespace,
+		Labels:    runtimeLabels,
+		Spec: trainerv1alpha1.TrainingRuntimeSpec{
+			MLPolicy: mlPolicy,
+			Template: trainerv1alpha1.JobSetTemplateSpec{
+				Spec: jsSpec,
+			},
+		},
+	}
+}
+
+// JobSet renders a standalone native JobSet for clusters running with the
+// optional jobset execution backend (no Kubeflow Trainer v2 dependency).
+func JobSet(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *jobsetv1alpha2.JobSet {
+	name := Names(task.Name, r)
+	labels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
+	annotations := propagatedAnnotations(task)
+	spec := buildJobSetSpec(task, r, opts, false)
+
+	applyQueueMetadata(task, opts, labels, annotations, func(suspend bool) {
+		spec.Suspend = new(suspend)
+	})
+
+	return &jobsetv1alpha2.JobSet{
+		Name:        name,
+		Namespace:   task.Namespace,
+		Labels:      labels,
+		Annotations: annotations,
+		Spec:        spec,
+	}
+}
+
+func buildJobSetSpec(
+	task *trainjobv1alpha1.TrainTask,
+	r Round,
+	opts Options,
+	torchSingle bool,
+) jobsetv1alpha2.JobSetSpec {
 	roles := resolveRoles(task, r)
 	var totalWorkers int32
 	for _, rr := range roles {
 		totalWorkers += rr.replicas
 	}
 
-	runtimeLabels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
 	basePodAnnotations := propagatedAnnotations(task)
 	queueEnabled := QueueName(task, opts) != ""
 
 	replicatedJobs := make([]jobsetv1alpha2.ReplicatedJob, 0, len(roles))
 	targetSuccessJobs := make([]string, 0, len(roles))
-	torchSingle := useTorchMLPolicy(task)
 	debugHoldEnabled := task.Spec.Debug != nil && task.Spec.Debug.RetainOnFailureSeconds > 0
 
 	for _, rr := range roles {
@@ -207,36 +258,17 @@ func TrainingRuntime(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *t
 		}
 	}
 
-	var mlPolicy *trainerv1alpha1.MLPolicy
-	if torchSingle {
-		eff := EffectiveWorkers(task, r)
-		mlPolicy = &trainerv1alpha1.MLPolicy{
-			NumNodes: &eff,
-			Torch:    &trainerv1alpha1.TorchMLPolicySource{},
-		}
-	}
-
-	return &trainerv1alpha1.TrainingRuntime{
-		Name:      name,
-		Namespace: task.Namespace,
-		Labels:    runtimeLabels,
-		Spec: trainerv1alpha1.TrainingRuntimeSpec{
-			MLPolicy: mlPolicy,
-			Template: trainerv1alpha1.JobSetTemplateSpec{
-				Spec: jobsetv1alpha2.JobSetSpec{
-					Network: &jobsetv1alpha2.Network{
-						EnableDNSHostnames:       new(true),
-						PublishNotReadyAddresses: new(true),
-					},
-					FailurePolicy: &jobsetv1alpha2.FailurePolicy{MaxRestarts: 0},
-					SuccessPolicy: &jobsetv1alpha2.SuccessPolicy{
-						Operator:             jobsetv1alpha2.OperatorAll,
-						TargetReplicatedJobs: targetSuccessJobs,
-					},
-					ReplicatedJobs: replicatedJobs,
-				},
-			},
+	return jobsetv1alpha2.JobSetSpec{
+		Network: &jobsetv1alpha2.Network{
+			EnableDNSHostnames:       new(true),
+			PublishNotReadyAddresses: new(true),
 		},
+		FailurePolicy: &jobsetv1alpha2.FailurePolicy{MaxRestarts: 0},
+		SuccessPolicy: &jobsetv1alpha2.SuccessPolicy{
+			Operator:             jobsetv1alpha2.OperatorAll,
+			TargetReplicatedJobs: targetSuccessJobs,
+		},
+		ReplicatedJobs: replicatedJobs,
 	}
 }
 
@@ -251,6 +283,15 @@ func rolePodAnnotations(
 	ensureMap := func() {
 		if podAnnotations == nil {
 			podAnnotations = map[string]string{}
+		}
+	}
+	if len(task.Spec.PodAnnotations) > 0 {
+		ensureMap()
+		for k, v := range task.Spec.PodAnnotations {
+			if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, "trainjob.scclabs.dev/") {
+				continue
+			}
+			podAnnotations[k] = v
 		}
 	}
 	if debugHoldEnabled {
@@ -322,9 +363,21 @@ func TrainJob(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *trainerv
 		},
 	}
 
+	applyQueueMetadata(task, opts, labels, annotations, func(suspend bool) {
+		tj.Spec.Suspend = new(suspend)
+	})
+	return tj
+}
+
+func applyQueueMetadata(
+	task *trainjobv1alpha1.TrainTask,
+	opts Options,
+	labels, annotations map[string]string,
+	setSuspend func(bool),
+) {
 	if queue := QueueName(task, opts); queue != "" {
 		labels[QueueNameLabel] = queue
-		tj.Spec.Suspend = new(true)
+		setSuspend(true)
 		if _, hasPC := labels[KueueWorkloadPriorityClassLabel]; !hasPC && annotations[KueueWorkloadPriorityClassLabel] == "" {
 			switch task.Spec.EffectiveCapacityType() {
 			case trainjobv1alpha1.CapacitySpot:
@@ -340,7 +393,6 @@ func TrainJob(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *trainerv
 	} else {
 		delete(labels, QueueNameLabel)
 	}
-	return tj
 }
 
 func propagatedLabels(task *trainjobv1alpha1.TrainTask, owned map[string]string, opts Options) map[string]string {

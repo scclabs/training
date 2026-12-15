@@ -72,8 +72,14 @@ controller:
   defaultCheckpointGraceSeconds: 120
   # Seconds after CompletionTime to clean up finished round objects (-1 disables).
   defaultTTLSecondsAfterFinished: -1
+  # Optional seconds after CompletionTime before terminal TrainTask CRs are deleted (-1 disables).
+  deleteFinishedTasksAfterSeconds: -1
   # Omit Ready worker pods from status.workers[] while keeping counts in status.workerSummary.
   compactWorkerStatus: false
+  # Workload execution backend: "trainer" (Kubeflow Trainer v2, default) or "jobset" (native JobSet).
+  executionBackend: trainer
+  # Optional path to a structured YAML configuration file mounted via extraVolumes/extraVolumeMounts.
+  configFile: ""
   # Comma-separated NodeConditions marking a node unhealthy, beyond NodeReady.
   unhealthyNodeConditions: ""
   # Comma-separated Node taint keys or key=value pairs marking a node unhealthy.
@@ -82,8 +88,10 @@ controller:
   enableNodeReporting: false
   enableWorkspaceIntegration: false
   enableModelHubIntegration: false
-  # Optional Prometheus/VictoriaMetrics HTTP base URL for batch DCGM_FI_DEV_GPU_UTIL idle detection.
+  # Optional Prometheus/VictoriaMetrics HTTP base URL for batch GPU/NPU utilization idle detection.
   prometheusURL: ""
+  # Prometheus metric name queried for GPU/NPU utilization (override for AMD ROCm / Ascend NPU).
+  gpuUtilMetric: "DCGM_FI_DEV_GPU_UTIL"
   prometheusCAFile: ""
   prometheusBearerTokenFile: ""
   # Expose per-task metered gauges; disabled by default to keep Prometheus cardinality O(namespaces).
@@ -163,5 +171,15 @@ tolerations:
     operator: Exists
     effect: NoSchedule
 affinity: {}
+topologySpreadConstraints: []
+
+# Optional extra volumes and volumeMounts (e.g. for Prometheus CA/token secrets or --config YAML).
+extraVolumes: []
+extraVolumeMounts: []
+
+# Optional PodDisruptionBudget for HA controller deployments.
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
 
 priorityClassName: ""

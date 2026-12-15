@@ -55,7 +55,6 @@ type TrainTaskGroupReconciler struct {
 	Scheme                   *runtime.Scheme
 	PassthroughLabelPrefixes []string
 	ValidationOptions        validation.Options
-	UseFieldIndex            bool
 	MaxConcurrentReconciles  int
 	ShardCount               int
 	ShardID                  int
@@ -100,13 +99,10 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	grp.Status.ObservedGeneration = grp.Generation
 
 	existingList := &trainjobv1alpha1.TrainTaskList{}
-	listOpts := []client.ListOption{client.InNamespace(grp.Namespace)}
-	if r.UseFieldIndex {
-		listOpts = append(listOpts, client.MatchingFields{GroupIndexField: grp.Name})
-	} else {
-		listOpts = append(listOpts, client.MatchingLabels{GroupLabel: grp.Name})
-	}
-	if err := r.List(ctx, existingList, listOpts...); err != nil {
+	if err := r.List(ctx, existingList,
+		client.InNamespace(grp.Namespace),
+		client.MatchingFields{GroupIndexField: grp.Name},
+	); err != nil {
 		return ctrl.Result{}, err
 	}
 	existingByName := make(map[string]*trainjobv1alpha1.TrainTask, len(existingList.Items))
@@ -533,7 +529,6 @@ func (r *TrainTaskGroupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	); err != nil {
 		return err
 	}
-	r.UseFieldIndex = true
 
 	workers := r.MaxConcurrentReconciles
 	if workers <= 0 {

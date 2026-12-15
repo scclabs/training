@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -106,14 +107,28 @@ func ownRoundJobs(objs []client.Object) {
 	}
 }
 
+func withControllerIndexes(b *fake.ClientBuilder) *fake.ClientBuilder {
+	return b.
+		WithIndex(&trainjobv1alpha1.TrainTask{}, WorkerNodeIndexField, ExtractActiveWorkerNodes).
+		WithIndex(&trainjobv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef).
+		WithIndex(&trainjobv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs).
+		WithIndex(&trainjobv1alpha1.TrainTask{}, GroupIndexField, ExtractGroupLabel).
+		WithIndex(&corev1.Pod{}, PodTaskRoundIndexField, ExtractPodTaskRound).
+		WithIndex(&corev1.Service{}, TaskLabelIndexField, ExtractTaskLabel).
+		WithIndex(&trainerv1alpha1.TrainJob{}, TaskLabelIndexField, ExtractTaskLabel).
+		WithIndex(&trainerv1alpha1.TrainingRuntime{}, TaskLabelIndexField, ExtractTaskLabel).
+		WithIndex(&jobsetv1alpha2.JobSet{}, TaskLabelIndexField, ExtractTaskLabel).
+		WithIndex(&batchv1.Job{}, JobSetNameIndexField, ExtractJobSetName)
+}
+
 func newReconciler(t *testing.T, objs ...client.Object) (*TrainTaskReconciler, client.Client) {
 	t.Helper()
 	ownRoundJobs(objs)
 	s := testScheme(t)
-	c := fake.NewClientBuilder().
+	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&trainjobv1alpha1.TrainTask{}).
-		WithObjects(objs...).
+		WithObjects(objs...)).
 		Build()
 	return &TrainTaskReconciler{
 		Client:             c,
@@ -125,6 +140,7 @@ func newReconciler(t *testing.T, objs ...client.Object) (*TrainTaskReconciler, c
 		ModelMountResolver: &modelhub.Resolver{Client: c},
 		FaultSink:          &nodehealth.Sink{Client: c},
 		Now:                func() time.Time { return fixedNow },
+		BackoffJitter:      func(d time.Duration) time.Duration { return d },
 	}, c
 }
 

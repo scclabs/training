@@ -285,19 +285,32 @@ func (s *Store) Describe(ch chan<- *prometheus.Desc) {
 
 // Collect implements prometheus.Collector in O(namespaces + openSegments) when
 // per-task series are disabled, and O(recentPerTask) when enabled, never scanning
-// expired historical tasks or listing from the Informer cache.
+// expired historical tasks or listing from the Informer cache. Metrics are built
+// into a slice while holding the read lock and sent to ch after releasing it so
+// slow scrapes never stall Informer Upsert/Delete writers.
 func (s *Store) Collect(ch chan<- prometheus.Metric) {
 	now := s.now()
 
 	s.mu.RLock()
-	for _, p := range allPhases {
-		ch <- prometheus.MustNewConstMetric(tasksDesc, prometheus.GaugeValue, float64(s.phaseCounts[p]), string(p))
+	capHint := len(allPhases) + 2 + len(s.activeGPUsByNS) +
+		len(s.nsPersistedGPUSeconds) + len(s.nsTierPersistedGPUSeconds) + len(s.openSegments)*2
+	if !s.disablePerTaskSeries {
+		capHint += len(s.recentPerTask) * 2
 	}
-	ch <- prometheus.MustNewConstMetric(activeGPUsDesc, prometheus.GaugeValue, float64(s.activeGPUs))
-	ch <- prometheus.MustNewConstMetric(excludedNodesDesc, prometheus.GaugeValue, float64(s.excludedNodes))
+	metrics := make([]prometheus.Metric, 0, capHint)
+
+	for _, p := range allPhases {
+		metrics = append(metrics,
+			prometheus.MustNewConstMetric(tasksDesc, prometheus.GaugeValue, float64(s.phaseCounts[p]), string(p)))
+	}
+	metrics = append(metrics,
+		prometheus.MustNewConstMetric(activeGPUsDesc, prometheus.GaugeValue, float64(s.activeGPUs)),
+		prometheus.MustNewConstMetric(excludedNodesDesc, prometheus.GaugeValue, float64(s.excludedNodes)),
+	)
 
 	for k, total := range s.activeGPUsByNS {
-		ch <- prometheus.MustNewConstMetric(activeGPUsByNamespaceDesc, prometheus.GaugeValue, float64(total), k.ns, k.gpuType)
+		metrics = append(metrics,
+			prometheus.MustNewConstMetric(activeGPUsByNamespaceDesc, prometheus.GaugeValue, float64(total), k.ns, k.gpuType))
 	}
 
 	var nsLiveDelta map[string]int64
@@ -317,20 +330,24 @@ func (s *Store) Collect(ch chan<- prometheus.Metric) {
 			total += nsLiveDelta[ns]
 			delete(nsLiveDelta, ns)
 		}
-		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsDesc, prometheus.GaugeValue, float64(total), ns)
+		metrics = append(metrics,
+			prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsDesc, prometheus.GaugeValue, float64(total), ns))
 	}
 	for ns, delta := range nsLiveDelta {
-		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsDesc, prometheus.GaugeValue, float64(delta), ns)
+		metrics = append(metrics,
+			prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsDesc, prometheus.GaugeValue, float64(delta), ns))
 	}
 	for tk, total := range s.nsTierPersistedGPUSeconds {
 		if nsTierLiveDelta != nil {
 			total += nsTierLiveDelta[tk]
 			delete(nsTierLiveDelta, tk)
 		}
-		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsByTierDesc, prometheus.GaugeValue, float64(total), tk.ns, tk.tier)
+		metrics = append(metrics,
+			prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsByTierDesc, prometheus.GaugeValue, float64(total), tk.ns, tk.tier))
 	}
 	for tk, delta := range nsTierLiveDelta {
-		ch <- prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsByTierDesc, prometheus.GaugeValue, float64(delta), tk.ns, tk.tier)
+		metrics = append(metrics,
+			prometheus.MustNewConstMetric(namespaceMeteredGPUSecondsByTierDesc, prometheus.GaugeValue, float64(delta), tk.ns, tk.tier))
 	}
 
 	var expiredKeys []string
@@ -348,11 +365,17 @@ func (s *Store) Collect(ch chan<- prometheus.Metric) {
 				gpuSec += openSec * e.openSegmentTotalGPUs
 			}
 			rid := runIDLabel(e.runID)
-			ch <- prometheus.MustNewConstMetric(meteredSecondsDesc, prometheus.GaugeValue, float64(sec), e.namespace, e.name, rid)
-			ch <- prometheus.MustNewConstMetric(meteredGPUSecondsDesc, prometheus.GaugeValue, float64(gpuSec), e.namespace, e.name, rid)
+			metrics = append(metrics,
+				prometheus.MustNewConstMetric(meteredSecondsDesc, prometheus.GaugeValue, float64(sec), e.namespace, e.name, rid),
+				prometheus.MustNewConstMetric(meteredGPUSecondsDesc, prometheus.GaugeValue, float64(gpuSec), e.namespace, e.name, rid),
+			)
 		}
 	}
 	s.mu.RUnlock()
+
+	for _, m := range metrics {
+		ch <- m
+	}
 
 	if len(expiredKeys) > 0 {
 		s.mu.Lock()

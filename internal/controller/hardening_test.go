@@ -435,7 +435,7 @@ func TestB15GroupShardingAndCreateRateLimit(t *testing.T) {
 			Members: members,
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(grp).WithObjects(grp).Build()
+	c := withControllerIndexes(fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(grp).WithObjects(grp)).Build()
 
 	// Wrong shard must skip completely.
 	ownerShard := 0

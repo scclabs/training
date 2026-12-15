@@ -82,10 +82,10 @@ func conflictClient(t *testing.T, objs ...client.Object) client.Client {
 	ownRoundJobs(objs)
 	s := testScheme(t)
 	var conflicted bool
-	return fake.NewClientBuilder().
+	return withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&trainjobv1alpha1.TrainTask{}).
-		WithObjects(objs...).
+		WithObjects(objs...)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string,
 				obj client.Object, opts ...client.SubResourceUpdateOption) error {
@@ -204,10 +204,10 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 	s := testScheme(t)
 	ownRoundJobs([]client.Object{tk, pod, tj})
 	conflicted := false
-	c := fake.NewClientBuilder().
+	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&trainjobv1alpha1.TrainTask{}).
-		WithObjects(tk, pod, tj, gpuNode("gn-a", 8)).
+		WithObjects(tk, pod, tj, gpuNode("gn-a", 8))).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {
@@ -415,10 +415,10 @@ func TestSuccessMetricsCountOnce(t *testing.T) {
 func injectOneStatusConflict(t *testing.T, s *runtime.Scheme, objs ...client.Object) client.Client {
 	t.Helper()
 	conflicted := false
-	return fake.NewClientBuilder().
+	return withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&trainjobv1alpha1.TrainTask{}).
-		WithObjects(objs...).
+		WithObjects(objs...)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {

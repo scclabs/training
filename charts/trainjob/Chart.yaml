@@ -4,8 +4,8 @@ description: >-
   TrainJob — 零外部耦合的云原生分布式 GPU 训练任务执行内核，基于 Kubeflow Trainer v2 与 Kueue
   提供多角色异构编排、弹性容错、故障现场保留、启动预检、异步硬件空转治理与分层按段计量。
 type: application
-version: 0.7.0
-appVersion: "0.7.0"
+version: 0.8.0
+appVersion: "0.8.0"
 kubeVersion: ">=1.28.0-0"
 home: https://github.com/scclabs/trainjob
 sources:

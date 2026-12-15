@@ -278,11 +278,15 @@ func TestHelmDeploymentFlagsMatchMainCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read main.go: %v", err)
 	}
+	cfgSrc, err := os.ReadFile("config.go")
+	if err != nil {
+		t.Fatalf("read config.go: %v", err)
+	}
 	deploySrc, err := os.ReadFile(filepath.Join("..", "charts", "trainjob", "templates", "deployment.yaml"))
 	if err != nil {
 		t.Fatalf("read deployment.yaml: %v", err)
 	}
-	mainText := string(mainSrc)
+	mainText := string(mainSrc) + "\n" + string(cfgSrc)
 	for line := range strings.SplitSeq(string(deploySrc), "\n") {
 		trimmed := strings.TrimSpace(line)
 		trimmed = strings.TrimPrefix(trimmed, "- ")

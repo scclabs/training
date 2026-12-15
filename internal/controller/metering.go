@@ -47,7 +47,7 @@ func (r *TrainTaskReconciler) markRunning(
 	task.Status.StartingSince = nil
 	task.Status.NextRoundAfter = nil
 	task.Status.DebugHoldUntil = nil
-	task.Status.Message = "运行中"
+	task.Status.Message = "Running"
 	if task.Status.StartedAt == nil {
 		task.Status.StartedAt = timePtr(now)
 	}
