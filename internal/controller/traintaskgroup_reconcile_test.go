@@ -25,8 +25,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/batch"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/batch"
 )
 
 func reconcileGroup(t *testing.T, r *TrainTaskGroupReconciler, name string) {
@@ -38,18 +38,18 @@ func reconcileGroup(t *testing.T, r *TrainTaskGroupReconciler, name string) {
 	}
 }
 
-func getGroup(t *testing.T, c client.Client, name string) *trainjobv1alpha1.TrainTaskGroup {
+func getGroup(t *testing.T, c client.Client, name string) *trainingv1alpha1.TrainTaskGroup {
 	t.Helper()
-	var g trainjobv1alpha1.TrainTaskGroup
+	var g trainingv1alpha1.TrainTaskGroup
 	if err := c.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: name}, &g); err != nil {
 		t.Fatalf("get group: %v", err)
 	}
 	return &g
 }
 
-func listGroupTasks(t *testing.T, c client.Client) []trainjobv1alpha1.TrainTask {
+func listGroupTasks(t *testing.T, c client.Client) []trainingv1alpha1.TrainTask {
 	t.Helper()
-	var list trainjobv1alpha1.TrainTaskList
+	var list trainingv1alpha1.TrainTaskList
 	if err := c.List(context.Background(), &list, client.InNamespace(testNamespace)); err != nil {
 		t.Fatalf("list tasks: %v", err)
 	}
@@ -58,17 +58,17 @@ func listGroupTasks(t *testing.T, c client.Client) []trainjobv1alpha1.TrainTask 
 
 func TestTrainTaskGroupExplicitMembers(t *testing.T) {
 	largeImg := "pytorch/pytorch:2.5.0"
-	grp := &trainjobv1alpha1.TrainTaskGroup{
+	grp := &trainingv1alpha1.TrainTaskGroup{
 		ObjectMeta: metaObj("members-grp"),
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image:           sweepImage,
 				Command:         []string{testTrainCommand},
 				InstanceTypeRef: testInstanceType,
 			},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{
-				{Name: "baseline", Spec: trainjobv1alpha1.TrainTaskSpecOverride{Command: []string{"python train.py --arch base"}}},
-				{Name: "large", Spec: trainjobv1alpha1.TrainTaskSpecOverride{Image: &largeImg, Command: []string{"python train.py --arch large"}}},
+			Members: []trainingv1alpha1.TrainTaskGroupMember{
+				{Name: "baseline", Spec: trainingv1alpha1.TrainTaskSpecOverride{Command: []string{"python train.py --arch base"}}},
+				{Name: "large", Spec: trainingv1alpha1.TrainTaskSpecOverride{Image: &largeImg, Command: []string{"python train.py --arch large"}}},
 			},
 		},
 	}
@@ -79,7 +79,7 @@ func TestTrainTaskGroupExplicitMembers(t *testing.T) {
 	if len(tasks) != 2 {
 		t.Fatalf("created %d TrainTasks, want 2", len(tasks))
 	}
-	byName := map[string]trainjobv1alpha1.TrainTask{}
+	byName := map[string]trainingv1alpha1.TrainTask{}
 	for _, tk := range tasks {
 		byName[tk.Name] = tk
 	}
@@ -108,26 +108,26 @@ func TestTrainTaskGroupExplicitMembers(t *testing.T) {
 	}
 
 	g := getGroup(t, c, "members-grp")
-	if g.Status.TotalTasks != 2 || g.Status.QueuedTasks != 2 || g.Status.Phase != trainjobv1alpha1.GroupPhasePending {
+	if g.Status.TotalTasks != 2 || g.Status.QueuedTasks != 2 || g.Status.Phase != trainingv1alpha1.GroupPhasePending {
 		t.Fatalf("status = %+v, want total=2 queued=2 phase=Pending", g.Status)
 	}
 }
 
 func TestTrainTaskGroupInvalidSpecFailsWithoutChildren(t *testing.T) {
-	validTemplate := trainjobv1alpha1.TrainTaskSpec{Image: sweepImage, Command: []string{testTrainCommand}}
+	validTemplate := trainingv1alpha1.TrainTaskSpec{Image: sweepImage, Command: []string{testTrainCommand}}
 	tests := []struct {
 		name string
-		spec trainjobv1alpha1.TrainTaskGroupSpec
+		spec trainingv1alpha1.TrainTaskGroupSpec
 	}{
 		{
 			name: "no members",
-			spec: trainjobv1alpha1.TrainTaskGroupSpec{Template: validTemplate},
+			spec: trainingv1alpha1.TrainTaskGroupSpec{Template: validTemplate},
 		},
 		{
 			name: "duplicate member names",
-			spec: trainjobv1alpha1.TrainTaskGroupSpec{
+			spec: trainingv1alpha1.TrainTaskGroupSpec{
 				Template: validTemplate,
-				Members: []trainjobv1alpha1.TrainTaskGroupMember{
+				Members: []trainingv1alpha1.TrainTaskGroupMember{
 					{Name: "dup"},
 					{Name: "dup"},
 				},
@@ -135,15 +135,15 @@ func TestTrainTaskGroupInvalidSpecFailsWithoutChildren(t *testing.T) {
 		},
 		{
 			name: "template without command",
-			spec: trainjobv1alpha1.TrainTaskGroupSpec{
-				Template: trainjobv1alpha1.TrainTaskSpec{Image: sweepImage},
-				Members:  []trainjobv1alpha1.TrainTaskGroupMember{{Name: "a"}},
+			spec: trainingv1alpha1.TrainTaskGroupSpec{
+				Template: trainingv1alpha1.TrainTaskSpec{Image: sweepImage},
+				Members:  []trainingv1alpha1.TrainTaskGroupMember{{Name: "a"}},
 			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			grp := &trainjobv1alpha1.TrainTaskGroup{ObjectMeta: metaObj("bad-grp"), Spec: tt.spec}
+			grp := &trainingv1alpha1.TrainTaskGroup{ObjectMeta: metaObj("bad-grp"), Spec: tt.spec}
 			r, c := newGroupReconciler(t, grp)
 			reconcileGroup(t, r, "bad-grp")
 
@@ -151,7 +151,7 @@ func TestTrainTaskGroupInvalidSpecFailsWithoutChildren(t *testing.T) {
 				t.Fatalf("created %d children for invalid spec, want 0", n)
 			}
 			g := getGroup(t, c, "bad-grp")
-			if g.Status.Phase != trainjobv1alpha1.GroupPhaseFailed {
+			if g.Status.Phase != trainingv1alpha1.GroupPhaseFailed {
 				t.Fatalf("phase = %q, want Failed", g.Status.Phase)
 			}
 			cond := meta.FindStatusCondition(g.Status.Conditions, condGroupReady)
@@ -163,11 +163,11 @@ func TestTrainTaskGroupInvalidSpecFailsWithoutChildren(t *testing.T) {
 }
 
 func TestTrainTaskGroupChildFailureSummary(t *testing.T) {
-	grp := &trainjobv1alpha1.TrainTaskGroup{
+	grp := &trainingv1alpha1.TrainTaskGroup{
 		ObjectMeta: metaObj("fail-grp"),
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{Image: sweepImage, Command: []string{testTrainCommand}},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{Image: sweepImage, Command: []string{testTrainCommand}},
+			Members: []trainingv1alpha1.TrainTaskGroupMember{
 				{Name: "m0"},
 				{Name: "m1"},
 				{Name: "m2"},
@@ -177,7 +177,7 @@ func TestTrainTaskGroupChildFailureSummary(t *testing.T) {
 	r, c := newGroupReconciler(t, grp)
 	reconcileGroup(t, r, "fail-grp")
 
-	setChildPhase := func(member string, phase trainjobv1alpha1.TrainTaskPhase) {
+	setChildPhase := func(member string, phase trainingv1alpha1.TrainTaskPhase) {
 		t.Helper()
 		name := batch.MemberName("fail-grp", member)
 		tk := getTask(t, c, name)
@@ -187,45 +187,45 @@ func TestTrainTaskGroupChildFailureSummary(t *testing.T) {
 		}
 	}
 
-	setChildPhase("m0", trainjobv1alpha1.PhaseInterrupted)
-	setChildPhase("m1", trainjobv1alpha1.PhaseSucceeded)
-	setChildPhase("m2", trainjobv1alpha1.PhaseRunning)
+	setChildPhase("m0", trainingv1alpha1.PhaseInterrupted)
+	setChildPhase("m1", trainingv1alpha1.PhaseSucceeded)
+	setChildPhase("m2", trainingv1alpha1.PhaseRunning)
 	reconcileGroup(t, r, "fail-grp")
 	g := getGroup(t, c, "fail-grp")
-	if g.Status.Phase != trainjobv1alpha1.GroupPhaseRunning {
+	if g.Status.Phase != trainingv1alpha1.GroupPhaseRunning {
 		t.Fatalf("phase = %q, want Running while a sibling runs", g.Status.Phase)
 	}
 	if g.Status.FailedTasks != 1 || g.Status.SucceededTasks != 1 || g.Status.RunningTasks != 1 || g.Status.QueuedTasks != 0 {
 		t.Fatalf("counts = %+v, want failed=1 succeeded=1 running=1 queued=0", g.Status)
 	}
 
-	setChildPhase("m2", trainjobv1alpha1.PhaseFailed)
+	setChildPhase("m2", trainingv1alpha1.PhaseFailed)
 	reconcileGroup(t, r, "fail-grp")
 	g = getGroup(t, c, "fail-grp")
-	if g.Status.Phase != trainjobv1alpha1.GroupPhaseFailed {
+	if g.Status.Phase != trainingv1alpha1.GroupPhaseFailed {
 		t.Fatalf("phase = %q, want Failed once all members are terminal with a failure", g.Status.Phase)
 	}
 	if g.Status.FailedTasks != 2 || g.Status.SucceededTasks != 1 || g.Status.TotalTasks != 3 {
 		t.Fatalf("counts = %+v, want failed=2 succeeded=1 total=3", g.Status)
 	}
 	cond := meta.FindStatusCondition(g.Status.Conditions, condGroupReady)
-	if cond == nil || cond.Reason != string(trainjobv1alpha1.GroupPhaseFailed) {
+	if cond == nil || cond.Reason != string(trainingv1alpha1.GroupPhaseFailed) {
 		t.Fatalf("Ready condition = %+v, want reason Failed", cond)
 	}
 }
 
 func TestTrainTaskGroupPruneRemovedMembers(t *testing.T) {
-	keepSpec := trainjobv1alpha1.TrainTaskSpecOverride{Command: []string{"python train.py --arch keep"}}
-	dropSpec := trainjobv1alpha1.TrainTaskSpecOverride{Command: []string{"python train.py --arch drop"}}
-	grp := &trainjobv1alpha1.TrainTaskGroup{
+	keepSpec := trainingv1alpha1.TrainTaskSpecOverride{Command: []string{"python train.py --arch keep"}}
+	dropSpec := trainingv1alpha1.TrainTaskSpecOverride{Command: []string{"python train.py --arch drop"}}
+	grp := &trainingv1alpha1.TrainTaskGroup{
 		ObjectMeta: metaObj("prune-members"),
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image:           sweepImage,
 				Command:         []string{testTrainCommand},
 				InstanceTypeRef: testInstanceType,
 			},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{
+			Members: []trainingv1alpha1.TrainTaskGroupMember{
 				{Name: "keep", Spec: keepSpec},
 				{Name: "drop", Spec: dropSpec},
 			},
@@ -238,7 +238,7 @@ func TestTrainTaskGroupPruneRemovedMembers(t *testing.T) {
 	}
 
 	g := getGroup(t, c, "prune-members")
-	g.Spec.Members = []trainjobv1alpha1.TrainTaskGroupMember{{Name: "keep", Spec: keepSpec}}
+	g.Spec.Members = []trainingv1alpha1.TrainTaskGroupMember{{Name: "keep", Spec: keepSpec}}
 	if err := c.Update(context.Background(), g); err != nil {
 		t.Fatalf("update group members: %v", err)
 	}

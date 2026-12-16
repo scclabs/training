@@ -47,9 +47,9 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/adapters/workspace"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/adapters/workspace"
+	"github.com/scclabs/training/internal/render"
 )
 
 const testNamespace = "contract"
@@ -93,7 +93,7 @@ func run(m *testing.M) int {
 
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
-	utilruntime.Must(trainjobv1alpha1.AddToScheme(s))
+	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
 	utilruntime.Must(trainerv1alpha1.AddToScheme(s))
 	k8sClient, err = client.New(cfg, client.Options{Scheme: s})
 	if err != nil {
@@ -133,15 +133,15 @@ func ctx(t *testing.T) context.Context {
 // renderedTask returns a TrainTask as the unit tests build them, with the
 // options a given case wants.
 func renderedTask(
-	name string, workers, gpus int32, mutate func(*trainjobv1alpha1.TrainTask),
-) *trainjobv1alpha1.TrainTask {
-	tk := &trainjobv1alpha1.TrainTask{
+	name string, workers, gpus int32, mutate func(*trainingv1alpha1.TrainTask),
+) *trainingv1alpha1.TrainTask {
+	tk := &trainingv1alpha1.TrainTask{
 		Name: name, Namespace: testNamespace,
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "example/nccl:latest",
 			Command: []string{"echo hello"},
 			Workers: workers,
-			Resources: trainjobv1alpha1.WorkerResources{
+			Resources: trainingv1alpha1.WorkerResources{
 				GPUsPerWorker: gpus,
 				CPU:           "16",
 				Memory:        "64Gi",
@@ -167,25 +167,25 @@ func TestRenderedObjectsPassTrainerSchema(t *testing.T) {
 	}
 	cases := []struct {
 		name  string
-		task  *trainjobv1alpha1.TrainTask
+		task  *trainingv1alpha1.TrainTask
 		round render.Round
 	}{
 		{"single-node", renderedTask("single", 1, 1, nil), render.Round{RunID: 1, Round: 1}},
 		{"multi-node-rdma", renderedTask("rdma", 2, 8, nil), render.Round{RunID: 1, Round: 1}},
-		{"rdma-disabled", renderedTask("nordma", 2, 8, func(tk *trainjobv1alpha1.TrainTask) {
+		{"rdma-disabled", renderedTask("nordma", 2, 8, func(tk *trainingv1alpha1.TrainTask) {
 			tk.Spec.RDMA = new(false)
 		}), render.Round{RunID: 2, Round: 1}},
 		{"restart-with-excluded-nodes", renderedTask("restart", 2, 8, nil),
 			render.Round{RunID: 1, Round: 3, RestartCount: 2, ExcludedNodes: []string{"gn-a", "gn-b"}}},
-		{"storage-env-selectors", renderedTask("storage", 1, 1, func(tk *trainjobv1alpha1.TrainTask) {
-			tk.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{{ClaimName: "data", MountPath: "/data"}}
+		{"storage-env-selectors", renderedTask("storage", 1, 1, func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{{ClaimName: "data", MountPath: "/data"}}
 			tk.Spec.Env = []corev1.EnvVar{{Name: "FOO", Value: "bar"}}
 			tk.Spec.NodeSelector = map[string]string{"pool": "gpu"}
 			tk.Spec.Tolerations = []corev1.Toleration{{Key: "dedicated", Operator: corev1.TolerationOpExists}}
 			tk.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "regcred"}}
 			tk.Spec.WorkingDir = "/workspace"
 		}), render.Round{RunID: 1, Round: 1}},
-		{"queue-override", renderedTask("queued", 2, 4, func(tk *trainjobv1alpha1.TrainTask) {
+		{"queue-override", renderedTask("queued", 2, 4, func(tk *trainingv1alpha1.TrainTask) {
 			tk.Labels = map[string]string{render.QueueNameLabel: "gpu-small"}
 		}), render.Round{RunID: 1, Round: 1}},
 	}
@@ -209,7 +209,7 @@ func TestRenderedObjectsPassTrainerSchema(t *testing.T) {
 // and hide both defaulting and rejection of explicit values.
 func newTrainTask(name string, spec map[string]any) *unstructured.Unstructured {
 	u := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": trainjobv1alpha1.GroupVersion.String(),
+		"apiVersion": trainingv1alpha1.GroupVersion.String(),
 		"kind":       "TrainTask",
 		"metadata":   map[string]any{"name": name, "namespace": testNamespace},
 		"spec":       spec,
@@ -231,7 +231,7 @@ func TestTrainTaskDefaults(t *testing.T) {
 	if err := k8sClient.Create(ctx(t), obj); err != nil {
 		t.Fatalf("creating a minimal TrainTask: %v", err)
 	}
-	var got trainjobv1alpha1.TrainTask
+	var got trainingv1alpha1.TrainTask
 	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(obj), &got); err != nil {
 		t.Fatalf("reading the TrainTask back: %v", err)
 	}
@@ -259,17 +259,17 @@ func TestTrainTaskDefaults(t *testing.T) {
 	// Typed Go client creating a TrainTask with explicit zero FaultTolerance values
 	// (e.g. TrainTaskGroupReconciler copying template) must preserve false/0 without
 	// apiserver re-defaulting them back to true/10.
-	explicit := &trainjobv1alpha1.TrainTask{
+	explicit := &trainingv1alpha1.TrainTask{
 		Name:      "explicit-no-restart",
 		Namespace: testNamespace,
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "example/train:latest",
 			Command: []string{"echo hello"},
 			Workers: 1,
-			Resources: trainjobv1alpha1.WorkerResources{
+			Resources: trainingv1alpha1.WorkerResources{
 				GPUsPerWorker: 0,
 			},
-			FaultTolerance: trainjobv1alpha1.FaultTolerance{
+			FaultTolerance: trainingv1alpha1.FaultTolerance{
 				AutoRestart: false,
 				MaxRestarts: 0,
 			},
@@ -278,7 +278,7 @@ func TestTrainTaskDefaults(t *testing.T) {
 	if err := k8sClient.Create(ctx(t), explicit); err != nil {
 		t.Fatalf("creating typed TrainTask with autoRestart=false: %v", err)
 	}
-	var gotExplicit trainjobv1alpha1.TrainTask
+	var gotExplicit trainingv1alpha1.TrainTask
 	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(explicit), &gotExplicit); err != nil {
 		t.Fatalf("reading typed TrainTask back: %v", err)
 	}
@@ -403,7 +403,7 @@ func TestWorkspaceInstanceTypeContract(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseInstanceType(%s): %v", tc.flavorName, err)
 			}
-			tk := renderedTask("it-"+tc.name, 2, 1, func(tk *trainjobv1alpha1.TrainTask) {
+			tk := renderedTask("it-"+tc.name, 2, 1, func(tk *trainingv1alpha1.TrainTask) {
 				tk.Spec.InstanceTypeRef = tc.flavorName
 				tk.Spec.RDMA = tc.rdmaSpec
 			})
@@ -502,7 +502,7 @@ func TestTrainTaskCELValidation(t *testing.T) {
 	}
 
 	// 2. Update-time CEL transition rules.
-	tk := renderedTask("cel-update", 2, 1, func(tk *trainjobv1alpha1.TrainTask) {
+	tk := renderedTask("cel-update", 2, 1, func(tk *trainingv1alpha1.TrainTask) {
 		tk.Spec.RunID = 2
 	})
 	if err := k8sClient.Create(ctx(t), tk); err != nil {
@@ -519,45 +519,45 @@ func TestTrainTaskCELValidation(t *testing.T) {
 	// Changing frozen fields at the same runID must be rejected.
 	for _, tc := range []struct {
 		name   string
-		mutate func(*trainjobv1alpha1.TrainTask)
+		mutate func(*trainingv1alpha1.TrainTask)
 	}{
-		{"image", func(x *trainjobv1alpha1.TrainTask) { x.Spec.Image = "example/other:v2" }},
-		{"command", func(x *trainjobv1alpha1.TrainTask) { x.Spec.Command = []string{"echo changed"} }},
-		{"workers", func(x *trainjobv1alpha1.TrainTask) { x.Spec.Workers = 4 }},
-		{"instanceTypeRef", func(x *trainjobv1alpha1.TrainTask) { x.Spec.InstanceTypeRef = "gpu-5090-8x" }},
-		{"workingDir", func(x *trainjobv1alpha1.TrainTask) { x.Spec.WorkingDir = "/other" }},
-		{"masterPort", func(x *trainjobv1alpha1.TrainTask) { x.Spec.MasterPort = new(int32(29501)) }},
-		{"rdma", func(x *trainjobv1alpha1.TrainTask) { x.Spec.RDMA = new(false) }},
-		{"modelMounts", func(x *trainjobv1alpha1.TrainTask) {
-			x.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{ModelCache: "qwen"}}
+		{"image", func(x *trainingv1alpha1.TrainTask) { x.Spec.Image = "example/other:v2" }},
+		{"command", func(x *trainingv1alpha1.TrainTask) { x.Spec.Command = []string{"echo changed"} }},
+		{"workers", func(x *trainingv1alpha1.TrainTask) { x.Spec.Workers = 4 }},
+		{"instanceTypeRef", func(x *trainingv1alpha1.TrainTask) { x.Spec.InstanceTypeRef = "gpu-5090-8x" }},
+		{"workingDir", func(x *trainingv1alpha1.TrainTask) { x.Spec.WorkingDir = "/other" }},
+		{"masterPort", func(x *trainingv1alpha1.TrainTask) { x.Spec.MasterPort = new(int32(29501)) }},
+		{"rdma", func(x *trainingv1alpha1.TrainTask) { x.Spec.RDMA = new(false) }},
+		{"modelMounts", func(x *trainingv1alpha1.TrainTask) {
+			x.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: "qwen"}}
 		}},
-		{"sharedStorage", func(x *trainjobv1alpha1.TrainTask) {
-			x.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{{ClaimName: "pvc", MountPath: "/mnt"}}
+		{"sharedStorage", func(x *trainingv1alpha1.TrainTask) {
+			x.Spec.SharedStorage = []trainingv1alpha1.StorageMount{{ClaimName: "pvc", MountPath: "/mnt"}}
 		}},
-		{"imagePullSecrets", func(x *trainjobv1alpha1.TrainTask) {
+		{"imagePullSecrets", func(x *trainingv1alpha1.TrainTask) {
 			x.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "sec"}}
 		}},
-		{"nodeSelector", func(x *trainjobv1alpha1.TrainTask) {
+		{"nodeSelector", func(x *trainingv1alpha1.TrainTask) {
 			x.Spec.NodeSelector = map[string]string{"zone": "a"}
 		}},
-		{"tolerations", func(x *trainjobv1alpha1.TrainTask) {
+		{"tolerations", func(x *trainingv1alpha1.TrainTask) {
 			x.Spec.Tolerations = []corev1.Toleration{{Key: "k", Operator: corev1.TolerationOpExists}}
 		}},
-		{"env", func(x *trainjobv1alpha1.TrainTask) {
+		{"env", func(x *trainingv1alpha1.TrainTask) {
 			x.Spec.Env = []corev1.EnvVar{{Name: "LR", Value: "1e-3"}}
 		}},
-		{"envFrom", func(x *trainjobv1alpha1.TrainTask) {
+		{"envFrom", func(x *trainingv1alpha1.TrainTask) {
 			x.Spec.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{Name: "cm"}}}
 		}},
-		{"terminationGracePeriodSeconds", func(x *trainjobv1alpha1.TrainTask) {
+		{"terminationGracePeriodSeconds", func(x *trainingv1alpha1.TrainTask) {
 			x.Spec.TerminationGracePeriodSeconds = new(int64(120))
 		}},
-		{"debug.retainOnFailureSeconds", func(x *trainjobv1alpha1.TrainTask) {
-			x.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
+		{"debug.retainOnFailureSeconds", func(x *trainingv1alpha1.TrainTask) {
+			x.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
 		}},
 	} {
 		t.Run("freeze-"+tc.name, func(t *testing.T) {
-			cur := &trainjobv1alpha1.TrainTask{}
+			cur := &trainingv1alpha1.TrainTask{}
 			if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(tk), cur); err != nil {
 				t.Fatalf("get: %v", err)
 			}
@@ -569,7 +569,7 @@ func TestTrainTaskCELValidation(t *testing.T) {
 	}
 
 	// Updating lifecycle/mutable fields at the same runID must be allowed (debug.release stays mutable).
-	cur := &trainjobv1alpha1.TrainTask{}
+	cur := &trainingv1alpha1.TrainTask{}
 	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(tk), cur); err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -578,7 +578,7 @@ func TestTrainTaskCELValidation(t *testing.T) {
 	cur.Spec.FaultTolerance.MaxRestarts = 5
 	cur.Spec.ResumeToken = "resume-1"
 	cur.Spec.ExcludedNodes = []string{"gn-bad-01"}
-	cur.Spec.Debug = &trainjobv1alpha1.DebugSpec{Release: true}
+	cur.Spec.Debug = &trainingv1alpha1.DebugSpec{Release: true}
 	if err := k8sClient.Update(ctx(t), cur); err != nil {
 		t.Fatalf("mutable field update rejected: %v", err)
 	}
@@ -596,37 +596,37 @@ func TestTrainTaskCELValidation(t *testing.T) {
 // objects, elastic/debug/preflight/datasetMounts/sidecars/ports pass real kube-apiserver
 // and Trainer v2 CRD validation.
 func TestMultiRoleAndNewFeaturesContract(t *testing.T) {
-	multi := &trainjobv1alpha1.TrainTask{
-		Spec: trainjobv1alpha1.TrainTaskSpec{
-			Framework:        trainjobv1alpha1.FrameworkRay,
-			CompletionPolicy: trainjobv1alpha1.CompletionPolicyLeader,
-			CapacityType:     trainjobv1alpha1.CapacitySpot,
+	multi := &trainingv1alpha1.TrainTask{
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Framework:        trainingv1alpha1.FrameworkRay,
+			CompletionPolicy: trainingv1alpha1.CompletionPolicyLeader,
+			CapacityType:     trainingv1alpha1.CapacitySpot,
 			Image:            "rayproject/ray:2.40.0",
-			Roles: []trainjobv1alpha1.RoleSpec{
+			Roles: []trainingv1alpha1.RoleSpec{
 				{
 					Name:      "head",
 					Replicas:  1,
 					Command:   []string{"ray start --head"},
-					Resources: &trainjobv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "2", Memory: "4Gi"},
-					Ports:     []trainjobv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "2", Memory: "4Gi"},
+					Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}},
 				},
 				{
 					Name:      "worker",
 					Replicas:  2,
 					Command:   []string{"ray start --address=${RAY_HEAD_ADDR}"},
-					Resources: &trainjobv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "4", Memory: "8Gi"},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "4", Memory: "8Gi"},
 				},
 			},
-			Sidecars: []trainjobv1alpha1.SidecarSpec{{
+			Sidecars: []trainingv1alpha1.SidecarSpec{{
 				Name:       "tb",
 				Image:      "busybox:1.36",
 				Command:    []string{"sleep 3600"},
-				Ports:      []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+				Ports:      []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 				LeaderOnly: true,
 			}},
-			PreflightCheck: &trainjobv1alpha1.PreflightCheckSpec{Enabled: true},
-			Debug:          &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
-			DatasetMounts: []trainjobv1alpha1.DatasetMountSpec{{
+			PreflightCheck: &trainingv1alpha1.PreflightCheckSpec{Enabled: true},
+			Debug:          &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
+			DatasetMounts: []trainingv1alpha1.DatasetMountSpec{{
 				Name: "corpus",
 				URI:  "s3://datasets/corpus/v1",
 			}},
@@ -658,7 +658,7 @@ func TestMultiRoleAndNewFeaturesContract(t *testing.T) {
 	bad := multi.DeepCopy()
 	bad.Name = "contract-roles-elastic"
 	bad.ResourceVersion = ""
-	bad.Spec.Elastic = &trainjobv1alpha1.ElasticSpec{MinWorkers: 1, MaxWorkers: 2}
+	bad.Spec.Elastic = &trainingv1alpha1.ElasticSpec{MinWorkers: 1, MaxWorkers: 2}
 	if err := k8sClient.Create(ctx(t), bad); err == nil || !apierrors.IsInvalid(err) {
 		t.Fatalf("roles+elastic must be rejected by CEL, got %v", err)
 	}
@@ -667,9 +667,9 @@ func TestMultiRoleAndNewFeaturesContract(t *testing.T) {
 // TestTrainTaskGroupCELValidation checks that TrainTaskGroup requires at least
 // one member and uses zero-default TrainTaskSpecOverride.
 func TestTrainTaskGroupCELValidation(t *testing.T) {
-	empty := &trainjobv1alpha1.TrainTaskGroup{
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{Image: "example/train:v1", Command: []string{"echo hi"}},
+	empty := &trainingv1alpha1.TrainTaskGroup{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{Image: "example/train:v1", Command: []string{"echo hi"}},
 		},
 	}
 	empty.Name = "cel-grp-empty"
@@ -678,15 +678,15 @@ func TestTrainTaskGroupCELValidation(t *testing.T) {
 		t.Fatalf("group without members: got %v, want Invalid", err)
 	}
 
-	valid := &trainjobv1alpha1.TrainTaskGroup{
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
+	valid := &trainingv1alpha1.TrainTaskGroup{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image:          "example/train:v1",
 				Command:        []string{"echo hi"},
-				FaultTolerance: trainjobv1alpha1.FaultTolerance{AutoRestart: false},
+				FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false},
 			},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{
-				{Name: "m1", Spec: trainjobv1alpha1.TrainTaskSpecOverride{
+			Members: []trainingv1alpha1.TrainTaskGroupMember{
+				{Name: "m1", Spec: trainingv1alpha1.TrainTaskSpecOverride{
 					Env: []corev1.EnvVar{{Name: "LR", Value: "1e-4"}},
 				}},
 			},
@@ -697,7 +697,7 @@ func TestTrainTaskGroupCELValidation(t *testing.T) {
 	if err := k8sClient.Create(ctx(t), valid); err != nil {
 		t.Fatalf("valid batch group rejected: %v", err)
 	}
-	var fetched trainjobv1alpha1.TrainTaskGroup
+	var fetched trainingv1alpha1.TrainTaskGroup
 	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(valid), &fetched); err != nil {
 		t.Fatalf("get group: %v", err)
 	}
@@ -710,14 +710,14 @@ func TestTrainTaskGroupCELValidation(t *testing.T) {
 	dup := valid.DeepCopy()
 	dup.Name = "cel-grp-dup"
 	dup.ResourceVersion = ""
-	dup.Spec.Members = append(dup.Spec.Members, trainjobv1alpha1.TrainTaskGroupMember{Name: "m1"})
+	dup.Spec.Members = append(dup.Spec.Members, trainingv1alpha1.TrainTaskGroupMember{Name: "m1"})
 	if err := k8sClient.Create(ctx(t), dup); err == nil || !apierrors.IsInvalid(err) {
 		t.Fatalf("group with duplicate member names: got %v, want Invalid", err)
 	}
 }
 
 // TestNodeReportContract verifies that unstructured NodeReport objects created by
-// trainjob pass the synced NodeReport CRD schema.
+// training pass the synced NodeReport CRD schema.
 func TestNodeReportContract(t *testing.T) {
 	report := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "nodehealth.scclabs.dev/v1alpha1",
@@ -732,7 +732,7 @@ func TestNodeReportContract(t *testing.T) {
 		"spec": map[string]any{
 			"nodeName": "gn-contract-1",
 			"severity": "Suspected",
-			"source":   "trainjob",
+			"source":   "training",
 			"taskRef":  testNamespace + "/sample-task",
 			"reason":   "SuspectedGreyFault",
 			"evidence": "NCCL watchdog timeout on rank 0",

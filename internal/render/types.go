@@ -28,10 +28,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/core"
-	"github.com/scclabs/trainjob/pkg/naming"
-	"github.com/scclabs/trainjob/pkg/validation"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/core"
+	"github.com/scclabs/training/pkg/naming"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 const (
@@ -42,7 +42,7 @@ const (
 	TrainerNodeValue = "trainer"
 
 	appNameLabel      = "app.kubernetes.io/name"
-	appNameValue      = "trainjob"
+	appNameValue      = "training"
 	appComponentLabel = "app.kubernetes.io/component"
 	posixShell        = "/bin/sh"
 
@@ -77,40 +77,40 @@ const (
 	MASTERPort = "29500"
 
 	// DebugHoldFlagPath is touched inside a worker container while holding on failure.
-	DebugHoldFlagPath = "/tmp/.trainjob-debug-holding"
+	DebugHoldFlagPath = "/tmp/.training-debug-holding"
 
 	// DebugReleaseFlagPath ends an active hold-on-failure loop early when touched.
-	DebugReleaseFlagPath = "/tmp/.trainjob-debug-release"
+	DebugReleaseFlagPath = "/tmp/.training-debug-release"
 
 	// DebugHoldAnnotation marks pods rendered with the debug hold-on-failure wrapper.
-	DebugHoldAnnotation = "trainjob.scclabs.dev/debug-hold"
+	DebugHoldAnnotation = "training.scclabs.dev/debug-hold"
 
 	// InstanceLabel groups all pods of one task across rounds.
 	InstanceLabel = "app.kubernetes.io/instance"
 
 	// TaskLabel identifies the owning TrainTask.
-	TaskLabel = "trainjob.scclabs.dev/task"
+	TaskLabel = "training.scclabs.dev/task"
 
 	// RunIDLabel identifies the RunID of a round.
-	RunIDLabel = "trainjob.scclabs.dev/run-id"
+	RunIDLabel = "training.scclabs.dev/run-id"
 
 	// RoundLabel identifies the Round index within a run.
-	RoundLabel = "trainjob.scclabs.dev/round"
+	RoundLabel = "training.scclabs.dev/round"
 
 	// RoleLabel identifies the role name of a worker pod.
-	RoleLabel = "trainjob.scclabs.dev/role"
+	RoleLabel = "training.scclabs.dev/role"
 
 	// LabelInstanceType stamps the selected flavor onto rendered objects.
 	LabelInstanceType = validation.LabelInstanceType
 
 	// LabelCapacityType stamps Guaranteed or Spot onto rendered objects.
-	LabelCapacityType = "trainjob.scclabs.dev/capacity-type"
+	LabelCapacityType = "training.scclabs.dev/capacity-type"
 
-	// ManagedByLabel identifies objects created by the TrainJob controller.
-	ManagedByLabel = "trainjob.scclabs.dev/managed-by"
+	// ManagedByLabel identifies objects created by the Training controller.
+	ManagedByLabel = "training.scclabs.dev/managed-by"
 
 	// ManagedByValue is the label value on controller-managed objects.
-	ManagedByValue = "trainjob-controller"
+	ManagedByValue = "training-controller"
 
 	// QueueNameLabel is the label Kueue reads to place a workload in a LocalQueue.
 	QueueNameLabel = validation.QueueNameLabel
@@ -187,7 +187,7 @@ func IsAllowedPassthroughLabel(k string, prefixes []string) bool {
 	if strings.HasPrefix(k, KueuePrefix) {
 		return IsAllowedKueueLabel(k)
 	}
-	if strings.HasPrefix(k, "trainjob.scclabs.dev/") {
+	if strings.HasPrefix(k, "training.scclabs.dev/") {
 		return false
 	}
 	for _, p := range prefixes {
@@ -201,7 +201,7 @@ func IsAllowedPassthroughLabel(k string, prefixes []string) bool {
 // QueueName returns the Kueue LocalQueue a task is queued through, or "" when
 // queueing is disabled for it. Priority: metadata.labels["kueue.x-k8s.io/queue-name"]
 // ("none" opts out unless EnforceDefaultQueue is set) > operator defaultQueueName.
-func QueueName(task *trainjobv1alpha1.TrainTask, opts Options) string {
+func QueueName(task *trainingv1alpha1.TrainTask, opts Options) string {
 	defaultQueue := opts.DefaultQueueName
 	if defaultQueue == NoQueue {
 		defaultQueue = ""
@@ -252,7 +252,7 @@ func RoleHostAddr(trainJobName, roleName string, index int32) string {
 }
 
 // MasterPort returns the effective rendezvous port for a task.
-func MasterPort(spec *trainjobv1alpha1.TrainTaskSpec, opts Options) string {
+func MasterPort(spec *trainingv1alpha1.TrainTaskSpec, opts Options) string {
 	if spec.MasterPort != nil && *spec.MasterPort > 0 {
 		return strconv.Itoa(int(*spec.MasterPort))
 	}
@@ -263,7 +263,7 @@ func MasterPort(spec *trainjobv1alpha1.TrainTaskSpec, opts Options) string {
 }
 
 // EffectiveWorkers resolves the active worker count for a single-role task.
-func EffectiveWorkers(task *trainjobv1alpha1.TrainTask, r Round) int32 {
+func EffectiveWorkers(task *trainingv1alpha1.TrainTask, r Round) int32 {
 	if r.EffectiveWorkers > 0 {
 		return r.EffectiveWorkers
 	}
@@ -280,7 +280,7 @@ func EffectiveWorkers(task *trainjobv1alpha1.TrainTask, r Round) int32 {
 }
 
 // RDMAEnabled reports whether a standalone (no-flavor) spec enables RDMA.
-func RDMAEnabled(spec *trainjobv1alpha1.TrainTaskSpec) bool {
+func RDMAEnabled(spec *trainingv1alpha1.TrainTaskSpec) bool {
 	if spec.RDMA != nil {
 		return *spec.RDMA
 	}
@@ -289,7 +289,7 @@ func RDMAEnabled(spec *trainjobv1alpha1.TrainTaskSpec) bool {
 
 // RDMAEnabledForTask reports whether RDMA should be wired into worker pods using
 // a single clear precedence: explicit spec.rdma > flavor.RDMA capability > auto heuristic.
-func RDMAEnabledForTask(task *trainjobv1alpha1.TrainTask, r Round) bool {
+func RDMAEnabledForTask(task *trainingv1alpha1.TrainTask, r Round) bool {
 	if task == nil {
 		return false
 	}
@@ -307,7 +307,7 @@ func rdmaEnabledFor(explicit *bool, flavor *FlavorShape, totalWorkers, gpusPerWo
 }
 
 // ValidateFlavorRDMA verifies that an RDMA request on a flavor-backed task is compatible.
-func ValidateFlavorRDMA(task *trainjobv1alpha1.TrainTask, flavor *FlavorShape) error {
+func ValidateFlavorRDMA(task *trainingv1alpha1.TrainTask, flavor *FlavorShape) error {
 	if task == nil || flavor == nil {
 		return nil
 	}
@@ -330,7 +330,7 @@ func ValidateRoleFlavorRDMA(roleName, ref string, explicit *bool, flavor *Flavor
 
 // ApplyFlavorShape returns a deep copy of task with the flavor applied
 // to its worker compute shape and scheduling fields. The input task is never mutated.
-func ApplyFlavorShape(task *trainjobv1alpha1.TrainTask, shape FlavorShape) *trainjobv1alpha1.TrainTask {
+func ApplyFlavorShape(task *trainingv1alpha1.TrainTask, shape FlavorShape) *trainingv1alpha1.TrainTask {
 	out := task.DeepCopy()
 	applyShapeToResources(&out.Spec.Resources, shape)
 	out.Spec.GPUType = shape.GPUModel
@@ -340,9 +340,9 @@ func ApplyFlavorShape(task *trainjobv1alpha1.TrainTask, shape FlavorShape) *trai
 }
 
 // ApplyFlavorToRole mutates a cloned RoleSpec in memory with the resolved flavor shape.
-func ApplyFlavorToRole(role *trainjobv1alpha1.RoleSpec, shape FlavorShape) {
+func ApplyFlavorToRole(role *trainingv1alpha1.RoleSpec, shape FlavorShape) {
 	if role.Resources == nil {
-		role.Resources = &trainjobv1alpha1.WorkerResources{}
+		role.Resources = &trainingv1alpha1.WorkerResources{}
 	}
 	applyShapeToResources(role.Resources, shape)
 	role.GPUType = shape.GPUModel
@@ -350,7 +350,7 @@ func ApplyFlavorToRole(role *trainjobv1alpha1.RoleSpec, shape FlavorShape) {
 	role.Tolerations = mergeTolerations(shape.Tolerations, role.Tolerations)
 }
 
-func applyShapeToResources(res *trainjobv1alpha1.WorkerResources, shape FlavorShape) {
+func applyShapeToResources(res *trainingv1alpha1.WorkerResources, shape FlavorShape) {
 	if shape.CPU != "" {
 		res.CPU = shape.CPU
 	}

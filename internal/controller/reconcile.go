@@ -44,10 +44,10 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/core"
-	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/pkg/validation"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/core"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 const (
@@ -130,8 +130,8 @@ type TrainTaskReconciler struct {
 	stall stallTracker
 }
 
-// +kubebuilder:rbac:groups=trainjob.scclabs.dev,resources=traintasks,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=trainjob.scclabs.dev,resources=traintasks/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=training.scclabs.dev,resources=traintasks,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=training.scclabs.dev,resources=traintasks/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs/status,verbs=get
 // +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainingruntimes,verbs=get;list;watch;create;delete
@@ -153,7 +153,7 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 
-	var task trainjobv1alpha1.TrainTask
+	var task trainingv1alpha1.TrainTask
 	if err := r.Get(ctx, req.NamespacedName, &task); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -204,7 +204,7 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	return result, nil
 }
 
-func (r *TrainTaskReconciler) validateDefenseInDepth(task *trainjobv1alpha1.TrainTask) bool {
+func (r *TrainTaskReconciler) validateDefenseInDepth(task *trainingv1alpha1.TrainTask) bool {
 	opts := validation.Options{
 		EnforceDefaultQueue:       r.EnforceDefaultQueue && r.DefaultQueueName != "" && r.DefaultQueueName != render.NoQueue,
 		AllowCustomServiceAccount: r.AllowCustomServiceAccount,
@@ -224,7 +224,7 @@ func (r *TrainTaskReconciler) validateDefenseInDepth(task *trainjobv1alpha1.Trai
 	return false
 }
 
-func (r *TrainTaskReconciler) applyResumeToken(task *trainjobv1alpha1.TrainTask) {
+func (r *TrainTaskReconciler) applyResumeToken(task *trainingv1alpha1.TrainTask) {
 	token := strings.TrimSpace(task.Spec.ResumeToken)
 	if token == "" || token == task.Status.ObservedResumeToken {
 		return
@@ -237,7 +237,7 @@ func (r *TrainTaskReconciler) applyResumeToken(task *trainjobv1alpha1.TrainTask)
 
 func (r *TrainTaskReconciler) beginRun(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	now time.Time,
 	delta *roundMetricDelta,
 ) error {
@@ -281,8 +281,8 @@ func (r *TrainTaskReconciler) beginRun(
 	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionGPUUtilizationLow)
 
 	if !task.Spec.WantsRunning() {
-		task.Status.Phase = trainjobv1alpha1.PhaseStopped
-		task.Status.Reason = trainjobv1alpha1.ReasonUserStopped
+		task.Status.Phase = trainingv1alpha1.PhaseStopped
+		task.Status.Reason = trainingv1alpha1.ReasonUserStopped
 		task.Status.Message = "Stopped: created or started in suspended state"
 		task.Status.CompletionTime = timePtr(now)
 		r.setCondition(task, ConditionStopped, metav1.ConditionTrue, "UserStopped", "stopped by the user")
@@ -290,7 +290,7 @@ func (r *TrainTaskReconciler) beginRun(
 		return nil
 	}
 
-	task.Status.Phase = trainjobv1alpha1.PhaseQueued
+	task.Status.Phase = trainingv1alpha1.PhaseQueued
 	task.Status.Message = "Queued"
 	r.setCondition(task, ConditionStopped, metav1.ConditionFalse, "RunStarted", "run started")
 	if oldRun != 0 {
@@ -301,7 +301,7 @@ func (r *TrainTaskReconciler) beginRun(
 
 func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	now time.Time,
 	delta *roundMetricDelta,
@@ -323,14 +323,14 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 		}
 	}
 	if affectedRunning && !task.Status.Phase.IsTerminal() {
-		return true, r.finishRound(ctx, task, round, now, trainjobv1alpha1.ReasonNodeFailure, "", delta)
+		return true, r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonNodeFailure, "", delta)
 	}
 	return false, ctrl.Result{}
 }
 
 func (r *TrainTaskReconciler) ensureTaskNetworkPolicy(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	opts render.Options,
 ) error {
 	if !r.EnableTaskNetworkPolicy {
@@ -361,7 +361,7 @@ func (r *TrainTaskReconciler) ensureTaskNetworkPolicy(
 
 func (r *TrainTaskReconciler) ensureTaskServices(
 	ctx context.Context,
-	task, effective *trainjobv1alpha1.TrainTask,
+	task, effective *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) error {
 	svcs, endpoints := render.TaskServices(effective, round)
@@ -410,7 +410,7 @@ func (r *TrainTaskReconciler) ensureTaskServices(
 // SetupWithManager sets up the controller, field indexes, and optional SPI watches.
 func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
-		r.Recorder = mgr.GetEventRecorder("trainjob")
+		r.Recorder = mgr.GetEventRecorder("training")
 	}
 	if err := RegisterTrainTaskFieldIndexes(
 		context.Background(),
@@ -427,7 +427,7 @@ func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&trainjobv1alpha1.TrainTask{}, builder.WithPredicates(trainTaskEventPredicate())).
+		For(&trainingv1alpha1.TrainTask{}, builder.WithPredicates(trainTaskEventPredicate())).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToTask),
 			builder.WithPredicates(podEventPredicate())).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapNodeToTasks),
@@ -473,7 +473,7 @@ func (r *TrainTaskReconciler) mapPodToTask(_ context.Context, obj client.Object)
 // equalStatus compares two TrainTaskStatus values using Semantic.DeepEqual so
 // future status fields are never silently skipped, while ignoring condition
 // LastTransitionTime churn.
-func equalStatus(a, b *trainjobv1alpha1.TrainTaskStatus) bool {
+func equalStatus(a, b *trainingv1alpha1.TrainTaskStatus) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -493,7 +493,7 @@ func (r *TrainTaskReconciler) now() time.Time {
 	return time.Now()
 }
 
-func taskHasWorkerOnNode(task *trainjobv1alpha1.TrainTask, nodeName string) bool {
+func taskHasWorkerOnNode(task *trainingv1alpha1.TrainTask, nodeName string) bool {
 	for _, w := range task.Status.Workers {
 		if w.Node == nodeName {
 			return true

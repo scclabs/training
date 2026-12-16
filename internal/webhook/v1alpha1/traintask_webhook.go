@@ -26,8 +26,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/validation"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 // TrainTaskWebhook validates TrainTask objects using the shared pkg/validation rules.
@@ -39,7 +39,7 @@ type TrainTaskWebhook struct {
 	DatasetCSIDriver          string
 }
 
-var _ admission.Validator[*trainjobv1alpha1.TrainTask] = &TrainTaskWebhook{}
+var _ admission.Validator[*trainingv1alpha1.TrainTask] = &TrainTaskWebhook{}
 
 var traintasklog = logf.Log.WithName("traintask-webhook")
 
@@ -53,7 +53,7 @@ func SetupTrainTaskWebhookWithValidator(mgr ctrl.Manager, validator *TrainTaskWe
 	if validator == nil {
 		validator = &TrainTaskWebhook{}
 	}
-	return ctrl.NewWebhookManagedBy(mgr, &trainjobv1alpha1.TrainTask{}).
+	return ctrl.NewWebhookManagedBy(mgr, &trainingv1alpha1.TrainTask{}).
 		WithValidator(validator).
 		Complete()
 }
@@ -71,12 +71,12 @@ func (w *TrainTaskWebhook) options() validation.Options {
 // ValidateCreate implements admission.Validator.
 func (w *TrainTaskWebhook) ValidateCreate(
 	_ context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 ) (admission.Warnings, error) {
 	traintasklog.V(1).Info("Validating TrainTask create", "trainTask", task.Name)
 	if errs := validation.ValidateTrainTaskCreate(task, w.options()); len(errs) > 0 {
 		return nil, apierrors.NewInvalid(schema.GroupKind{
-			Group: trainjobv1alpha1.GroupVersion.Group,
+			Group: trainingv1alpha1.GroupVersion.Group,
 			Kind:  "TrainTask",
 		}, task.Name, errs)
 	}
@@ -86,11 +86,11 @@ func (w *TrainTaskWebhook) ValidateCreate(
 // ValidateUpdate implements admission.Validator.
 func (w *TrainTaskWebhook) ValidateUpdate(
 	_ context.Context,
-	oldTask, newTask *trainjobv1alpha1.TrainTask,
+	oldTask, newTask *trainingv1alpha1.TrainTask,
 ) (admission.Warnings, error) {
 	if errs := validation.ValidateTrainTaskUpdate(oldTask, newTask, w.options()); len(errs) > 0 {
 		return nil, apierrors.NewInvalid(schema.GroupKind{
-			Group: trainjobv1alpha1.GroupVersion.Group,
+			Group: trainingv1alpha1.GroupVersion.Group,
 			Kind:  "TrainTask",
 		}, newTask.Name, errs)
 	}
@@ -100,7 +100,7 @@ func (w *TrainTaskWebhook) ValidateUpdate(
 // ValidateDelete implements admission.Validator.
 func (w *TrainTaskWebhook) ValidateDelete(
 	_ context.Context,
-	_ *trainjobv1alpha1.TrainTask,
+	_ *trainingv1alpha1.TrainTask,
 ) (admission.Warnings, error) {
 	return nil, nil
 }

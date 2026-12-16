@@ -77,9 +77,9 @@ func makeHeavyPod(i int) *corev1.Pod {
 	p.Name = fmt.Sprintf("task-%04d-r1-1-node-0-0", i)
 	p.Namespace = "bench-ns"
 	p.Labels = map[string]string{
-		"trainjob.scclabs.dev/task":                   fmt.Sprintf("task-%04d", i),
-		"trainjob.scclabs.dev/round":                  "1",
-		"trainjob.scclabs.dev/run-id":                 "1",
+		"training.scclabs.dev/task":                   fmt.Sprintf("task-%04d", i),
+		"training.scclabs.dev/round":                  "1",
+		"training.scclabs.dev/run-id":                 "1",
 		"trainer.kubeflow.org/trainjob-ancestor-step": "trainer",
 	}
 	p.Annotations = map[string]string{

@@ -25,9 +25,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/naming"
-	"github.com/scclabs/trainjob/pkg/validation"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/naming"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 // MaxMembers caps the number of child TrainTasks created per group.
@@ -36,18 +36,18 @@ const MaxMembers = 256
 // MemberSpec describes one child TrainTask emitted by ExpandGroup.
 type MemberSpec struct {
 	Name string
-	Spec trainjobv1alpha1.TrainTaskSpec
+	Spec trainingv1alpha1.TrainTaskSpec
 }
 
 // ExpandGroup validates group and returns the ordered deterministic child tasks.
-func ExpandGroup(group *trainjobv1alpha1.TrainTaskGroup) ([]MemberSpec, error) {
+func ExpandGroup(group *trainingv1alpha1.TrainTaskGroup) ([]MemberSpec, error) {
 	return ExpandGroupWithOptions(group, false, nil, validation.Options{})
 }
 
 // ExpandGroupFiltered validates group and returns ordered member entries,
 // materializing full deep-copied specs only when includeSpec is nil or returns true.
 func ExpandGroupFiltered(
-	group *trainjobv1alpha1.TrainTaskGroup,
+	group *trainingv1alpha1.TrainTaskGroup,
 	includeSpec func(name string) bool,
 ) ([]MemberSpec, error) {
 	return ExpandGroupWithOptions(group, false, includeSpec, validation.Options{})
@@ -57,7 +57,7 @@ func ExpandGroupFiltered(
 // true (e.g. group spec Generation was already validated on an earlier reconcile)
 // and includeSpec(name) returns false, it avoids MergeTemplate DeepCopies completely.
 func ExpandGroupWithOptions(
-	group *trainjobv1alpha1.TrainTaskGroup,
+	group *trainingv1alpha1.TrainTaskGroup,
 	skipExistingValidation bool,
 	includeSpec func(name string) bool,
 	valOpts validation.Options,
@@ -94,7 +94,7 @@ func ExpandGroupWithOptions(
 		); len(errs) > 0 {
 			return nil, fmt.Errorf("member %q: %w", m.Name, errs.ToAggregate())
 		}
-		var outSpec trainjobv1alpha1.TrainTaskSpec
+		var outSpec trainingv1alpha1.TrainTaskSpec
 		if needSpec {
 			outSpec = spec
 		}
@@ -104,7 +104,7 @@ func ExpandGroupWithOptions(
 }
 
 // ValidateGroup validates a TrainTaskGroup's metadata, members, and every merged child spec.
-func ValidateGroup(group *trainjobv1alpha1.TrainTaskGroup, opts validation.Options) field.ErrorList {
+func ValidateGroup(group *trainingv1alpha1.TrainTaskGroup, opts validation.Options) field.ErrorList {
 	var errs field.ErrorList
 	p := field.NewPath("spec", "members")
 	if len(group.Spec.Members) == 0 {
@@ -136,9 +136,9 @@ func ValidateGroup(group *trainjobv1alpha1.TrainTaskGroup, opts validation.Optio
 
 // MergeTemplate applies only explicitly non-nil/non-empty override fields on top of tmpl.
 func MergeTemplate(
-	tmpl *trainjobv1alpha1.TrainTaskSpec,
-	override *trainjobv1alpha1.TrainTaskSpecOverride,
-) trainjobv1alpha1.TrainTaskSpec {
+	tmpl *trainingv1alpha1.TrainTaskSpec,
+	override *trainingv1alpha1.TrainTaskSpecOverride,
+) trainingv1alpha1.TrainTaskSpec {
 	out := tmpl.DeepCopy()
 	if override == nil {
 		return *out
@@ -151,7 +151,7 @@ func MergeTemplate(
 	return *out
 }
 
-func mergeShapeOverride(out *trainjobv1alpha1.TrainTaskSpec, ov *trainjobv1alpha1.TrainTaskSpecOverride) {
+func mergeShapeOverride(out *trainingv1alpha1.TrainTaskSpec, ov *trainingv1alpha1.TrainTaskSpecOverride) {
 	if ov.Description != nil {
 		out.Description = *ov.Description
 	}
@@ -201,7 +201,7 @@ func mergeShapeOverride(out *trainjobv1alpha1.TrainTaskSpec, ov *trainjobv1alpha
 	}
 }
 
-func mergeRuntimeOverride(out *trainjobv1alpha1.TrainTaskSpec, ov *trainjobv1alpha1.TrainTaskSpecOverride) {
+func mergeRuntimeOverride(out *trainingv1alpha1.TrainTaskSpec, ov *trainingv1alpha1.TrainTaskSpecOverride) {
 	if ov.WorkingDir != nil {
 		out.WorkingDir = *ov.WorkingDir
 	}
@@ -262,7 +262,7 @@ func mergeRuntimeOverride(out *trainjobv1alpha1.TrainTaskSpec, ov *trainjobv1alp
 	}
 }
 
-func mergeMountsOverride(out *trainjobv1alpha1.TrainTaskSpec, ov *trainjobv1alpha1.TrainTaskSpecOverride) {
+func mergeMountsOverride(out *trainingv1alpha1.TrainTaskSpec, ov *trainingv1alpha1.TrainTaskSpecOverride) {
 	if len(ov.SharedStorage) > 0 {
 		out.SharedStorage = ov.SharedStorage
 	}
@@ -286,7 +286,7 @@ func mergeMountsOverride(out *trainjobv1alpha1.TrainTaskSpec, ov *trainjobv1alph
 	}
 }
 
-func mergeFaultTolerance(dst *trainjobv1alpha1.FaultTolerance, src *trainjobv1alpha1.FaultToleranceOverride) {
+func mergeFaultTolerance(dst *trainingv1alpha1.FaultTolerance, src *trainingv1alpha1.FaultToleranceOverride) {
 	if src == nil {
 		return
 	}
@@ -338,7 +338,7 @@ func mergeEnvVars(base, overrides []corev1.EnvVar) []corev1.EnvVar {
 
 // ValidateMemberSpec verifies all fields on a merged TrainTaskSpec using the
 // single validation source of truth.
-func ValidateMemberSpec(spec trainjobv1alpha1.TrainTaskSpec) error {
+func ValidateMemberSpec(spec trainingv1alpha1.TrainTaskSpec) error {
 	errs := validation.ValidateTrainTaskSpec(&spec, field.NewPath("spec"), validation.Options{})
 	if len(errs) > 0 {
 		return errs.ToAggregate()

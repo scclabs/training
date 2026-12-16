@@ -22,7 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 const (
@@ -35,14 +35,14 @@ const (
 )
 
 func TestTopologyKueueAndFallback(t *testing.T) {
-	task := &trainjobv1alpha1.TrainTask{
+	task := &trainingv1alpha1.TrainTask{
 		Name:      "topo-job",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureImage,
 			Command: []string{"echo ok"},
 			Workers: 2,
-			Topology: &trainjobv1alpha1.TopologySpec{
+			Topology: &trainingv1alpha1.TopologySpec{
 				Required: testTopologyRack,
 			},
 		},
@@ -70,17 +70,17 @@ func TestTopologyKueueAndFallback(t *testing.T) {
 }
 
 func TestCheckpointEnvPreStopAndGrace(t *testing.T) {
-	task := &trainjobv1alpha1.TrainTask{
+	task := &trainingv1alpha1.TrainTask{
 		Name:      "ckpt-job",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureImage,
 			Command: []string{"train.py"},
 			Workers: 1,
-			SharedStorage: []trainjobv1alpha1.StorageMount{
+			SharedStorage: []trainingv1alpha1.StorageMount{
 				{ClaimName: "data", MountPath: testCheckpointRoot},
 			},
-			Checkpoint: &trainjobv1alpha1.CheckpointSpec{
+			Checkpoint: &trainingv1alpha1.CheckpointSpec{
 				Dir:            testCheckpointRoot + "/ckpt",
 				PreStopCommand: "kill -USR1 1 && sleep 10",
 			},
@@ -107,21 +107,21 @@ func TestCheckpointEnvPreStopAndGrace(t *testing.T) {
 
 func TestConfigScratchInitAndServiceAccount(t *testing.T) {
 	limit := resource.MustParse("10Gi")
-	task := &trainjobv1alpha1.TrainTask{
+	task := &trainingv1alpha1.TrainTask{
 		Name:      "ext-job",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureImage,
 			Command: []string{"train.py"},
 			Workers: 1,
-			ConfigMounts: []trainjobv1alpha1.ConfigMount{
+			ConfigMounts: []trainingv1alpha1.ConfigMount{
 				{ConfigMapName: "train-cfg", MountPath: "/etc/train"},
 				{SecretName: "ssh-key", MountPath: "/etc/ssh-key"},
 			},
-			ScratchMounts: []trainjobv1alpha1.ScratchMount{
+			ScratchMounts: []trainingv1alpha1.ScratchMount{
 				{MountPath: "/scratch", SizeLimit: &limit},
 			},
-			InitContainers: []trainjobv1alpha1.InitContainerSpec{
+			InitContainers: []trainingv1alpha1.InitContainerSpec{
 				{Name: "fetch-code", Image: "alpine/git:latest", Command: []string{"git clone ..."}},
 			},
 			ServiceAccountName: "custom-sa",
@@ -185,32 +185,32 @@ func TestConfigScratchInitAndServiceAccount(t *testing.T) {
 }
 
 func TestMultiRoleRayLeaderAndEndpointsRendering(t *testing.T) {
-	tk := &trainjobv1alpha1.TrainTask{
-		Spec: trainjobv1alpha1.TrainTaskSpec{
-			Framework:        trainjobv1alpha1.FrameworkRay,
-			CompletionPolicy: trainjobv1alpha1.CompletionPolicyLeader,
+	tk := &trainingv1alpha1.TrainTask{
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Framework:        trainingv1alpha1.FrameworkRay,
+			CompletionPolicy: trainingv1alpha1.CompletionPolicyLeader,
 			Image:            "rayproject/ray:2.40.0",
-			Roles: []trainjobv1alpha1.RoleSpec{
+			Roles: []trainingv1alpha1.RoleSpec{
 				{
 					Name:      testRoleHead,
 					Replicas:  1,
 					Command:   []string{"ray start --head"},
-					Resources: &trainjobv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "4", Memory: "16Gi"},
-					Ports:     []trainjobv1alpha1.ContainerPortSpec{{Name: "dashboard", ContainerPort: 8265, Expose: true}},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "4", Memory: "16Gi"},
+					Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: "dashboard", ContainerPort: 8265, Expose: true}},
 				},
 				{
 					Name:      testRoleWorker,
 					Replicas:  2,
 					Command:   []string{"ray start --address=${RAY_HEAD_ADDR}"},
-					Resources: &trainjobv1alpha1.WorkerResources{GPUsPerWorker: 4, CPU: "32", Memory: "128Gi"},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 4, CPU: "32", Memory: "128Gi"},
 				},
 			},
-			Sidecars: []trainjobv1alpha1.SidecarSpec{
+			Sidecars: []trainingv1alpha1.SidecarSpec{
 				{
 					Name:       "tensorboard",
 					Image:      "tensorflow/tensorflow:2.16.1",
 					Command:    []string{"tensorboard --logdir=/logs"},
-					Ports:      []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+					Ports:      []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 					LeaderOnly: true,
 				},
 			},
@@ -274,21 +274,21 @@ func TestMultiRoleRayLeaderAndEndpointsRendering(t *testing.T) {
 }
 
 func TestPreflightDebugElasticSpotAndDatasetMounts(t *testing.T) {
-	tk := &trainjobv1alpha1.TrainTask{
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+	tk := &trainingv1alpha1.TrainTask{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:        testFeatureImage,
 			Command:      []string{"torchrun train.py"},
-			CapacityType: trainjobv1alpha1.CapacitySpot,
-			Elastic:      &trainjobv1alpha1.ElasticSpec{MinWorkers: 2, MaxWorkers: 4},
-			Resources:    trainjobv1alpha1.WorkerResources{GPUsPerWorker: 2, CPU: "8", Memory: "32Gi"},
-			PreflightCheck: &trainjobv1alpha1.PreflightCheckSpec{
+			CapacityType: trainingv1alpha1.CapacitySpot,
+			Elastic:      &trainingv1alpha1.ElasticSpec{MinWorkers: 2, MaxWorkers: 4},
+			Resources:    trainingv1alpha1.WorkerResources{GPUsPerWorker: 2, CPU: "8", Memory: "32Gi"},
+			PreflightCheck: &trainingv1alpha1.PreflightCheckSpec{
 				Enabled:        true,
 				TimeoutSeconds: 90,
 			},
-			Debug: &trainjobv1alpha1.DebugSpec{
+			Debug: &trainingv1alpha1.DebugSpec{
 				RetainOnFailureSeconds: 600,
 			},
-			DatasetMounts: []trainjobv1alpha1.DatasetMountSpec{
+			DatasetMounts: []trainingv1alpha1.DatasetMountSpec{
 				{Name: "imagenet", URI: "s3://ml-bucket/imagenet/v2", SecretRef: "s3-creds"},
 				{Name: "local-ds", ClaimName: "ds-pvc", MountPath: "/data/local"},
 			},

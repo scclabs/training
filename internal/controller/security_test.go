@@ -31,10 +31,10 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/adapters/modelhub"
-	"github.com/scclabs/trainjob/internal/adapters/nodehealth"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/adapters/modelhub"
+	"github.com/scclabs/training/internal/adapters/nodehealth"
+	"github.com/scclabs/training/internal/render"
 )
 
 func TestCrossNamespaceModelCacheBlockedUnlessAllowlisted(t *testing.T) {
@@ -42,7 +42,7 @@ func TestCrossNamespaceModelCacheBlockedUnlessAllowlisted(t *testing.T) {
 	foreignCache.SetNamespace("tenant-b")
 
 	tk := freshTask("cross-ns-attack", 1, 1)
-	tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{
+	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{
 		ModelCache: "secret-weights",
 		Namespace:  "tenant-b",
 	}}
@@ -79,7 +79,7 @@ func TestCrossNamespaceModelCacheBlockedUnlessAllowlisted(t *testing.T) {
 func TestModelCacheUnsafeSubPathRejected(t *testing.T) {
 	badCache := modelCache("bad-subpath", "Ready", "pvc", "../../etc/shadow")
 	tk := freshTask("bad-subpath-task", 1, 1)
-	tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{ModelCache: "bad-subpath"}}
+	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: "bad-subpath"}}
 	r, c := newReconciler(t, tk, badCache)
 
 	reconcileOnce(t, r, tk.Name)
@@ -94,7 +94,7 @@ func TestModelCacheUnsafeSubPathRejected(t *testing.T) {
 func TestDeclarativeExcludedNodesDoesNotReportUnrelatedClusterNode(t *testing.T) {
 	tk := task("tenant-a-job", 1, 0)
 	tk.Status.StartedRound = 2
-	tk.Status.Workers = []trainjobv1alpha1.WorkerPod{
+	tk.Status.Workers = []trainingv1alpha1.WorkerPod{
 		{Name: tk.Name + "-node-0-0", WorkerIndex: 0, Node: "gn-tenant-a"},
 	}
 	// Spec excludes an unrelated node: it must NOT file a NodeReport or kill the running round.
@@ -146,8 +146,8 @@ func TestNodeReportsDoNotCollideAcrossNamespaces(t *testing.T) {
 
 	r, c := newReconciler(t)
 	round := render.Round{RunID: 1, Round: 1}
-	r.reportSuspectedNode(context.Background(), tkA, round, "gn-1", "trainjob", "NCCL", "err")
-	r.reportSuspectedNode(context.Background(), tkB, round, "gn-1", "trainjob", "NCCL", "err")
+	r.reportSuspectedNode(context.Background(), tkA, round, "gn-1", "training", "NCCL", "err")
+	r.reportSuspectedNode(context.Background(), tkB, round, "gn-1", "training", "NCCL", "err")
 
 	var reports unstructured.UnstructuredList
 	reports.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
@@ -161,23 +161,23 @@ func TestNodeReportsDoNotCollideAcrossNamespaces(t *testing.T) {
 
 func TestGroupRejectsReservedEnv(t *testing.T) {
 	s := testScheme(t)
-	grp := &trainjobv1alpha1.TrainTaskGroup{
+	grp := &trainingv1alpha1.TrainTaskGroup{
 		Name: "bad-group", Namespace: testNamespace, UID: "u1",
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image:   testFeatureBusybox,
 				Command: []string{testFeatureEchoCmd},
 			},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{{
+			Members: []trainingv1alpha1.TrainTaskGroupMember{{
 				Name: "m1",
-				Spec: trainjobv1alpha1.TrainTaskSpecOverride{
+				Spec: trainingv1alpha1.TrainTaskSpecOverride{
 					Env: []corev1.EnvVar{{Name: "TASK_ID", Value: "override"}},
 				},
 			}},
 		},
 	}
 	c := withControllerIndexes(fake.NewClientBuilder().WithScheme(s).
-		WithStatusSubresource(&trainjobv1alpha1.TrainTaskGroup{}).
+		WithStatusSubresource(&trainingv1alpha1.TrainTaskGroup{}).
 		WithObjects(grp)).Build()
 	gr := &TrainTaskGroupReconciler{Client: c, Scheme: s}
 	if _, err := gr.Reconcile(context.Background(), ctrl.Request{
@@ -185,11 +185,11 @@ func TestGroupRejectsReservedEnv(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("reconcile group: %v", err)
 	}
-	var gotGrp trainjobv1alpha1.TrainTaskGroup
+	var gotGrp trainingv1alpha1.TrainTaskGroup
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: grp.Name}, &gotGrp); err != nil {
 		t.Fatal(err)
 	}
-	if gotGrp.Status.Phase != trainjobv1alpha1.GroupPhaseFailed {
+	if gotGrp.Status.Phase != trainingv1alpha1.GroupPhaseFailed {
 		t.Fatalf("group phase = %q, want Failed", gotGrp.Status.Phase)
 	}
 }

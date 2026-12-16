@@ -26,7 +26,7 @@ jobs:
       # Regenerate CRDs/RBAC/webhook/DeepCopy from the API markers and assert the
       # committed artifacts are byte-for-byte identical. This fails the build when
       # a *_types.go marker or comment changed without committing the regenerated
-      # config/crd/bases/*, config/rbac/role.yaml and charts/trainjob/templates/crd.yaml.
+      # config/crd/bases/*, config/rbac/role.yaml and charts/training/templates/crd.yaml.
       - name: Verify generated manifests are up to date
         run: |
           make manifests generate

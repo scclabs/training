@@ -1,15 +1,15 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "trainjob.fullname" . }}
+  name: {{ include "training.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "trainjob.selectorLabels" . | nindent 6 }}
+      {{- include "training.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       annotations:
@@ -18,12 +18,12 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       labels:
-        {{- include "trainjob.selectorLabels" . | nindent 8 }}
+        {{- include "training.selectorLabels" . | nindent 8 }}
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "trainjob.serviceAccountName" . }}
+      serviceAccountName: {{ include "training.serviceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -35,7 +35,7 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: manager
-          image: {{ include "trainjob.image" . }}
+          image: {{ include "training.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             {{- if .Values.controller.configFile }}
@@ -194,7 +194,7 @@ spec:
         {{- if and .Values.webhook.enabled .Values.webhook.certManager.enabled }}
         - name: webhook-certs
           secret:
-            secretName: {{ include "trainjob.webhookCertName" . }}
+            secretName: {{ include "training.webhookCertName" . }}
             defaultMode: 420
         {{- end }}
         - name: tmp

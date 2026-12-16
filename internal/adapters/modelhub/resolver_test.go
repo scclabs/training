@@ -24,7 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func mkCache(ns, name, phase, mountClaim, fallbackPVC, subPath string) *unstructured.Unstructured {
@@ -69,24 +69,24 @@ func TestResolverB10PhaseCheckBeforeFallbackPVC(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(warming, readyFallback, badSub, foreign).Build()
 	r := &Resolver{Client: c}
 
-	if _, err := r.Resolve(context.Background(), "ml", trainjobv1alpha1.ModelMountSpec{ModelCache: "qwen-warming"}); err == nil {
+	if _, err := r.Resolve(context.Background(), "ml", trainingv1alpha1.ModelMountSpec{ModelCache: "qwen-warming"}); err == nil {
 		t.Fatal("B10 violation: WarmingUp cache with fallback pvcName must not resolve as ready")
 	} else if typed, ok := err.(*MountError); !ok || typed.ConditionReason() != "ModelCacheNotReady" {
 		t.Fatalf("expected ModelCacheNotReady error, got %T %v", err, err)
 	}
 
-	got, err := r.Resolve(context.Background(), "ml", trainjobv1alpha1.ModelMountSpec{ModelCache: "qwen-ready"})
+	got, err := r.Resolve(context.Background(), "ml", trainingv1alpha1.ModelMountSpec{ModelCache: "qwen-ready"})
 	if err != nil || got.ClaimName != "shared-pvc" {
 		t.Fatalf("ready fallback cache failed: (%+v, %v)", got, err)
 	}
 
-	if _, err := r.Resolve(context.Background(), "ml", trainjobv1alpha1.ModelMountSpec{ModelCache: "qwen-badsub"}); err == nil {
+	if _, err := r.Resolve(context.Background(), "ml", trainingv1alpha1.ModelMountSpec{ModelCache: "qwen-badsub"}); err == nil {
 		t.Fatal("unsafe subPath must be rejected")
 	} else if typed, ok := err.(*MountError); !ok || typed.ConditionReason() != "InvalidModelCacheMount" {
 		t.Fatalf("expected InvalidModelCacheMount, got %v", err)
 	}
 
-	if _, err := r.Resolve(context.Background(), "ml", trainjobv1alpha1.ModelMountSpec{
+	if _, err := r.Resolve(context.Background(), "ml", trainingv1alpha1.ModelMountSpec{
 		ModelCache: "qwen-foreign", Namespace: testForeignNS,
 	}); err == nil {
 		t.Fatal("non-allowlisted cross-ns mount must be rejected")
@@ -95,7 +95,7 @@ func TestResolverB10PhaseCheckBeforeFallbackPVC(t *testing.T) {
 	}
 
 	r.AllowedNamespaces = []string{testForeignNS}
-	if got, err := r.Resolve(context.Background(), "ml", trainjobv1alpha1.ModelMountSpec{
+	if got, err := r.Resolve(context.Background(), "ml", trainingv1alpha1.ModelMountSpec{
 		ModelCache: "qwen-foreign", Namespace: testForeignNS,
 	}); err != nil || got.ClaimName != "pvc-secret" {
 		t.Fatalf("allowlisted cross-ns mount failed: (%+v, %v)", got, err)

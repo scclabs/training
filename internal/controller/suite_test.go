@@ -37,11 +37,11 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/adapters/modelhub"
-	"github.com/scclabs/trainjob/internal/adapters/nodehealth"
-	"github.com/scclabs/trainjob/internal/adapters/workspace"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/adapters/modelhub"
+	"github.com/scclabs/training/internal/adapters/nodehealth"
+	"github.com/scclabs/training/internal/adapters/workspace"
+	"github.com/scclabs/training/internal/render"
 )
 
 // testScheme covers everything the controller reads and writes.
@@ -49,7 +49,7 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
-	utilruntime.Must(trainjobv1alpha1.AddToScheme(s))
+	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
 	utilruntime.Must(trainerv1alpha1.AddToScheme(s))
 	// External adapter CRDs are registered as unstructured for unit tests.
 	s.AddKnownTypeWithName(workspace.InstanceTypeGVK, &unstructured.Unstructured{})
@@ -64,7 +64,7 @@ func testScheme(t *testing.T) *runtime.Scheme {
 }
 
 // fixedNow keeps metering math deterministic.
-const testNamespace = "trainjob"
+const testNamespace = "training"
 
 // trainTaskResource is the plural TrainTask resource name, as it appears in the
 // GroupResource of an injected API error.
@@ -76,9 +76,9 @@ var fixedNow = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 // not give one, so it reads as the current task's own round object. A test that
 // wants a leftover object from another TrainTask sets OwnerReferences itself.
 func ownRoundJobs(objs []client.Object) {
-	var owner *trainjobv1alpha1.TrainTask
+	var owner *trainingv1alpha1.TrainTask
 	for _, o := range objs {
-		if tk, ok := o.(*trainjobv1alpha1.TrainTask); ok {
+		if tk, ok := o.(*trainingv1alpha1.TrainTask); ok {
 			owner = tk
 			break
 		}
@@ -101,7 +101,7 @@ func ownRoundJobs(objs []client.Object) {
 			tj.UID = types.UID("uid-job-" + tj.Name)
 		}
 		tj.OwnerReferences = []metav1.OwnerReference{{
-			APIVersion: trainjobv1alpha1.GroupVersion.String(), Kind: testTrainTaskKind,
+			APIVersion: trainingv1alpha1.GroupVersion.String(), Kind: testTrainTaskKind,
 			Name: owner.Name, UID: owner.UID, Controller: new(true),
 		}}
 	}
@@ -109,10 +109,10 @@ func ownRoundJobs(objs []client.Object) {
 
 func withControllerIndexes(b *fake.ClientBuilder) *fake.ClientBuilder {
 	return b.
-		WithIndex(&trainjobv1alpha1.TrainTask{}, WorkerNodeIndexField, ExtractActiveWorkerNodes).
-		WithIndex(&trainjobv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef).
-		WithIndex(&trainjobv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs).
-		WithIndex(&trainjobv1alpha1.TrainTask{}, GroupIndexField, ExtractGroupLabel).
+		WithIndex(&trainingv1alpha1.TrainTask{}, WorkerNodeIndexField, ExtractActiveWorkerNodes).
+		WithIndex(&trainingv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef).
+		WithIndex(&trainingv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs).
+		WithIndex(&trainingv1alpha1.TrainTask{}, GroupIndexField, ExtractGroupLabel).
 		WithIndex(&corev1.Pod{}, PodTaskRoundIndexField, ExtractPodTaskRound).
 		WithIndex(&corev1.Service{}, TaskLabelIndexField, ExtractTaskLabel).
 		WithIndex(&trainerv1alpha1.TrainJob{}, TaskLabelIndexField, ExtractTaskLabel).
@@ -127,7 +127,7 @@ func newReconciler(t *testing.T, objs ...client.Object) (*TrainTaskReconciler, c
 	s := testScheme(t)
 	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
-		WithStatusSubresource(&trainjobv1alpha1.TrainTask{}).
+		WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
 		WithObjects(objs...)).
 		Build()
 	return &TrainTaskReconciler{
@@ -155,9 +155,9 @@ func reconcileOnce(t *testing.T, r *TrainTaskReconciler, name string) ctrl.Resul
 	return res
 }
 
-func getTask(t *testing.T, c client.Client, name string) *trainjobv1alpha1.TrainTask {
+func getTask(t *testing.T, c client.Client, name string) *trainingv1alpha1.TrainTask {
 	t.Helper()
-	var task trainjobv1alpha1.TrainTask
+	var task trainingv1alpha1.TrainTask
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &task); err != nil {
 		t.Fatalf("get task: %v", err)
 	}
@@ -165,25 +165,25 @@ func getTask(t *testing.T, c client.Client, name string) *trainjobv1alpha1.Train
 }
 
 // task builds a TrainTask with a run already in progress at round 2.
-func task(name string, workers, gpus int32) *trainjobv1alpha1.TrainTask {
-	return &trainjobv1alpha1.TrainTask{
+func task(name string, workers, gpus int32) *trainingv1alpha1.TrainTask {
+	return &trainingv1alpha1.TrainTask{
 		Name:              name,
 		Namespace:         testNamespace,
 		UID:               types.UID("uid-" + name),
 		CreationTimestamp: metav1.NewTime(fixedNow.Add(-time.Hour)),
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          "busybox:latest",
 			Command:        []string{"echo hello"},
 			Workers:        workers,
-			Resources:      trainjobv1alpha1.WorkerResources{GPUsPerWorker: gpus, CPU: "4", Memory: "8Gi"},
-			FaultTolerance: trainjobv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 3},
+			Resources:      trainingv1alpha1.WorkerResources{GPUsPerWorker: gpus, CPU: "4", Memory: "8Gi"},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 3},
 			RunID:          1,
 		},
-		Status: trainjobv1alpha1.TrainTaskStatus{
+		Status: trainingv1alpha1.TrainTaskStatus{
 			RunID:   1,
 			Round:   2,
-			Phase:   trainjobv1alpha1.PhaseRunning,
-			Workers: []trainjobv1alpha1.WorkerPod{{Name: name + "-node-0-0", Node: "gn-a"}},
+			Phase:   trainingv1alpha1.PhaseRunning,
+			Workers: []trainingv1alpha1.WorkerPod{{Name: name + "-node-0-0", Node: "gn-a"}},
 		},
 	}
 }

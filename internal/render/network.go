@@ -25,20 +25,20 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 // TaskServices returns ClusterIP Services and status ServiceEndpoints for any
 // exposed container/sidecar ports on the active round.
-func TaskServices(task *trainjobv1alpha1.TrainTask, r Round) ([]*corev1.Service, []trainjobv1alpha1.ServiceEndpoint) {
+func TaskServices(task *trainingv1alpha1.TrainTask, r Round) ([]*corev1.Service, []trainingv1alpha1.ServiceEndpoint) {
 	roles := resolveRoles(task, r)
 	var svcs []*corev1.Service
-	var endpoints []trainjobv1alpha1.ServiceEndpoint
+	var endpoints []trainingv1alpha1.ServiceEndpoint
 
 	for _, rr := range roles {
 		var svcPorts []corev1.ServicePort
-		addPort := func(p trainjobv1alpha1.ContainerPortSpec) {
+		addPort := func(p trainingv1alpha1.ContainerPortSpec) {
 			if !p.Expose {
 				return
 			}
@@ -102,7 +102,7 @@ func TaskServices(task *trainjobv1alpha1.TrainTask, r Round) ([]*corev1.Service,
 			if sp.Protocol == corev1.ProtocolUDP {
 				scheme = "udp"
 			}
-			endpoints = append(endpoints, trainjobv1alpha1.ServiceEndpoint{
+			endpoints = append(endpoints, trainingv1alpha1.ServiceEndpoint{
 				Name:        sp.Name,
 				Role:        rr.name,
 				ServiceName: svcName,
@@ -119,7 +119,7 @@ func TaskServices(task *trainjobv1alpha1.TrainTask, r Round) ([]*corev1.Service,
 // to peer workers of the same TrainTask (plus same-namespace / allowlisted
 // namespace access to explicitly exposed service ports) and blocking egress to
 // link-local and cloud metadata endpoints.
-func TaskNetworkPolicy(task *trainjobv1alpha1.TrainTask, opts ...Options) *networkingv1.NetworkPolicy {
+func TaskNetworkPolicy(task *trainingv1alpha1.TrainTask, opts ...Options) *networkingv1.NetworkPolicy {
 	var opt Options
 	if len(opts) > 0 {
 		opt = opts[0]
@@ -135,7 +135,7 @@ func TaskNetworkPolicy(task *trainjobv1alpha1.TrainTask, opts ...Options) *netwo
 		}},
 	}}
 	var exposedPorts []networkingv1.NetworkPolicyPort
-	addExposed := func(ports []trainjobv1alpha1.ContainerPortSpec) {
+	addExposed := func(ports []trainingv1alpha1.ContainerPortSpec) {
 		for _, p := range ports {
 			if !p.Expose {
 				continue

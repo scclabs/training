@@ -22,16 +22,16 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 const testBusyboxImage = "busybox"
 
-func baseValidTask() *trainjobv1alpha1.TrainTask {
-	return &trainjobv1alpha1.TrainTask{
+func baseValidTask() *trainingv1alpha1.TrainTask {
+	return &trainingv1alpha1.TrainTask{
 		Name:      "demo",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "busybox:1.36",
 			Command: []string{"echo hi"},
 			Workers: 1,
@@ -46,17 +46,17 @@ func TestWebhookNewFeatureValidations(t *testing.T) {
 
 	// 1. Topology mutual exclusion.
 	t1 := baseValidTask()
-	t1.Spec.Topology = &trainjobv1alpha1.TopologySpec{Required: "a", Preferred: "b"}
+	t1.Spec.Topology = &trainingv1alpha1.TopologySpec{Required: "a", Preferred: "b"}
 	if _, err := w.ValidateCreate(ctx, t1); err == nil {
 		t.Fatalf("expected error when both topology.required and preferred are set")
 	}
 
 	// 2. Checkpoint dir must sit under a writable sharedStorage mount.
 	t2 := baseValidTask()
-	t2.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{
+	t2.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
 		{ClaimName: "ro-data", MountPath: testMount, ReadOnly: true},
 	}
-	t2.Spec.Checkpoint = &trainjobv1alpha1.CheckpointSpec{Dir: testMount + "/ckpt"}
+	t2.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: testMount + "/ckpt"}
 	if _, err := w.ValidateCreate(ctx, t2); err == nil {
 		t.Fatalf("expected error when checkpoint.dir is under readOnly storage")
 	}
@@ -67,10 +67,10 @@ func TestWebhookNewFeatureValidations(t *testing.T) {
 
 	// 3. Cross-type mount overlap rejected (configMounts vs scratchMounts).
 	t3 := baseValidTask()
-	t3.Spec.ConfigMounts = []trainjobv1alpha1.ConfigMount{
+	t3.Spec.ConfigMounts = []trainingv1alpha1.ConfigMount{
 		{ConfigMapName: "cm", MountPath: "/opt/cfg"},
 	}
-	t3.Spec.ScratchMounts = []trainjobv1alpha1.ScratchMount{
+	t3.Spec.ScratchMounts = []trainingv1alpha1.ScratchMount{
 		{MountPath: "/opt/cfg/sub"},
 	}
 	if _, err := w.ValidateCreate(ctx, t3); err == nil {
@@ -97,7 +97,7 @@ func TestWebhookNewFeatureValidations(t *testing.T) {
 
 	// 6. InitContainer named "node" rejected.
 	t6 := baseValidTask()
-	t6.Spec.InitContainers = []trainjobv1alpha1.InitContainerSpec{
+	t6.Spec.InitContainers = []trainingv1alpha1.InitContainerSpec{
 		{Name: "node", Image: testBusyboxImage, Command: []string{"true"}},
 	}
 	if _, err := w.ValidateCreate(ctx, t6); err == nil {

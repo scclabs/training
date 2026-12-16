@@ -21,21 +21,21 @@ import (
 	"strings"
 	"testing"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func TestTrainTaskGroupWebhookUpdateWarnings(t *testing.T) {
 	w := &TrainTaskGroupWebhook{}
-	oldGrp := &trainjobv1alpha1.TrainTaskGroup{
+	oldGrp := &trainingv1alpha1.TrainTaskGroup{
 		Name:      "sweep",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image:   "ubuntu:24.04",
 				Command: []string{"echo group"},
 				Workers: 1,
 			},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{
+			Members: []trainingv1alpha1.TrainTaskGroupMember{
 				{Name: "m1"},
 			},
 		},
@@ -44,7 +44,7 @@ func TestTrainTaskGroupWebhookUpdateWarnings(t *testing.T) {
 	// Suspending or adding a member produces no warnings.
 	noWarnGrp := oldGrp.DeepCopy()
 	noWarnGrp.Spec.Suspend = true
-	noWarnGrp.Spec.Members = append(noWarnGrp.Spec.Members, trainjobv1alpha1.TrainTaskGroupMember{Name: "m2"})
+	noWarnGrp.Spec.Members = append(noWarnGrp.Spec.Members, trainingv1alpha1.TrainTaskGroupMember{Name: "m2"})
 	warns, err := w.ValidateUpdate(context.Background(), oldGrp, noWarnGrp)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

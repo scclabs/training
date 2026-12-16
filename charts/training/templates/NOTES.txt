@@ -1,14 +1,14 @@
-TrainJob {{ .Chart.AppVersion }} deployed to namespace {{ .Release.Namespace }}.
+Training {{ .Chart.AppVersion }} deployed to namespace {{ .Release.Namespace }}.
 
 Create a task:
 
-  kubectl apply -f config/samples/trainjob_v1alpha1_traintask.yaml
+  kubectl apply -f config/samples/training_v1alpha1_traintask.yaml
 
 Watch task status:
 
   kubectl -n <namespace> get traintasks -w
 
-Declarative lifecycle control (or use kubectl-trainjob CLI):
+Declarative lifecycle control (or use kubectl-training CLI):
 
   # Stop / resume
   kubectl -n <ns> patch traintask <name> --type=merge -p '{"spec":{"suspend":true}}'

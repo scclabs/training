@@ -41,16 +41,16 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	modelhubadapter "github.com/scclabs/trainjob/internal/adapters/modelhub"
-	nodehealthadapter "github.com/scclabs/trainjob/internal/adapters/nodehealth"
-	workspaceadapter "github.com/scclabs/trainjob/internal/adapters/workspace"
-	"github.com/scclabs/trainjob/internal/controller"
-	"github.com/scclabs/trainjob/internal/core"
-	"github.com/scclabs/trainjob/internal/metrics"
-	"github.com/scclabs/trainjob/internal/render"
-	webhookv1alpha1 "github.com/scclabs/trainjob/internal/webhook/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/validation"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	modelhubadapter "github.com/scclabs/training/internal/adapters/modelhub"
+	nodehealthadapter "github.com/scclabs/training/internal/adapters/nodehealth"
+	workspaceadapter "github.com/scclabs/training/internal/adapters/workspace"
+	"github.com/scclabs/training/internal/controller"
+	"github.com/scclabs/training/internal/core"
+	"github.com/scclabs/training/internal/metrics"
+	"github.com/scclabs/training/internal/render"
+	webhookv1alpha1 "github.com/scclabs/training/internal/webhook/v1alpha1"
+	"github.com/scclabs/training/pkg/validation"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -62,7 +62,7 @@ var (
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 
-	utilruntime.Must(trainjobv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(trainingv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(trainerv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
@@ -146,9 +146,9 @@ func main() {
 		restCfg.Burst = f.KubeAPIBurst
 	}
 
-	leaderID := "trainjob.scclabs.dev"
+	leaderID := "training.scclabs.dev"
 	if f.ShardCount > 1 {
-		leaderID = fmt.Sprintf("trainjob.scclabs.dev-shard-%d", f.ShardID)
+		leaderID = fmt.Sprintf("training.scclabs.dev-shard-%d", f.ShardID)
 	}
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
@@ -175,7 +175,7 @@ func main() {
 	}
 	metrics.RegisterWithCollector(metricsStore)
 
-	taskInformer, infErr := mgr.GetCache().GetInformer(context.Background(), &trainjobv1alpha1.TrainTask{})
+	taskInformer, infErr := mgr.GetCache().GetInformer(context.Background(), &trainingv1alpha1.TrainTask{})
 	if infErr != nil {
 		setupLog.Error(infErr, "Failed to get TrainTask informer for incremental metrics store")
 		os.Exit(1)

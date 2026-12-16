@@ -33,8 +33,8 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 const (
@@ -73,20 +73,20 @@ type roundHandle struct {
 // roundBackend decouples TrainTask lifecycle orchestration from the concrete
 // workload execution engine (Kubeflow Trainer v2 or standalone native JobSet).
 type roundBackend interface {
-	GetRound(ctx context.Context, task *trainjobv1alpha1.TrainTask, round render.Round) (roundHandle, bool, error)
-	RoundExistsDirect(ctx context.Context, task *trainjobv1alpha1.TrainTask, round render.Round) (bool, error)
+	GetRound(ctx context.Context, task *trainingv1alpha1.TrainTask, round render.Round) (roundHandle, bool, error)
+	RoundExistsDirect(ctx context.Context, task *trainingv1alpha1.TrainTask, round render.Round) (bool, error)
 	DeleteForeign(ctx context.Context, h roundHandle) error
-	RoundNameAvailable(ctx context.Context, task *trainjobv1alpha1.TrainTask, round render.Round) (bool, error)
+	RoundNameAvailable(ctx context.Context, task *trainingv1alpha1.TrainTask, round render.Round) (bool, error)
 	CreateRound(
 		ctx context.Context,
-		task, effective *trainjobv1alpha1.TrainTask,
+		task, effective *trainingv1alpha1.TrainTask,
 		round render.Round,
 		opts render.Options,
 		delta *roundMetricDelta,
 	) (roundHandle, error)
-	DeleteRound(ctx context.Context, task *trainjobv1alpha1.TrainTask, round render.Round)
-	DeleteAllOwnedRounds(ctx context.Context, task *trainjobv1alpha1.TrainTask) error
-	ResolveJobSetUID(ctx context.Context, task *trainjobv1alpha1.TrainTask, h roundHandle, round render.Round) (types.UID, error)
+	DeleteRound(ctx context.Context, task *trainingv1alpha1.TrainTask, round render.Round)
+	DeleteAllOwnedRounds(ctx context.Context, task *trainingv1alpha1.TrainTask) error
+	ResolveJobSetUID(ctx context.Context, task *trainingv1alpha1.TrainTask, h roundHandle, round render.Round) (types.UID, error)
 	RegisterWatches(b *builder.Builder) *builder.Builder
 }
 
@@ -104,7 +104,7 @@ type trainerBackend struct {
 
 func (b trainerBackend) GetRound(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) (roundHandle, bool, error) {
 	var tj trainerv1alpha1.TrainJob
@@ -131,7 +131,7 @@ func (b trainerBackend) GetRound(
 
 func (b trainerBackend) RoundExistsDirect(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) (bool, error) {
 	if b.r.APIReader == nil {
@@ -157,7 +157,7 @@ func (b trainerBackend) DeleteForeign(ctx context.Context, h roundHandle) error 
 
 func (b trainerBackend) RoundNameAvailable(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) (bool, error) {
 	name := render.Names(task.Name, round)
@@ -201,7 +201,7 @@ func (b trainerBackend) RoundNameAvailable(
 
 func (b trainerBackend) CreateRound(
 	ctx context.Context,
-	task, effective *trainjobv1alpha1.TrainTask,
+	task, effective *trainingv1alpha1.TrainTask,
 	round render.Round,
 	opts render.Options,
 	delta *roundMetricDelta,
@@ -259,13 +259,13 @@ func (b trainerBackend) CreateRound(
 	}, nil
 }
 
-func (b trainerBackend) DeleteRound(ctx context.Context, task *trainjobv1alpha1.TrainTask, round render.Round) {
+func (b trainerBackend) DeleteRound(ctx context.Context, task *trainingv1alpha1.TrainTask, round render.Round) {
 	name := render.Names(task.Name, round)
 	_ = b.r.Delete(ctx, &trainerv1alpha1.TrainJob{Name: name, Namespace: task.Namespace})
 	_ = b.r.Delete(ctx, &trainerv1alpha1.TrainingRuntime{Name: name, Namespace: task.Namespace})
 }
 
-func (b trainerBackend) DeleteAllOwnedRounds(ctx context.Context, task *trainjobv1alpha1.TrainTask) error {
+func (b trainerBackend) DeleteAllOwnedRounds(ctx context.Context, task *trainingv1alpha1.TrainTask) error {
 	tjs, err := b.r.listTaskTrainJobs(ctx, task)
 	if err != nil {
 		return err
@@ -295,7 +295,7 @@ func (b trainerBackend) DeleteAllOwnedRounds(ctx context.Context, task *trainjob
 
 func (b trainerBackend) ResolveJobSetUID(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	h roundHandle,
 	round render.Round,
 ) (types.UID, error) {
@@ -328,7 +328,7 @@ type jobSetBackend struct {
 
 func (b jobSetBackend) GetRound(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) (roundHandle, bool, error) {
 	var js jobsetv1alpha2.JobSet
@@ -355,7 +355,7 @@ func (b jobSetBackend) GetRound(
 
 func (b jobSetBackend) RoundExistsDirect(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) (bool, error) {
 	if b.r.APIReader == nil {
@@ -381,7 +381,7 @@ func (b jobSetBackend) DeleteForeign(ctx context.Context, h roundHandle) error {
 
 func (b jobSetBackend) RoundNameAvailable(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) (bool, error) {
 	name := render.Names(task.Name, round)
@@ -394,7 +394,7 @@ func (b jobSetBackend) RoundNameAvailable(
 
 func (b jobSetBackend) CreateRound(
 	ctx context.Context,
-	task, effective *trainjobv1alpha1.TrainTask,
+	task, effective *trainingv1alpha1.TrainTask,
 	round render.Round,
 	opts render.Options,
 	delta *roundMetricDelta,
@@ -434,12 +434,12 @@ func (b jobSetBackend) CreateRound(
 	}, nil
 }
 
-func (b jobSetBackend) DeleteRound(ctx context.Context, task *trainjobv1alpha1.TrainTask, round render.Round) {
+func (b jobSetBackend) DeleteRound(ctx context.Context, task *trainingv1alpha1.TrainTask, round render.Round) {
 	name := render.Names(task.Name, round)
 	_ = b.r.Delete(ctx, &jobsetv1alpha2.JobSet{Name: name, Namespace: task.Namespace})
 }
 
-func (b jobSetBackend) DeleteAllOwnedRounds(ctx context.Context, task *trainjobv1alpha1.TrainTask) error {
+func (b jobSetBackend) DeleteAllOwnedRounds(ctx context.Context, task *trainingv1alpha1.TrainTask) error {
 	jss, err := b.r.listTaskJobSets(ctx, task)
 	if err != nil {
 		return err
@@ -457,7 +457,7 @@ func (b jobSetBackend) DeleteAllOwnedRounds(ctx context.Context, task *trainjobv
 
 func (b jobSetBackend) ResolveJobSetUID(
 	_ context.Context,
-	_ *trainjobv1alpha1.TrainTask,
+	_ *trainingv1alpha1.TrainTask,
 	h roundHandle,
 	_ render.Round,
 ) (types.UID, error) {
@@ -488,9 +488,9 @@ func jobSetOutcome(js *jobsetv1alpha2.JobSet) (bool, string) {
 		}
 		switch c.Type {
 		case string(jobsetv1alpha2.JobSetCompleted):
-			return true, trainjobv1alpha1.ReasonSucceeded
+			return true, trainingv1alpha1.ReasonSucceeded
 		case string(jobsetv1alpha2.JobSetFailed):
-			return true, trainjobv1alpha1.ReasonExitCode
+			return true, trainingv1alpha1.ReasonExitCode
 		}
 	}
 	return false, ""

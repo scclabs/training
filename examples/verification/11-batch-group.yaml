@@ -3,7 +3,7 @@
 #   - 模板 autoRestart=false、gpusPerWorker=0 不被成员覆盖结构体默认值污染
 #   - maxParallelism=1 严格串行执行
 #   - m1 成功，m2 失败后 failFast=true 立即终止组（Failed），不再启动 m3。
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTaskGroup
 metadata:
   name: verify-batch-group

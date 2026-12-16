@@ -28,7 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 const (
@@ -83,13 +83,13 @@ func (p *TelemetryProber) sweepOnce(ctx context.Context) {
 		return
 	}
 	now := p.now()
-	var tasks trainjobv1alpha1.TrainTaskList
+	var tasks trainingv1alpha1.TrainTaskList
 	if err := p.Client.List(ctx, &tasks); err != nil {
 		log.FromContext(ctx).V(1).Info("TelemetryProber failed to list TrainTasks", "err", err)
 		return
 	}
 
-	var candidates []*trainjobv1alpha1.TrainTask
+	var candidates []*trainingv1alpha1.TrainTask
 	needGPU := false
 	for i := range tasks.Items {
 		tk := &tasks.Items[i]
@@ -97,7 +97,7 @@ func (p *TelemetryProber) sweepOnce(ctx context.Context) {
 			continue
 		}
 		cfg := tk.Spec.FaultTolerance.StallDetection
-		if tk.Status.Phase != trainjobv1alpha1.PhaseRunning || cfg == nil || !cfg.Enabled {
+		if tk.Status.Phase != trainingv1alpha1.PhaseRunning || cfg == nil || !cfg.Enabled {
 			p.tracker.delete(tk.Namespace + "/" + tk.Name)
 			continue
 		}
@@ -129,7 +129,7 @@ func (p *TelemetryProber) sweepOnce(ctx context.Context) {
 	})
 }
 
-func (p *TelemetryProber) probeTask(ctx context.Context, tk *trainjobv1alpha1.TrainTask, now time.Time) {
+func (p *TelemetryProber) probeTask(ctx context.Context, tk *trainingv1alpha1.TrainTask, now time.Time) {
 	taskKey := tk.Namespace + "/" + tk.Name
 	roundKey := fmt.Sprintf("%d-%d", tk.Spec.RunID, tk.Status.Round)
 	prev, hadPrev := p.tracker.get(taskKey, roundKey)
@@ -168,7 +168,7 @@ func (p *TelemetryProber) probeTask(ctx context.Context, tk *trainjobv1alpha1.Tr
 }
 
 // Snapshot returns the latest asynchronous probe outcome in O(1) without blocking Reconcile.
-func (p *TelemetryProber) Snapshot(task *trainjobv1alpha1.TrainTask) stallOutcome {
+func (p *TelemetryProber) Snapshot(task *trainingv1alpha1.TrainTask) stallOutcome {
 	taskKey := task.Namespace + "/" + task.Name
 	roundKey := fmt.Sprintf("%d-%d", task.Spec.RunID, task.Status.Round)
 	entry, ok := p.tracker.get(taskKey, roundKey)
@@ -178,13 +178,13 @@ func (p *TelemetryProber) Snapshot(task *trainjobv1alpha1.TrainTask) stallOutcom
 	out := stallOutcome{gpuRecovered: entry.gpuRecovered}
 	if entry.logStalled {
 		out.detected = true
-		out.reason = trainjobv1alpha1.ReasonStallDetected
+		out.reason = trainingv1alpha1.ReasonStallDetected
 		out.summary = entry.logSummary
 		return out
 	}
 	if entry.gpuIdle {
 		out.detected = true
-		out.reason = trainjobv1alpha1.ReasonGPUIdleDetected
+		out.reason = trainingv1alpha1.ReasonGPUIdleDetected
 		out.summary = entry.gpuSummary
 		return out
 	}
@@ -195,7 +195,7 @@ func (p *TelemetryProber) Snapshot(task *trainjobv1alpha1.TrainTask) stallOutcom
 // or falls back to synchronous evaluation for direct unit-test injection.
 func (r *TrainTaskReconciler) evaluateStall(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	pods []corev1.Pod,
 	now time.Time,
 ) stallOutcome {
@@ -235,7 +235,7 @@ func (r *TrainTaskReconciler) evaluateStall(
 			r.stall.delete(taskKey)
 		}
 		out.detected = true
-		out.reason = trainjobv1alpha1.ReasonStallDetected
+		out.reason = trainingv1alpha1.ReasonStallDetected
 		out.summary = entry.logSummary
 		return out
 	}
@@ -244,7 +244,7 @@ func (r *TrainTaskReconciler) evaluateStall(
 			r.stall.delete(taskKey)
 		}
 		out.detected = true
-		out.reason = trainjobv1alpha1.ReasonGPUIdleDetected
+		out.reason = trainingv1alpha1.ReasonGPUIdleDetected
 		out.summary = entry.gpuSummary
 		return out
 	}

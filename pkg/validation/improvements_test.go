@@ -22,20 +22,20 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func TestValidateNewFieldsAndImmutability(t *testing.T) {
-	base := &trainjobv1alpha1.TrainTask{
+	base := &trainingv1alpha1.TrainTask{
 		Name:      "val-new",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:           "pytorch/pytorch:2.4.0",
 			ImagePullPolicy: corev1.PullIfNotPresent,
 			Command:         []string{"python train.py"},
 			Workers:         1,
 			RunID:           1,
-			Resources: trainjobv1alpha1.WorkerResources{
+			Resources: trainingv1alpha1.WorkerResources{
 				CPU:              "4",
 				Memory:           "16Gi",
 				EphemeralStorage: "100Gi",
@@ -43,7 +43,7 @@ func TestValidateNewFieldsAndImmutability(t *testing.T) {
 			PodAnnotations: map[string]string{
 				"prometheus.io/scrape": "true",
 			},
-			DatasetMounts: []trainjobv1alpha1.DatasetMountSpec{{
+			DatasetMounts: []trainingv1alpha1.DatasetMountSpec{{
 				Name:             "ds1",
 				URI:              "s3://bucket/path",
 				VolumeAttributes: map[string]string{"bucketName": "bucket"},
@@ -83,7 +83,7 @@ func TestValidateNewFieldsAndImmutability(t *testing.T) {
 
 	// VolumeAttributes rejected on PVC datasetMount.
 	badDS := base.DeepCopy()
-	badDS.Spec.DatasetMounts = []trainjobv1alpha1.DatasetMountSpec{{
+	badDS.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{{
 		Name:             "pvc-ds",
 		ClaimName:        "my-pvc",
 		VolumeAttributes: map[string]string{"a": "b"},

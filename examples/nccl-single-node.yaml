@@ -1,11 +1,11 @@
 # Single node, 8 GPUs: proves the whole path — Kueue admission (when a queue is
 # configured), worker rendering, GPU/NCCL inside the container, metering and the
 # dashboard.
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: nccl-single
-  namespace: trainjob-demo
+  namespace: training-demo
 spec:
   description: 单机 8 卡 NCCL all_reduce 基准
   image: mir.blsc.cn/library/coreweave/nccl-tests:12.9.1-devel-ubuntu22.04-nccl2.27.6-1-7c12c62

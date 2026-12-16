@@ -19,7 +19,7 @@ package batch
 import (
 	"testing"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func FuzzExpandGroup(f *testing.F) {
@@ -27,20 +27,20 @@ func FuzzExpandGroup(f *testing.F) {
 	f.Add("a-long-group-name", "trial-01", "python train.py", "/dev/shm/bad")
 	f.Add("grp", "../escape", "echo", "/models/x")
 	f.Fuzz(func(_ *testing.T, grpName, memberName, cmd, mountPath string) {
-		grp := &trainjobv1alpha1.TrainTaskGroup{
+		grp := &trainingv1alpha1.TrainTaskGroup{
 			Name:      grpName,
 			Namespace: "ml",
-			Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-				Template: trainjobv1alpha1.TrainTaskSpec{
+			Spec: trainingv1alpha1.TrainTaskGroupSpec{
+				Template: trainingv1alpha1.TrainTaskSpec{
 					Image:   "busybox:1.36",
 					Command: []string{cmd},
 					Workers: 1,
-					SharedStorage: []trainjobv1alpha1.StorageMount{{
+					SharedStorage: []trainingv1alpha1.StorageMount{{
 						ClaimName: "pvc",
 						MountPath: mountPath,
 					}},
 				},
-				Members: []trainjobv1alpha1.TrainTaskGroupMember{{Name: memberName}},
+				Members: []trainingv1alpha1.TrainTaskGroupMember{{Name: memberName}},
 			},
 		}
 		_, _ = ExpandGroup(grp)

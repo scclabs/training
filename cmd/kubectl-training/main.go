@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command kubectl-trainjob is a standalone kubectl plugin for managing TrainTask
+// Command kubectl-training is a standalone kubectl plugin for managing TrainTask
 // resources via declarative spec operations and standard Kubernetes Pod conversion.
 package main
 
@@ -39,9 +39,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 func main() {
@@ -88,7 +88,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 
 func parseSubcmdFlags(subcmd string, args []string, stderr io.Writer) (cliOptions, []string, error) {
 	var opts cliOptions
-	fs := flag.NewFlagSet("kubectl-trainjob "+subcmd, flag.ContinueOnError)
+	fs := flag.NewFlagSet("kubectl-training "+subcmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
 	fs.StringVar(&opts.namespace, "n", "", "Kubernetes namespace")
@@ -135,33 +135,33 @@ func dispatchSubcmd(
 		return cmdList(ctx, c, ns, stdout, time.Now())
 	case "stop":
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: kubectl trainjob stop <name> [-n namespace]")
+			return fmt.Errorf("usage: kubectl training stop <name> [-n namespace]")
 		}
 		return cmdStop(ctx, c, ns, pos[0], stdout)
 	case "continue":
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: kubectl trainjob continue <name> [-n namespace]")
+			return fmt.Errorf("usage: kubectl training continue <name> [-n namespace]")
 		}
 		return cmdContinue(ctx, c, ns, pos[0], strconv.FormatInt(time.Now().UnixNano(), 10), stdout)
 	case "rerun":
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: kubectl trainjob rerun <name> [-n namespace]")
+			return fmt.Errorf("usage: kubectl training rerun <name> [-n namespace]")
 		}
 		return cmdRerun(ctx, c, ns, pos[0], stdout)
 	case "release-debug":
 		if len(pos) < 1 {
-			return fmt.Errorf("usage: kubectl trainjob release-debug <name> [-n namespace]")
+			return fmt.Errorf("usage: kubectl training release-debug <name> [-n namespace]")
 		}
 		return cmdReleaseDebug(ctx, c, ns, pos[0], stdout)
 	case "exclude-node", "report-node":
 		if len(pos) < 2 {
-			return fmt.Errorf("usage: kubectl trainjob exclude-node <name> <node-name> [-n namespace]")
+			return fmt.Errorf("usage: kubectl training exclude-node <name> <node-name> [-n namespace]")
 		}
 		return cmdExcludeNode(ctx, c, ns, pos[0], pos[1], stdout)
 	case "report-worker":
 		if len(pos) < 2 {
 			return fmt.Errorf(
-				"usage: kubectl trainjob report-worker <name> <worker-index> [--role name] [-n namespace]",
+				"usage: kubectl training report-worker <name> <worker-index> [--role name] [-n namespace]",
 			)
 		}
 		idx, err := strconv.Atoi(pos[1])
@@ -172,14 +172,14 @@ func dispatchSubcmd(
 	case "logs":
 		if len(pos) < 1 {
 			return fmt.Errorf(
-				"usage: kubectl trainjob logs <name> [--role name] [--rank 0] [-f] [-n namespace]",
+				"usage: kubectl training logs <name> [--role name] [--rank 0] [-f] [-n namespace]",
 			)
 		}
 		return cmdLogs(ctx, c, kubeClient, ns, pos[0], opts.role, opts.rank, opts.follow, opts.tailLines, stdout)
 	case "from-pod":
 		if len(pos) < 1 {
 			return fmt.Errorf(
-				"usage: kubectl trainjob from-pod <pod> [--name task] [--command '...'] [--workers 1] [-n ns]",
+				"usage: kubectl training from-pod <pod> [--name task] [--command '...'] [--workers 1] [-n ns]",
 			)
 		}
 		return cmdFromPod(
@@ -206,7 +206,7 @@ func buildClients(kubeconfig string) (client.Client, kubernetes.Interface, strin
 	}
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
-	_ = trainjobv1alpha1.AddToScheme(scheme)
+	_ = trainingv1alpha1.AddToScheme(scheme)
 	c, err := client.New(restCfg, client.Options{Scheme: scheme})
 	if err != nil {
 		return nil, nil, "", err
@@ -219,7 +219,7 @@ func buildClients(kubeconfig string) (client.Client, kubernetes.Interface, strin
 }
 
 func cmdList(ctx context.Context, c client.Client, namespace string, out io.Writer, now time.Time) error {
-	var list trainjobv1alpha1.TrainTaskList
+	var list trainingv1alpha1.TrainTaskList
 	var opts []client.ListOption
 	if namespace != "" {
 		opts = append(opts, client.InNamespace(namespace))
@@ -248,7 +248,7 @@ func cmdList(ctx context.Context, c client.Client, namespace string, out io.Writ
 	return tw.Flush()
 }
 
-func displayTaskGPUs(t *trainjobv1alpha1.TrainTask, workers int32) int32 {
+func displayTaskGPUs(t *trainingv1alpha1.TrainTask, workers int32) int32 {
 	if t.Status.ResolvedTotalGPUs > 0 {
 		return t.Status.ResolvedTotalGPUs
 	}
@@ -264,7 +264,7 @@ func displayTaskGPUs(t *trainjobv1alpha1.TrainTask, workers int32) int32 {
 }
 
 func cmdStop(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
-	var task trainjobv1alpha1.TrainTask
+	var task trainingv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
@@ -273,29 +273,29 @@ func cmdStop(ctx context.Context, c client.Client, namespace, name string, out i
 	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(out, "traintask.trainjob.scclabs.dev/%s suspended\n", name)
+	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s suspended\n", name)
 	return nil
 }
 
 func cmdContinue(ctx context.Context, c client.Client, namespace, name, token string, out io.Writer) error {
-	var task trainjobv1alpha1.TrainTask
+	var task trainingv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
 	orig := task.DeepCopy()
 	task.Spec.Suspend = false
-	if task.Status.Phase.IsTerminal() && task.Status.Phase != trainjobv1alpha1.PhaseStopped {
+	if task.Status.Phase.IsTerminal() && task.Status.Phase != trainingv1alpha1.PhaseStopped {
 		task.Spec.ResumeToken = token
 	}
 	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(out, "traintask.trainjob.scclabs.dev/%s continued\n", name)
+	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s continued\n", name)
 	return nil
 }
 
 func cmdRerun(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
-	var task trainjobv1alpha1.TrainTask
+	var task trainingv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
@@ -308,29 +308,29 @@ func cmdRerun(ctx context.Context, c client.Client, namespace, name string, out 
 	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(out, "traintask.trainjob.scclabs.dev/%s rerun scheduled (runID=%d)\n", name, task.Spec.RunID)
+	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s rerun scheduled (runID=%d)\n", name, task.Spec.RunID)
 	return nil
 }
 
 func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
-	var task trainjobv1alpha1.TrainTask
+	var task trainingv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
 	orig := task.DeepCopy()
 	if task.Spec.Debug == nil {
-		task.Spec.Debug = &trainjobv1alpha1.DebugSpec{}
+		task.Spec.Debug = &trainingv1alpha1.DebugSpec{}
 	}
 	task.Spec.Debug.Release = true
 	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(out, "traintask.trainjob.scclabs.dev/%s debug hold released\n", name)
+	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s debug hold released\n", name)
 	return nil
 }
 
 func cmdExcludeNode(ctx context.Context, c client.Client, namespace, name, nodeName string, out io.Writer) error {
-	var task trainjobv1alpha1.TrainTask
+	var task trainingv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
@@ -341,14 +341,14 @@ func cmdExcludeNode(ctx context.Context, c client.Client, namespace, name, nodeN
 	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(out, "traintask.trainjob.scclabs.dev/%s excluded node %s\n", name, nodeName)
+	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s excluded node %s\n", name, nodeName)
 	return nil
 }
 
 func cmdReportWorker(
 	ctx context.Context, c client.Client, namespace, name, role string, workerIndex int, out io.Writer,
 ) error {
-	var task trainjobv1alpha1.TrainTask
+	var task trainingv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
@@ -375,7 +375,7 @@ func cmdLogs(
 	ctx context.Context, c client.Client, kc kubernetes.Interface,
 	namespace, name, role string, rank int, follow bool, tailLines int64, out io.Writer,
 ) error {
-	var task trainjobv1alpha1.TrainTask
+	var task trainingv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
@@ -457,10 +457,10 @@ func cmdFromPod(
 			pvcByVol[v.Name] = v.PersistentVolumeClaim.ClaimName
 		}
 	}
-	var storage []trainjobv1alpha1.StorageMount
+	var storage []trainingv1alpha1.StorageMount
 	for _, vm := range main.VolumeMounts {
 		if claim, ok := pvcByVol[vm.Name]; ok && vm.MountPath != "" {
-			storage = append(storage, trainjobv1alpha1.StorageMount{
+			storage = append(storage, trainingv1alpha1.StorageMount{
 				ClaimName: claim,
 				MountPath: vm.MountPath,
 				ReadOnly:  vm.ReadOnly,
@@ -476,8 +476,8 @@ func cmdFromPod(
 	)
 }
 
-func extractPodResources(req corev1.ResourceRequirements) trainjobv1alpha1.WorkerResources {
-	var out trainjobv1alpha1.WorkerResources
+func extractPodResources(req corev1.ResourceRequirements) trainingv1alpha1.WorkerResources {
+	var out trainingv1alpha1.WorkerResources
 	pick := func(name corev1.ResourceName) (string, int64, bool) {
 		if q, ok := req.Limits[name]; ok && !q.IsZero() {
 			return q.String(), q.Value(), true
@@ -502,8 +502,8 @@ func extractPodResources(req corev1.ResourceRequirements) trainjobv1alpha1.Worke
 func writeGeneratedTask(
 	sourceDesc, namespace, srcName, taskName, image, commandStr, workingDir, queueName string,
 	workers int32,
-	res trainjobv1alpha1.WorkerResources,
-	storage []trainjobv1alpha1.StorageMount,
+	res trainingv1alpha1.WorkerResources,
+	storage []trainingv1alpha1.StorageMount,
 	out io.Writer,
 ) error {
 	if taskName == "" {
@@ -513,13 +513,13 @@ func writeGeneratedTask(
 	if queueName != "" {
 		labels = map[string]string{render.QueueNameLabel: queueName}
 	}
-	task := &trainjobv1alpha1.TrainTask{
-		APIVersion: trainjobv1alpha1.GroupVersion.String(),
+	task := &trainingv1alpha1.TrainTask{
+		APIVersion: trainingv1alpha1.GroupVersion.String(),
 		Kind:       "TrainTask",
 		Name:       taskName,
 		Namespace:  namespace,
 		Labels:     labels,
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Description:   "Generated from " + sourceDesc,
 			Image:         image,
 			Command:       []string{commandStr},
@@ -527,7 +527,7 @@ func writeGeneratedTask(
 			Resources:     res,
 			WorkingDir:    workingDir,
 			SharedStorage: storage,
-			FaultTolerance: trainjobv1alpha1.FaultTolerance{
+			FaultTolerance: trainingv1alpha1.FaultTolerance{
 				AutoRestart: true,
 				MaxRestarts: 10,
 			},
@@ -543,18 +543,18 @@ func writeGeneratedTask(
 
 func printUsage(out io.Writer) {
 	lines := []string{
-		"kubectl-trainjob — Manage TrainTask workloads declaratively",
+		"kubectl-training — Manage TrainTask workloads declaratively",
 		"",
 		"Usage:",
-		"  kubectl trainjob list [-n namespace | -A]",
-		"  kubectl trainjob stop <name> [-n namespace]",
-		"  kubectl trainjob continue <name> [-n namespace]",
-		"  kubectl trainjob rerun <name> [-n namespace]",
-		"  kubectl trainjob release-debug <name> [-n namespace]",
-		"  kubectl trainjob exclude-node <name> <node-name> [-n namespace]",
-		"  kubectl trainjob report-worker <name> <worker-index> [--role name] [-n namespace]",
-		"  kubectl trainjob logs <name> [--role name] [--rank 0] [-f] [--tail 200] [-n namespace]",
-		"  kubectl trainjob from-pod <pod> [--name task] [--command '...'] [--workers 1] [-n namespace]",
+		"  kubectl training list [-n namespace | -A]",
+		"  kubectl training stop <name> [-n namespace]",
+		"  kubectl training continue <name> [-n namespace]",
+		"  kubectl training rerun <name> [-n namespace]",
+		"  kubectl training release-debug <name> [-n namespace]",
+		"  kubectl training exclude-node <name> <node-name> [-n namespace]",
+		"  kubectl training report-worker <name> <worker-index> [--role name] [-n namespace]",
+		"  kubectl training logs <name> [--role name] [--rank 0] [-f] [--tail 200] [-n namespace]",
+		"  kubectl training from-pod <pod> [--name task] [--command '...'] [--workers 1] [-n namespace]",
 	}
 	_, _ = fmt.Fprintln(out, strings.Join(lines, "\n"))
 }

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-dst="charts/trainjob/templates/crd.yaml"
+dst="charts/training/templates/crd.yaml"
 crds=(
-  "config/crd/bases/trainjob.scclabs.dev_traintasks.yaml:traintasks.trainjob.scclabs.dev"
-  "config/crd/bases/trainjob.scclabs.dev_traintaskgroups.yaml:traintaskgroups.trainjob.scclabs.dev"
+  "config/crd/bases/training.scclabs.dev_traintasks.yaml:traintasks.training.scclabs.dev"
+  "config/crd/bases/training.scclabs.dev_traintaskgroups.yaml:traintaskgroups.training.scclabs.dev"
 )
 
 {
@@ -25,8 +25,8 @@ kind: CustomResourceDefinition
 metadata:
   name: ${crd_name}
   labels:
-    app.kubernetes.io/name: trainjob
-    app.kubernetes.io/part-of: trainjob
+    app.kubernetes.io/name: training
+    app.kubernetes.io/part-of: training
   annotations:
     controller-gen.kubebuilder.io/version: ${ver}
     {{- if .Values.crds.keep }}

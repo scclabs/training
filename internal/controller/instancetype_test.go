@@ -29,9 +29,9 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/adapters/workspace"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/adapters/workspace"
+	"github.com/scclabs/training/internal/render"
 )
 
 const (
@@ -44,9 +44,9 @@ const (
 )
 
 // freshTask is a TrainTask that has not started a round yet.
-func freshTask(name string, workers, gpus int32) *trainjobv1alpha1.TrainTask {
+func freshTask(name string, workers, gpus int32) *trainingv1alpha1.TrainTask {
 	tk := task(name, workers, gpus)
-	tk.Status = trainjobv1alpha1.TrainTaskStatus{RunID: 1, Round: 1}
+	tk.Status = trainingv1alpha1.TrainTaskStatus{RunID: 1, Round: 1}
 	return tk
 }
 
@@ -148,7 +148,7 @@ func TestInstanceTypeRefSeedsWorkerShape(t *testing.T) {
 	if got.Spec.Resources.CPU != "4" || got.Spec.Resources.GPUsPerWorker != 1 {
 		t.Fatalf("stored spec = %+v, want the user's bytes untouched", got.Spec.Resources)
 	}
-	if got.Status.Phase != trainjobv1alpha1.PhaseStarting && got.Status.Phase != trainjobv1alpha1.PhaseQueued {
+	if got.Status.Phase != trainingv1alpha1.PhaseStarting && got.Status.Phase != trainingv1alpha1.PhaseQueued {
 		t.Fatalf("phase = %q, want the task to start", got.Status.Phase)
 	}
 }
@@ -189,7 +189,7 @@ func TestInstanceTypeRefMissingHoldsTask(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase == trainjobv1alpha1.PhaseStarting || got.Status.StartedRound != 0 {
+	if got.Status.Phase == trainingv1alpha1.PhaseStarting || got.Status.StartedRound != 0 {
 		t.Fatalf("phase = %q startedRound = %d, want the task held", got.Status.Phase, got.Status.StartedRound)
 	}
 	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionInstanceTypeReady)

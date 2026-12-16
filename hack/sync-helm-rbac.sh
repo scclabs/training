@@ -2,9 +2,9 @@
 set -euo pipefail
 
 src="config/rbac/role.yaml"
-dst="charts/trainjob/templates/rbac.yaml"
+dst="charts/training/templates/rbac.yaml"
 
-# Regenerate charts/trainjob/templates/rbac.yaml from controller-gen's
+# Regenerate charts/training/templates/rbac.yaml from controller-gen's
 # config/rbac/role.yaml, wrapping optional external/feature API groups in Helm
 # conditionals so standalone installs grant strictly minimal core permissions.
 python3 - "$src" "$dst" <<'PYEOF'
@@ -62,9 +62,9 @@ header = """{{- if .Values.rbac.create }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ printf "%s-manager" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-manager" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 rules:
 """
 
@@ -72,25 +72,25 @@ footer = """---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ printf "%s-manager" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-manager" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ printf "%s-manager" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-manager" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "trainjob.serviceAccountName" . }}
+    name: {{ include "training.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ printf "%s-leader-election" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-leader-election" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
@@ -102,17 +102,17 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ printf "%s-leader-election" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-leader-election" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ printf "%s-leader-election" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-leader-election" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "trainjob.serviceAccountName" . }}
+    name: {{ include "training.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
 """
@@ -123,7 +123,7 @@ PYEOF
 
 # Mirror metrics-auth TokenReview/SubjectAccessReview RBAC into Helm chart.
 metrics_src="config/rbac/metrics_auth_role.yaml"
-metrics_dst="charts/trainjob/templates/metrics-auth-rbac.yaml"
+metrics_dst="charts/training/templates/metrics-auth-rbac.yaml"
 metrics_rules="$(sed -n '/^rules:/,$p' "$metrics_src" | tail -n +2 | sed 's/^/  /')"
 
 {
@@ -132,9 +132,9 @@ metrics_rules="$(sed -n '/^rules:/,$p' "$metrics_src" | tail -n +2 | sed 's/^/  
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ printf "%s-metrics-auth" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-metrics-auth" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 rules:
 EOF
   printf '%s\n' "$metrics_rules"
@@ -143,16 +143,16 @@ EOF
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ printf "%s-metrics-auth" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-metrics-auth" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ printf "%s-metrics-auth" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-metrics-auth" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "trainjob.serviceAccountName" . }}
+    name: {{ include "training.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
 EOF

@@ -26,22 +26,22 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 const maxFailureSummaryLen = 1024
 
-func (r *TrainTaskReconciler) updateStartingStep(task *trainjobv1alpha1.TrainTask, pods []corev1.Pod) {
-	step := trainjobv1alpha1.StepAllocatingResources
+func (r *TrainTaskReconciler) updateStartingStep(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) {
+	step := trainingv1alpha1.StepAllocatingResources
 	for i := range pods {
 		p := &pods[i]
 		switch p.Status.Phase {
 		case corev1.PodPending:
 			for _, ics := range p.Status.InitContainerStatuses {
 				if ics.Name == render.PreflightContainerName && (ics.State.Running != nil || ics.State.Waiting != nil) {
-					step = laterStep(step, trainjobv1alpha1.StepPreflightCheck)
+					step = laterStep(step, trainingv1alpha1.StepPreflightCheck)
 				}
 			}
 			for _, cs := range p.Status.ContainerStatuses {
@@ -53,21 +53,21 @@ func (r *TrainTaskReconciler) updateStartingStep(task *trainjobv1alpha1.TrainTas
 				case reason == "ContainerCreating",
 					reason == "CreateContainerConfigError",
 					reason == "CreateContainerError":
-					step = laterStep(step, trainjobv1alpha1.StepMountingStorage)
+					step = laterStep(step, trainingv1alpha1.StepMountingStorage)
 				case strings.Contains(reason, "ImagePull") || reason == "ErrImagePull":
-					step = laterStep(step, trainjobv1alpha1.StepPullingImage)
+					step = laterStep(step, trainingv1alpha1.StepPullingImage)
 				default:
-					step = laterStep(step, trainjobv1alpha1.StepStartingContainers)
+					step = laterStep(step, trainingv1alpha1.StepStartingContainers)
 				}
 			}
 			for _, cond := range p.Status.Conditions {
 				if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse &&
 					cond.Reason == corev1.PodReasonUnschedulable {
-					step = trainjobv1alpha1.StepAllocatingResources
+					step = trainingv1alpha1.StepAllocatingResources
 				}
 			}
 		case corev1.PodRunning:
-			step = laterStep(step, trainjobv1alpha1.StepStartingContainers)
+			step = laterStep(step, trainingv1alpha1.StepStartingContainers)
 		}
 	}
 	task.Status.StartingStep = step
@@ -75,11 +75,11 @@ func (r *TrainTaskReconciler) updateStartingStep(task *trainjobv1alpha1.TrainTas
 }
 
 var startingStepOrder = map[string]int{
-	trainjobv1alpha1.StepAllocatingResources: 0,
-	trainjobv1alpha1.StepMountingStorage:     1,
-	trainjobv1alpha1.StepPullingImage:        2,
-	trainjobv1alpha1.StepPreflightCheck:      3,
-	trainjobv1alpha1.StepStartingContainers:  4,
+	trainingv1alpha1.StepAllocatingResources: 0,
+	trainingv1alpha1.StepMountingStorage:     1,
+	trainingv1alpha1.StepPullingImage:        2,
+	trainingv1alpha1.StepPreflightCheck:      3,
+	trainingv1alpha1.StepStartingContainers:  4,
 }
 
 func laterStep(cur, next string) string {
@@ -91,7 +91,7 @@ func laterStep(cur, next string) string {
 
 func (r *TrainTaskReconciler) detectStartupFailure(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	pods []corev1.Pod,
 	now time.Time,
@@ -115,9 +115,9 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 				if p.Spec.NodeName != "" {
 					r.excludeNode(task, p.Spec.NodeName, delta)
 					r.reportSuspectedNode(ctx, task, round, p.Spec.NodeName,
-						"trainjob", "PreflightCheckFailed", redacted)
+						"training", "PreflightCheckFailed", redacted)
 				}
-				return trainjobv1alpha1.ReasonPreflightFailed
+				return trainingv1alpha1.ReasonPreflightFailed
 			}
 		}
 	}
@@ -132,7 +132,7 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 			if msg := waitingStartupError(ics); msg != "" {
 				task.Status.LastFailureSummary = naming.RedactSecrets(truncateSummary(msg))
 				task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
-				return trainjobv1alpha1.ReasonStartupCheckFailed
+				return trainingv1alpha1.ReasonStartupCheckFailed
 			}
 			if ics.Name != render.PreflightContainerName && !isNativeSidecar(task, ics.Name) {
 				if term := ics.State.Terminated; term != nil && term.ExitCode != 0 {
@@ -142,7 +142,7 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 					}
 					task.Status.LastFailureSummary = naming.RedactSecrets(truncateSummary(msg))
 					task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
-					return trainjobv1alpha1.ReasonStartupCheckFailed
+					return trainingv1alpha1.ReasonStartupCheckFailed
 				}
 			}
 		}
@@ -150,7 +150,7 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 			if msg := waitingStartupError(cs); msg != "" {
 				task.Status.LastFailureSummary = naming.RedactSecrets(truncateSummary(msg))
 				task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
-				return trainjobv1alpha1.ReasonStartupCheckFailed
+				return trainingv1alpha1.ReasonStartupCheckFailed
 			}
 		}
 	}
@@ -169,10 +169,10 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 			if pods[i].Spec.NodeName != "" && !podReady(&pods[i]) {
 				r.excludeNode(task, pods[i].Spec.NodeName, delta)
 				r.reportSuspectedNode(ctx, task, round, pods[i].Spec.NodeName,
-					"trainjob", "StartupTimeout", "worker pod failed to become Ready within startup timeout")
+					"training", "StartupTimeout", "worker pod failed to become Ready within startup timeout")
 			}
 		}
-		return trainjobv1alpha1.ReasonStartupCheckFailed
+		return trainingv1alpha1.ReasonStartupCheckFailed
 	}
 	return ""
 }
@@ -191,7 +191,7 @@ func waitingStartupError(cs corev1.ContainerStatus) string {
 	return ""
 }
 
-func isNativeSidecar(task *trainjobv1alpha1.TrainTask, containerName string) bool {
+func isNativeSidecar(task *trainingv1alpha1.TrainTask, containerName string) bool {
 	for i := range task.Spec.Sidecars {
 		if task.Spec.Sidecars[i].Name == containerName {
 			return true
@@ -211,14 +211,14 @@ func mainContainerSucceeded(p *corev1.Pod) bool {
 
 func (r *TrainTaskReconciler) enrichTerminalFailure(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	pods []corev1.Pod,
 	now time.Time,
 	reason string,
 	delta *roundMetricDelta,
 ) string {
-	if reason != trainjobv1alpha1.ReasonExitCode {
+	if reason != trainingv1alpha1.ReasonExitCode {
 		return reason
 	}
 	summary, firstNode := extractFirstFailure(pods)
@@ -227,18 +227,18 @@ func (r *TrainTaskReconciler) enrichTerminalFailure(
 		task.Status.LastFailureSummary = redacted
 	}
 	if r.excludeUnhealthyPodNodes(ctx, task, pods, now, delta) {
-		return trainjobv1alpha1.ReasonNodeFailure
+		return trainingv1alpha1.ReasonNodeFailure
 	}
 	if firstNode != "" && isSuspectedHardwareOrCommFault(redacted) {
 		r.excludeNode(task, firstNode, delta)
-		r.reportSuspectedNode(ctx, task, round, firstNode, "trainjob", "SuspectedHardwareOrCommFault", redacted)
+		r.reportSuspectedNode(ctx, task, round, firstNode, "training", "SuspectedHardwareOrCommFault", redacted)
 	}
 	return reason
 }
 
 func (r *TrainTaskReconciler) detectWorkerFailure(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	pods []corev1.Pod,
 	now time.Time,
@@ -249,13 +249,13 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 		p := &pods[i]
 		if p.Status.Phase == corev1.PodFailed {
 			if p.Status.Reason == "Evicted" {
-				return trainjobv1alpha1.ReasonPreempted
+				return trainingv1alpha1.ReasonPreempted
 			}
 			if p.Status.Reason == "NodeAffinity" || p.Status.Reason == "Shutdown" || p.Status.Reason == "NodeShutdown" {
 				if p.Spec.NodeName != "" {
 					r.excludeNode(task, p.Spec.NodeName, delta)
 				}
-				return trainjobv1alpha1.ReasonNodeFailure
+				return trainingv1alpha1.ReasonNodeFailure
 			}
 			hasExitFailure = true
 		}
@@ -277,31 +277,31 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 	}
 
 	if r.excludeUnhealthyPodNodes(ctx, task, pods, now, delta) {
-		return trainjobv1alpha1.ReasonNodeFailure
+		return trainingv1alpha1.ReasonNodeFailure
 	}
 	if hasExitFailure {
 		if firstNode != "" && isSuspectedHardwareOrCommFault(redacted) {
 			r.excludeNode(task, firstNode, delta)
-			r.reportSuspectedNode(ctx, task, round, firstNode, "trainjob", "SuspectedHardwareOrCommFault", redacted)
+			r.reportSuspectedNode(ctx, task, round, firstNode, "training", "SuspectedHardwareOrCommFault", redacted)
 		}
-		return trainjobv1alpha1.ReasonExitCode
+		return trainingv1alpha1.ReasonExitCode
 	}
 
 	// Under CompletionPolicy: Leader, JobSet terminates follower pods immediately after the
 	// leader role exits 0. Never misclassify that normal shutdown as a Preemption.
-	if task.Spec.CompletionPolicy == trainjobv1alpha1.CompletionPolicyLeader && leaderRoleSucceeded(task, pods) {
+	if task.Spec.CompletionPolicy == trainingv1alpha1.CompletionPolicyLeader && leaderRoleSucceeded(task, pods) {
 		return ""
 	}
 
 	for i := range pods {
 		if pods[i].DeletionTimestamp != nil {
-			return trainjobv1alpha1.ReasonPreempted
+			return trainingv1alpha1.ReasonPreempted
 		}
 	}
 	return ""
 }
 
-func leaderRoleSucceeded(task *trainjobv1alpha1.TrainTask, pods []corev1.Pod) bool {
+func leaderRoleSucceeded(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) bool {
 	leaderRole := render.DefaultRoleName
 	if len(task.Spec.Roles) > 0 {
 		leaderRole = task.Spec.Roles[0].Name

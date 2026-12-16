@@ -1,10 +1,10 @@
-# trainjob — Agent 研发红线
+# training — Agent 研发红线
 
 完整架构、CRD 参考、部署配置与开发指南见 [README.md](./README.md) 与 [docs/](./docs/)。本文件仅列出必须遵守的红线与常用校验命令。
 
 ## 核心规则
 
-- **严禁手工修改自动生成文件**：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`charts/trainjob/templates/crd.yaml`、`charts/trainjob/templates/rbac.yaml`、`**/zz_generated.*.go`。修改 `*_types.go` 或 RBAC 标记后执行 `make manifests generate`（自动同步 Helm CRD 与按开关条件包裹的 RBAC）。
+- **严禁手工修改自动生成文件**：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`charts/training/templates/crd.yaml`、`charts/training/templates/rbac.yaml`、`**/zz_generated.*.go`。修改 `*_types.go` 或 RBAC 标记后执行 `make manifests generate`（自动同步 Helm CRD 与按开关条件包裹的 RBAC）。
 - **纯内核与 SPI 解耦边界**：控制器核心（`internal/core`、`internal/render`、`internal/controller`、`pkg/*`）严禁硬编码外部项目 GVK/CRD；所有外部生态适配（`workspace.scclabs.dev`、`modelhub.scclabs.dev`、`nodehealth.scclabs.dev`）严格收敛在 `internal/adapters/*` 并实现 `internal/core` SPI 接口，且默认全部关闭（opt-in）。严禁内嵌 Web UI、严禁请求集群级 `secrets` 权限、严禁在控制器内做外部计费/通知 HTTP 推送。
 - **单源校验与 Webhook 安全**：所有 `TrainTask`/`TrainTaskGroup` 校验逻辑收敛在 `pkg/validation/`（Webhook、Controller 纵深防御与 `pkg/batch` 共用）；`config/default/kustomization.yaml` 默认注释 webhook 段落，Helm Chart 默认 `webhook.failurePolicy: Fail` 并排除 `kube-system` 与自身命名空间，无 cert-manager 时设 `webhook.enabled=false`。
 - **Kueue `suspend` 语义**：Kueue 准入 Webhook 将初始 `TrainJob.spec.suspend` 置为 `true` 时，`TrainTask` 必须保持或转换至 `PhaseQueued`，严禁误判为 `ReasonPreempted`。
@@ -22,6 +22,6 @@
 make manifests generate fmt vet
 make lint          # 若本机 Go 版本高于 go.mod，使用 GOTOOLCHAIN=go1.27.0 bin/golangci-lint run
 go test -race ./...
-make helm-lint     # 校验并渲染 charts/trainjob
+make helm-lint     # 校验并渲染 charts/training
 make test-contract # envtest 契约测试（真实 apiserver + Trainer / Workspace / NodeReport CRD）
 ```

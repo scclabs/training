@@ -27,7 +27,7 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 type resolvedRole struct {
@@ -35,11 +35,11 @@ type resolvedRole struct {
 	replicas        int32
 	image           string
 	command         []string
-	resources       trainjobv1alpha1.WorkerResources
+	resources       trainingv1alpha1.WorkerResources
 	gpuType         string
 	instanceTypeRef string
 	rdma            *bool
-	ports           []trainjobv1alpha1.ContainerPortSpec
+	ports           []trainingv1alpha1.ContainerPortSpec
 	env             []corev1.EnvVar
 	nodeSelector    map[string]string
 	tolerations     []corev1.Toleration
@@ -47,7 +47,7 @@ type resolvedRole struct {
 	isLeader        bool
 }
 
-func resolveRoles(task *trainjobv1alpha1.TrainTask, r Round) []resolvedRole {
+func resolveRoles(task *trainingv1alpha1.TrainTask, r Round) []resolvedRole {
 	if len(task.Spec.Roles) == 0 {
 		effWorkers := EffectiveWorkers(task, r)
 		return []resolvedRole{{
@@ -115,12 +115,12 @@ func resolveRoles(task *trainjobv1alpha1.TrainTask, r Round) []resolvedRole {
 	return out
 }
 
-func useTorchMLPolicy(task *trainjobv1alpha1.TrainTask) bool {
-	return len(task.Spec.Roles) == 0 && task.Spec.EffectiveFramework() == trainjobv1alpha1.FrameworkPyTorch
+func useTorchMLPolicy(task *trainingv1alpha1.TrainTask) bool {
+	return len(task.Spec.Roles) == 0 && task.Spec.EffectiveFramework() == trainingv1alpha1.FrameworkPyTorch
 }
 
 // TotalGPUsForRound sums exact GPUs across all roles for metering.
-func TotalGPUsForRound(task *trainjobv1alpha1.TrainTask, r Round) int32 {
+func TotalGPUsForRound(task *trainingv1alpha1.TrainTask, r Round) int32 {
 	var total int32
 	for _, rr := range resolveRoles(task, r) {
 		gpus := rr.resources.GPUsPerWorker
@@ -133,7 +133,7 @@ func TotalGPUsForRound(task *trainjobv1alpha1.TrainTask, r Round) int32 {
 }
 
 // TotalWorkersForRound sums exact worker pods across all roles.
-func TotalWorkersForRound(task *trainjobv1alpha1.TrainTask, r Round) int32 {
+func TotalWorkersForRound(task *trainingv1alpha1.TrainTask, r Round) int32 {
 	var total int32
 	for _, rr := range resolveRoles(task, r) {
 		total += rr.replicas
@@ -142,7 +142,7 @@ func TotalWorkersForRound(task *trainjobv1alpha1.TrainTask, r Round) int32 {
 }
 
 // TrainingRuntime renders the per-round runtime that fully describes all workers/roles.
-func TrainingRuntime(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *trainerv1alpha1.TrainingRuntime {
+func TrainingRuntime(task *trainingv1alpha1.TrainTask, r Round, opts Options) *trainerv1alpha1.TrainingRuntime {
 	name := Names(task.Name, r)
 	runtimeLabels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
 	torchSingle := useTorchMLPolicy(task)
@@ -172,7 +172,7 @@ func TrainingRuntime(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *t
 
 // JobSet renders a standalone native JobSet for clusters running with the
 // optional jobset execution backend (no Kubeflow Trainer v2 dependency).
-func JobSet(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *jobsetv1alpha2.JobSet {
+func JobSet(task *trainingv1alpha1.TrainTask, r Round, opts Options) *jobsetv1alpha2.JobSet {
 	name := Names(task.Name, r)
 	labels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
 	annotations := propagatedAnnotations(task)
@@ -192,7 +192,7 @@ func JobSet(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *jobsetv1al
 }
 
 func buildJobSetSpec(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	r Round,
 	opts Options,
 	torchSingle bool,
@@ -249,7 +249,7 @@ func buildJobSetSpec(
 				Spec:       jobSpec,
 			},
 		})
-		if task.Spec.CompletionPolicy == trainjobv1alpha1.CompletionPolicyLeader {
+		if task.Spec.CompletionPolicy == trainingv1alpha1.CompletionPolicyLeader {
 			if rr.isLeader {
 				targetSuccessJobs = append(targetSuccessJobs, rr.name)
 			}
@@ -273,7 +273,7 @@ func buildJobSetSpec(
 }
 
 func rolePodAnnotations(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	rr resolvedRole,
 	totalWorkers int32,
 	queueEnabled, debugHoldEnabled bool,
@@ -288,7 +288,7 @@ func rolePodAnnotations(
 	if len(task.Spec.PodAnnotations) > 0 {
 		ensureMap()
 		for k, v := range task.Spec.PodAnnotations {
-			if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, "trainjob.scclabs.dev/") {
+			if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, "training.scclabs.dev/") {
 				continue
 			}
 			podAnnotations[k] = v
@@ -324,7 +324,7 @@ func rolePodAnnotations(
 }
 
 // WorkerPodSpec builds the pod template for a single-role TrainTask (or first role).
-func WorkerPodSpec(task *trainjobv1alpha1.TrainTask, r Round, opts Options) corev1.PodSpec {
+func WorkerPodSpec(task *trainingv1alpha1.TrainTask, r Round, opts Options) corev1.PodSpec {
 	roles := resolveRoles(task, r)
 	var total int32
 	for _, rr := range roles {
@@ -334,7 +334,7 @@ func WorkerPodSpec(task *trainjobv1alpha1.TrainTask, r Round, opts Options) core
 }
 
 // TrainJob renders the TrainJob that hands the round to the Trainer controller.
-func TrainJob(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *trainerv1alpha1.TrainJob {
+func TrainJob(task *trainingv1alpha1.TrainTask, r Round, opts Options) *trainerv1alpha1.TrainJob {
 	name := Names(task.Name, r)
 	labels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
 	annotations := propagatedAnnotations(task)
@@ -370,7 +370,7 @@ func TrainJob(task *trainjobv1alpha1.TrainTask, r Round, opts Options) *trainerv
 }
 
 func applyQueueMetadata(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	opts Options,
 	labels, annotations map[string]string,
 	setSuspend func(bool),
@@ -380,11 +380,11 @@ func applyQueueMetadata(
 		setSuspend(true)
 		if _, hasPC := labels[KueueWorkloadPriorityClassLabel]; !hasPC && annotations[KueueWorkloadPriorityClassLabel] == "" {
 			switch task.Spec.EffectiveCapacityType() {
-			case trainjobv1alpha1.CapacitySpot:
+			case trainingv1alpha1.CapacitySpot:
 				if opts.SpotPriorityClass != "" {
 					labels[KueueWorkloadPriorityClassLabel] = opts.SpotPriorityClass
 				}
-			case trainjobv1alpha1.CapacityGuaranteed:
+			case trainingv1alpha1.CapacityGuaranteed:
 				if opts.GuaranteedPriorityClass != "" {
 					labels[KueueWorkloadPriorityClassLabel] = opts.GuaranteedPriorityClass
 				}
@@ -395,7 +395,7 @@ func applyQueueMetadata(
 	}
 }
 
-func propagatedLabels(task *trainjobv1alpha1.TrainTask, owned map[string]string, opts Options) map[string]string {
+func propagatedLabels(task *trainingv1alpha1.TrainTask, owned map[string]string, opts Options) map[string]string {
 	out := make(map[string]string, len(owned)+6)
 	if task != nil {
 		for k, v := range task.Labels {
@@ -415,7 +415,7 @@ func propagatedLabels(task *trainjobv1alpha1.TrainTask, owned map[string]string,
 	return out
 }
 
-func propagatedAnnotations(task *trainjobv1alpha1.TrainTask) map[string]string {
+func propagatedAnnotations(task *trainingv1alpha1.TrainTask) map[string]string {
 	if task == nil || len(task.Annotations) == 0 {
 		return nil
 	}

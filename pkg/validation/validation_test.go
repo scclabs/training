@@ -21,7 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 const (
@@ -29,11 +29,11 @@ const (
 	testSleepCmd   = "sleep 10"
 )
 
-func baseTask() *trainjobv1alpha1.TrainTask {
-	return &trainjobv1alpha1.TrainTask{
+func baseTask() *trainingv1alpha1.TrainTask {
+	return &trainingv1alpha1.TrainTask{
 		Name:      "t",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "pytorch/pytorch:2.4",
 			Command: []string{"torchrun train.py"},
 			Workers: 1,
@@ -45,10 +45,10 @@ func baseTask() *trainjobv1alpha1.TrainTask {
 func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 	// Main port + Sidecar exposed port sharing same port number must be rejected.
 	tk := baseTask()
-	tk.Spec.Ports = []trainjobv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}}
-	tk.Spec.Sidecars = []trainjobv1alpha1.SidecarSpec{{
+	tk.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}}
+	tk.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
 		Name: "tb", Image: testBusyboxImg, Command: []string{testSleepCmd},
-		Ports: []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+		Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 	}}
 	if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
 		t.Fatal("B05: exposed port number collision between main and sidecar must be rejected")
@@ -56,10 +56,10 @@ func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 
 	// Same exposed port name across main and sidecar must be rejected.
 	tk2 := baseTask()
-	tk2.Spec.Ports = []trainjobv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9090, Expose: true}}
-	tk2.Spec.Sidecars = []trainjobv1alpha1.SidecarSpec{{
+	tk2.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9090, Expose: true}}
+	tk2.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
 		Name: "exp", Image: testBusyboxImg, Command: []string{testSleepCmd},
-		Ports: []trainjobv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9091, Expose: true}},
+		Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9091, Expose: true}},
 	}}
 	if errs := ValidateTrainTaskCreate(tk2, Options{}); len(errs) == 0 {
 		t.Fatal("B05: exposed port name collision between main and sidecar must be rejected")
@@ -67,14 +67,14 @@ func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 
 	// Distinct exposed ports across multi-role and sidecar succeed.
 	tk3 := baseTask()
-	tk3.Spec.Roles = []trainjobv1alpha1.RoleSpec{
+	tk3.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{Name: "head", Replicas: 1, Command: []string{"ray start --head"},
-			Ports: []trainjobv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}}},
+			Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}}},
 		{Name: "worker", Replicas: 2, Command: []string{"ray start"}},
 	}
-	tk3.Spec.Sidecars = []trainjobv1alpha1.SidecarSpec{{
+	tk3.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
 		Name: "tb", Image: testBusyboxImg, Command: []string{testSleepCmd},
-		Ports: []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+		Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 	}}
 	if errs := ValidateTrainTaskCreate(tk3, Options{}); len(errs) != 0 {
 		t.Fatalf("distinct exposed ports rejected: %v", errs)
@@ -90,7 +90,7 @@ func TestDatasetURISchemeAllowlistAndCSIDriverCheck(t *testing.T) {
 	}
 	for _, u := range badURIs {
 		tk := baseTask()
-		tk.Spec.DatasetMounts = []trainjobv1alpha1.DatasetMountSpec{{Name: "ds", URI: u}}
+		tk.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{{Name: "ds", URI: u}}
 		if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
 			t.Fatalf("unsafe dataset URI %q must be rejected", u)
 		}
@@ -98,7 +98,7 @@ func TestDatasetURISchemeAllowlistAndCSIDriverCheck(t *testing.T) {
 
 	// Valid s3:// URI rejected when RequireDatasetCSIDriver=true and DatasetCSIDriver=="".
 	tk := baseTask()
-	tk.Spec.DatasetMounts = []trainjobv1alpha1.DatasetMountSpec{{Name: "ds", URI: "s3://bucket/prefix"}}
+	tk.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{{Name: "ds", URI: "s3://bucket/prefix"}}
 	if errs := ValidateTrainTaskCreate(tk, Options{RequireDatasetCSIDriver: true, DatasetCSIDriver: ""}); len(errs) == 0 {
 		t.Fatal("CSI URI mount without configured DatasetCSIDriver must be rejected when required")
 	}
@@ -110,7 +110,7 @@ func TestDatasetURISchemeAllowlistAndCSIDriverCheck(t *testing.T) {
 
 func TestConfigMountItemPathAndDebugRetainValidation(t *testing.T) {
 	tk := baseTask()
-	tk.Spec.ConfigMounts = []trainjobv1alpha1.ConfigMount{{
+	tk.Spec.ConfigMounts = []trainingv1alpha1.ConfigMount{{
 		ConfigMapName: "cfg",
 		MountPath:     "/etc/cfg",
 		Items:         []corev1.KeyToPath{{Key: "a", Path: "../escape"}},
@@ -120,7 +120,7 @@ func TestConfigMountItemPathAndDebugRetainValidation(t *testing.T) {
 	}
 
 	tkDbg := baseTask()
-	tkDbg.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 30}
+	tkDbg.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 30}
 	if errs := ValidateTrainTaskCreate(tkDbg, Options{}); len(errs) == 0 {
 		t.Fatal("debug.retainOnFailureSeconds < 60 must be rejected")
 	}
@@ -131,7 +131,7 @@ func TestConfigMountItemPathAndDebugRetainValidation(t *testing.T) {
 
 	// Update immutability: retainOnFailureSeconds frozen, release mutable.
 	oldT := baseTask()
-	oldT.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
+	oldT.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
 	newT := oldT.DeepCopy()
 	newT.Spec.Debug.RetainOnFailureSeconds = 600
 	if errs := ValidateTrainTaskUpdate(oldT, newT, Options{}); len(errs) == 0 {
@@ -146,7 +146,7 @@ func TestConfigMountItemPathAndDebugRetainValidation(t *testing.T) {
 
 func TestMountRootPathOverlapAndPreflightNUL(t *testing.T) {
 	tk := baseTask()
-	tk.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{
+	tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
 		{ClaimName: "p1", MountPath: "/"},
 		{ClaimName: "p2", MountPath: "/data"},
 	}
@@ -155,7 +155,7 @@ func TestMountRootPathOverlapAndPreflightNUL(t *testing.T) {
 	}
 
 	tk2 := baseTask()
-	tk2.Spec.PreflightCheck = &trainjobv1alpha1.PreflightCheckSpec{
+	tk2.Spec.PreflightCheck = &trainingv1alpha1.PreflightCheckSpec{
 		Enabled:       true,
 		CustomCommand: "echo hi\x00evil",
 	}

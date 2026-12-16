@@ -35,9 +35,9 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/adapters/nodehealth"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/adapters/nodehealth"
+	"github.com/scclabs/training/internal/render"
 )
 
 type fakeLogTimestampReader struct {
@@ -64,20 +64,20 @@ const (
 func TestStallDetectionLogic(t *testing.T) {
 	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	segStart := metav1.NewTime(base)
-	task := &trainjobv1alpha1.TrainTask{
+	task := &trainingv1alpha1.TrainTask{
 		Name: "stall-job", Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			RunID:   1,
 			Workers: 2,
-			FaultTolerance: trainjobv1alpha1.FaultTolerance{
-				StallDetection: &trainjobv1alpha1.StallDetectionSpec{
+			FaultTolerance: trainingv1alpha1.FaultTolerance{
+				StallDetection: &trainingv1alpha1.StallDetectionSpec{
 					Enabled:              true,
 					LogInactivitySeconds: 120,
 				},
 			},
 		},
-		Status: trainjobv1alpha1.TrainTaskStatus{
-			Phase:            trainjobv1alpha1.PhaseRunning,
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase:            trainingv1alpha1.PhaseRunning,
 			Round:            1,
 			SegmentStartedAt: &segStart,
 		},
@@ -115,7 +115,7 @@ func TestStallDetectionLogic(t *testing.T) {
 		},
 	}
 	out2 := r2.evaluateStall(context.Background(), task, pods, base.Add(200*time.Second))
-	if !out2.detected || out2.reason != trainjobv1alpha1.ReasonStallDetected || out2.summary == "" {
+	if !out2.detected || out2.reason != trainingv1alpha1.ReasonStallDetected || out2.summary == "" {
 		t.Fatalf("expected stall detection to trigger, got detected=%v reason=%q summary=%q", out2.detected, out2.reason, out2.summary)
 	}
 }
@@ -135,13 +135,13 @@ func TestGPUIdleGovernanceAndPrometheusReader(t *testing.T) {
 
 	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	segStart := metav1.NewTime(base)
-	tk := &trainjobv1alpha1.TrainTask{
+	tk := &trainingv1alpha1.TrainTask{
 		Name: "idle-gpu", Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			RunID:   1,
 			Workers: 1,
-			FaultTolerance: trainjobv1alpha1.FaultTolerance{
-				StallDetection: &trainjobv1alpha1.StallDetectionSpec{
+			FaultTolerance: trainingv1alpha1.FaultTolerance{
+				StallDetection: &trainingv1alpha1.StallDetectionSpec{
 					Enabled:                  true,
 					LogInactivitySeconds:     3600,
 					MinGPUUtilizationPercent: new(int32(10)),
@@ -150,8 +150,8 @@ func TestGPUIdleGovernanceAndPrometheusReader(t *testing.T) {
 				},
 			},
 		},
-		Status: trainjobv1alpha1.TrainTaskStatus{
-			Phase:            trainjobv1alpha1.PhaseRunning,
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase:            trainingv1alpha1.PhaseRunning,
 			Round:            1,
 			SegmentStartedAt: &segStart,
 		},
@@ -166,15 +166,15 @@ func TestGPUIdleGovernanceAndPrometheusReader(t *testing.T) {
 	}
 	// After 130s (> 120s threshold) still at 2.5% -> triggers ReasonGPUIdleDetected.
 	out2 := r.evaluateStall(context.Background(), tk, pods, base.Add(140*time.Second))
-	if !out2.detected || out2.reason != trainjobv1alpha1.ReasonGPUIdleDetected || out2.summary == "" {
+	if !out2.detected || out2.reason != trainingv1alpha1.ReasonGPUIdleDetected || out2.summary == "" {
 		t.Fatalf("expected GPUIdleDetected, got detected=%v reason=%q summary=%q", out2.detected, out2.reason, out2.summary)
 	}
 }
 
 func TestPreflightFailureUsesNodeFailureBudgetAndExcludesNode(t *testing.T) {
 	tk := task("pf-job", 1, 0)
-	tk.Spec.PreflightCheck = &trainjobv1alpha1.PreflightCheckSpec{Enabled: true}
-	tk.Status.Phase = trainjobv1alpha1.PhaseStarting
+	tk.Spec.PreflightCheck = &trainingv1alpha1.PreflightCheckSpec{Enabled: true}
+	tk.Status.Phase = trainingv1alpha1.PhaseStarting
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	tj := &trainerv1alpha1.TrainJob{
@@ -227,8 +227,8 @@ func TestPreflightFailureUsesNodeFailureBudgetAndExcludesNode(t *testing.T) {
 
 func TestDebugHoldingAndDeclarativeRelease(t *testing.T) {
 	tk := task("dbg-job", 1, 0)
-	tk.Spec.Debug = &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 600}
-	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 600}
+	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	tj := &trainerv1alpha1.TrainJob{
@@ -245,7 +245,7 @@ func TestDebugHoldingAndDeclarativeRelease(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseDebugHolding || got.Status.DebugHoldUntil == nil {
+	if got.Status.Phase != trainingv1alpha1.PhaseDebugHolding || got.Status.DebugHoldUntil == nil {
 		t.Fatalf("expected DebugHolding with deadline, got phase=%q until=%v", got.Status.Phase, got.Status.DebugHoldUntil)
 	}
 	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionDebugHolding)
@@ -260,15 +260,15 @@ func TestDebugHoldingAndDeclarativeRelease(t *testing.T) {
 	}
 	reconcileOnce(t, r, tk.Name)
 	got = getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseRecovering || got.Status.Round != 2 {
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.Round != 2 {
 		t.Fatalf("after debug release expected Recovering/round=2, got phase=%q round=%d", got.Status.Phase, got.Status.Round)
 	}
 }
 
 func TestElasticScaleDownOnNodeFailure(t *testing.T) {
 	tk := task("elastic-job", 4, 0)
-	tk.Spec.Elastic = &trainjobv1alpha1.ElasticSpec{MinWorkers: 2, MaxWorkers: 4}
-	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Spec.Elastic = &trainingv1alpha1.ElasticSpec{MinWorkers: 2, MaxWorkers: 4}
+	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	tk.Status.CurrentWorkers = 4
@@ -282,7 +282,7 @@ func TestElasticScaleDownOnNodeFailure(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseRecovering || got.Status.CurrentWorkers != 3 {
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.CurrentWorkers != 3 {
 		t.Fatalf("expected elastic scale-down 4->3 on NodeFailure, got phase=%q currentWorkers=%d",
 			got.Status.Phase, got.Status.CurrentWorkers)
 	}
@@ -291,14 +291,14 @@ func TestElasticScaleDownOnNodeFailure(t *testing.T) {
 func TestTaskNetworkPolicyAndEndpointServices(t *testing.T) {
 	scheme := testScheme(t)
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	tk := &trainjobv1alpha1.TrainTask{
+	tk := &trainingv1alpha1.TrainTask{
 		Name: testIsoJobName, Namespace: "ml", UID: "uid-iso",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{testFeatureEchoCmd},
 			Workers: 1,
 			RunID:   1,
-			Ports:   []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 		},
 	}
 	c := withControllerIndexes(fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tk).WithObjects(tk)).Build()
@@ -327,7 +327,7 @@ func TestTaskNetworkPolicyAndEndpointServices(t *testing.T) {
 	if len(svcList.Items) != 1 || svcList.Items[0].Spec.Ports[0].Port != 6006 {
 		t.Fatalf("expected 1 endpoint Service on port 6006, got %+v", svcList.Items)
 	}
-	var cur trainjobv1alpha1.TrainTask
+	var cur trainingv1alpha1.TrainTask
 	if err := c.Get(context.Background(), key, &cur); err != nil {
 		t.Fatalf("get task: %v", err)
 	}
@@ -339,30 +339,30 @@ func TestTaskNetworkPolicyAndEndpointServices(t *testing.T) {
 func TestTrainTaskGroupFailFast(t *testing.T) {
 	scheme := testScheme(t)
 	maxPar := int32(1)
-	grp := &trainjobv1alpha1.TrainTaskGroup{
+	grp := &trainingv1alpha1.TrainTaskGroup{
 		Name: testFailFastGroupName, Namespace: "ml", UID: "uid-grp",
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image:   testFeatureBusybox,
 				Command: []string{testFeatureEchoCmd},
 				Workers: 1,
 				RunID:   1,
 			},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{
+			Members: []trainingv1alpha1.TrainTaskGroupMember{
 				{Name: "m1"},
 				{Name: "m2"},
 				{Name: "m3"},
 			},
 			MaxParallelism: &maxPar,
-			FailurePolicy:  &trainjobv1alpha1.GroupFailurePolicy{FailFast: true},
+			FailurePolicy:  &trainingv1alpha1.GroupFailurePolicy{FailFast: true},
 		},
 	}
-	failedChild := &trainjobv1alpha1.TrainTask{
+	failedChild := &trainingv1alpha1.TrainTask{
 		Name:      testFailFastGroupName + "-m1",
 		Namespace: "ml",
 		Labels:    map[string]string{GroupLabel: testFailFastGroupName},
 		Spec:      grp.Spec.Template,
-		Status:    trainjobv1alpha1.TrainTaskStatus{Phase: trainjobv1alpha1.PhaseFailed},
+		Status:    trainingv1alpha1.TrainTaskStatus{Phase: trainingv1alpha1.PhaseFailed},
 	}
 	c := withControllerIndexes(fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(grp, failedChild).
@@ -373,14 +373,14 @@ func TestTrainTaskGroupFailFast(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("reconcile fail-fast group: %v", err)
 	}
-	var updated trainjobv1alpha1.TrainTaskGroup
+	var updated trainingv1alpha1.TrainTaskGroup
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "ml", Name: testFailFastGroupName}, &updated); err != nil {
 		t.Fatalf("get group: %v", err)
 	}
-	if updated.Status.Phase != trainjobv1alpha1.GroupPhaseFailed {
+	if updated.Status.Phase != trainingv1alpha1.GroupPhaseFailed {
 		t.Fatalf("expected Failed phase after failFast, got %s", updated.Status.Phase)
 	}
-	var children trainjobv1alpha1.TrainTaskList
+	var children trainingv1alpha1.TrainTaskList
 	if err := c.List(context.Background(), &children, client.InNamespace("ml")); err != nil {
 		t.Fatalf("list children: %v", err)
 	}

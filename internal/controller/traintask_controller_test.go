@@ -32,8 +32,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 // A round whose TrainJob was started by the operator and then removed by the
@@ -52,7 +52,7 @@ func TestVanishedTrainJobCountsAsPreemption(t *testing.T) {
 	if got.Status.RestartCount != 0 {
 		t.Fatalf("restartCount = %d, want 0: preemption must not spend the restart budget", got.Status.RestartCount)
 	}
-	if got.Status.Phase != trainjobv1alpha1.PhaseRecovering {
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering {
 		t.Fatalf("phase = %q, want Recovering", got.Status.Phase)
 	}
 	if got.Status.Round != 3 {
@@ -70,10 +70,10 @@ func TestPreemptionsExhaustedInterrupts(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseInterrupted {
+	if got.Status.Phase != trainingv1alpha1.PhaseInterrupted {
 		t.Fatalf("phase = %q, want Interrupted", got.Status.Phase)
 	}
-	if got.Status.Reason != trainjobv1alpha1.ReasonPreemptionsExhausted {
+	if got.Status.Reason != trainingv1alpha1.ReasonPreemptionsExhausted {
 		t.Fatalf("reason = %q", got.Status.Reason)
 	}
 }
@@ -95,10 +95,10 @@ func TestRestartsExhaustedFails(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseFailed {
+	if got.Status.Phase != trainingv1alpha1.PhaseFailed {
 		t.Fatalf("phase = %q, want Failed", got.Status.Phase)
 	}
-	if got.Status.Reason != trainjobv1alpha1.ReasonRestartsExhausted {
+	if got.Status.Reason != trainingv1alpha1.ReasonRestartsExhausted {
 		t.Fatalf("reason = %q", got.Status.Reason)
 	}
 	if got.Status.RestartCount != 2 {
@@ -121,7 +121,7 @@ func TestCompletedTrainJobSucceeds(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseSucceeded {
+	if got.Status.Phase != trainingv1alpha1.PhaseSucceeded {
 		t.Fatalf("phase = %q, want Succeeded", got.Status.Phase)
 	}
 	if got.Status.RestartCount != 0 || got.Status.PreemptionCount != 0 {
@@ -135,7 +135,7 @@ func TestCompletedTrainJobSucceeds(t *testing.T) {
 func TestCompletedTrainJobSucceedsFromStarting(t *testing.T) {
 	tk := task("fast", 2, 0)
 	tk.Status.StartedRound = 2
-	tk.Status.Phase = trainjobv1alpha1.PhaseStarting
+	tk.Status.Phase = trainingv1alpha1.PhaseStarting
 	tk.Status.Workers = nil
 	started := metav1.NewTime(fixedNow.Add(-90 * time.Second))
 	tk.Status.StartingSince = &started
@@ -155,7 +155,7 @@ func TestCompletedTrainJobSucceedsFromStarting(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseSucceeded {
+	if got.Status.Phase != trainingv1alpha1.PhaseSucceeded {
 		t.Fatalf("phase = %q, want Succeeded", got.Status.Phase)
 	}
 	if got.Status.MeteredSeconds != 90 {
@@ -172,7 +172,7 @@ func TestMaxRuntimeIsEnforcedOnMeteredTime(t *testing.T) {
 	tk.Spec.FaultTolerance.MaxRuntimeSeconds = 1800
 	tk.Status.StartedRound = 2
 	tk.Status.SegmentStartedAt = timePtr(fixedNow.Add(-time.Hour))
-	tk.Status.Segments = []trainjobv1alpha1.RunSegment{{
+	tk.Status.Segments = []trainingv1alpha1.RunSegment{{
 		RunID: 1, Round: 2, StartedAt: timePtr(fixedNow.Add(-time.Hour)),
 		Workers: 2}}
 	tj := &trainerv1alpha1.TrainJob{
@@ -183,10 +183,10 @@ func TestMaxRuntimeIsEnforcedOnMeteredTime(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseFailed {
+	if got.Status.Phase != trainingv1alpha1.PhaseFailed {
 		t.Fatalf("phase = %q, want Failed", got.Status.Phase)
 	}
-	if got.Status.Reason != trainjobv1alpha1.ReasonMaxRuntimeExceeded {
+	if got.Status.Reason != trainingv1alpha1.ReasonMaxRuntimeExceeded {
 		t.Fatalf("reason = %q", got.Status.Reason)
 	}
 	// One hour of metered time on two workers.
@@ -203,11 +203,11 @@ func TestMaxRuntimeIsEnforcedOnMeteredTime(t *testing.T) {
 func TestQueueTimeoutInterrupts(t *testing.T) {
 	tk := task("no-capacity", 1, 8)
 	tk.Spec.FaultTolerance.QueueTimeoutSeconds = 3600
-	tk.Status.Phase = trainjobv1alpha1.PhaseQueued
+	tk.Status.Phase = trainingv1alpha1.PhaseQueued
 	tk.Status.StartedRound = 0
 	tk.Status.QueuedSince = timePtr(fixedNow.Add(-2 * time.Hour))
 	tk.Status.SegmentStartedAt = timePtr(fixedNow.Add(-2 * time.Hour))
-	tk.Status.Segments = []trainjobv1alpha1.RunSegment{{
+	tk.Status.Segments = []trainingv1alpha1.RunSegment{{
 		RunID: 1, Round: 1, StartedAt: timePtr(fixedNow.Add(-2 * time.Hour)),
 		Workers: 1}}
 	r, c := newReconciler(t, tk, gpuNode("gn-a", 8))
@@ -215,10 +215,10 @@ func TestQueueTimeoutInterrupts(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseInterrupted {
+	if got.Status.Phase != trainingv1alpha1.PhaseInterrupted {
 		t.Fatalf("phase = %q, want Interrupted", got.Status.Phase)
 	}
-	if got.Status.Reason != trainjobv1alpha1.ReasonQueueTimeout {
+	if got.Status.Reason != trainingv1alpha1.ReasonQueueTimeout {
 		t.Fatalf("reason = %q", got.Status.Reason)
 	}
 	if got.Status.SegmentStartedAt != nil {
@@ -233,9 +233,9 @@ func TestQueueTimeoutInterrupts(t *testing.T) {
 // open and the startup clock has not started.
 func TestSuspendedTrainJobKeepsTaskQueued(t *testing.T) {
 	tk := task("waiting", 2, 8)
-	tk.Status = trainjobv1alpha1.TrainTaskStatus{
+	tk.Status = trainingv1alpha1.TrainTaskStatus{
 		RunID: 1, Round: 1, StartedRound: 1,
-		Phase:       trainjobv1alpha1.PhaseQueued,
+		Phase:       trainingv1alpha1.PhaseQueued,
 		QueuedSince: timePtr(fixedNow.Add(-10 * time.Minute)),
 	}
 	tj := &trainerv1alpha1.TrainJob{
@@ -247,7 +247,7 @@ func TestSuspendedTrainJobKeepsTaskQueued(t *testing.T) {
 	res := reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseQueued {
+	if got.Status.Phase != trainingv1alpha1.PhaseQueued {
 		t.Fatalf("phase = %q, want Queued while Kueue holds the TrainJob", got.Status.Phase)
 	}
 	if got.Status.QueuedSince == nil {
@@ -276,9 +276,9 @@ func TestSuspendedTrainJobKeepsTaskQueued(t *testing.T) {
 func TestSuspendedTrainJobTimesOut(t *testing.T) {
 	tk := task("no-quota", 2, 8)
 	tk.Spec.FaultTolerance.QueueTimeoutSeconds = 3600
-	tk.Status = trainjobv1alpha1.TrainTaskStatus{
+	tk.Status = trainingv1alpha1.TrainTaskStatus{
 		RunID: 1, Round: 1, StartedRound: 1,
-		Phase:       trainjobv1alpha1.PhaseQueued,
+		Phase:       trainingv1alpha1.PhaseQueued,
 		QueuedSince: timePtr(fixedNow.Add(-2 * time.Hour)),
 	}
 	tj := &trainerv1alpha1.TrainJob{
@@ -290,10 +290,10 @@ func TestSuspendedTrainJobTimesOut(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseInterrupted {
+	if got.Status.Phase != trainingv1alpha1.PhaseInterrupted {
 		t.Fatalf("phase = %q, want Interrupted", got.Status.Phase)
 	}
-	if got.Status.Reason != trainjobv1alpha1.ReasonQueueTimeout {
+	if got.Status.Reason != trainingv1alpha1.ReasonQueueTimeout {
 		t.Fatalf("reason = %q", got.Status.Reason)
 	}
 }
@@ -313,7 +313,7 @@ func TestKueueEvictionIsPreemption(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseRecovering {
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering {
 		t.Fatalf("phase = %q, want Recovering", got.Status.Phase)
 	}
 	if got.Status.PreemptionCount != 1 || got.Status.RestartCount != 0 {
@@ -325,9 +325,9 @@ func TestKueueEvictionIsPreemption(t *testing.T) {
 // Once Kueue unsuspends the TrainJob the round starts and the queue wait ends.
 func TestAdmittedTrainJobStartsTask(t *testing.T) {
 	tk := task("admitted", 2, 8)
-	tk.Status = trainjobv1alpha1.TrainTaskStatus{
+	tk.Status = trainingv1alpha1.TrainTaskStatus{
 		RunID: 1, Round: 1, StartedRound: 1,
-		Phase:       trainjobv1alpha1.PhaseQueued,
+		Phase:       trainingv1alpha1.PhaseQueued,
 		QueuedSince: timePtr(fixedNow.Add(-10 * time.Minute)),
 	}
 	tj := &trainerv1alpha1.TrainJob{
@@ -338,7 +338,7 @@ func TestAdmittedTrainJobStartsTask(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseStarting {
+	if got.Status.Phase != trainingv1alpha1.PhaseStarting {
 		t.Fatalf("phase = %q, want Starting after admission", got.Status.Phase)
 	}
 	if got.Status.QueuedSince != nil {
@@ -353,7 +353,7 @@ func TestAdmittedTrainJobStartsTask(t *testing.T) {
 // right away.
 func TestNoQueueStartsWithoutKueue(t *testing.T) {
 	tk := task("direct", 1, 0)
-	tk.Status = trainjobv1alpha1.TrainTaskStatus{RunID: 1, Round: 1, Phase: trainjobv1alpha1.PhaseQueued}
+	tk.Status = trainingv1alpha1.TrainTaskStatus{RunID: 1, Round: 1, Phase: trainingv1alpha1.PhaseQueued}
 	r, c := newReconciler(t, tk)
 
 	reconcileOnce(t, r, tk.Name)
@@ -369,7 +369,7 @@ func TestNoQueueStartsWithoutKueue(t *testing.T) {
 	if _, ok := tj.Labels[render.QueueNameLabel]; ok {
 		t.Fatal("without a queue the TrainJob must not carry a Kueue queue label")
 	}
-	if got := getTask(t, c, tk.Name); got.Status.Phase != trainjobv1alpha1.PhaseStarting {
+	if got := getTask(t, c, tk.Name); got.Status.Phase != trainingv1alpha1.PhaseStarting {
 		t.Fatalf("phase = %q, want Starting", got.Status.Phase)
 	}
 }
@@ -378,7 +378,7 @@ func TestNoQueueStartsWithoutKueue(t *testing.T) {
 func TestQueuedTrainJobWaitsForKueue(t *testing.T) {
 	tk := task("queued", 1, 0)
 	tk.Labels = map[string]string{render.QueueNameLabel: "research"}
-	tk.Status = trainjobv1alpha1.TrainTaskStatus{RunID: 1, Round: 1, Phase: trainjobv1alpha1.PhaseQueued}
+	tk.Status = trainingv1alpha1.TrainTaskStatus{RunID: 1, Round: 1, Phase: trainingv1alpha1.PhaseQueued}
 	r, c := newReconciler(t, tk)
 
 	reconcileOnce(t, r, tk.Name)
@@ -394,7 +394,7 @@ func TestQueuedTrainJobWaitsForKueue(t *testing.T) {
 	if tj.Spec.Suspend == nil || !*tj.Spec.Suspend {
 		t.Fatal("a queued TrainJob must be created suspended")
 	}
-	if got := getTask(t, c, tk.Name); got.Status.Phase != trainjobv1alpha1.PhaseQueued {
+	if got := getTask(t, c, tk.Name); got.Status.Phase != trainingv1alpha1.PhaseQueued {
 		t.Fatalf("phase = %q, want Queued", got.Status.Phase)
 	}
 }
@@ -418,7 +418,7 @@ func TestNodeFailureExcludesNode(t *testing.T) {
 	if got.Status.NodeFailureCount != 1 || got.Status.RestartCount != 0 {
 		t.Fatalf("nodeFailureCount=%d restartCount=%d, want 1/0", got.Status.NodeFailureCount, got.Status.RestartCount)
 	}
-	if got.Status.Phase != trainjobv1alpha1.PhaseRecovering {
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering {
 		t.Fatalf("phase = %q, want Recovering", got.Status.Phase)
 	}
 }
@@ -455,7 +455,7 @@ func TestStopReleasesWorkers(t *testing.T) {
 	tk.Spec.Suspend = true
 	tk.Status.StartedRound = 2
 	tk.Status.SegmentStartedAt = timePtr(fixedNow.Add(-30 * time.Minute))
-	tk.Status.Segments = []trainjobv1alpha1.RunSegment{{
+	tk.Status.Segments = []trainingv1alpha1.RunSegment{{
 		RunID: 1, Round: 2, StartedAt: timePtr(fixedNow.Add(-30 * time.Minute)),
 		Workers: 1}}
 	tj := &trainerv1alpha1.TrainJob{
@@ -466,7 +466,7 @@ func TestStopReleasesWorkers(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseStopped {
+	if got.Status.Phase != trainingv1alpha1.PhaseStopped {
 		t.Fatalf("phase = %q, want Stopped", got.Status.Phase)
 	}
 	if got.Status.SegmentStartedAt != nil {
@@ -485,7 +485,7 @@ func TestRerunResetsRunState(t *testing.T) {
 	tk.Status.RestartCount = 2
 	tk.Status.ExcludedNodes = []string{"gn-a"}
 	tk.Status.MeteredSeconds = 100
-	tk.Status.Phase = trainjobv1alpha1.PhaseFailed
+	tk.Status.Phase = trainingv1alpha1.PhaseFailed
 	r, _ := newReconciler(t, tk)
 
 	reconcileOnce(t, r, tk.Name)
@@ -503,7 +503,7 @@ func TestContinueKeepsRunAndResetsBudgets(t *testing.T) {
 	tk.Spec.ResumeToken = "resume-1"
 	tk.Status.RestartCount = 3
 	tk.Status.PreemptionCount = 7
-	tk.Status.Phase = trainjobv1alpha1.PhaseFailed
+	tk.Status.Phase = trainingv1alpha1.PhaseFailed
 	tk.Status.CompletionTime = timePtr(fixedNow.Add(-time.Minute))
 	r, _ := newReconciler(t, tk)
 
@@ -519,7 +519,7 @@ func TestContinueKeepsRunAndResetsBudgets(t *testing.T) {
 	if got.Status.RestartCount != 0 || got.Status.PreemptionCount != 0 {
 		t.Fatalf("budgets not reset: %d / %d", got.Status.RestartCount, got.Status.PreemptionCount)
 	}
-	if got.Status.Phase == trainjobv1alpha1.PhaseFailed {
+	if got.Status.Phase == trainingv1alpha1.PhaseFailed {
 		t.Fatal("continue must un-terminate the task")
 	}
 }
@@ -529,7 +529,7 @@ func workerPod(taskName string, round int32, node string) *corev1.Pod {
 		Name:      taskName + "-node-0-0",
 		Namespace: testNamespace,
 		Labels: map[string]string{
-			"trainjob.scclabs.dev/task": taskName,
+			"training.scclabs.dev/task": taskName,
 			roundLabel:                  strconv.Itoa(int(round)),
 			render.TrainerNodeLabel:     render.TrainerNodeValue,
 		},
@@ -550,7 +550,7 @@ func TestSuspendStopsTask(t *testing.T) {
 	if !got.Spec.Suspend {
 		t.Fatalf("suspend = %v, want true", got.Spec.Suspend)
 	}
-	if got.Status.Phase != trainjobv1alpha1.PhaseStopped {
+	if got.Status.Phase != trainingv1alpha1.PhaseStopped {
 		t.Fatalf("phase = %q, want Stopped", got.Status.Phase)
 	}
 }
@@ -558,15 +558,15 @@ func TestSuspendStopsTask(t *testing.T) {
 func TestResumeFromStoppedWithoutAction(t *testing.T) {
 	tk := task("resume-stopped", 1, 0)
 	tk.Spec.Suspend = false
-	tk.Status.Phase = trainjobv1alpha1.PhaseStopped
-	tk.Status.Reason = trainjobv1alpha1.ReasonUserStopped
+	tk.Status.Phase = trainingv1alpha1.PhaseStopped
+	tk.Status.Reason = trainingv1alpha1.ReasonUserStopped
 	tk.Status.CompletionTime = timePtr(fixedNow.Add(-time.Minute))
 	r, c := newReconciler(t, tk)
 
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase == trainjobv1alpha1.PhaseStopped {
+	if got.Status.Phase == trainingv1alpha1.PhaseStopped {
 		t.Fatal("task must resume when suspend returns to false")
 	}
 	if got.Status.Round != 3 {
@@ -580,7 +580,7 @@ func TestResumeFromStoppedWithoutAction(t *testing.T) {
 func TestContinueFromSucceededBumpsRound(t *testing.T) {
 	tk := task("cont-ok", 1, 0)
 	tk.Spec.ResumeToken = "c1"
-	tk.Status.Phase = trainjobv1alpha1.PhaseSucceeded
+	tk.Status.Phase = trainingv1alpha1.PhaseSucceeded
 	tk.Status.Round = 2
 	tk.Status.CompletionTime = timePtr(fixedNow.Add(-time.Minute))
 	r, c := newReconciler(t, tk)
@@ -591,14 +591,14 @@ func TestContinueFromSucceededBumpsRound(t *testing.T) {
 	if got.Status.Round != 3 {
 		t.Fatalf("round = %d, want 3 so next round does not collide with completed TrainJob", got.Status.Round)
 	}
-	if got.Status.Phase == trainjobv1alpha1.PhaseSucceeded {
+	if got.Status.Phase == trainingv1alpha1.PhaseSucceeded {
 		t.Fatal("continue must un-terminate Succeeded task")
 	}
 }
 
 func TestRecoveringRespectsNextRoundAfterBackoff(t *testing.T) {
 	tk := task("backoff", 1, 0)
-	tk.Status.Phase = trainjobv1alpha1.PhaseRecovering
+	tk.Status.Phase = trainingv1alpha1.PhaseRecovering
 	tk.Status.Round = 2
 	tk.Status.StartedRound = 0
 	tk.Status.NextRoundAfter = timePtr(fixedNow.Add(30 * time.Second))
@@ -651,7 +651,7 @@ func TestPodFailedWithDeletionTimestampIsNotPreempted(t *testing.T) {
 		t.Fatalf("restartCount=%d preemptionCount=%d, want 1/0 (PodFailed exit code must win over DeletionTimestamp)",
 			got.Status.RestartCount, got.Status.PreemptionCount)
 	}
-	if got.Status.Reason != trainjobv1alpha1.ReasonExitCode {
+	if got.Status.Reason != trainingv1alpha1.ReasonExitCode {
 		t.Fatalf("reason = %q, want ExitCode", got.Status.Reason)
 	}
 }
@@ -682,7 +682,7 @@ func TestNodeUnknownRespectsGracePeriod(t *testing.T) {
 	// Within 1m grace: task stays Running and node is not excluded.
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseRunning || len(got.Status.ExcludedNodes) != 0 {
+	if got.Status.Phase != trainingv1alpha1.PhaseRunning || len(got.Status.ExcludedNodes) != 0 {
 		t.Fatalf("transient NodeReady=Unknown triggered failure prematurely: phase=%q excluded=%v",
 			got.Status.Phase, got.Status.ExcludedNodes)
 	}
@@ -691,7 +691,7 @@ func TestNodeUnknownRespectsGracePeriod(t *testing.T) {
 	now = fixedNow.Add(90 * time.Second)
 	reconcileOnce(t, r, tk.Name)
 	got = getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseRecovering || len(got.Status.ExcludedNodes) != 1 {
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || len(got.Status.ExcludedNodes) != 1 {
 		t.Fatalf("prolonged NodeReady=Unknown must exclude node: phase=%q excluded=%v",
 			got.Status.Phase, got.Status.ExcludedNodes)
 	}
@@ -701,9 +701,9 @@ func TestRound2OpenSegmentFromPodsAndGPUSeconds(t *testing.T) {
 	tk := task("fast-r2", 2, 8)
 	tk.Status.StartedRound = 2
 	tk.Status.Round = 2
-	tk.Status.Phase = trainjobv1alpha1.PhaseStarting
-	tk.Status.Segments = []trainjobv1alpha1.RunSegment{{
-		RunID: 1, Round: 1, EndReason: trainjobv1alpha1.ReasonExitCode,
+	tk.Status.Phase = trainingv1alpha1.PhaseStarting
+	tk.Status.Segments = []trainingv1alpha1.RunSegment{{
+		RunID: 1, Round: 1, EndReason: trainingv1alpha1.ReasonExitCode,
 		StartedAt: timePtr(fixedNow.Add(-10 * time.Minute)),
 		EndedAt:   timePtr(fixedNow.Add(-9 * time.Minute)),
 		Workers:   2, GPUsPerWorker: 8, MeteredSeconds: 60,
@@ -741,7 +741,7 @@ func TestTTLSecondsAfterFinishedDeletesRoundResources(t *testing.T) {
 	tk := task("ttl-clean", 1, 0)
 	ttl := int32(60)
 	tk.Spec.TTLSecondsAfterFinished = &ttl
-	tk.Status.Phase = trainjobv1alpha1.PhaseSucceeded
+	tk.Status.Phase = trainingv1alpha1.PhaseSucceeded
 	tk.Status.Round = 2
 	tk.Status.StartedRound = 2
 	tk.Status.CompletionTime = timePtr(fixedNow.Add(-2 * time.Minute))
@@ -771,7 +771,7 @@ func TestMaxPreemptionsZeroIsHonored(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseInterrupted || got.Status.Reason != trainjobv1alpha1.ReasonPreemptionsExhausted {
+	if got.Status.Phase != trainingv1alpha1.PhaseInterrupted || got.Status.Reason != trainingv1alpha1.ReasonPreemptionsExhausted {
 		t.Fatalf("phase=%q reason=%q, want Interrupted/PreemptionsExhausted when MaxPreemptions=0",
 			got.Status.Phase, got.Status.Reason)
 	}
@@ -779,7 +779,7 @@ func TestMaxPreemptionsZeroIsHonored(t *testing.T) {
 
 func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 	tk := task("kueue-mutated", 1, 0)
-	tk.Status = trainjobv1alpha1.TrainTaskStatus{}
+	tk.Status = trainingv1alpha1.TrainTaskStatus{}
 	tk.Labels = map[string]string{render.QueueNameLabel: render.NoQueue}
 	tk.Spec.FaultTolerance.AutoRestart = false
 	tk.Spec.FaultTolerance.MaxRestarts = 0
@@ -787,7 +787,7 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 	s := testScheme(t)
 	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
-		WithStatusSubresource(&trainjobv1alpha1.TrainTask{}).
+		WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
 		WithObjects(tk)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
@@ -817,7 +817,7 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 	// Reconcile 1: TrainJob created suspended by webhook -> must enter Queued (not Starting).
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseQueued || got.Status.PreemptionCount != 0 {
+	if got.Status.Phase != trainingv1alpha1.PhaseQueued || got.Status.PreemptionCount != 0 {
 		t.Fatalf("after webhook suspend create: phase=%q preemptions=%d, want Queued/0",
 			got.Status.Phase, got.Status.PreemptionCount)
 	}
@@ -825,7 +825,7 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 	// Reconcile 2 while still suspended: must remain Queued without charging preemption.
 	reconcileOnce(t, r, tk.Name)
 	got = getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseQueued || got.Status.PreemptionCount != 0 {
+	if got.Status.Phase != trainingv1alpha1.PhaseQueued || got.Status.PreemptionCount != 0 {
 		t.Fatalf("while still suspended: phase=%q preemptions=%d, want Queued/0",
 			got.Status.Phase, got.Status.PreemptionCount)
 	}
@@ -843,7 +843,7 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 	got = getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseStarting {
+	if got.Status.Phase != trainingv1alpha1.PhaseStarting {
 		t.Fatalf("after Kueue admission: phase=%q, want Starting", got.Status.Phase)
 	}
 }
@@ -871,10 +871,10 @@ func TestTrainJobDeadlineExceededEndsRun(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseFailed {
+	if got.Status.Phase != trainingv1alpha1.PhaseFailed {
 		t.Fatalf("phase = %q, want Failed", got.Status.Phase)
 	}
-	if got.Status.Reason != trainjobv1alpha1.ReasonMaxRuntimeExceeded {
+	if got.Status.Reason != trainingv1alpha1.ReasonMaxRuntimeExceeded {
 		t.Fatalf("reason = %q, want MaxRuntimeExceeded", got.Status.Reason)
 	}
 	if got.Status.RestartCount != 0 {
@@ -891,7 +891,7 @@ func TestTrainJobDeadlineExceededEndsRunFromStarting(t *testing.T) {
 	tk := task("deadline-fast", 2, 0)
 	tk.Status.StartedRound = 2
 	tk.Status.Round = 2
-	tk.Status.Phase = trainjobv1alpha1.PhaseStarting
+	tk.Status.Phase = trainingv1alpha1.PhaseStarting
 	tk.Status.Workers = nil
 	started := metav1.NewTime(fixedNow.Add(-90 * time.Second))
 	tk.Status.StartingSince = &started
@@ -913,7 +913,7 @@ func TestTrainJobDeadlineExceededEndsRunFromStarting(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseFailed || got.Status.Reason != trainjobv1alpha1.ReasonMaxRuntimeExceeded {
+	if got.Status.Phase != trainingv1alpha1.PhaseFailed || got.Status.Reason != trainingv1alpha1.ReasonMaxRuntimeExceeded {
 		t.Fatalf("phase/reason = %q/%q, want Failed/MaxRuntimeExceeded", got.Status.Phase, got.Status.Reason)
 	}
 	if got.Status.RestartCount != 0 || got.Status.Round != 2 {

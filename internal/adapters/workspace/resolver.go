@@ -36,7 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	"github.com/scclabs/trainjob/internal/core"
+	"github.com/scclabs/training/internal/core"
 )
 
 // InstanceTypeGVK identifies the cluster-scoped workspace flavor resource.

@@ -21,43 +21,43 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func TestExpandMembersPreservesTemplateDefaultsWhenOverrideNil(t *testing.T) {
-	grp := &trainjobv1alpha1.TrainTaskGroup{
+	grp := &trainingv1alpha1.TrainTaskGroup{
 		Name:      "exp",
 		Namespace: "demo",
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image:   "busybox:1.36",
 				Command: []string{"echo hi"},
 				Workers: 2,
-				Resources: trainjobv1alpha1.WorkerResources{
+				Resources: trainingv1alpha1.WorkerResources{
 					GPUsPerWorker: 0,
 					CPU:           "4",
 					Memory:        "8Gi",
 				},
-				FaultTolerance: trainjobv1alpha1.FaultTolerance{
+				FaultTolerance: trainingv1alpha1.FaultTolerance{
 					AutoRestart: false,
 					MaxRestarts: 0,
 				},
 			},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{
+			Members: []trainingv1alpha1.TrainTaskGroupMember{
 				{
 					Name: "a",
-					Spec: trainjobv1alpha1.TrainTaskSpecOverride{
+					Spec: trainingv1alpha1.TrainTaskSpecOverride{
 						Env: []corev1.EnvVar{{Name: "LR", Value: "1e-4"}},
 					},
 				},
 				{
 					Name: "b",
-					Spec: trainjobv1alpha1.TrainTaskSpecOverride{
+					Spec: trainingv1alpha1.TrainTaskSpecOverride{
 						Workers: new(int32(4)),
-						Resources: &trainjobv1alpha1.WorkerResourcesOverride{
+						Resources: &trainingv1alpha1.WorkerResourcesOverride{
 							GPUsPerWorker: new(int32(8)),
 						},
-						FaultTolerance: &trainjobv1alpha1.FaultToleranceOverride{
+						FaultTolerance: &trainingv1alpha1.FaultToleranceOverride{
 							AutoRestart: new(true),
 							MaxRestarts: new(int32(3)),
 						},
@@ -97,15 +97,15 @@ func TestExpandMembersPreservesTemplateDefaultsWhenOverrideNil(t *testing.T) {
 }
 
 func TestExpandMembersRejectsDuplicatesAndEmpty(t *testing.T) {
-	empty := &trainjobv1alpha1.TrainTaskGroup{Name: "g"}
+	empty := &trainingv1alpha1.TrainTaskGroup{Name: "g"}
 	if _, err := ExpandGroup(empty); err == nil {
 		t.Fatal("expected error for empty members")
 	}
-	dup := &trainjobv1alpha1.TrainTaskGroup{
+	dup := &trainingv1alpha1.TrainTaskGroup{
 		Name: "g",
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{Image: "img", Command: []string{"echo"}},
-			Members:  []trainjobv1alpha1.TrainTaskGroupMember{{Name: "m1"}, {Name: "m1"}},
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{Image: "img", Command: []string{"echo"}},
+			Members:  []trainingv1alpha1.TrainTaskGroupMember{{Name: "m1"}, {Name: "m1"}},
 		},
 	}
 	if _, err := ExpandGroup(dup); err == nil {

@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: traintaskgroups.trainjob.scclabs.dev
+  name: traintaskgroups.training.scclabs.dev
 spec:
-  group: trainjob.scclabs.dev
+  group: training.scclabs.dev
   names:
     kind: TrainTaskGroup
     listKind: TrainTaskGroupList
@@ -2815,7 +2815,7 @@ spec:
                       type: string
                     description: |-
                       PodAnnotations adds custom annotations to rendered worker pods.
-                      Reserved prefixes (kueue.x-k8s.io/, trainjob.scclabs.dev/) are forbidden.
+                      Reserved prefixes (kueue.x-k8s.io/, training.scclabs.dev/) are forbidden.
                     maxProperties: 32
                     type: object
                   ports:

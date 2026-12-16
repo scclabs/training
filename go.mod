@@ -1,4 +1,4 @@
-module github.com/scclabs/trainjob
+module github.com/scclabs/training
 
 go 1.27.0
 

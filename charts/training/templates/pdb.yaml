@@ -2,13 +2,13 @@
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "trainjob.fullname" . }}
+  name: {{ include "training.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 spec:
   minAvailable: {{ .Values.podDisruptionBudget.minAvailable | default 1 }}
   selector:
     matchLabels:
-      {{- include "trainjob.selectorLabels" . | nindent 6 }}
+      {{- include "training.selectorLabels" . | nindent 6 }}
 {{- end }}

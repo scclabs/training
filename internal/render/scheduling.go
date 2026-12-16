@@ -24,7 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func effectiveGPUResourceName(flavor *FlavorShape, opts Options) corev1.ResourceName {
@@ -37,7 +37,7 @@ func effectiveGPUResourceName(flavor *FlavorShape, opts Options) corev1.Resource
 	return GPUKey
 }
 
-func effectiveTopology(task *trainjobv1alpha1.TrainTask, flavor *FlavorShape) (string, bool) {
+func effectiveTopology(task *trainingv1alpha1.TrainTask, flavor *FlavorShape) (string, bool) {
 	if task != nil && task.Spec.Topology != nil {
 		if task.Spec.Topology.Required != "" {
 			return task.Spec.Topology.Required, true
@@ -77,7 +77,7 @@ func roleNodeSelector(gpuType string, selector map[string]string, opts Options) 
 }
 
 func roleTolerations(
-	capType trainjobv1alpha1.CapacityType,
+	capType trainingv1alpha1.CapacityType,
 	userTols []corev1.Toleration,
 	opts Options,
 ) []corev1.Toleration {
@@ -93,7 +93,7 @@ func roleTolerations(
 			Effect:   corev1.TaintEffectNoSchedule,
 		})
 	}
-	if capType == trainjobv1alpha1.CapacitySpot {
+	if capType == trainingv1alpha1.CapacitySpot {
 		for _, k := range opts.SpotTolerationKeys {
 			if k == "" {
 				continue
@@ -109,7 +109,7 @@ func roleTolerations(
 }
 
 func affinity(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	r Round,
 	rr resolvedRole,
 	totalWorkers int32,

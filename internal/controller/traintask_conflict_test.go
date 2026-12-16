@@ -36,9 +36,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/metrics"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/metrics"
+	"github.com/scclabs/training/internal/render"
 )
 
 // drainEvents returns every event recorded so far without blocking.
@@ -71,7 +71,7 @@ func roundTerminations(reason string) float64 {
 	return testutil.ToFloat64(metrics.RoundTerminationsTotal.WithLabelValues(reason))
 }
 
-func taskTerminal(phase trainjobv1alpha1.TrainTaskPhase, reason string) float64 {
+func taskTerminal(phase trainingv1alpha1.TrainTaskPhase, reason string) float64 {
 	return testutil.ToFloat64(metrics.TaskTerminalTotal.WithLabelValues(string(phase), reason))
 }
 
@@ -84,25 +84,25 @@ func conflictClient(t *testing.T, objs ...client.Object) client.Client {
 	var conflicted bool
 	return withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
-		WithStatusSubresource(&trainjobv1alpha1.TrainTask{}).
+		WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
 		WithObjects(objs...)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string,
 				obj client.Object, opts ...client.SubResourceUpdateOption) error {
-				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {
+				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
 					conflicted = true
 					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainjobv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
 						obj.GetName(), errors.New("injected conflict"))
 				}
 				return cl.SubResource(sub).Update(ctx, obj, opts...)
 			},
 			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string,
 				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {
+				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
 					conflicted = true
 					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainjobv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
 						obj.GetName(), errors.New("injected conflict"))
 				}
 				return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
@@ -123,9 +123,9 @@ func reconcilerFor(t *testing.T, c client.Client) *TrainTaskReconciler {
 
 // crashedWorkerTask builds a task whose current round's worker exited with code 1,
 // plus the TrainJob of that round: one reconcile ends the round.
-func crashedWorkerTask(name string, restartCount int32) (*trainjobv1alpha1.TrainTask, *trainerv1alpha1.TrainJob, *corev1.Pod) {
+func crashedWorkerTask(name string, restartCount int32) (*trainingv1alpha1.TrainTask, *trainerv1alpha1.TrainJob, *corev1.Pod) {
 	tk := task(name, 1, 0)
-	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 2
 	tk.Status.StartedRound = 2
 	tk.Status.RestartCount = restartCount
@@ -151,7 +151,7 @@ func TestSuspendedRoundWhileRecoveringQueuesWithoutPreemption(t *testing.T) {
 	tk := task("recover-suspended", 1, 0)
 	tk.Spec.RunID = 1
 	tk.Status.RunID = 1
-	tk.Status.Phase = trainjobv1alpha1.PhaseRecovering
+	tk.Status.Phase = trainingv1alpha1.PhaseRecovering
 	tk.Status.Round = 2
 	tk.Status.RestartCount = 1
 	tk.Status.StartedRound = 1
@@ -167,7 +167,7 @@ func TestSuspendedRoundWhileRecoveringQueuesWithoutPreemption(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseQueued {
+	if got.Status.Phase != trainingv1alpha1.PhaseQueued {
 		t.Fatalf("phase = %q, want Queued", got.Status.Phase)
 	}
 	if got.Status.PreemptionCount != 0 || got.Status.RestartCount != 1 {
@@ -185,7 +185,7 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 	tk := task("conflict-round", 1, 0)
 	tk.Spec.RunID = 1
 	tk.Status.RunID = 1
-	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 2
 	tk.Status.StartedRound = 2
 	pod := workerPod(tk.Name, 2, "gn-a")
@@ -206,23 +206,23 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 	conflicted := false
 	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
-		WithStatusSubresource(&trainjobv1alpha1.TrainTask{}).
+		WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
 		WithObjects(tk, pod, tj, gpuNode("gn-a", 8))).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {
+				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
 					conflicted = true
 					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainjobv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
 						obj.GetName(), errors.New("injected conflict"))
 				}
 				return cl.SubResource(sub).Update(ctx, obj, opts...)
 			},
 			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {
+				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
 					conflicted = true
 					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainjobv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
 						obj.GetName(), errors.New("injected conflict"))
 				}
 				return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
@@ -236,8 +236,8 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 	r.Recorder = rec
 	tjKey := types.NamespacedName{Namespace: tk.Namespace, Name: tj.Name}
 
-	roundBefore := roundTerminations(trainjobv1alpha1.ReasonExitCode)
-	terminalBefore := taskTerminal(trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.ReasonRestartsExhausted)
+	roundBefore := roundTerminations(trainingv1alpha1.ReasonExitCode)
+	terminalBefore := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted)
 
 	// Reconcile 1: the status write conflicts, so the round must stay intact.
 	reconcileOnce(t, r, tk.Name)
@@ -247,10 +247,10 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 	// A counter records a decision that became durable state. The decision was
 	// not persisted, so nothing may be counted yet: the requeued reconcile
 	// decides again.
-	if got := roundTerminations(trainjobv1alpha1.ReasonExitCode) - roundBefore; got != 0 {
+	if got := roundTerminations(trainingv1alpha1.ReasonExitCode) - roundBefore; got != 0 {
 		t.Fatalf("round terminations after a lost status write = %v, want 0", got)
 	}
-	if got := taskTerminal(trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.ReasonRestartsExhausted) - terminalBefore; got != 0 {
+	if got := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted) - terminalBefore; got != 0 {
 		t.Fatalf("terminal transitions after a lost status write = %v, want 0", got)
 	}
 	var still trainerv1alpha1.TrainJob
@@ -268,15 +268,15 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 		t.Fatalf("restartCount=%d preemptionCount=%d, want 1/0",
 			got.Status.RestartCount, got.Status.PreemptionCount)
 	}
-	if got.Status.Phase != trainjobv1alpha1.PhaseRecovering || got.Status.Reason != trainjobv1alpha1.ReasonExitCode {
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.Reason != trainingv1alpha1.ReasonExitCode {
 		t.Fatalf("phase=%q reason=%q, want Recovering/ExitCode", got.Status.Phase, got.Status.Reason)
 	}
 	// Exactly one round ended across the conflict retry, and the task did not
 	// reach a terminal phase.
-	if n := roundTerminations(trainjobv1alpha1.ReasonExitCode) - roundBefore; n != 1 {
+	if n := roundTerminations(trainingv1alpha1.ReasonExitCode) - roundBefore; n != 1 {
 		t.Fatalf("round terminations across the conflict retry = %v, want 1", n)
 	}
-	if n := taskTerminal(trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.ReasonRestartsExhausted) - terminalBefore; n != 0 {
+	if n := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted) - terminalBefore; n != 0 {
 		t.Fatalf("terminal transitions for a restarted round = %v, want 0", n)
 	}
 	if err := c.Get(context.Background(), tjKey, &still); !apierrors.IsNotFound(err) {
@@ -296,28 +296,28 @@ func TestTerminalMetricsAreCountedOnceAcrossConflictRetry(t *testing.T) {
 	c := conflictClient(t, tk, pod, tj, gpuNode("gn-a", 8))
 	r := reconcilerFor(t, c)
 
-	roundBefore := roundTerminations(trainjobv1alpha1.ReasonExitCode)
-	terminalBefore := taskTerminal(trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.ReasonRestartsExhausted)
+	roundBefore := roundTerminations(trainingv1alpha1.ReasonExitCode)
+	terminalBefore := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted)
 
 	// Reconcile 1: the write that records the terminal phase is rejected.
 	reconcileOnce(t, r, tk.Name)
-	if got := roundTerminations(trainjobv1alpha1.ReasonExitCode) - roundBefore; got != 0 {
+	if got := roundTerminations(trainingv1alpha1.ReasonExitCode) - roundBefore; got != 0 {
 		t.Fatalf("round terminations after a lost status write = %v, want 0", got)
 	}
-	if got := taskTerminal(trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.ReasonRestartsExhausted) - terminalBefore; got != 0 {
+	if got := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted) - terminalBefore; got != 0 {
 		t.Fatalf("terminal transitions after a lost status write = %v, want 0", got)
 	}
 
 	// Reconcile 2: the exhaustion is persisted and counted exactly once.
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseFailed || got.Status.Reason != trainjobv1alpha1.ReasonRestartsExhausted {
+	if got.Status.Phase != trainingv1alpha1.PhaseFailed || got.Status.Reason != trainingv1alpha1.ReasonRestartsExhausted {
 		t.Fatalf("phase=%q reason=%q, want Failed/RestartsExhausted", got.Status.Phase, got.Status.Reason)
 	}
-	if n := roundTerminations(trainjobv1alpha1.ReasonExitCode) - roundBefore; n != 1 {
+	if n := roundTerminations(trainingv1alpha1.ReasonExitCode) - roundBefore; n != 1 {
 		t.Fatalf("round terminations across the conflict retry = %v, want 1", n)
 	}
-	if n := taskTerminal(trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.ReasonRestartsExhausted) - terminalBefore; n != 1 {
+	if n := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted) - terminalBefore; n != 1 {
 		t.Fatalf("terminal transitions across the conflict retry = %v, want 1", n)
 	}
 }
@@ -331,28 +331,28 @@ func TestStopMetricsAreCountedOnceAcrossConflictRetry(t *testing.T) {
 	c := conflictClient(t, tk)
 	r := reconcilerFor(t, c)
 
-	roundBefore := roundTerminations(trainjobv1alpha1.ReasonUserStopped)
-	terminalBefore := taskTerminal(trainjobv1alpha1.PhaseStopped, trainjobv1alpha1.ReasonUserStopped)
+	roundBefore := roundTerminations(trainingv1alpha1.ReasonUserStopped)
+	terminalBefore := taskTerminal(trainingv1alpha1.PhaseStopped, trainingv1alpha1.ReasonUserStopped)
 
 	// Reconcile 1: the status write conflicts.
 	reconcileOnce(t, r, tk.Name)
-	if got := roundTerminations(trainjobv1alpha1.ReasonUserStopped) - roundBefore; got != 0 {
+	if got := roundTerminations(trainingv1alpha1.ReasonUserStopped) - roundBefore; got != 0 {
 		t.Fatalf("round terminations after a lost status write = %v, want 0", got)
 	}
-	if got := taskTerminal(trainjobv1alpha1.PhaseStopped, trainjobv1alpha1.ReasonUserStopped) - terminalBefore; got != 0 {
+	if got := taskTerminal(trainingv1alpha1.PhaseStopped, trainingv1alpha1.ReasonUserStopped) - terminalBefore; got != 0 {
 		t.Fatalf("terminal transitions after a lost status write = %v, want 0", got)
 	}
 
 	// Reconcile 2: the stop is persisted and counted exactly once.
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseStopped {
+	if got.Status.Phase != trainingv1alpha1.PhaseStopped {
 		t.Fatalf("phase = %q, want Stopped", got.Status.Phase)
 	}
-	if n := roundTerminations(trainjobv1alpha1.ReasonUserStopped) - roundBefore; n != 1 {
+	if n := roundTerminations(trainingv1alpha1.ReasonUserStopped) - roundBefore; n != 1 {
 		t.Fatalf("round terminations across the conflict retry = %v, want 1", n)
 	}
-	if n := taskTerminal(trainjobv1alpha1.PhaseStopped, trainjobv1alpha1.ReasonUserStopped) - terminalBefore; n != 1 {
+	if n := taskTerminal(trainingv1alpha1.PhaseStopped, trainingv1alpha1.ReasonUserStopped) - terminalBefore; n != 1 {
 		t.Fatalf("terminal transitions across the conflict retry = %v, want 1", n)
 	}
 }
@@ -363,24 +363,24 @@ func TestRoundMetricsCountASettledRoundOnce(t *testing.T) {
 	tk, tj, pod := crashedWorkerTask("settled-metrics", 0)
 	r, c := newReconciler(t, tk, pod, tj, gpuNode("gn-a", 8))
 
-	roundBefore := roundTerminations(trainjobv1alpha1.ReasonExitCode)
-	terminalBefore := taskTerminal(trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.ReasonRestartsExhausted)
+	roundBefore := roundTerminations(trainingv1alpha1.ReasonExitCode)
+	terminalBefore := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted)
 
 	reconcileOnce(t, r, tk.Name)
-	if n := roundTerminations(trainjobv1alpha1.ReasonExitCode) - roundBefore; n != 1 {
+	if n := roundTerminations(trainingv1alpha1.ReasonExitCode) - roundBefore; n != 1 {
 		t.Fatalf("round terminations = %v, want 1", n)
 	}
-	if n := taskTerminal(trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.ReasonRestartsExhausted) - terminalBefore; n != 0 {
+	if n := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted) - terminalBefore; n != 0 {
 		t.Fatalf("terminal transitions for a restarted round = %v, want 0", n)
 	}
 
 	// The task is Recovering and backing off: the round is already settled, so a
 	// second reconcile must not count it again.
 	reconcileOnce(t, r, tk.Name)
-	if got := getTask(t, c, tk.Name); got.Status.Phase != trainjobv1alpha1.PhaseRecovering {
+	if got := getTask(t, c, tk.Name); got.Status.Phase != trainingv1alpha1.PhaseRecovering {
 		t.Fatalf("phase = %q, want Recovering", got.Status.Phase)
 	}
-	if n := roundTerminations(trainjobv1alpha1.ReasonExitCode) - roundBefore; n != 1 {
+	if n := roundTerminations(trainingv1alpha1.ReasonExitCode) - roundBefore; n != 1 {
 		t.Fatalf("round terminations after a second reconcile = %v, want 1", n)
 	}
 }
@@ -394,18 +394,18 @@ func TestSuccessMetricsCountOnce(t *testing.T) {
 	}}
 	r, c := newReconciler(t, tk, pod, tj, gpuNode("gn-a", 8))
 
-	roundBefore := roundTerminations(trainjobv1alpha1.ReasonSucceeded)
-	terminalBefore := taskTerminal(trainjobv1alpha1.PhaseSucceeded, trainjobv1alpha1.ReasonSucceeded)
+	roundBefore := roundTerminations(trainingv1alpha1.ReasonSucceeded)
+	terminalBefore := taskTerminal(trainingv1alpha1.PhaseSucceeded, trainingv1alpha1.ReasonSucceeded)
 
 	reconcileOnce(t, r, tk.Name)
 	reconcileOnce(t, r, tk.Name)
-	if got := getTask(t, c, tk.Name); got.Status.Phase != trainjobv1alpha1.PhaseSucceeded {
+	if got := getTask(t, c, tk.Name); got.Status.Phase != trainingv1alpha1.PhaseSucceeded {
 		t.Fatalf("phase = %q, want Succeeded", got.Status.Phase)
 	}
-	if n := roundTerminations(trainjobv1alpha1.ReasonSucceeded) - roundBefore; n != 1 {
+	if n := roundTerminations(trainingv1alpha1.ReasonSucceeded) - roundBefore; n != 1 {
 		t.Fatalf("round terminations = %v, want 1", n)
 	}
-	if n := taskTerminal(trainjobv1alpha1.PhaseSucceeded, trainjobv1alpha1.ReasonSucceeded) - terminalBefore; n != 1 {
+	if n := taskTerminal(trainingv1alpha1.PhaseSucceeded, trainingv1alpha1.ReasonSucceeded) - terminalBefore; n != 1 {
 		t.Fatalf("terminal transitions = %v, want 1", n)
 	}
 }
@@ -417,23 +417,23 @@ func injectOneStatusConflict(t *testing.T, s *runtime.Scheme, objs ...client.Obj
 	conflicted := false
 	return withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
-		WithStatusSubresource(&trainjobv1alpha1.TrainTask{}).
+		WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
 		WithObjects(objs...)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {
+				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
 					conflicted = true
 					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainjobv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
 						obj.GetName(), errors.New("injected conflict"))
 				}
 				return cl.SubResource(sub).Update(ctx, obj, opts...)
 			},
 			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok && !conflicted {
+				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
 					conflicted = true
 					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainjobv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
 						obj.GetName(), errors.New("injected conflict"))
 				}
 				return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
@@ -449,7 +449,7 @@ func TestMaxRuntimeConflictKeepsRoundUntilPersisted(t *testing.T) {
 	tk.Spec.RunID = 1
 	tk.Status.RunID = 1
 	tk.Spec.FaultTolerance.MaxRuntimeSeconds = 60
-	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	tk.Status.MeteredSeconds = 120
@@ -473,7 +473,7 @@ func TestMaxRuntimeConflictKeepsRoundUntilPersisted(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseFailed || got.Status.Reason != trainjobv1alpha1.ReasonMaxRuntimeExceeded {
+	if got.Status.Phase != trainingv1alpha1.PhaseFailed || got.Status.Reason != trainingv1alpha1.ReasonMaxRuntimeExceeded {
 		t.Fatalf("phase=%q reason=%q, want Failed/MaxRuntimeExceeded", got.Status.Phase, got.Status.Reason)
 	}
 	if got.Status.PreemptionCount != 0 {
@@ -490,7 +490,7 @@ func TestStopConflictKeepsRoundUntilPersisted(t *testing.T) {
 	tk.Spec.RunID = 1
 	tk.Spec.Suspend = true
 	tk.Status.RunID = 1
-	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	tj := &trainerv1alpha1.TrainJob{
@@ -513,7 +513,7 @@ func TestStopConflictKeepsRoundUntilPersisted(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseStopped {
+	if got.Status.Phase != trainingv1alpha1.PhaseStopped {
 		t.Fatalf("phase=%q, want Stopped", got.Status.Phase)
 	}
 	if err := c.Get(context.Background(), tjKey, &still); !apierrors.IsNotFound(err) {

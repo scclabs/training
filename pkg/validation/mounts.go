@@ -24,8 +24,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 type mountPathTracker struct {
@@ -55,7 +55,7 @@ func (m *mountPathTracker) check(idx *field.Path, rawPath string) {
 // ValidateAllMounts validates every mount kind on spec and checks cross-type path overlaps.
 func ValidateAllMounts(
 	root *field.Path,
-	spec *trainjobv1alpha1.TrainTaskSpec,
+	spec *trainingv1alpha1.TrainTaskSpec,
 	opts Options,
 ) field.ErrorList {
 	total := len(spec.SharedStorage) + len(spec.DatasetMounts) + len(spec.ModelMounts) +
@@ -72,7 +72,7 @@ func ValidateAllMounts(
 }
 
 // CollectNonModelMountPaths returns cleaned mount paths for all mount types except modelMounts.
-func CollectNonModelMountPaths(spec *trainjobv1alpha1.TrainTaskSpec) []string {
+func CollectNonModelMountPaths(spec *trainingv1alpha1.TrainTaskSpec) []string {
 	total := len(spec.SharedStorage) + len(spec.DatasetMounts) + len(spec.ConfigMounts) + len(spec.ScratchMounts)
 	paths := make([]string, 0, total)
 	for _, m := range spec.SharedStorage {
@@ -96,7 +96,7 @@ func CollectNonModelMountPaths(spec *trainjobv1alpha1.TrainTaskSpec) []string {
 
 func validateSharedStorageMounts(
 	storagePath *field.Path,
-	storage []trainjobv1alpha1.StorageMount,
+	storage []trainingv1alpha1.StorageMount,
 	t *mountPathTracker,
 ) {
 	for i, m := range storage {
@@ -113,7 +113,7 @@ func validateSharedStorageMounts(
 
 func validateDatasetMounts(
 	datasetPath *field.Path,
-	datasets []trainjobv1alpha1.DatasetMountSpec,
+	datasets []trainingv1alpha1.DatasetMountSpec,
 	t *mountPathTracker,
 	opts Options,
 ) {
@@ -181,7 +181,7 @@ func validateDatasetMounts(
 
 func validateModelMounts(
 	modelPath *field.Path,
-	models []trainjobv1alpha1.ModelMountSpec,
+	models []trainingv1alpha1.ModelMountSpec,
 	t *mountPathTracker,
 ) {
 	for i, m := range models {
@@ -206,7 +206,7 @@ func validateModelMounts(
 
 func validateConfigMounts(
 	configPath *field.Path,
-	configs []trainjobv1alpha1.ConfigMount,
+	configs []trainingv1alpha1.ConfigMount,
 	t *mountPathTracker,
 ) {
 	for i, m := range configs {
@@ -243,7 +243,7 @@ func validateConfigMounts(
 
 func validateScratchMounts(
 	scratchPath *field.Path,
-	scratches []trainjobv1alpha1.ScratchMount,
+	scratches []trainingv1alpha1.ScratchMount,
 	t *mountPathTracker,
 ) {
 	for i, m := range scratches {
@@ -261,8 +261,8 @@ func validateScratchMounts(
 
 func validateCheckpoint(
 	p *field.Path,
-	ckpt *trainjobv1alpha1.CheckpointSpec,
-	storage []trainjobv1alpha1.StorageMount,
+	ckpt *trainingv1alpha1.CheckpointSpec,
+	storage []trainingv1alpha1.StorageMount,
 ) field.ErrorList {
 	if ckpt == nil {
 		return nil

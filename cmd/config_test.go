@@ -80,7 +80,7 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 	if err != nil {
 		return
 	}
-	chartDir := filepath.Join("..", "charts", "trainjob")
+	chartDir := filepath.Join("..", "charts", "training")
 
 	// JobSet execution backend swaps trainer.kubeflow.org RBAC for jobsets write verbs.
 	jsOut, err := exec.Command(helmBin, "template", "tj", chartDir,
@@ -102,11 +102,11 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 	out, err := exec.Command(helmBin, "template", "tj", chartDir,
 		"--set", "podDisruptionBudget.enabled=true",
 		"--set", "controller.gpuUtilMetric=rocm_gpu_busy_percent",
-		"--set", "controller.configFile=/etc/trainjob/config.yaml",
+		"--set", "controller.configFile=/etc/training/config.yaml",
 		"--set", "extraVolumes[0].name=cfg",
-		"--set", "extraVolumes[0].configMap.name=trainjob-cfg",
+		"--set", "extraVolumes[0].configMap.name=training-cfg",
 		"--set", "extraVolumeMounts[0].name=cfg",
-		"--set", "extraVolumeMounts[0].mountPath=/etc/trainjob",
+		"--set", "extraVolumeMounts[0].mountPath=/etc/training",
 	).CombinedOutput()
 	if err != nil {
 		t.Fatalf("helm template pdb/extraVolumes failed: %v\n%s", err, out)
@@ -115,8 +115,8 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 	for _, want := range []string{
 		"kind: PodDisruptionBudget",
 		"--gpu-util-metric=rocm_gpu_busy_percent",
-		"--config=/etc/trainjob/config.yaml",
-		"mountPath: /etc/trainjob",
+		"--config=/etc/training/config.yaml",
+		"mountPath: /etc/training",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("rendered chart missing %q", want)

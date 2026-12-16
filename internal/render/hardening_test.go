@@ -22,7 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func TestPreflightShellQuotingAndEnvFromIsolation(t *testing.T) {
@@ -30,11 +30,11 @@ func TestPreflightShellQuotingAndEnvFromIsolation(t *testing.T) {
 	tk.Spec.EnvFrom = []corev1.EnvFromSource{{
 		SecretRef: &corev1.SecretEnvSource{Name: "api-secrets"},
 	}}
-	tk.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{{
+	tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{{
 		ClaimName: "pvc",
 		MountPath: "/data/foo'$(id)'bar",
 	}}
-	tk.Spec.PreflightCheck = &trainjobv1alpha1.PreflightCheckSpec{Enabled: true}
+	tk.Spec.PreflightCheck = &trainingv1alpha1.PreflightCheckSpec{Enabled: true}
 
 	rt := TrainingRuntime(tk, Round{RunID: 1, Round: 1}, Options{})
 	pod := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
@@ -66,12 +66,12 @@ func TestMultiRolePodAntiAffinityB04(t *testing.T) {
 		gpuWorkerRole = "gpu-worker"
 	)
 	tk := task(1, 0)
-	tk.Spec.Roles = []trainjobv1alpha1.RoleSpec{
+	tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{Name: "head", Replicas: 1, Command: []string{"ray start --head"}},
 		{Name: cpuWorkerRole, Replicas: 4, Command: []string{"ray start"},
-			Resources: &trainjobv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "2", Memory: "4Gi"}},
+			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "2", Memory: "4Gi"}},
 		{Name: gpuWorkerRole, Replicas: 2, Command: []string{"ray start"},
-			Resources: &trainjobv1alpha1.WorkerResources{GPUsPerWorker: 8, CPU: "16", Memory: "64Gi"}},
+			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 8, CPU: "16", Memory: "64Gi"}},
 	}
 	rt := TrainingRuntime(tk, Round{RunID: 1, Round: 1}, Options{})
 	if len(rt.Spec.Template.Spec.ReplicatedJobs) != 3 {
@@ -122,7 +122,7 @@ func TestMultiRolePodAntiAffinityB04(t *testing.T) {
 
 func TestTaskNetworkPolicyHardenedMetadataAndExposedPorts(t *testing.T) {
 	tk := task(2, 1)
-	tk.Spec.Ports = []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}}
+	tk.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}}
 	np := TaskNetworkPolicy(tk, Options{
 		ExposedPortIngressNamespaces: []string{"ingress-gw", "monitoring"},
 	})
@@ -159,7 +159,7 @@ func TestTaskNetworkPolicyHardenedMetadataAndExposedPorts(t *testing.T) {
 
 func TestNoPrivateDefaultDatasetCSIDriver(t *testing.T) {
 	tk := task(1, 0)
-	tk.Spec.DatasetMounts = []trainjobv1alpha1.DatasetMountSpec{{Name: "ds", URI: "s3://bucket/prefix"}}
+	tk.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{{Name: "ds", URI: "s3://bucket/prefix"}}
 	rt := TrainingRuntime(tk, Round{RunID: 1, Round: 1}, Options{DatasetCSIDriver: ""})
 	vols := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Volumes
 	for _, v := range vols {

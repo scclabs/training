@@ -30,8 +30,8 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 const lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
@@ -82,8 +82,8 @@ func buildManagerCacheOptions(watchNamespaces []string, shardSelectorRaw string)
 		if err != nil {
 			return cache.Options{}, fmt.Errorf("parse --shard-label-selector: %w", err)
 		}
-		byObj[&trainjobv1alpha1.TrainTask{}] = cache.ByObject{Label: sel}
-		byObj[&trainjobv1alpha1.TrainTaskGroup{}] = cache.ByObject{Label: sel}
+		byObj[&trainingv1alpha1.TrainTask{}] = cache.ByObject{Label: sel}
+		byObj[&trainingv1alpha1.TrainTaskGroup{}] = cache.ByObject{Label: sel}
 	}
 
 	opts := cache.Options{

@@ -25,8 +25,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 const (
@@ -156,7 +156,7 @@ func (s *stallTracker) tripNode(node string, now time.Time) {
 	s.nodeCoolDown[node] = now.Add(nodeCircuitOpenWindow)
 }
 
-func effectiveStallThreshold(spec *trainjobv1alpha1.StallDetectionSpec) time.Duration {
+func effectiveStallThreshold(spec *trainingv1alpha1.StallDetectionSpec) time.Duration {
 	if spec == nil || !spec.Enabled {
 		return 0
 	}
@@ -167,7 +167,7 @@ func effectiveStallThreshold(spec *trainjobv1alpha1.StallDetectionSpec) time.Dur
 	return time.Duration(sec) * time.Second
 }
 
-func effectiveGPUIdleThreshold(spec *trainjobv1alpha1.StallDetectionSpec) (float64, time.Duration) {
+func effectiveGPUIdleThreshold(spec *trainingv1alpha1.StallDetectionSpec) (float64, time.Duration) {
 	if spec == nil || !spec.Enabled || spec.MinGPUUtilizationPercent == nil || *spec.MinGPUUtilizationPercent <= 0 {
 		return 0, 0
 	}
@@ -182,7 +182,7 @@ func probeLogStallInto(
 	ctx context.Context,
 	tracker *stallTracker,
 	reader LogTimestampReader,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	pods []corev1.Pod,
 	now time.Time,
 	entry *stallProbeEntry,
@@ -258,7 +258,7 @@ func probeGPUIdleInto(
 	tracker *stallTracker,
 	reader GPUUtilizationReader,
 	batchSnap *map[string]float64,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	pods []corev1.Pod,
 	now time.Time,
 	entry *stallProbeEntry,

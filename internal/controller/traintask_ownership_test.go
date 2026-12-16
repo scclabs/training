@@ -29,13 +29,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 // foreignTrainJob returns the round's TrainJob controlled by some other
 // TrainTask with the same name, e.g. one left behind by a deleted predecessor.
-func foreignTrainJob(tk *trainjobv1alpha1.TrainTask) *trainerv1alpha1.TrainJob {
+func foreignTrainJob(tk *trainingv1alpha1.TrainTask) *trainerv1alpha1.TrainJob {
 	// Keyed on purpose: govet's composites check wants field names for foreign
 	// types, while embedlit would drop the keys of the embedded TypeMeta/ObjectMeta.
 	return &trainerv1alpha1.TrainJob{ //nolint:modernize // see above
@@ -44,7 +44,7 @@ func foreignTrainJob(tk *trainjobv1alpha1.TrainTask) *trainerv1alpha1.TrainJob {
 			Name:      render.Names(tk.Name, render.Round{RunID: tk.Status.RunID, Round: tk.Status.Round}),
 			Namespace: tk.Namespace,
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: trainjobv1alpha1.GroupVersion.String(),
+				APIVersion: trainingv1alpha1.GroupVersion.String(),
 				Kind:       testTrainTaskKind,
 				Name:       tk.Name,
 				UID:        types.UID("uid-old-" + tk.Name),
@@ -70,7 +70,7 @@ func TestForeignTrainJobIsNotPreemption(t *testing.T) {
 	if got.Status.PreemptionCount != 0 {
 		t.Fatalf("preemptionCount = %d, want 0: a leftover object is not a preemption", got.Status.PreemptionCount)
 	}
-	if got.Status.Phase == trainjobv1alpha1.PhaseRecovering {
+	if got.Status.Phase == trainingv1alpha1.PhaseRecovering {
 		t.Fatalf("phase = %q, want the task not to recover from a foreign object", got.Status.Phase)
 	}
 	// The stale object is dropped so the next reconcile can create our own.
@@ -109,7 +109,7 @@ func TestTerminatingForeignTrainJobIsWaitedFor(t *testing.T) {
 
 // foreignJobSet returns the round's JobSet whose controller owner is a TrainJob
 // with the given name and UID.
-func foreignJobSet(tk *trainjobv1alpha1.TrainTask, ownerName string, ownerUID types.UID) *jobsetv1alpha2.JobSet {
+func foreignJobSet(tk *trainingv1alpha1.TrainTask, ownerName string, ownerUID types.UID) *jobsetv1alpha2.JobSet {
 	// Keyed for the same reason as foreignTrainJob.
 	return &jobsetv1alpha2.JobSet{ //nolint:modernize // embedded fields keep their keys
 		TypeMeta: metav1.TypeMeta{},
@@ -170,7 +170,7 @@ func TestOrphanRuntimeBlocksStart(t *testing.T) {
 	stale.Name = render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
 	stale.Namespace = tk.Namespace
 	stale.OwnerReferences = []metav1.OwnerReference{{
-		APIVersion: trainjobv1alpha1.GroupVersion.String(), Kind: testTrainTaskKind,
+		APIVersion: trainingv1alpha1.GroupVersion.String(), Kind: testTrainTaskKind,
 		Name: tk.Name, UID: types.UID("uid-dead"), Controller: new(true),
 	}}
 	r, c := newReconciler(t, tk, stale)
@@ -226,12 +226,12 @@ func TestLeftoverPodDoesNotPreempt(t *testing.T) {
 
 	pod := workerPod(tk.Name, 1, "gn-a")
 	pod.Labels["jobset.sigs.k8s.io/jobset-uid"] = "js-current"
-	pod.Labels["trainjob.scclabs.dev/run-id"] = "1"
+	pod.Labels["training.scclabs.dev/run-id"] = "1"
 
 	stale := workerPod(tk.Name, 1, "gn-a")
 	stale.Name = "stale-pod-r1-1-node-0-0"
 	stale.Labels["jobset.sigs.k8s.io/jobset-uid"] = "js-old"
-	stale.Labels["trainjob.scclabs.dev/run-id"] = "1"
+	stale.Labels["training.scclabs.dev/run-id"] = "1"
 	deletedAt := metav1.NewTime(fixedNow)
 	stale.DeletionTimestamp = &deletedAt
 	stale.Finalizers = []string{testHoldFinalizer}

@@ -2,7 +2,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  repository: ghcr.io/scclabs/trainjob
+  repository: ghcr.io/scclabs/training
   # Defaults to the chart appVersion when empty.
   tag: ""
   pullPolicy: IfNotPresent
@@ -101,7 +101,7 @@ controller:
   # Horizontal sharding across replicas (shardCount=1 disables sharding).
   shardCount: 1
   shardID: 0
-  # Optional label selector (e.g. "trainjob.scclabs.dev/shard=0") for cache-level sharding.
+  # Optional label selector (e.g. "training.scclabs.dev/shard=0") for cache-level sharding.
   shardLabelSelector: ""
   # Kubernetes API client rate limits and per-controller concurrency.
   kubeAPIQPS: 50
@@ -140,7 +140,7 @@ webhook:
       kind: ClusterIssuer
 
 crds:
-  # Install the TrainJob CRDs (TrainTask, TrainTaskGroup) with the release.
+  # Install the Training CRDs (TrainTask, TrainTaskGroup) with the release.
   install: true
   keep: true
 

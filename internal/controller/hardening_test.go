@@ -36,19 +36,19 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 // B01: CompletionPolicy: Leader follower deletion while leader completes must NOT be classified as Preempted.
 func TestB01LeaderCompletionFollowerDeletionNotPreempted(t *testing.T) {
 	tk := task("leader-done", 1, 0)
-	tk.Spec.CompletionPolicy = trainjobv1alpha1.CompletionPolicyLeader
-	tk.Spec.Roles = []trainjobv1alpha1.RoleSpec{
+	tk.Spec.CompletionPolicy = trainingv1alpha1.CompletionPolicyLeader
+	tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{Name: "head", Replicas: 1, Command: []string{"ray start --head"}},
 		{Name: "worker", Replicas: 1, Command: []string{"ray start"}},
 	}
-	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	round := render.Round{RunID: 1, Round: 1}
@@ -74,7 +74,7 @@ func TestB01LeaderCompletionFollowerDeletionNotPreempted(t *testing.T) {
 	if got.Status.PreemptionCount != 0 {
 		t.Fatalf("B01: follower deletion under CompletionPolicy=Leader wrongly charged preemptionCount=%d", got.Status.PreemptionCount)
 	}
-	if got.Status.Phase == trainjobv1alpha1.PhaseRecovering {
+	if got.Status.Phase == trainingv1alpha1.PhaseRecovering {
 		t.Fatalf("B01: task wrongly entered Recovering instead of waiting for TrainJobComplete")
 	}
 }
@@ -82,7 +82,7 @@ func TestB01LeaderCompletionFollowerDeletionNotPreempted(t *testing.T) {
 // B02: Task Service and NetworkPolicy must be cleaned up when task enters Stopped/Terminal or advances runID.
 func TestB02ServiceAndNetworkPolicyCleanupOnStopAndRerun(t *testing.T) {
 	tk := freshTask("net-cleanup", 1, 0)
-	tk.Spec.Ports = []trainjobv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}}
+	tk.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}}
 	r, c := newReconciler(t, tk)
 	r.EnableTaskNetworkPolicy = true
 
@@ -159,7 +159,7 @@ func TestB03InitContainerAndSidecarFastFailWithoutExcludingNode(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tk := task("b03-case", 1, 0)
-			tk.Status.Phase = trainjobv1alpha1.PhaseStarting
+			tk.Status.Phase = trainingv1alpha1.PhaseStarting
 			tk.Status.Round = 2
 			tk.Status.StartedRound = 2
 			tj := &trainerv1alpha1.TrainJob{
@@ -198,14 +198,14 @@ func TestB07GPUUtilizationRecoveryAndIndependentEvaluation(t *testing.T) {
 	defer srv.Close()
 
 	tk := task("gpu-recover", 1, 1)
-	tk.Spec.FaultTolerance.StallDetection = &trainjobv1alpha1.StallDetectionSpec{
+	tk.Spec.FaultTolerance.StallDetection = &trainingv1alpha1.StallDetectionSpec{
 		Enabled:                  true,
 		LogInactivitySeconds:     3600,
 		MinGPUUtilizationPercent: new(int32(10)),
 		GPUIdleDurationSeconds:   60,
 		Action:                   "Warn",
 	}
-	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 2
 	tk.Status.StartedRound = 2
 	tk.Status.SegmentStartedAt = &segStart
@@ -297,27 +297,27 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 func TestB10ModelMountConflictAgainstDatasetConfigScratch(t *testing.T) {
 	cases := []struct {
 		name   string
-		mutate func(*trainjobv1alpha1.TrainTask)
+		mutate func(*trainingv1alpha1.TrainTask)
 	}{
 		{
 			name: "overlaps datasetMount default path",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
-				tk.Spec.DatasetMounts = []trainjobv1alpha1.DatasetMountSpec{{Name: "ds1", ClaimName: "ds-pvc"}}
-				tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/datasets/ds1/sub"}}
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{{Name: "ds1", ClaimName: "ds-pvc"}}
+				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/datasets/ds1/sub"}}
 			},
 		},
 		{
 			name: "overlaps configMount",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
-				tk.Spec.ConfigMounts = []trainjobv1alpha1.ConfigMount{{ConfigMapName: "cm", MountPath: "/etc/train"}}
-				tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/etc/train"}}
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.ConfigMounts = []trainingv1alpha1.ConfigMount{{ConfigMapName: "cm", MountPath: "/etc/train"}}
+				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/etc/train"}}
 			},
 		},
 		{
 			name: "overlaps scratchMount",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
-				tk.Spec.ScratchMounts = []trainjobv1alpha1.ScratchMount{{MountPath: "/tmp/scratch"}}
-				tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/tmp/scratch/m"}}
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.ScratchMounts = []trainingv1alpha1.ScratchMount{{MountPath: "/tmp/scratch"}}
+				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/tmp/scratch/m"}}
 			},
 		},
 	}
@@ -379,9 +379,9 @@ func TestB12ExponentialBackoffForNodeFailureAndPreempted(t *testing.T) {
 
 // B13: Creating a brand-new TrainTask with suspend=true must NOT emit a ghost UserStopped round termination.
 func TestB13BeginRunWithSuspendTrueNoGhostTermination(t *testing.T) {
-	tk := &trainjobv1alpha1.TrainTask{
+	tk := &trainingv1alpha1.TrainTask{
 		Name: "b13-initial-suspended", Namespace: testNamespace, UID: "uid-b13",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{testFeatureEchoCmd},
 			Workers: 1,
@@ -390,14 +390,14 @@ func TestB13BeginRunWithSuspendTrueNoGhostTermination(t *testing.T) {
 		},
 	}
 	r, c := newReconciler(t, tk)
-	before := roundTerminations(trainjobv1alpha1.ReasonUserStopped)
+	before := roundTerminations(trainingv1alpha1.ReasonUserStopped)
 
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseStopped {
+	if got.Status.Phase != trainingv1alpha1.PhaseStopped {
 		t.Fatalf("phase = %q, want Stopped", got.Status.Phase)
 	}
-	if delta := roundTerminations(trainjobv1alpha1.ReasonUserStopped) - before; delta != 0 {
+	if delta := roundTerminations(trainingv1alpha1.ReasonUserStopped) - before; delta != 0 {
 		t.Fatalf("B13: initial suspend=true emitted %v ghost UserStopped round terminations, want 0", delta)
 	}
 }
@@ -422,14 +422,14 @@ func TestB14PredicateTriggersOnAllowlistedKueueAnnotations(t *testing.T) {
 // B15: TrainTaskGroup sharding ignores unowned groups, and rate limiter caps child creations per reconcile.
 func TestB15GroupShardingAndCreateRateLimit(t *testing.T) {
 	s := testScheme(t)
-	members := make([]trainjobv1alpha1.TrainTaskGroupMember, 12)
+	members := make([]trainingv1alpha1.TrainTaskGroupMember, 12)
 	for i := range members {
-		members[i] = trainjobv1alpha1.TrainTaskGroupMember{Name: "m" + string(rune('a'+i))}
+		members[i] = trainingv1alpha1.TrainTaskGroupMember{Name: "m" + string(rune('a'+i))}
 	}
-	grp := &trainjobv1alpha1.TrainTaskGroup{
+	grp := &trainingv1alpha1.TrainTaskGroup{
 		Name: "b15-grp", Namespace: "ml", UID: "uid-b15",
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image: testFeatureBusybox, Command: []string{testFeatureEchoCmd}, Workers: 1, RunID: 1,
 			},
 			Members: members,
@@ -451,7 +451,7 @@ func TestB15GroupShardingAndCreateRateLimit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var list trainjobv1alpha1.TrainTaskList
+	var list trainingv1alpha1.TrainTaskList
 	if err := c.List(context.Background(), &list, client.InNamespace("ml")); err != nil {
 		t.Fatal(err)
 	}
@@ -501,21 +501,21 @@ func TestTelemetryProberBatchPromQLAndNoRedirectSSRF(t *testing.T) {
 			t.Errorf("expected POST, got %s", r.Method)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"namespace":"trainjob","pod":"async-gpu-node-0-0"},"value":[1734000000,"1.5"]}]}}`))
+		_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"namespace":"training","pod":"async-gpu-node-0-0"},"value":[1734000000,"1.5"]}]}}`))
 	}))
 	defer promSrv.Close()
 
 	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	segStart := metav1.NewTime(base)
 	tk := task("async-gpu", 1, 1)
-	tk.Spec.FaultTolerance.StallDetection = &trainjobv1alpha1.StallDetectionSpec{
+	tk.Spec.FaultTolerance.StallDetection = &trainingv1alpha1.StallDetectionSpec{
 		Enabled:                  true,
 		LogInactivitySeconds:     3600,
 		MinGPUUtilizationPercent: new(int32(10)),
 		GPUIdleDurationSeconds:   60,
 		Action:                   "Restart",
 	}
-	tk.Status.Phase = trainjobv1alpha1.PhaseRunning
+	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	tk.Status.SegmentStartedAt = &segStart
@@ -547,7 +547,7 @@ func TestTelemetryProberBatchPromQLAndNoRedirectSSRF(t *testing.T) {
 		t.Fatalf("expected 1 GenericEvent wakeup after GPU idle threshold exceeded, got %d", len(evCh))
 	}
 	snap := prober.Snapshot(tk)
-	if !snap.detected || snap.reason != trainjobv1alpha1.ReasonGPUIdleDetected {
+	if !snap.detected || snap.reason != trainingv1alpha1.ReasonGPUIdleDetected {
 		t.Fatalf("unexpected prober snapshot: %+v", snap)
 	}
 }
@@ -555,10 +555,10 @@ func TestTelemetryProberBatchPromQLAndNoRedirectSSRF(t *testing.T) {
 // Native sidecar SIGTERM (exit 143) when main container finishes must NEVER be misclassified as StartupCheckFailed.
 func TestNativeSidecarSIGTERMNotMisclassifiedAsStartupFailure(t *testing.T) {
 	tk := task("sidecar-teardown", 2, 0)
-	tk.Spec.Sidecars = []trainjobv1alpha1.SidecarSpec{{
+	tk.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
 		Name: "metrics-sidecar", Image: testFeatureBusybox, Command: []string{testFeatureEchoCmd}, LeaderOnly: true,
 	}}
-	tk.Status.Phase = trainjobv1alpha1.PhaseStarting
+	tk.Status.Phase = trainingv1alpha1.PhaseStarting
 	tk.Status.Round = 2
 	tk.Status.StartedRound = 2
 	tj := &trainerv1alpha1.TrainJob{
@@ -581,7 +581,7 @@ func TestNativeSidecarSIGTERMNotMisclassifiedAsStartupFailure(t *testing.T) {
 	r, c := newReconciler(t, tk, tj, headPod, pendingFollower, gpuNode("gn-ok", 8))
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase == trainjobv1alpha1.PhaseFailed || got.Status.Phase == trainjobv1alpha1.PhaseRecovering {
+	if got.Status.Phase == trainingv1alpha1.PhaseFailed || got.Status.Phase == trainingv1alpha1.PhaseRecovering {
 		t.Fatalf("native sidecar SIGTERM teardown must not trigger StartupCheckFailed, got phase=%s reason=%s",
 			got.Status.Phase, got.Status.Reason)
 	}

@@ -23,7 +23,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 const (
@@ -33,14 +33,14 @@ const (
 	testDataClaim               = "data"
 )
 
-func task(workers, gpus int32) *trainjobv1alpha1.TrainTask {
-	return &trainjobv1alpha1.TrainTask{
-		Name: testTaskName, Namespace: "trainjob",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+func task(workers, gpus int32) *trainingv1alpha1.TrainTask {
+	return &trainingv1alpha1.TrainTask{
+		Name: testTaskName, Namespace: "training",
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "example/nccl:latest",
 			Command: []string{"echo hello"},
 			Workers: workers,
-			Resources: trainjobv1alpha1.WorkerResources{
+			Resources: trainingv1alpha1.WorkerResources{
 				GPUsPerWorker: gpus,
 				CPU:           "16",
 				Memory:        "64Gi",
@@ -228,7 +228,7 @@ func TestWorkerAntiAffinityAndExclusion(t *testing.T) {
 
 func TestStorageMounts(t *testing.T) {
 	tk := task(1, 1)
-	tk.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{
+	tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
 		{ClaimName: testDataClaim, MountPath: "/data"},
 		{ClaimName: "pub", MountPath: "/public", ReadOnly: true},
 	}

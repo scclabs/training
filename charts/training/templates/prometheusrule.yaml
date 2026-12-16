@@ -2,63 +2,63 @@
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
-  name: {{ include "trainjob.fullname" . }}
+  name: {{ include "training.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
     {{- with .Values.metrics.prometheusRule.additionalLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
   groups:
-    - name: trainjob.rules
+    - name: training.rules
       rules:
-        - alert: TrainJobNodeFailureSpike
-          expr: sum(increase(trainjob_round_terminations_total{reason="NodeFailure"}[15m])) >= 3
+        - alert: TrainingNodeFailureSpike
+          expr: sum(increase(training_round_terminations_total{reason="NodeFailure"}[15m])) >= 3
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: "TrainJob node failure rate elevated"
+            summary: "Training node failure rate elevated"
             description: "More than 3 training rounds terminated due to NodeFailure in the past 15m."
-        - alert: TrainJobStallDetected
-          expr: sum(increase(trainjob_round_terminations_total{reason="StallDetected"}[30m])) >= 1
+        - alert: TrainingStallDetected
+          expr: sum(increase(training_round_terminations_total{reason="StallDetected"}[30m])) >= 1
           for: 1m
           labels:
             severity: warning
           annotations:
-            summary: "TrainJob training stall detected"
+            summary: "Training stall detected"
             description: "At least one TrainTask was terminated or restarted due to log inactivity stall detection."
-        - alert: TrainJobGPUIdleDetected
-          expr: sum(increase(trainjob_round_terminations_total{reason="GPUIdleDetected"}[30m])) >= 1
+        - alert: TrainingGPUIdleDetected
+          expr: sum(increase(training_round_terminations_total{reason="GPUIdleDetected"}[30m])) >= 1
           for: 1m
           labels:
             severity: warning
           annotations:
-            summary: "TrainJob sustained GPU idle detected"
+            summary: "Training sustained GPU idle detected"
             description: "At least one TrainTask was terminated or restarted due to sustained low GPU utilization."
-        - alert: TrainJobPreflightFailureSpike
-          expr: sum(increase(trainjob_round_terminations_total{reason="PreflightFailed"}[15m])) >= 3
+        - alert: TrainingPreflightFailureSpike
+          expr: sum(increase(training_round_terminations_total{reason="PreflightFailed"}[15m])) >= 3
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: "TrainJob preflight check failures elevated"
+            summary: "Training preflight check failures elevated"
             description: "More than 3 training rounds failed pre-start node health/RDMA/storage preflight checks in the past 15m."
-        - alert: TrainJobQueueWaitHigh
-          expr: histogram_quantile(0.95, sum(rate(trainjob_queue_wait_seconds_bucket[30m])) by (le, queue)) > 21600
+        - alert: TrainingQueueWaitHigh
+          expr: histogram_quantile(0.95, sum(rate(training_queue_wait_seconds_bucket[30m])) by (le, queue)) > 21600
           for: 15m
           labels:
             severity: warning
           annotations:
-            summary: "TrainJob P95 queue wait exceeds 6 hours"
+            summary: "Training P95 queue wait exceeds 6 hours"
             description: "Queue {{ "{{ $labels.queue }}" }} P95 admission wait time exceeds 6h."
-        - alert: TrainJobExcludedNodesHigh
-          expr: trainjob_excluded_nodes >= 4
+        - alert: TrainingExcludedNodesHigh
+          expr: training_excluded_nodes >= 4
           for: 10m
           labels:
             severity: warning
           annotations:
-            summary: "TrainJob has 4 or more excluded nodes"
+            summary: "Training has 4 or more excluded nodes"
             description: "Active TrainTasks are excluding {{ "{{ $value }}" }} nodes; inspect nodehealth NodeReports."
 {{- end }}

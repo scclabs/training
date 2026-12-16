@@ -1,4 +1,4 @@
 ## Append samples of your project ##
 resources:
-- trainjob_v1alpha1_traintask.yaml
+- training_v1alpha1_traintask.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

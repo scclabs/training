@@ -25,23 +25,23 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/batch"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/batch"
 )
 
 func TestGroupMergePreservesTemplateAutoRestartFalse(t *testing.T) {
-	grp := &trainjobv1alpha1.TrainTaskGroup{
+	grp := &trainingv1alpha1.TrainTaskGroup{
 		Name: "ff-preserve", Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image:          testFeatureBusybox,
 				Workers:        1,
-				FaultTolerance: trainjobv1alpha1.FaultTolerance{AutoRestart: false},
+				FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false},
 			},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{
+			Members: []trainingv1alpha1.TrainTaskGroupMember{
 				{
 					Name: "m1",
-					Spec: trainjobv1alpha1.TrainTaskSpecOverride{
+					Spec: trainingv1alpha1.TrainTaskSpecOverride{
 						Command: []string{"exit 1"},
 					},
 				},
@@ -62,11 +62,11 @@ func TestDecoupledIntegrationSwitchesAndSharding(t *testing.T) {
 		ShardCount: 4,
 		ShardID:    1,
 	}
-	task := &trainjobv1alpha1.TrainTask{
+	task := &trainingv1alpha1.TrainTask{
 		Name: "decoupled", Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			InstanceTypeRef: "h100-8x",
-			ModelMounts:     []trainjobv1alpha1.ModelMountSpec{{ModelCache: "qwen"}},
+			ModelMounts:     []trainingv1alpha1.ModelMountSpec{{ModelCache: "qwen"}},
 		},
 	}
 	if _, _, _, err := r.resolveFlavor(context.Background(), task); err == nil {
@@ -102,15 +102,15 @@ func TestStallTrackerNodeCircuitBreaker(t *testing.T) {
 	r := &TrainTaskReconciler{
 		LogTimestampReader: &fakeLogTimestampReader{err: errors.New("kubelet timeout")},
 	}
-	task := &trainjobv1alpha1.TrainTask{
+	task := &trainingv1alpha1.TrainTask{
 		Name: "cb-job", Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			RunID: 1,
-			FaultTolerance: trainjobv1alpha1.FaultTolerance{
-				StallDetection: &trainjobv1alpha1.StallDetectionSpec{Enabled: true, LogInactivitySeconds: 60},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{
+				StallDetection: &trainingv1alpha1.StallDetectionSpec{Enabled: true, LogInactivitySeconds: 60},
 			},
 		},
-		Status: trainjobv1alpha1.TrainTaskStatus{Phase: trainjobv1alpha1.PhaseRunning, Round: 1},
+		Status: trainingv1alpha1.TrainTaskStatus{Phase: trainingv1alpha1.PhaseRunning, Round: 1},
 	}
 	pods := []corev1.Pod{{
 		Name: "p-cb",

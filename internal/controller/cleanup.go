@@ -25,14 +25,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 func (r *TrainTaskReconciler) maybeCleanupTTL(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	now time.Time,
 ) ctrl.Result {
 	if task.Status.CompletionTime == nil {
@@ -82,7 +82,7 @@ func (r *TrainTaskReconciler) maybeCleanupTTL(
 
 func (r *TrainTaskReconciler) deleteRound(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) {
 	task.Status.StartedRound = 0
@@ -91,7 +91,7 @@ func (r *TrainTaskReconciler) deleteRound(
 
 func (r *TrainTaskReconciler) cleanupTaskNetworkResources(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 ) {
 	if svcs, err := r.listTaskServices(ctx, task); err == nil {
 		for i := range svcs {

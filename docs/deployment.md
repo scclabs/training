@@ -6,22 +6,22 @@
 2. 如需成组排队与 TAS 拓扑感知调度，安装 **Kueue**（`kueue.x-k8s.io/v1beta2`）并在 `integrations.frameworks` 启用 `trainer.kubeflow.org/trainjob`。
 3. 默认启用 Webhook 证书（依赖 **cert-manager** 与名为 `selfsigned-cluster-issuer` 的 `ClusterIssuer`）。
 
-## 安装 `trainjob`
+## 安装 `training`
 
 ```bash
-helm upgrade --install trainjob oci://ghcr.io/scclabs/charts/trainjob \
-  --namespace trainjob-system --create-namespace
+helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
+  --namespace training-system --create-namespace
 ```
 
 集群无 cert-manager 时：
 
 ```bash
-helm upgrade --install trainjob oci://ghcr.io/scclabs/charts/trainjob \
-  --namespace trainjob-system --create-namespace \
+helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
+  --namespace training-system --create-namespace \
   --set webhook.enabled=false
 ```
 
-[`charts/trainjob/values.yaml`](../charts/trainjob/values.yaml) 核心参数：
+[`charts/training/values.yaml`](../charts/training/values.yaml) 核心参数：
 
 | Key | 默认值 | 说明 |
 | --- | --- | --- |
@@ -65,7 +65,7 @@ helm upgrade --install trainjob oci://ghcr.io/scclabs/charts/trainjob \
 
 ## 可选联动独立组件 `scclabs/nodehealth`
 
-当显式开启 `--set controller.enableNodeReporting=true` 时，`trainjob` 可与独立仓库 [`scclabs/nodehealth`](https://github.com/scclabs/nodehealth) 协同完成节点隔离与主动诊断：
+当显式开启 `--set controller.enableNodeReporting=true` 时，`training` 可与独立仓库 [`scclabs/nodehealth`](https://github.com/scclabs/nodehealth) 协同完成节点隔离与主动诊断：
 
-- `trainjob` 在最先失败容器摘要命中上下文精确匹配的 NVIDIA/AMD/Ascend 灰故障特征、预检（`preflightCheck`）失败或用户通过 `spec.excludedNodes` 摘除活跃节点时，自动脱敏并提交 `Suspected` `NodeReport`。
+- `training` 在最先失败容器摘要命中上下文精确匹配的 NVIDIA/AMD/Ascend 灰故障特征、预检（`preflightCheck`）失败或用户通过 `spec.excludedNodes` 摘除活跃节点时，自动脱敏并提交 `Suspected` `NodeReport`。
 - 建议同时配置 `controller.unhealthyNodeTaints: "scclabs.dev/node-unhealthy"`（勿配 `node-suspected`）。

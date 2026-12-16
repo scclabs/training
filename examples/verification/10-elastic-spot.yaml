@@ -1,7 +1,7 @@
 # 弹性伸缩（Elastic minWorkers=1, maxWorkers=2）与 Spot 分级计量。
 # 期望：第 1 轮以 2 workers (Spot) 启动；用户排障将 1 个节点加入 spec.excludedNodes 后，
 # 控制器触发 ElasticScaleDown 将 currentWorkers 缩至 1 并进入第 2 轮，第 2 轮检测到 NNODES=1 正常退出。
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-elastic-spot

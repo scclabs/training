@@ -31,8 +31,8 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 func indexedListOpts(namespace, field, fieldVal string) []client.ListOption {
@@ -44,7 +44,7 @@ func indexedListOpts(namespace, field, fieldVal string) []client.ListOption {
 	return opts
 }
 
-func (r *TrainTaskReconciler) listTaskTrainJobs(ctx context.Context, task *trainjobv1alpha1.TrainTask) ([]trainerv1alpha1.TrainJob, error) {
+func (r *TrainTaskReconciler) listTaskTrainJobs(ctx context.Context, task *trainingv1alpha1.TrainTask) ([]trainerv1alpha1.TrainJob, error) {
 	var list trainerv1alpha1.TrainJobList
 	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
 		return nil, err
@@ -52,7 +52,7 @@ func (r *TrainTaskReconciler) listTaskTrainJobs(ctx context.Context, task *train
 	return list.Items, nil
 }
 
-func (r *TrainTaskReconciler) listTaskTrainingRuntimes(ctx context.Context, task *trainjobv1alpha1.TrainTask) ([]trainerv1alpha1.TrainingRuntime, error) {
+func (r *TrainTaskReconciler) listTaskTrainingRuntimes(ctx context.Context, task *trainingv1alpha1.TrainTask) ([]trainerv1alpha1.TrainingRuntime, error) {
 	var list trainerv1alpha1.TrainingRuntimeList
 	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
 		return nil, err
@@ -60,7 +60,7 @@ func (r *TrainTaskReconciler) listTaskTrainingRuntimes(ctx context.Context, task
 	return list.Items, nil
 }
 
-func (r *TrainTaskReconciler) listTaskJobSets(ctx context.Context, task *trainjobv1alpha1.TrainTask) ([]jobsetv1alpha2.JobSet, error) {
+func (r *TrainTaskReconciler) listTaskJobSets(ctx context.Context, task *trainingv1alpha1.TrainTask) ([]jobsetv1alpha2.JobSet, error) {
 	var list jobsetv1alpha2.JobSetList
 	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
 		return nil, err
@@ -68,7 +68,7 @@ func (r *TrainTaskReconciler) listTaskJobSets(ctx context.Context, task *trainjo
 	return list.Items, nil
 }
 
-func (r *TrainTaskReconciler) listTaskServices(ctx context.Context, task *trainjobv1alpha1.TrainTask) ([]corev1.Service, error) {
+func (r *TrainTaskReconciler) listTaskServices(ctx context.Context, task *trainingv1alpha1.TrainTask) ([]corev1.Service, error) {
 	var list corev1.ServiceList
 	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
 		return nil, err
@@ -86,7 +86,7 @@ func (r *TrainTaskReconciler) listJobSetJobs(ctx context.Context, namespace, job
 
 func (r *TrainTaskReconciler) roundPods(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	currentJobSet types.UID,
 	round render.Round,
 ) ([]corev1.Pod, error) {
@@ -119,7 +119,7 @@ func (r *TrainTaskReconciler) listTasksOnNode(ctx context.Context, nodeName stri
 	if nodeName == "" {
 		return nil
 	}
-	var list trainjobv1alpha1.TrainTaskList
+	var list trainingv1alpha1.TrainTaskList
 	if err := r.List(ctx, &list, indexedListOpts("", WorkerNodeIndexField, nodeName)...); err != nil {
 		return nil
 	}
@@ -138,7 +138,7 @@ func (r *TrainTaskReconciler) listActiveTasksByFlavor(ctx context.Context, flavo
 	if flavorName == "" {
 		return nil
 	}
-	var list trainjobv1alpha1.TrainTaskList
+	var list trainingv1alpha1.TrainTaskList
 	if err := r.List(ctx, &list, indexedListOpts("", InstanceTypeIndexField, flavorName)...); err != nil {
 		return nil
 	}
@@ -158,7 +158,7 @@ func (r *TrainTaskReconciler) listActiveTasksByModelCache(ctx context.Context, n
 		return nil
 	}
 	key := namespace + "/" + name
-	var list trainjobv1alpha1.TrainTaskList
+	var list trainingv1alpha1.TrainTaskList
 	if err := r.List(ctx, &list, indexedListOpts("", ModelCacheIndexField, key)...); err != nil {
 		return nil
 	}

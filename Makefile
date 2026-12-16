@@ -57,22 +57,22 @@ sync-nodehealth-crd: ## Copy the upstream nodehealth NodeReport CRD into test/co
 	mkdir -p test/contract/testdata
 	cp "$(NODEHEALTH_REPO)/config/crd/bases/nodehealth.scclabs.dev_nodereports.yaml" test/contract/testdata/nodehealth.scclabs.dev_nodereports.yaml
 
-CHART_DIR ?= charts/trainjob
+CHART_DIR ?= charts/training
 CHART_VERSION ?= 0.1.0
 
 .PHONY: helm-lint
 helm-lint: ## Lint and render the Helm chart.
 	helm lint $(CHART_DIR)
-	helm template trainjob $(CHART_DIR) --namespace trainjob-system >/dev/null
+	helm template training $(CHART_DIR) --namespace training-system >/dev/null
 
 .PHONY: helm-package
-helm-package: helm-lint ## Package the trainjob chart into dist/.
+helm-package: helm-lint ## Package the training chart into dist/.
 	mkdir -p dist
 	helm package $(CHART_DIR) --version $(CHART_VERSION) --app-version $(VERSION) --destination dist
 
 .PHONY: helm-push
-helm-push: helm-package ## Push the packaged trainjob chart to GHCR (oci://ghcr.io/scclabs/charts).
-	helm push dist/trainjob-$(CHART_VERSION).tgz oci://ghcr.io/scclabs/charts
+helm-push: helm-package ## Push the packaged training chart to GHCR (oci://ghcr.io/scclabs/charts).
+	helm push dist/training-$(CHART_VERSION).tgz oci://ghcr.io/scclabs/charts
 
 .PHONY: vet
 vet: ## Run go vet against code.
@@ -124,10 +124,10 @@ docker-push: ## Push docker image with the manager.
 PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 .PHONY: docker-buildx
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
-	- $(CONTAINER_TOOL) buildx create --name trainjob-builder
-	$(CONTAINER_TOOL) buildx use trainjob-builder
-	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} .
-	- $(CONTAINER_TOOL) buildx rm trainjob-builder
+	- $(CONTAINER_TOOL) buildx create --name training-builder
+	$(CONTAINER_TOOL) buildx use training-builder
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --annotation "index:org.opencontainers.image.source=https://github.com/scclabs/training" $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} .
+	- $(CONTAINER_TOOL) buildx rm training-builder
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.

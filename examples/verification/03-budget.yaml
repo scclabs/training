@@ -1,6 +1,6 @@
 # 重启预算耗尽：每轮都失败，maxRestarts=2。
 # 期望：经过 3 轮后 Phase=Failed、Reason=RestartsExhausted、restartCount=3。
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-budget
