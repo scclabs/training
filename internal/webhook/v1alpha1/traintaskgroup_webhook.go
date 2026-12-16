@@ -26,9 +26,9 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/batch"
-	"github.com/scclabs/trainjob/pkg/validation"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/batch"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 // TrainTaskGroupWebhook validates TrainTaskGroup resources before persistence.
@@ -40,7 +40,7 @@ type TrainTaskGroupWebhook struct {
 	DatasetCSIDriver          string
 }
 
-var _ admission.Validator[*trainjobv1alpha1.TrainTaskGroup] = &TrainTaskGroupWebhook{}
+var _ admission.Validator[*trainingv1alpha1.TrainTaskGroup] = &TrainTaskGroupWebhook{}
 
 var traintaskgrouplog = logf.Log.WithName("traintaskgroup-webhook")
 
@@ -49,7 +49,7 @@ func SetupTrainTaskGroupWebhookWithValidator(mgr ctrl.Manager, validator *TrainT
 	if validator == nil {
 		validator = &TrainTaskGroupWebhook{}
 	}
-	return ctrl.NewWebhookManagedBy(mgr, &trainjobv1alpha1.TrainTaskGroup{}).
+	return ctrl.NewWebhookManagedBy(mgr, &trainingv1alpha1.TrainTaskGroup{}).
 		WithValidator(validator).
 		Complete()
 }
@@ -67,7 +67,7 @@ func (w *TrainTaskGroupWebhook) options() validation.Options {
 // ValidateCreate implements admission.Validator.
 func (w *TrainTaskGroupWebhook) ValidateCreate(
 	_ context.Context,
-	grp *trainjobv1alpha1.TrainTaskGroup,
+	grp *trainingv1alpha1.TrainTaskGroup,
 ) (admission.Warnings, error) {
 	traintaskgrouplog.V(1).Info("Validating TrainTaskGroup create", "trainTaskGroup", grp.Name)
 	return nil, w.validate(grp)
@@ -76,7 +76,7 @@ func (w *TrainTaskGroupWebhook) ValidateCreate(
 // ValidateUpdate implements admission.Validator.
 func (w *TrainTaskGroupWebhook) ValidateUpdate(
 	_ context.Context,
-	oldGrp, newGrp *trainjobv1alpha1.TrainTaskGroup,
+	oldGrp, newGrp *trainingv1alpha1.TrainTaskGroup,
 ) (admission.Warnings, error) {
 	if err := w.validate(newGrp); err != nil {
 		return nil, err
@@ -84,7 +84,7 @@ func (w *TrainTaskGroupWebhook) ValidateUpdate(
 	return groupUpdateWarnings(oldGrp, newGrp), nil
 }
 
-func groupUpdateWarnings(oldGrp, newGrp *trainjobv1alpha1.TrainTaskGroup) admission.Warnings {
+func groupUpdateWarnings(oldGrp, newGrp *trainingv1alpha1.TrainTaskGroup) admission.Warnings {
 	if oldGrp == nil || newGrp == nil {
 		return nil
 	}
@@ -93,7 +93,7 @@ func groupUpdateWarnings(oldGrp, newGrp *trainjobv1alpha1.TrainTaskGroup) admiss
 		warnings = append(warnings,
 			"spec.template changes only affect newly created members and do not retroactively mutate existing child TrainTasks")
 	}
-	oldMembers := make(map[string]*trainjobv1alpha1.TrainTaskSpecOverride, len(oldGrp.Spec.Members))
+	oldMembers := make(map[string]*trainingv1alpha1.TrainTaskSpecOverride, len(oldGrp.Spec.Members))
 	for i := range oldGrp.Spec.Members {
 		oldMembers[oldGrp.Spec.Members[i].Name] = &oldGrp.Spec.Members[i].Spec
 	}
@@ -110,15 +110,15 @@ func groupUpdateWarnings(oldGrp, newGrp *trainjobv1alpha1.TrainTaskGroup) admiss
 // ValidateDelete implements admission.Validator.
 func (w *TrainTaskGroupWebhook) ValidateDelete(
 	_ context.Context,
-	_ *trainjobv1alpha1.TrainTaskGroup,
+	_ *trainingv1alpha1.TrainTaskGroup,
 ) (admission.Warnings, error) {
 	return nil, nil
 }
 
-func (w *TrainTaskGroupWebhook) validate(grp *trainjobv1alpha1.TrainTaskGroup) error {
+func (w *TrainTaskGroupWebhook) validate(grp *trainingv1alpha1.TrainTaskGroup) error {
 	if errs := batch.ValidateGroup(grp, w.options()); len(errs) > 0 {
 		return apierrors.NewInvalid(schema.GroupKind{
-			Group: trainjobv1alpha1.GroupVersion.Group,
+			Group: trainingv1alpha1.GroupVersion.Group,
 			Kind:  "TrainTaskGroup",
 		}, grp.Name, errs)
 	}

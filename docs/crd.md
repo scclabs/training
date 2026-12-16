@@ -5,11 +5,11 @@
 ### 最小单角色任务
 
 ```yaml
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: hello
-  namespace: trainjob-demo
+  namespace: training-demo
 spec:
   image: busybox:1.36
   command: ["echo hello from ${NODE_RANK}/${NNODES}"]
@@ -23,11 +23,11 @@ spec:
 ### 多角色异构任务（Ray / RLHF + Leader 完成策略 + 端口与 Sidecar）
 
 ```yaml
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: rlhf-posttrain
-  namespace: trainjob-demo
+  namespace: training-demo
 spec:
   framework: Ray
   completionPolicy: Leader
@@ -102,7 +102,7 @@ spec:
 
 ## CRD 字段参考
 
-### `TrainTask` (`trainjob.scclabs.dev/v1alpha1`, Namespaced)
+### `TrainTask` (`training.scclabs.dev/v1alpha1`, Namespaced)
 
 **`spec` 主要字段**：
 
@@ -113,7 +113,7 @@ spec:
 | `capacityType` | enum | `Guaranteed` | `Guaranteed` / `Spot`，用于 Kueue 优先级与 `RunSegment` 分档计量 |
 | `image` / `command` | string / []string | 单角色必填 | 多角色时可作为默认值，或由每个 `role` 单独指定 |
 | `imagePullPolicy` | enum | — | `Always` / `IfNotPresent` / `Never`（同 `runID` 内冻结） |
-| `podAnnotations` | map[string]string | — | 自定义 worker Pod 注解（最多 32 项，禁止 `kueue.x-k8s.io/` 与 `trainjob.scclabs.dev/` 保留前缀，同 `runID` 内冻结） |
+| `podAnnotations` | map[string]string | — | 自定义 worker Pod 注解（最多 32 项，禁止 `kueue.x-k8s.io/` 与 `training.scclabs.dev/` 保留前缀，同 `runID` 内冻结） |
 | `workers` | int32 | `1` | `1–256`（单角色静态规模） |
 | `elastic` | *ElasticSpec | — | `{minWorkers, maxWorkers}`，与 `roles` 互斥；故障驱动降级缩容续跑（`continue`/`rerun` 恢复至 `maxWorkers`） |
 | `roles` | []RoleSpec | — | 最多 8 个异构角色，与 `elastic` 互斥 |
@@ -138,7 +138,7 @@ spec:
 
 **`status` 关键字段**：`phase`（含 `DebugHolding`）、`startingStep`（含 `PreflightCheck`）、`message`、`reason`、`runID`、`round`、`startedRound`、`currentWorkers`、`resolvedTotalGPUs`、`workerSummary`（`{total, running, ready, failed}`）、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`debugHoldUntil`、`endpoints[]`、`segments[]`（含 `totalGPUs` 与 `capacityType`）、`meteredSeconds`、`meteredGPUSeconds`、`workers[]`（含 `role`，终态自动裁剪释放 etcd 空间）、`instanceType`、`modelMounts[]`、`conditions[]`。
 
-### `TrainTaskGroup` (`trainjob.scclabs.dev/v1alpha1`, Namespaced)
+### `TrainTaskGroup` (`training.scclabs.dev/v1alpha1`, Namespaced)
 
 - `spec`：`template`（`TrainTaskSpec`）、`members`（`[]{name, spec: TrainTaskSpecOverride}`，1–256 项，名称唯一、全指针无 CRD 默认值，绝不覆盖 `template`）、`maxParallelism`（`>= 1`）、`suspend`、`failurePolicy`（`{failFast, maxFailedTasks}`）。
 - `status`：`phase`（`Pending` / `Running` / `Suspended` / `Succeeded` / `Failed`）、`totalTasks`、`queuedTasks`、`runningTasks`、`succeededTasks`、`failedTasks`、`conditions[]`。

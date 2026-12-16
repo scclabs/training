@@ -24,7 +24,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func BenchmarkStoreCollectAggregateOnly(b *testing.B) {
@@ -37,23 +37,23 @@ func BenchmarkStoreCollectAggregateOnly(b *testing.B) {
 			st := NewStore(true)
 			st.Now = func() time.Time { return now }
 			for i := range n {
-				tk := &trainjobv1alpha1.TrainTask{
-					Spec: trainjobv1alpha1.TrainTaskSpec{Workers: 2, RunID: 1},
+				tk := &trainingv1alpha1.TrainTask{
+					Spec: trainingv1alpha1.TrainTaskSpec{Workers: 2, RunID: 1},
 				}
 				tk.Name = fmt.Sprintf("task-%06d", i)
 				tk.Namespace = fmt.Sprintf("ns-%d", i%10)
 				if i < 50 {
-					tk.Status = trainjobv1alpha1.TrainTaskStatus{
-						Phase:            trainjobv1alpha1.PhaseRunning,
+					tk.Status = trainingv1alpha1.TrainTaskStatus{
+						Phase:            trainingv1alpha1.PhaseRunning,
 						RunID:            1,
 						SegmentStartedAt: &segStart,
-						Segments: []trainjobv1alpha1.RunSegment{{
+						Segments: []trainingv1alpha1.RunSegment{{
 							RunID: 1, Round: 1, StartedAt: &segStart, Workers: 2, GPUsPerWorker: 8,
 						}},
 					}
 				} else {
-					tk.Status = trainjobv1alpha1.TrainTaskStatus{
-						Phase:             trainjobv1alpha1.PhaseSucceeded,
+					tk.Status = trainingv1alpha1.TrainTaskStatus{
+						Phase:             trainingv1alpha1.PhaseSucceeded,
 						RunID:             1,
 						CompletionTime:    &oldDone,
 						MeteredSeconds:    300,

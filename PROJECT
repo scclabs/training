@@ -6,16 +6,16 @@ cliVersion: 4.16.0
 domain: scclabs.dev
 layout:
 - go.kubebuilder.io/v4
-projectName: trainjob
-repo: github.com/scclabs/trainjob
+projectName: training
+repo: github.com/scclabs/training
 resources:
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
   domain: scclabs.dev
-  group: trainjob
+  group: training
   kind: TrainTask
-  path: github.com/scclabs/trainjob/api/v1alpha1
+  path: github.com/scclabs/training/api/v1alpha1
   version: v1alpha1
 version: "3"

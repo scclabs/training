@@ -32,7 +32,7 @@ USER 65532:65532
 
 # Links the GHCR package to its repository; without it the package has no
 # repository association and GitHub refuses to change its visibility.
-LABEL org.opencontainers.image.source="https://github.com/scclabs/trainjob"
-LABEL org.opencontainers.image.description="TrainJob Kubernetes operator for GPU training tasks on Kubeflow Trainer v2"
+LABEL org.opencontainers.image.source="https://github.com/scclabs/training"
+LABEL org.opencontainers.image.description="Training Kubernetes operator for GPU training tasks on Kubeflow Trainer v2"
 
 ENTRYPOINT ["/manager"]

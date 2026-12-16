@@ -26,13 +26,13 @@ import (
 	"strings"
 	"testing"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/naming"
-	"github.com/scclabs/trainjob/pkg/validation"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/naming"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
-	crdBytes, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", "trainjob.scclabs.dev_traintasks.yaml"))
+	crdBytes, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", "training.scclabs.dev_traintasks.yaml"))
 	if err != nil {
 		t.Fatalf("read TrainTask CRD: %v", err)
 	}
@@ -40,7 +40,7 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 
 	// Gate 1: Every TrainTaskSpec JSON field must be classified in validation.FrozenSpecFields
 	// or validation.MutableSpecFields (and never both), and every frozen field must appear in CRD CEL.
-	specType := reflect.TypeFor[trainjobv1alpha1.TrainTaskSpec]()
+	specType := reflect.TypeFor[trainingv1alpha1.TrainTaskSpec]()
 	for i := range specType.NumField() {
 		f := specType.Field(i)
 		tag := f.Tag.Get("json")
@@ -63,7 +63,7 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 
 	// Gate 2: Every field on TrainTaskSpecOverride must be a valid pointer/slice/map (no non-pointer scalar defaults)
 	// and correspond to an existing field on TrainTaskSpec.
-	overrideType := reflect.TypeFor[trainjobv1alpha1.TrainTaskSpecOverride]()
+	overrideType := reflect.TypeFor[trainingv1alpha1.TrainTaskSpecOverride]()
 	for i := range overrideType.NumField() {
 		f := overrideType.Field(i)
 		switch f.Type.Kind() {
@@ -87,17 +87,17 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		}
 	}
 
-	// Gate 4: Every trainjob_* metric referenced by PrometheusRule and Grafana dashboard
+	// Gate 4: Every training_* metric referenced by PrometheusRule and Grafana dashboard
 	// must exist in internal/metrics/metrics.go.
 	metricsSrc, err := os.ReadFile(filepath.Join("..", "..", "internal", "metrics", "metrics.go"))
 	if err != nil {
 		t.Fatalf("read metrics.go: %v", err)
 	}
 	metricsText := string(metricsSrc)
-	metricNameRE := regexp.MustCompile(`\btrainjob_[a-z0-9_]+\b`)
+	metricNameRE := regexp.MustCompile(`\btraining_[a-z0-9_]+\b`)
 	for _, relPath := range []string{
-		filepath.Join("..", "..", "charts", "trainjob", "templates", "prometheusrule.yaml"),
-		filepath.Join("..", "..", "docs", "dashboards", "trainjob-overview.json"),
+		filepath.Join("..", "..", "charts", "training", "templates", "prometheusrule.yaml"),
+		filepath.Join("..", "..", "docs", "dashboards", "training-overview.json"),
 	} {
 		data, err := os.ReadFile(relPath)
 		if err != nil {
@@ -113,14 +113,14 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 	}
 
 	// Gate 5: Helm rbac.yaml least-privilege and conditional decoupling check.
-	rbacBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "trainjob", "templates", "rbac.yaml"))
+	rbacBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "rbac.yaml"))
 	if err != nil {
 		t.Fatalf("read helm rbac.yaml: %v", err)
 	}
 	rbacText := string(rbacBytes)
 	for _, forbidden := range []string{"- secrets\n", "finalizers", "- configmaps\n"} {
 		if strings.Contains(rbacText, forbidden) {
-			t.Errorf("Gate 5: charts/trainjob/templates/rbac.yaml contains forbidden rule %q", strings.TrimSpace(forbidden))
+			t.Errorf("Gate 5: charts/training/templates/rbac.yaml contains forbidden rule %q", strings.TrimSpace(forbidden))
 		}
 	}
 	for _, condGuard := range []string{
@@ -130,7 +130,7 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		"enableTaskNetworkPolicy",
 	} {
 		if !strings.Contains(rbacText, condGuard) {
-			t.Errorf("Gate 5: charts/trainjob/templates/rbac.yaml missing conditional guard %q", condGuard)
+			t.Errorf("Gate 5: charts/training/templates/rbac.yaml missing conditional guard %q", condGuard)
 		}
 	}
 }

@@ -31,8 +31,8 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 const (
@@ -70,7 +70,7 @@ func OwnsShard(namespace, name string, shardCount, shardID int) bool {
 
 // ExtractModelCacheRefs returns "<namespace>/<modelCache>" keys for every modelMount.
 func ExtractModelCacheRefs(rawObj client.Object) []string {
-	task, ok := rawObj.(*trainjobv1alpha1.TrainTask)
+	task, ok := rawObj.(*trainingv1alpha1.TrainTask)
 	if !ok || len(task.Spec.ModelMounts) == 0 {
 		return nil
 	}
@@ -90,7 +90,7 @@ func ExtractModelCacheRefs(rawObj client.Object) []string {
 
 // ExtractActiveWorkerNodes returns placed worker node names for non-terminal TrainTasks.
 func ExtractActiveWorkerNodes(rawObj client.Object) []string {
-	task, ok := rawObj.(*trainjobv1alpha1.TrainTask)
+	task, ok := rawObj.(*trainingv1alpha1.TrainTask)
 	if !ok || task.Status.Phase.IsTerminal() || len(task.Status.Workers) == 0 {
 		return nil
 	}
@@ -114,7 +114,7 @@ func ExtractPodTaskRound(rawObj client.Object) []string {
 	return []string{taskName + "/" + roundStr}
 }
 
-// ExtractTaskLabel indexes an object by its trainjob.scclabs.dev/task label.
+// ExtractTaskLabel indexes an object by its training.scclabs.dev/task label.
 func ExtractTaskLabel(rawObj client.Object) []string {
 	if taskName := rawObj.GetLabels()[taskLabel]; taskName != "" {
 		return []string{taskName}
@@ -150,7 +150,7 @@ func RegisterTrainTaskFieldIndexes(
 		field string
 		fn    client.IndexerFunc
 	}{
-		{&trainjobv1alpha1.TrainTask{}, WorkerNodeIndexField, ExtractActiveWorkerNodes},
+		{&trainingv1alpha1.TrainTask{}, WorkerNodeIndexField, ExtractActiveWorkerNodes},
 		{&corev1.Pod{}, PodTaskRoundIndexField, ExtractPodTaskRound},
 		{&corev1.Service{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&trainerv1alpha1.TrainJob{}, TaskLabelIndexField, ExtractTaskLabel},
@@ -163,14 +163,14 @@ func RegisterTrainTaskFieldIndexes(
 			obj   client.Object
 			field string
 			fn    client.IndexerFunc
-		}{&trainjobv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef})
+		}{&trainingv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef})
 	}
 	if enableModelIndex {
 		entries = append(entries, struct {
 			obj   client.Object
 			field string
 			fn    client.IndexerFunc
-		}{&trainjobv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs})
+		}{&trainingv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs})
 	}
 	for _, e := range entries {
 		if err := indexer.IndexField(ctx, e.obj, e.field, e.fn); err != nil {
@@ -382,14 +382,14 @@ func groupChildEventPredicate() predicate.Predicate {
 		CreateFunc: func(_ event.CreateEvent) bool { return true },
 		DeleteFunc: func(_ event.DeleteEvent) bool { return true },
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldTK, ok1 := e.ObjectOld.(*trainjobv1alpha1.TrainTask)
-			newTK, ok2 := e.ObjectNew.(*trainjobv1alpha1.TrainTask)
+			oldTK, ok1 := e.ObjectOld.(*trainingv1alpha1.TrainTask)
+			newTK, ok2 := e.ObjectNew.(*trainingv1alpha1.TrainTask)
 			if !ok1 || !ok2 {
 				return true
 			}
 			return classifyPhase(oldTK) != classifyPhase(newTK) ||
 				(oldTK.Status.Phase != newTK.Status.Phase &&
-					(oldTK.Status.Phase == trainjobv1alpha1.PhaseStopped || newTK.Status.Phase == trainjobv1alpha1.PhaseStopped)) ||
+					(oldTK.Status.Phase == trainingv1alpha1.PhaseStopped || newTK.Status.Phase == trainingv1alpha1.PhaseStopped)) ||
 				oldTK.Spec.WantsRunning() != newTK.Spec.WantsRunning() ||
 				oldTK.DeletionTimestamp.IsZero() != newTK.DeletionTimestamp.IsZero()
 		},

@@ -636,7 +636,7 @@ type TrainTaskSpec struct {
 	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
 
 	// PodAnnotations adds custom annotations to rendered worker pods.
-	// Reserved prefixes (kueue.x-k8s.io/, trainjob.scclabs.dev/) are forbidden.
+	// Reserved prefixes (kueue.x-k8s.io/, training.scclabs.dev/) are forbidden.
 	// +optional
 	// +kubebuilder:validation:MaxProperties=32
 	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`

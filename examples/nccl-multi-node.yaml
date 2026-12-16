@@ -4,11 +4,11 @@
 # nothing but the nccl-tests devel image.
 #
 # Regenerate with: make example-multi-node
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: nccl-multi
-  namespace: trainjob-demo
+  namespace: training-demo
 spec:
   description: 双节点 16 卡 NCCL all_reduce（跨节点 RoCE）
   image: mir.blsc.cn/library/coreweave/nccl-tests:12.9.1-devel-ubuntu22.04-nccl2.27.6-1-7c12c62
@@ -17,7 +17,7 @@ spec:
       set -eux
       nvidia-smi -L
       cat >/tmp/allreduce.cu <<'CU'
-        // A self-contained multi-node NCCL all-reduce, used to verify TrainJob's
+        // A self-contained multi-node NCCL all-reduce, used to verify Training's
         // multi-node rendering (NNODES / NODE_RANK / MASTER_ADDR, hostNetwork, RDMA).
         //
         // It exists because the usual multi-node NCCL test needs MPI plus an SSH mesh,

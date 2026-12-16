@@ -25,12 +25,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 func rolePodSpec(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	r Round,
 	rr resolvedRole,
 	allRoles []resolvedRole,
@@ -207,7 +207,7 @@ func containerCommand(script string) []string {
 }
 
 func renderSidecars(
-	spec *trainjobv1alpha1.TrainTaskSpec,
+	spec *trainingv1alpha1.TrainTaskSpec,
 	isLeader bool,
 	mounts []corev1.VolumeMount,
 	baseEnv []corev1.EnvVar,
@@ -255,7 +255,7 @@ func renderSidecars(
 }
 
 func renderInitContainers(
-	spec *trainjobv1alpha1.TrainTaskSpec,
+	spec *trainingv1alpha1.TrainTaskSpec,
 	mounts []corev1.VolumeMount,
 	baseEnv []corev1.EnvVar,
 	opts Options,
@@ -295,7 +295,7 @@ func renderInitContainers(
 	return out
 }
 
-func renderContainerPorts(ports []trainjobv1alpha1.ContainerPortSpec) []corev1.ContainerPort {
+func renderContainerPorts(ports []trainingv1alpha1.ContainerPortSpec) []corev1.ContainerPort {
 	if len(ports) == 0 {
 		return nil
 	}
@@ -315,7 +315,7 @@ func renderContainerPorts(ports []trainjobv1alpha1.ContainerPortSpec) []corev1.C
 }
 
 func rolePlatformEnv(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	r Round,
 	rr resolvedRole,
 	allRoles []resolvedRole,
@@ -384,7 +384,7 @@ func rolePlatformEnv(
 	}
 
 	switch task.Spec.EffectiveFramework() {
-	case trainjobv1alpha1.FrameworkRay:
+	case trainingv1alpha1.FrameworkRay:
 		rayRole := "worker"
 		if rr.isLeader {
 			rayRole = "head"
@@ -393,7 +393,7 @@ func rolePlatformEnv(
 			corev1.EnvVar{Name: "RAY_HEAD_ADDR", Value: leaderAddr + ":6379"},
 			corev1.EnvVar{Name: "RAY_ROLE", Value: rayRole},
 		)
-	case trainjobv1alpha1.FrameworkMPI:
+	case trainingv1alpha1.FrameworkMPI:
 		hosts := make([]string, 0, totalWorkers)
 		for _, peer := range allRoles {
 			for idx := range peer.replicas {

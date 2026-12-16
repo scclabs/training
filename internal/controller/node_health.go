@@ -31,10 +31,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/core"
-	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/core"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 // NodeConditionRule matches a NodeCondition that marks a node unhealthy.
@@ -159,7 +159,7 @@ func (r *TrainTaskReconciler) mapNodeToTasks(ctx context.Context, obj client.Obj
 
 func (r *TrainTaskReconciler) excludeUnhealthyPodNodes(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	pods []corev1.Pod,
 	now time.Time,
 	delta *roundMetricDelta,
@@ -193,7 +193,7 @@ func (r *TrainTaskReconciler) excludeUnhealthyPodNodes(
 
 // excludeNode adds node to status.excludedNodes using an independent FIFO cap
 // for auto-excluded nodes so user-pinned spec.excludedNodes never starve auto-exclusion.
-func (r *TrainTaskReconciler) excludeNode(task *trainjobv1alpha1.TrainTask, node string, delta *roundMetricDelta) {
+func (r *TrainTaskReconciler) excludeNode(task *trainingv1alpha1.TrainTask, node string, delta *roundMetricDelta) {
 	if slices.Contains(task.Status.ExcludedNodes, node) {
 		return
 	}
@@ -240,7 +240,7 @@ func nodeUnhealthy(n *corev1.Node, now time.Time) bool {
 
 func (r *TrainTaskReconciler) reportSuspectedNode(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	nodeName, source, reason, evidence string,
 ) {

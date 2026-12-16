@@ -28,14 +28,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 func (r *TrainTaskReconciler) observeDebugHoldingRound(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	h roundHandle,
 	round render.Round,
 	pods []corev1.Pod,
@@ -48,10 +48,10 @@ func (r *TrainTaskReconciler) observeDebugHoldingRound(
 	}
 	if task.Spec.Debug != nil && task.Spec.Debug.Release {
 		delta.deferEvent(corev1.EventTypeNormal, "DebugHoldReleased", "debug hold released by user")
-		return r.finishRound(ctx, task, round, now, trainjobv1alpha1.ReasonExitCode, "", delta)
+		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
 	}
 	if task.Status.DebugHoldUntil != nil && !now.Before(task.Status.DebugHoldUntil.Time) {
-		return r.finishRound(ctx, task, round, now, trainjobv1alpha1.ReasonExitCode, "", delta)
+		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
 	}
 	if failed := r.detectWorkerFailure(ctx, task, round, pods, now, delta); failed != "" {
 		return r.finishRound(ctx, task, round, now, failed, "", delta)
@@ -64,7 +64,7 @@ func (r *TrainTaskReconciler) observeDebugHoldingRound(
 
 func (r *TrainTaskReconciler) observeRunningRound(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	h roundHandle,
 	round render.Round,
 	pods []corev1.Pod,
@@ -103,7 +103,7 @@ func (r *TrainTaskReconciler) observeRunningRound(
 		task.Status.LastFailureSummary = redacted
 		if cfg != nil && cfg.Action == stallActionFail {
 			r.endRun(task, now, outcome.reason, delta)
-			if outcome.reason == trainjobv1alpha1.ReasonGPUIdleDetected {
+			if outcome.reason == trainingv1alpha1.ReasonGPUIdleDetected {
 				task.Status.Message = "Failed: sustained low GPU utilization detected"
 			} else {
 				task.Status.Message = "Failed: training stall detected"
@@ -119,7 +119,7 @@ func (r *TrainTaskReconciler) observeRunningRound(
 	return res
 }
 
-func detectDebugHoldPod(task *trainjobv1alpha1.TrainTask, pods []corev1.Pod, now time.Time) (*corev1.Pod, time.Duration) {
+func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now time.Time) (*corev1.Pod, time.Duration) {
 	if task.Spec.Debug == nil || task.Spec.Debug.RetainOnFailureSeconds <= 0 || task.Spec.Debug.Release {
 		return nil, 0
 	}
@@ -136,7 +136,7 @@ func detectDebugHoldPod(task *trainjobv1alpha1.TrainTask, pods []corev1.Pod, now
 			if cs.Name != render.NodeContainerName || cs.State.Running == nil || cs.Ready {
 				continue
 			}
-			if task.Status.Phase == trainjobv1alpha1.PhaseRunning {
+			if task.Status.Phase == trainingv1alpha1.PhaseRunning {
 				return p, 0
 			}
 			if !cs.State.Running.StartedAt.IsZero() {
@@ -155,15 +155,15 @@ func detectDebugHoldPod(task *trainjobv1alpha1.TrainTask, pods []corev1.Pod, now
 }
 
 func (r *TrainTaskReconciler) enterDebugHolding(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	holdPod *corev1.Pod,
 	now time.Time,
 	delta *roundMetricDelta,
 ) ctrl.Result {
 	retain := time.Duration(task.Spec.Debug.RetainOnFailureSeconds) * time.Second
 	until := now.Add(retain)
-	task.Status.Phase = trainjobv1alpha1.PhaseDebugHolding
-	task.Status.Reason = trainjobv1alpha1.ReasonDebugHolding
+	task.Status.Phase = trainingv1alpha1.PhaseDebugHolding
+	task.Status.Reason = trainingv1alpha1.ReasonDebugHolding
 	task.Status.DebugHoldUntil = timePtr(until)
 	task.Status.Message = fmt.Sprintf(
 		"DebugHolding: worker %s exited non-zero, retained until %s (set spec.debug.release=true to release early)",
@@ -179,7 +179,7 @@ func (r *TrainTaskReconciler) enterDebugHolding(
 
 func (r *TrainTaskReconciler) finishRound(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	now time.Time,
 	reason string,
@@ -191,25 +191,25 @@ func (r *TrainTaskReconciler) finishRound(
 	task.Status.DebugHoldUntil = nil
 	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
 
-	if reason == trainjobv1alpha1.ReasonSucceeded {
-		task.Status.Phase = trainjobv1alpha1.PhaseSucceeded
+	if reason == trainingv1alpha1.ReasonSucceeded {
+		task.Status.Phase = trainingv1alpha1.PhaseSucceeded
 		task.Status.Reason = reason
 		task.Status.Message = "Succeeded: all target workers exited cleanly"
 		task.Status.CompletionTime = timePtr(now)
 		task.Status.Workers = nil
 		task.Status.Endpoints = nil
 		delta.deferNetworkCleanup()
-		delta.terminalTransition(trainjobv1alpha1.PhaseSucceeded, reason)
+		delta.terminalTransition(trainingv1alpha1.PhaseSucceeded, reason)
 		delta.deferEvent(corev1.EventTypeNormal, "Succeeded", "all target workers exited successfully")
 		return r.maybeCleanupTTL(ctx, task, now)
 	}
 
 	var failureClassCount int32
 	switch reason {
-	case trainjobv1alpha1.ReasonPreempted:
+	case trainingv1alpha1.ReasonPreempted:
 		task.Status.PreemptionCount++
 		failureClassCount = task.Status.PreemptionCount
-	case trainjobv1alpha1.ReasonNodeFailure, trainjobv1alpha1.ReasonPreflightFailed:
+	case trainingv1alpha1.ReasonNodeFailure, trainingv1alpha1.ReasonPreflightFailed:
 		task.Status.NodeFailureCount++
 		failureClassCount = task.Status.NodeFailureCount
 	default:
@@ -229,19 +229,19 @@ func (r *TrainTaskReconciler) finishRound(
 	res := ctrl.Result{}
 	switch {
 	case task.Status.PreemptionCount > maxPreemptions:
-		terminalReason = trainjobv1alpha1.ReasonPreemptionsExhausted
-		r.terminal(task, now, trainjobv1alpha1.PhaseInterrupted, terminalReason, "Interrupted: preemption budget exhausted", delta)
+		terminalReason = trainingv1alpha1.ReasonPreemptionsExhausted
+		r.terminal(task, now, trainingv1alpha1.PhaseInterrupted, terminalReason, "Interrupted: preemption budget exhausted", delta)
 	case task.Status.NodeFailureCount > maxNodeFailures:
-		terminalReason = trainjobv1alpha1.ReasonNodeFailuresExhausted
-		r.terminal(task, now, trainjobv1alpha1.PhaseInterrupted, terminalReason, "Interrupted: node failure recovery budget exhausted", delta)
+		terminalReason = trainingv1alpha1.ReasonNodeFailuresExhausted
+		r.terminal(task, now, trainingv1alpha1.PhaseInterrupted, terminalReason, "Interrupted: node failure recovery budget exhausted", delta)
 	case task.Status.RestartCount > maxRestarts:
-		terminalReason = trainjobv1alpha1.ReasonRestartsExhausted
-		r.terminal(task, now, trainjobv1alpha1.PhaseFailed, terminalReason, "Failed: automatic restart budget exhausted", delta)
+		terminalReason = trainingv1alpha1.ReasonRestartsExhausted
+		r.terminal(task, now, trainingv1alpha1.PhaseFailed, terminalReason, "Failed: automatic restart budget exhausted", delta)
 	default:
 		if el := task.Spec.Elastic; el != nil &&
-			(reason == trainjobv1alpha1.ReasonNodeFailure ||
-				reason == trainjobv1alpha1.ReasonPreflightFailed ||
-				reason == trainjobv1alpha1.ReasonPreempted) &&
+			(reason == trainingv1alpha1.ReasonNodeFailure ||
+				reason == trainingv1alpha1.ReasonPreflightFailed ||
+				reason == trainingv1alpha1.ReasonPreempted) &&
 			task.Status.CurrentWorkers > el.MinWorkers {
 			prev := task.Status.CurrentWorkers
 			task.Status.CurrentWorkers = max(prev-1, el.MinWorkers)
@@ -249,7 +249,7 @@ func (r *TrainTaskReconciler) finishRound(
 				fmt.Sprintf("scaled elastic workers from %d to %d after %s", prev, task.Status.CurrentWorkers, reason))
 		}
 		backoff := r.applyBackoffJitter(failureBackoff(failureClassCount))
-		task.Status.Phase = trainjobv1alpha1.PhaseRecovering
+		task.Status.Phase = trainingv1alpha1.PhaseRecovering
 		task.Status.Reason = reason
 		task.Status.Round = round.Round + 1
 		task.Status.QueuedSince = nil
@@ -292,9 +292,9 @@ func (r *TrainTaskReconciler) applyBackoffJitter(base time.Duration) time.Durati
 }
 
 func (r *TrainTaskReconciler) terminal(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	now time.Time,
-	phase trainjobv1alpha1.TrainTaskPhase,
+	phase trainingv1alpha1.TrainTaskPhase,
 	reason, message string,
 	delta *roundMetricDelta,
 ) {
@@ -311,7 +311,7 @@ func (r *TrainTaskReconciler) terminal(
 }
 
 func (r *TrainTaskReconciler) endRun(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	now time.Time,
 	reason string,
 	delta *roundMetricDelta,
@@ -322,9 +322,9 @@ func (r *TrainTaskReconciler) endRun(
 	task.Status.StartedRound = 0
 	delta.deferDelete(round)
 	delta.deferNetworkCleanup()
-	phase := trainjobv1alpha1.PhaseFailed
-	if reason == trainjobv1alpha1.ReasonUserStopped {
-		phase = trainjobv1alpha1.PhaseStopped
+	phase := trainingv1alpha1.PhaseFailed
+	if reason == trainingv1alpha1.ReasonUserStopped {
+		phase = trainingv1alpha1.PhaseStopped
 	}
 	task.Status.Phase = phase
 	task.Status.Reason = reason
@@ -340,7 +340,7 @@ func (r *TrainTaskReconciler) endRun(
 }
 
 func (r *TrainTaskReconciler) stopRound(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	now time.Time,
 	reason string,
 	delta *roundMetricDelta,
@@ -361,7 +361,7 @@ func (r *TrainTaskReconciler) stopRound(
 }
 
 func (r *TrainTaskReconciler) queueExpired(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	now time.Time,
 	delta *roundMetricDelta,
 ) bool {
@@ -369,35 +369,35 @@ func (r *TrainTaskReconciler) queueExpired(
 	if timeout <= 0 || task.Status.QueuedSince == nil || now.Sub(task.Status.QueuedSince.Time) <= timeout {
 		return false
 	}
-	r.stopRound(task, now, trainjobv1alpha1.ReasonQueueTimeout, delta)
-	task.Status.Phase = trainjobv1alpha1.PhaseInterrupted
-	task.Status.Reason = trainjobv1alpha1.ReasonQueueTimeout
+	r.stopRound(task, now, trainingv1alpha1.ReasonQueueTimeout, delta)
+	task.Status.Phase = trainingv1alpha1.PhaseInterrupted
+	task.Status.Reason = trainingv1alpha1.ReasonQueueTimeout
 	task.Status.Message = "Interrupted: queue wait timeout exceeded"
 	task.Status.CompletionTime = timePtr(now)
-	r.setCondition(task, ConditionQueued, metav1.ConditionFalse, trainjobv1alpha1.ReasonQueueTimeout, "queue timeout")
-	delta.terminalTransition(trainjobv1alpha1.PhaseInterrupted, trainjobv1alpha1.ReasonQueueTimeout)
+	r.setCondition(task, ConditionQueued, metav1.ConditionFalse, trainingv1alpha1.ReasonQueueTimeout, "queue timeout")
+	delta.terminalTransition(trainingv1alpha1.PhaseInterrupted, trainingv1alpha1.ReasonQueueTimeout)
 	delta.deferEvent(corev1.EventTypeWarning, "QueueTimeout", "task waited longer than the queue timeout")
 	return true
 }
 
 func (r *TrainTaskReconciler) concludeRound(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	now time.Time,
 	reason string,
 	delta *roundMetricDelta,
 ) ctrl.Result {
-	if reason == trainjobv1alpha1.ReasonMaxRuntimeExceeded {
+	if reason == trainingv1alpha1.ReasonMaxRuntimeExceeded {
 		r.endRun(task, now, reason, delta)
 		return r.maybeCleanupTTL(ctx, task, now)
 	}
 	return r.finishRound(ctx, task, round, now, reason, "", delta)
 }
 
-func (r *TrainTaskReconciler) refreshWorkers(task *trainjobv1alpha1.TrainTask, pods []corev1.Pod) {
-	summary := &trainjobv1alpha1.WorkerSummary{Total: int32(len(pods))}
-	workers := make([]trainjobv1alpha1.WorkerPod, 0, len(pods))
+func (r *TrainTaskReconciler) refreshWorkers(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) {
+	summary := &trainingv1alpha1.WorkerSummary{Total: int32(len(pods))}
+	workers := make([]trainingv1alpha1.WorkerPod, 0, len(pods))
 	for i := range pods {
 		p := &pods[i]
 		ready := podReady(p)
@@ -416,7 +416,7 @@ func (r *TrainTaskReconciler) refreshWorkers(task *trainjobv1alpha1.TrainTask, p
 			continue
 		}
 		idx, _ := strconv.Atoi(p.Annotations["batch.kubernetes.io/job-completion-index"])
-		workers = append(workers, trainjobv1alpha1.WorkerPod{
+		workers = append(workers, trainingv1alpha1.WorkerPod{
 			Name:        p.Name,
 			Role:        p.Labels[render.RoleLabel],
 			WorkerIndex: int32(idx),

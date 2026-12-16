@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: traintasks.trainjob.scclabs.dev
+  name: traintasks.training.scclabs.dev
 spec:
-  group: trainjob.scclabs.dev
+  group: training.scclabs.dev
   names:
     kind: TrainTask
     listKind: TrainTaskList
@@ -991,7 +991,7 @@ spec:
                   type: string
                 description: |-
                   PodAnnotations adds custom annotations to rendered worker pods.
-                  Reserved prefixes (kueue.x-k8s.io/, trainjob.scclabs.dev/) are forbidden.
+                  Reserved prefixes (kueue.x-k8s.io/, training.scclabs.dev/) are forbidden.
                 maxProperties: 32
                 type: object
               ports:
@@ -2024,9 +2024,9 @@ spec:
                 && has(self.podAnnotations) == has(oldSelf.podAnnotations) && (!has(self.podAnnotations)
                 || self.podAnnotations == oldSelf.podAnnotations))'
             - message: spec.podAnnotations cannot use reserved kueue.x-k8s.io/ or
-                trainjob.scclabs.dev/ prefixes
+                training.scclabs.dev/ prefixes
               rule: '!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith(''kueue.x-k8s.io/'')
-                && !k.startsWith(''trainjob.scclabs.dev/''))'
+                && !k.startsWith(''training.scclabs.dev/''))'
             - message: spec.env cannot override reserved platform variables or PET_*
                 variables
               rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR''])

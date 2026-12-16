@@ -1,13 +1,13 @@
 # 无 GPU 的整任务成组排队：3 个任务各要 1 个 worker、每 worker cpu 2 / memory 4Gi。
 # 排队的对象和配额来自 examples/kueue/queues-cpu.yaml，先执行：
 #   kubectl apply -f examples/kueue/queues-cpu.yaml
-# 它在本命名空间（trainjob-demo）建出名为 cpu 的 LocalQueue，下面 kueue.x-k8s.io/queue-name 标签指向它。
+# 它在本命名空间（training-demo）建出名为 cpu 的 LocalQueue，下面 kueue.x-k8s.io/queue-name 标签指向它。
 #
 # 期望（ClusterQueue 配额为 cpu 2 / memory 6Gi，只够一个任务）：
 # 依次 apply 后 verify-queue-cpu-1 进入 Running，其余停在 Queued（等待 Kueue 准入）；
 # 等待顺序由 Kueue 的 BestEffortFIFO 决定。删掉正在跑的任务腾出配额后，
 # 下一个被准入并开始，再删再下一个，直到全部跑完。
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-queue-cpu-1
@@ -23,7 +23,7 @@ spec:
     cpu: "2"
     memory: 4Gi
 ---
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-queue-cpu-2
@@ -39,7 +39,7 @@ spec:
     cpu: "2"
     memory: 4Gi
 ---
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-queue-cpu-3

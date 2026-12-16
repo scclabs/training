@@ -23,8 +23,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 // maxSegments caps retained closed segment records in etcd status while preserving
@@ -35,12 +35,12 @@ var meteringLog = ctrl.Log.WithName("metering")
 
 // markRunning opens the metered segment when every worker of the round is running.
 func (r *TrainTaskReconciler) markRunning(
-	task, effective *trainjobv1alpha1.TrainTask,
+	task, effective *trainingv1alpha1.TrainTask,
 	round render.Round,
 	pods []corev1.Pod,
 	now time.Time,
 ) {
-	task.Status.Phase = trainjobv1alpha1.PhaseRunning
+	task.Status.Phase = trainingv1alpha1.PhaseRunning
 	task.Status.Reason = ""
 	task.Status.StartingStep = ""
 	task.Status.QueuedSince = nil
@@ -55,7 +55,7 @@ func (r *TrainTaskReconciler) markRunning(
 		task.Status.SegmentStartedAt = timePtr(now)
 	}
 	workers, gpusPerWorker, totalGPUs := segmentShape(task, effective, round)
-	task.Status.Segments = append(task.Status.Segments, trainjobv1alpha1.RunSegment{
+	task.Status.Segments = append(task.Status.Segments, trainingv1alpha1.RunSegment{
 		RunID:         task.Spec.RunID,
 		Round:         task.Status.Round,
 		StartedAt:     timePtr(now),
@@ -69,7 +69,7 @@ func (r *TrainTaskReconciler) markRunning(
 	_ = pods
 }
 
-func segmentShape(task, effective *trainjobv1alpha1.TrainTask, round render.Round) (workers, gpusPerWorker, totalGPUs int32) {
+func segmentShape(task, effective *trainingv1alpha1.TrainTask, round render.Round) (workers, gpusPerWorker, totalGPUs int32) {
 	src := task
 	if effective != nil {
 		src = effective
@@ -87,7 +87,7 @@ func segmentShape(task, effective *trainjobv1alpha1.TrainTask, round render.Roun
 	return workers, gpusPerWorker, totalGPUs
 }
 
-func effectiveGPUsPerWorker(task *trainjobv1alpha1.TrainTask) int32 {
+func effectiveGPUsPerWorker(task *trainingv1alpha1.TrainTask) int32 {
 	if task.Status.Resources != nil {
 		return task.Status.Resources.GPUsPerWorker
 	}
@@ -98,7 +98,7 @@ func effectiveGPUsPerWorker(task *trainjobv1alpha1.TrainTask) int32 {
 // anchored to the earliest main container start time so image pulls and init containers
 // are never billed as GPU runtime.
 func (r *TrainTaskReconciler) openSegmentFromPods(
-	task, effective *trainjobv1alpha1.TrainTask,
+	task, effective *trainingv1alpha1.TrainTask,
 	round render.Round,
 	pods []corev1.Pod,
 	now time.Time,
@@ -148,7 +148,7 @@ func (r *TrainTaskReconciler) openSegmentFromPods(
 	}
 	task.Status.SegmentStartedAt = timePtr(start)
 	workers, gpusPerWorker, totalGPUs := segmentShape(task, effective, round)
-	task.Status.Segments = append(task.Status.Segments, trainjobv1alpha1.RunSegment{
+	task.Status.Segments = append(task.Status.Segments, trainingv1alpha1.RunSegment{
 		RunID:         task.Spec.RunID,
 		Round:         task.Status.Round,
 		StartedAt:     timePtr(start),
@@ -161,7 +161,7 @@ func (r *TrainTaskReconciler) openSegmentFromPods(
 
 // closeSegment ends the open metered segment, emits a structured audit log record,
 // and archives old history past maxSegments.
-func (r *TrainTaskReconciler) closeSegment(task *trainjobv1alpha1.TrainTask, now time.Time, reason string) {
+func (r *TrainTaskReconciler) closeSegment(task *trainingv1alpha1.TrainTask, now time.Time, reason string) {
 	if task.Status.SegmentStartedAt == nil || len(task.Status.Segments) == 0 {
 		return
 	}
@@ -197,7 +197,7 @@ func (r *TrainTaskReconciler) closeSegment(task *trainjobv1alpha1.TrainTask, now
 	r.recomputeMetered(task)
 }
 
-func (r *TrainTaskReconciler) recomputeMetered(task *trainjobv1alpha1.TrainTask) {
+func (r *TrainTaskReconciler) recomputeMetered(task *trainingv1alpha1.TrainTask) {
 	seconds := task.Status.ArchivedMeteredSeconds
 	gpuSeconds := task.Status.ArchivedMeteredGPUSeconds
 	for i := range task.Status.Segments {

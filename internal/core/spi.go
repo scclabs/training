@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package core defines the zero-external-dependency domain models and pluggable
-// extension interfaces (SPI) used by the TrainJob execution kernel.
+// extension interfaces (SPI) used by the Training execution kernel.
 package core
 
 import (
@@ -26,7 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 const (
@@ -90,7 +90,7 @@ type FlavorResolver interface {
 // ModelMountResolver optionally resolves spec.modelMounts from an external model
 // catalog into read-only PVC coordinates.
 type ModelMountResolver interface {
-	Resolve(ctx context.Context, taskNS string, mount trainjobv1alpha1.ModelMountSpec) (ResolvedModelMount, error)
+	Resolve(ctx context.Context, taskNS string, mount trainingv1alpha1.ModelMountSpec) (ResolvedModelMount, error)
 	SetupWatch(mgr ctrl.Manager, b *builder.Builder, mapFn handler.MapFunc) *builder.Builder
 }
 

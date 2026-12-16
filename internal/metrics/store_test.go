@@ -24,7 +24,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func TestIncrementalMetricsStore(t *testing.T) {
@@ -33,20 +33,20 @@ func TestIncrementalMetricsStore(t *testing.T) {
 	st.Now = func() time.Time { return now }
 
 	segStart := metav1.NewTime(now.Add(-10 * time.Second))
-	t1 := &trainjobv1alpha1.TrainTask{
+	t1 := &trainingv1alpha1.TrainTask{
 		Name:      "t1",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Workers:   2,
 			RunID:     1,
-			Resources: trainjobv1alpha1.WorkerResources{GPUsPerWorker: 8},
+			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: 8},
 		},
-		Status: trainjobv1alpha1.TrainTaskStatus{
-			Phase:            trainjobv1alpha1.PhaseRunning,
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase:            trainingv1alpha1.PhaseRunning,
 			GPUType:          "H100",
 			ExcludedNodes:    []string{"n1"},
 			SegmentStartedAt: &segStart,
-			Segments:         []trainjobv1alpha1.RunSegment{{RunID: 1, Round: 1, Workers: 2, GPUsPerWorker: 8}},
+			Segments:         []trainingv1alpha1.RunSegment{{RunID: 1, Round: 1, Workers: 2, GPUsPerWorker: 8}},
 		},
 	}
 	st.Upsert(t1)
@@ -71,16 +71,16 @@ func TestIncrementalMetricsStore(t *testing.T) {
 func BenchmarkMetricsStore10000Tasks(b *testing.B) {
 	st := NewStore(true)
 	for i := range 10000 {
-		st.Upsert(&trainjobv1alpha1.TrainTask{
+		st.Upsert(&trainingv1alpha1.TrainTask{
 			Name:      fmt.Sprintf("task-%05d", i),
 			Namespace: fmt.Sprintf("ns-%02d", i%10),
-			Spec: trainjobv1alpha1.TrainTaskSpec{
+			Spec: trainingv1alpha1.TrainTaskSpec{
 				Workers:   1,
 				RunID:     1,
-				Resources: trainjobv1alpha1.WorkerResources{GPUsPerWorker: 8},
+				Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: 8},
 			},
-			Status: trainjobv1alpha1.TrainTaskStatus{
-				Phase:             trainjobv1alpha1.PhaseSucceeded,
+			Status: trainingv1alpha1.TrainTaskStatus{
+				Phase:             trainingv1alpha1.PhaseSucceeded,
 				MeteredSeconds:    3600,
 				MeteredGPUSeconds: 28800,
 			},

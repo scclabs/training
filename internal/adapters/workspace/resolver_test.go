@@ -24,7 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/scclabs/trainjob/internal/core"
+	"github.com/scclabs/training/internal/core"
 )
 
 const (

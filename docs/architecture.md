@@ -6,7 +6,7 @@
 TrainTaskGroup (批量作业集 + 零默认值 Override + 并发限流 / 快停)
        │
        ▼
-TrainTask (trainjob.scclabs.dev/v1alpha1)
+TrainTask (training.scclabs.dev/v1alpha1)
    │  预算 / 分层计量 / 声明式生命周期 / 节点隔离 / 保留现场 / 端点 Service
    │  TrainJob 打队列与优先级标签并以 suspend 创建
    ▼
@@ -28,7 +28,7 @@ Operator 为每一轮运行渲染独立的 `TrainingRuntime`（不复用外部�
 | 排队与拓扑感知调度 | `TrainJob` 打 `kueue.x-k8s.io/queue-name` 并以 `spec.suspend: true` 创建；支持 `spec.topology`（Kueue TAS 注解，无队列降级为 `podAffinity`）与精确事件驱动排队超时（`queueTimeoutSeconds`，无轮询风暴） |
 | 弹性伸缩与 Spot 分层 | `spec.elastic`（`minWorkers..maxWorkers`）注入 `RDZV_BACKEND=c10d`，遇 `NodeFailure`/`PreflightFailed`/`Preempted` 自动降级缩容至 `>= minWorkers`；`spec.capacityType`（`Guaranteed`/`Spot`）映射 Kueue 优先级与 Spot 容忍并在 `RunSegment` 记录算力档位 |
 | 三本独立容错预算 | `maxRestarts`（默认 10，用户退出/启动失败/僵死）、`maxPreemptions`（默认 40，抢占/驱逐）、`maxNodeFailures`（默认 20，节点失健/预检失败/人工摘除）互不侵占，均支持 ±20% 随机抖动指数退避防惊群雪崩 |
-| 启动前预检（`preflightCheck`） | 注入 `trainjob-preflight` initContainer 验证存储读写、GPU 可见数、RDMA 设备与自定义探针（POSIX 单引号转义、内置探针不继承 Secret `envFrom`）；失败归因 `PreflightFailed`（计入 `maxNodeFailures`、排除节点并可选上报 `NodeReport`） |
+| 启动前预检（`preflightCheck`） | 注入 `training-preflight` initContainer 验证存储读写、GPU 可见数、RDMA 设备与自定义探针（POSIX 单引号转义、内置探针不继承 Secret `envFrom`）；失败归因 `PreflightFailed`（计入 `maxNodeFailures`、排除节点并可选上报 `NodeReport`） |
 | 失败保留现场（`debug`） | `spec.debug.retainOnFailureSeconds` 包装主命令（支持向子进程透传 `SIGTERM`/`SIGINT` 且正常终止不误进入保留），非 0 退出时写标志文件使 `readinessProbe` 变 `False` 但保持容器 `Running`，控制器进入 `DebugHolding` 供 `kubectl exec` 排查；支持 `spec.debug.release=true` 提前释放（同 `runID` 内 `retainOnFailureSeconds` 冻结、`release` 可变） |
 | 异步批量硬件空转与僵死检测 | 后台 `TelemetryProber` 异步执行日志静默探测与单次批量 HTTP POST PromQL 查询（默认 `DCGM_FI_DEV_GPU_UTIL`，可通过 `--gpu-util-metric` 适配 AMD ROCm / Ascend NPU，CA/BearerToken 支持轮换热重载，不阻塞 Reconcile 热路径），支持 `Warn` / `Restart` / `Fail` 与 GPU 恢复自动清除 `GPUUtilizationLow` |
 | 节点故障隔离与异构灰故障上报 | `status.excludedNodes`（用户与自动独立池）+ 声明式 `spec.excludedNodes`；监听 `Node` 失健边沿；最先失败容器命中上下文精确匹配的 NVIDIA/AMD/Ascend 灰故障特征时自动排除节点并（开启适配器时）强制脱敏提交 `Suspected` `NodeReport` |
@@ -56,7 +56,7 @@ Queued → Starting → Running ────────────────
 | `Succeeded` | `TrainJob` `Complete=True` | 无 | `Succeeded` |
 | `ExitCode` | 容器非 0 退出（且节点健康） | `maxRestarts` | `DebugHolding` / `Recovering` / `Failed(RestartsExhausted)` |
 | `StartupCheckFailed` | 镜像拉取/配置错误，或准入后 15m 未全部 Running | `maxRestarts` | `Recovering` / `Failed(RestartsExhausted)` |
-| `PreflightFailed` | `trainjob-preflight` 预检失败 | `maxNodeFailures` | `Recovering`（排除节点并上报）/ `Interrupted(NodeFailuresExhausted)` |
+| `PreflightFailed` | `training-preflight` 预检失败 | `maxNodeFailures` | `Recovering`（排除节点并上报）/ `Interrupted(NodeFailuresExhausted)` |
 | `NodeFailure` | 节点失健、命中不健康 Condition/Taint、或 `spec.excludedNodes` 命中运行节点 | `maxNodeFailures` | `Recovering`（排除节点）/ `Interrupted(NodeFailuresExhausted)` |
 | `Preempted` | Pod `Evicted`、Kueue 重新挂起、本轮 `TrainJob` 或健康节点 Pod 被删除 | `maxPreemptions` | `Recovering` / `Interrupted(PreemptionsExhausted)` |
 | `StallDetected` | 开启 `stallDetection` 且所有 worker 日志静默超阈值 | `maxRestarts`（`Warn` 仅告警，`Fail` 直接终止） | `Recovering` / `Failed` |
@@ -70,13 +70,13 @@ Queued → Starting → Running ────────────────
 - `TrainTask` Conditions：`SpecValid`、`Queued`、`WorkersReady`、`Stopped`、`DebugHolding`、`GPUUtilizationLow`、`InstanceTypeReady`、`ModelMountsReady`。
 - `TrainTaskGroup` Condition：`Ready`。
 - Prometheus 指标（端口 `8443`，默认 HTTPS+TokenReview/SAR 鉴权）：
-  - `trainjob_round_terminations_total{reason}`
-  - `trainjob_task_terminal_total{phase,reason}`
-  - `trainjob_queue_wait_seconds{queue}`
-  - `trainjob_startup_seconds{instance_type}`
-  - `trainjob_tasks{phase}`
-  - `trainjob_active_gpus`、`trainjob_active_gpus_by_namespace{namespace,gpu_type}`
-  - `trainjob_excluded_nodes`
-  - `trainjob_namespace_metered_gpu_seconds{namespace}`
-  - `trainjob_namespace_metered_gpu_seconds_by_tier{namespace,capacity_type}`
-  - `trainjob_task_metered_seconds{namespace,name,run_id}`、`trainjob_task_metered_gpu_seconds{namespace,name,run_id}`（默认关闭，开启 `--enable-per-task-metrics=true` 后终态保留 1h）
+  - `training_round_terminations_total{reason}`
+  - `training_task_terminal_total{phase,reason}`
+  - `training_queue_wait_seconds{queue}`
+  - `training_startup_seconds{instance_type}`
+  - `training_tasks{phase}`
+  - `training_active_gpus`、`training_active_gpus_by_namespace{namespace,gpu_type}`
+  - `training_excluded_nodes`
+  - `training_namespace_metered_gpu_seconds{namespace}`
+  - `training_namespace_metered_gpu_seconds_by_tier{namespace,capacity_type}`
+  - `training_task_metered_seconds{namespace,name,run_id}`、`training_task_metered_gpu_seconds{namespace,name,run_id}`（默认关闭，开启 `--enable-per-task-metrics=true` 后终态保留 1h）

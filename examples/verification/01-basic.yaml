@@ -1,7 +1,7 @@
 # 最小路径：2 个 worker、无 GPU、正常退出。
 # 期望：Queued → Starting → Running → Succeeded，meteredSeconds > 0，
 # 两个 worker 分别拿到 NODE_RANK 0/1。
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-basic

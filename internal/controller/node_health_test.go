@@ -30,9 +30,9 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/adapters/nodehealth"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/adapters/nodehealth"
+	"github.com/scclabs/training/internal/render"
 )
 
 const testUnhealthyTaintKey = "scclabs.dev/gpu-unhealthy"
@@ -103,7 +103,7 @@ func TestContainerExitOnUnhealthyConditionNodeClassifiesAsNodeFailure(t *testing
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Reason != trainjobv1alpha1.ReasonNodeFailure {
+	if got.Status.Reason != trainingv1alpha1.ReasonNodeFailure {
 		t.Fatalf("reason = %q, want NodeFailure", got.Status.Reason)
 	}
 	if got.Status.NodeFailureCount != 1 || got.Status.RestartCount != 0 {
@@ -158,7 +158,7 @@ func TestTrainJobFailedOnTaintedNodeUpgradesToNodeFailure(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Reason != trainjobv1alpha1.ReasonNodeFailure {
+	if got.Status.Reason != trainingv1alpha1.ReasonNodeFailure {
 		t.Fatalf("reason = %q, want NodeFailure", got.Status.Reason)
 	}
 	if got.Status.NodeFailureCount != 1 || got.Status.RestartCount != 0 {
@@ -189,8 +189,8 @@ func TestNodeFailureBudgetExhaustionAndContinueReset(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseInterrupted ||
-		got.Status.Reason != trainjobv1alpha1.ReasonNodeFailuresExhausted {
+	if got.Status.Phase != trainingv1alpha1.PhaseInterrupted ||
+		got.Status.Reason != trainingv1alpha1.ReasonNodeFailuresExhausted {
 		t.Fatalf("phase=%q reason=%q, want Interrupted/NodeFailuresExhausted",
 			got.Status.Phase, got.Status.Reason)
 	}
@@ -234,7 +234,7 @@ func TestFailureSummaryCapturedAndTruncatedOnHealthyNode(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if got.Status.Reason != trainjobv1alpha1.ReasonExitCode {
+	if got.Status.Reason != trainingv1alpha1.ReasonExitCode {
 		t.Fatalf("reason = %q, want ExitCode", got.Status.Reason)
 	}
 	if !strings.HasPrefix(got.Status.LastFailureSummary, "...") {
@@ -356,7 +356,7 @@ func TestGreyFaultFilesSuspectedNodeReportAndExcludesNode(t *testing.T) {
 		t.Fatalf("nodereports count = %d, want 1", len(reports.Items))
 	}
 	spec, _, _ := unstructured.NestedMap(reports.Items[0].Object, "spec")
-	if spec["nodeName"] != "gn-suspect" || spec["severity"] != "Suspected" || spec["source"] != "trainjob" {
+	if spec["nodeName"] != "gn-suspect" || spec["severity"] != "Suspected" || spec["source"] != "training" {
 		t.Fatalf("unexpected NodeReport spec: %+v", spec)
 	}
 }
@@ -368,7 +368,7 @@ func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
 	tk := task("manual-evict", 2, 0)
 	tk.Spec.ExcludedNodes = []string{stragglerNode}
 	tk.Status.StartedRound = 2
-	tk.Status.Workers = []trainjobv1alpha1.WorkerPod{
+	tk.Status.Workers = []trainingv1alpha1.WorkerPod{
 		{Name: tk.Name + "-node-0-0", WorkerIndex: 0, Node: "gn-good"},
 		{Name: tk.Name + "-node-0-1", WorkerIndex: 1, Node: stragglerNode},
 	}
@@ -386,7 +386,7 @@ func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
 	if len(got.Status.ExcludedNodes) != 1 || got.Status.ExcludedNodes[0] != stragglerNode {
 		t.Fatalf("excludedNodes = %v, want [%s]", got.Status.ExcludedNodes, stragglerNode)
 	}
-	if got.Status.Phase != trainjobv1alpha1.PhaseRecovering || got.Status.Round != 3 {
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.Round != 3 {
 		t.Fatalf("phase=%q round=%d, want Recovering/3", got.Status.Phase, got.Status.Round)
 	}
 
@@ -408,12 +408,12 @@ func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
 // and mapNodeToTasks enqueues active tasks running on that node.
 func TestNodeHealthPredicateAndMapNodeToTasks(t *testing.T) {
 	active := task("active-on-gn1", 1, 0)
-	active.Status.Phase = trainjobv1alpha1.PhaseRunning
-	active.Status.Workers = []trainjobv1alpha1.WorkerPod{{Name: "p0", Node: "gn-1"}}
+	active.Status.Phase = trainingv1alpha1.PhaseRunning
+	active.Status.Workers = []trainingv1alpha1.WorkerPod{{Name: "p0", Node: "gn-1"}}
 
 	done := task("done-on-gn1", 1, 0)
-	done.Status.Phase = trainjobv1alpha1.PhaseSucceeded
-	done.Status.Workers = []trainjobv1alpha1.WorkerPod{{Name: "p1", Node: "gn-1"}}
+	done.Status.Phase = trainingv1alpha1.PhaseSucceeded
+	done.Status.Workers = []trainingv1alpha1.WorkerPod{{Name: "p1", Node: "gn-1"}}
 
 	pod := workerPod(active.Name, 2, "gn-1")
 	r, _ := newReconciler(t, active, done, pod)

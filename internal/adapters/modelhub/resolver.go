@@ -35,9 +35,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/core"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/core"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 // ModelCacheGVK identifies the namespaced ModelHub cache resource.
@@ -68,7 +68,7 @@ type Resolver struct {
 func (r *Resolver) Resolve(
 	ctx context.Context,
 	taskNS string,
-	mount trainjobv1alpha1.ModelMountSpec,
+	mount trainingv1alpha1.ModelMountSpec,
 ) (core.ResolvedModelMount, error) {
 	if r == nil || r.Client == nil {
 		return core.ResolvedModelMount{}, &MountError{

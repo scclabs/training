@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package metrics registers Prometheus metrics for TrainJob.
+// Package metrics registers Prometheus metrics for Training.
 package metrics
 
 import (
@@ -25,7 +25,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 // terminalSeriesRetention bounds how long completed tasks emit per-task metered
@@ -35,26 +35,26 @@ const terminalSeriesRetention = time.Hour
 var (
 	// RoundTerminationsTotal counts ended rounds by end reason.
 	RoundTerminationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "trainjob_round_terminations_total",
+		Name: "training_round_terminations_total",
 		Help: "Total number of ended training rounds partitioned by end reason.",
 	}, []string{"reason"})
 
 	// TaskTerminalTotal counts terminal transitions by phase and reason.
 	TaskTerminalTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "trainjob_task_terminal_total",
+		Name: "training_task_terminal_total",
 		Help: "Total number of TrainTasks entering a terminal phase.",
 	}, []string{"phase", "reason"})
 
 	// QueueWaitSeconds observes how long a round waited in the queue before admission.
 	QueueWaitSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "trainjob_queue_wait_seconds",
+		Name:    "training_queue_wait_seconds",
 		Help:    "Duration in seconds a TrainTask round waited in queue before admission.",
 		Buckets: []float64{1, 5, 15, 30, 60, 180, 600, 1800, 3600, 14400, 43200, 86400},
 	}, []string{"queue"})
 
 	// StartupSeconds observes how long a round took from admission to all workers Running.
 	StartupSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "trainjob_startup_seconds",
+		Name:    "training_startup_seconds",
 		Help:    "Duration in seconds from admission until all workers are Running.",
 		Buckets: []float64{5, 15, 30, 60, 120, 180, 300, 600, 900},
 	}, []string{"instance_type"})
@@ -78,16 +78,16 @@ func RegisterWithCollector(collector prometheus.Collector) {
 	})
 }
 
-var allPhases = []trainjobv1alpha1.TrainTaskPhase{
-	trainjobv1alpha1.PhaseQueued,
-	trainjobv1alpha1.PhaseStarting,
-	trainjobv1alpha1.PhaseRunning,
-	trainjobv1alpha1.PhaseDebugHolding,
-	trainjobv1alpha1.PhaseRecovering,
-	trainjobv1alpha1.PhaseSucceeded,
-	trainjobv1alpha1.PhaseFailed,
-	trainjobv1alpha1.PhaseStopped,
-	trainjobv1alpha1.PhaseInterrupted,
+var allPhases = []trainingv1alpha1.TrainTaskPhase{
+	trainingv1alpha1.PhaseQueued,
+	trainingv1alpha1.PhaseStarting,
+	trainingv1alpha1.PhaseRunning,
+	trainingv1alpha1.PhaseDebugHolding,
+	trainingv1alpha1.PhaseRecovering,
+	trainingv1alpha1.PhaseSucceeded,
+	trainingv1alpha1.PhaseFailed,
+	trainingv1alpha1.PhaseStopped,
+	trainingv1alpha1.PhaseInterrupted,
 }
 
 var smallRunIDs = func() [65]string {
@@ -109,48 +109,48 @@ const labelNamespace = "namespace"
 
 var (
 	tasksDesc = prometheus.NewDesc(
-		"trainjob_tasks",
+		"training_tasks",
 		"Current number of TrainTasks by lifecycle phase.",
 		[]string{"phase"}, nil,
 	)
 	activeGPUsDesc = prometheus.NewDesc(
-		"trainjob_active_gpus",
+		"training_active_gpus",
 		"Total GPUs allocated to currently Running TrainTasks.",
 		nil, nil,
 	)
 	excludedNodesDesc = prometheus.NewDesc(
-		"trainjob_excluded_nodes",
+		"training_excluded_nodes",
 		"Number of nodes currently excluded by non-terminal TrainTasks.",
 		nil, nil,
 	)
 	meteredSecondsDesc = prometheus.NewDesc(
-		"trainjob_task_metered_seconds",
+		"training_task_metered_seconds",
 		"Accumulated metered seconds for an active or recently finished TrainTask run.",
 		[]string{labelNamespace, "name", "run_id"}, nil,
 	)
 	meteredGPUSecondsDesc = prometheus.NewDesc(
-		"trainjob_task_metered_gpu_seconds",
+		"training_task_metered_gpu_seconds",
 		"Accumulated metered GPU-seconds for an active or recently finished TrainTask run.",
 		[]string{labelNamespace, "name", "run_id"}, nil,
 	)
 	namespaceMeteredGPUSecondsDesc = prometheus.NewDesc(
-		"trainjob_namespace_metered_gpu_seconds",
+		"training_namespace_metered_gpu_seconds",
 		"Total metered GPU-seconds across all TrainTasks in a namespace.",
 		[]string{labelNamespace}, nil,
 	)
 	namespaceMeteredGPUSecondsByTierDesc = prometheus.NewDesc(
-		"trainjob_namespace_metered_gpu_seconds_by_tier",
+		"training_namespace_metered_gpu_seconds_by_tier",
 		"Total metered GPU-seconds partitioned by namespace and capacity tier (Guaranteed or Spot).",
 		[]string{labelNamespace, "capacity_type"}, nil,
 	)
 	activeGPUsByNamespaceDesc = prometheus.NewDesc(
-		"trainjob_active_gpus_by_namespace",
+		"training_active_gpus_by_namespace",
 		"Total GPUs allocated to currently Running TrainTasks partitioned by namespace and GPU type.",
 		[]string{labelNamespace, "gpu_type"}, nil,
 	)
 )
 
-func taskActiveGPUs(t *trainjobv1alpha1.TrainTask) int64 {
+func taskActiveGPUs(t *trainingv1alpha1.TrainTask) int64 {
 	if n := len(t.Status.Segments); n > 0 && t.Status.Segments[n-1].EndedAt == nil {
 		if g := t.Status.Segments[n-1].EffectiveTotalGPUs(); g > 0 {
 			return g

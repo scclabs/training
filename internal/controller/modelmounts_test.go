@@ -29,9 +29,9 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/adapters/modelhub"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/adapters/modelhub"
+	"github.com/scclabs/training/internal/render"
 )
 
 const (
@@ -67,7 +67,7 @@ func modelCache(name string, phase, claimName, subPath string) *unstructured.Uns
 // A warmed cache becomes a read-only shared mount and is reported in status.
 func TestModelMountsBindReadyCache(t *testing.T) {
 	tk := freshTask("mounted", 2, 8)
-	tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{ModelCache: testCacheName}}
+	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName}}
 	r, c := newReconciler(t, tk, modelCache(testCacheName, "Ready", testClaimName, "sha256/abc"))
 
 	reconcileOnce(t, r, tk.Name)
@@ -110,7 +110,7 @@ func TestModelMountsBindReadyCache(t *testing.T) {
 // A cache without a resolved claim holds the task and starts nothing.
 func TestModelMountsWaitForUnresolvedCache(t *testing.T) {
 	tk := freshTask("unmounted", 1, 1)
-	tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{ModelCache: testCacheName}}
+	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName}}
 	r, c := newReconciler(t, tk, modelCache(testCacheName, "WarmingUp", "", ""))
 
 	reconcileOnce(t, r, tk.Name)
@@ -154,10 +154,10 @@ func TestModelMountsWaitForUnresolvedCache(t *testing.T) {
 // A cache path that collides with an explicit mount is rejected.
 func TestModelMountsRejectPathConflict(t *testing.T) {
 	tk := freshTask("conflicted", 1, 1)
-	tk.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{
+	tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
 		{ClaimName: testDatasetsClaim, MountPath: testCachePath},
 	}
-	tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{ModelCache: testCacheName}}
+	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName}}
 	r, c := newReconciler(t, tk, modelCache(testCacheName, "Ready", testClaimName, ""))
 
 	reconcileOnce(t, r, tk.Name)
@@ -172,10 +172,10 @@ func TestModelMountsRejectPathConflict(t *testing.T) {
 // The cache mapping enqueues tasks across namespaces when cross-namespace cache mounting is used.
 func TestTasksForModelCache(t *testing.T) {
 	tk := freshTask("mapped", 1, 1)
-	tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{ModelCache: testCacheName}}
+	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName}}
 	cross := freshTask("cross-ns", 1, 1)
 	cross.Namespace = "team-a"
-	cross.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{
+	cross.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{
 		ModelCache: testCacheName, Namespace: "modelhub-public",
 	}}
 	r, _ := newReconciler(t, tk, cross)
@@ -203,24 +203,24 @@ func TestTasksForModelCache(t *testing.T) {
 func TestModelMountsRejectOverlappingPaths(t *testing.T) {
 	cases := []struct {
 		name      string
-		storage   []trainjobv1alpha1.StorageMount
+		storage   []trainingv1alpha1.StorageMount
 		mountPath string
 		claim     string
 		reason    string
 	}{
 		{
 			name:      "nested under sharedStorage with another claim",
-			storage:   []trainjobv1alpha1.StorageMount{{ClaimName: testDatasetsClaim, MountPath: "/models"}},
+			storage:   []trainingv1alpha1.StorageMount{{ClaimName: testDatasetsClaim, MountPath: "/models"}},
 			mountPath: "/models/qwen2-cache", claim: testClaimName, reason: reasonMountPathConflict,
 		},
 		{
 			name:      "equal path with the same claim",
-			storage:   []trainjobv1alpha1.StorageMount{{ClaimName: testClaimName, MountPath: testCachePath}},
+			storage:   []trainingv1alpha1.StorageMount{{ClaimName: testClaimName, MountPath: testCachePath}},
 			mountPath: testCachePath, claim: testClaimName, reason: reasonMountPathConflict,
 		},
 		{
 			name:      "nested under sharedStorage data dir",
-			storage:   []trainjobv1alpha1.StorageMount{{ClaimName: "public", MountPath: "/data"}},
+			storage:   []trainingv1alpha1.StorageMount{{ClaimName: "public", MountPath: "/data"}},
 			mountPath: "/data/models/qwen2-cache", claim: testClaimName, reason: reasonMountPathConflict,
 		},
 		{
@@ -229,7 +229,7 @@ func TestModelMountsRejectOverlappingPaths(t *testing.T) {
 		},
 		{
 			name:      "sibling path sharing a name prefix is allowed",
-			storage:   []trainjobv1alpha1.StorageMount{{ClaimName: testDatasetsClaim, MountPath: "/models/qwen2"}},
+			storage:   []trainingv1alpha1.StorageMount{{ClaimName: testDatasetsClaim, MountPath: "/models/qwen2"}},
 			mountPath: testCachePath, claim: testClaimName, reason: "",
 		},
 	}
@@ -237,7 +237,7 @@ func TestModelMountsRejectOverlappingPaths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tk := freshTask("overlap", 1, 1)
 			tk.Spec.SharedStorage = tc.storage
-			tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{{
+			tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{
 				ModelCache: testCacheName, MountPath: tc.mountPath,
 			}}
 			r, c := newReconciler(t, tk, modelCache(testCacheName, "Ready", tc.claim, ""))
@@ -264,7 +264,7 @@ func TestModelMountsRejectOverlappingPaths(t *testing.T) {
 // Two ModelCaches cannot share one explicit mount path.
 func TestModelMountsRejectTwoCachesAtOnePath(t *testing.T) {
 	tk := freshTask("twins", 1, 1)
-	tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{
+	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{
 		{ModelCache: "cache-a", MountPath: "/models/shared"},
 		{ModelCache: "cache-b", MountPath: "/models/shared"},
 	}

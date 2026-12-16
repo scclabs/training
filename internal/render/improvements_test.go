@@ -23,19 +23,19 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func TestRenderEphemeralStorageImagePullPolicyPodAnnotations(t *testing.T) {
-	task := &trainjobv1alpha1.TrainTask{
+	task := &trainingv1alpha1.TrainTask{
 		Name:      "pod-opts",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:           "pytorch/pytorch:2.4.0",
 			ImagePullPolicy: corev1.PullAlways,
 			Command:         []string{"python train.py"},
 			Workers:         1,
-			Resources: trainjobv1alpha1.WorkerResources{
+			Resources: trainingv1alpha1.WorkerResources{
 				GPUsPerWorker:    1,
 				CPU:              "4",
 				Memory:           "16Gi",
@@ -44,7 +44,7 @@ func TestRenderEphemeralStorageImagePullPolicyPodAnnotations(t *testing.T) {
 			PodAnnotations: map[string]string{
 				"prometheus.io/scrape":         "true",
 				"kueue.x-k8s.io/spoof":         "ignored",
-				"trainjob.scclabs.dev/spoofed": "ignored",
+				"training.scclabs.dev/spoofed": "ignored",
 			},
 		},
 	}
@@ -66,20 +66,20 @@ func TestRenderEphemeralStorageImagePullPolicyPodAnnotations(t *testing.T) {
 	if _, exists := podTmpl.Annotations["kueue.x-k8s.io/spoof"]; exists {
 		t.Fatal("reserved kueue.x-k8s.io/ annotation must be stripped")
 	}
-	if _, exists := podTmpl.Annotations["trainjob.scclabs.dev/spoofed"]; exists {
-		t.Fatal("reserved trainjob.scclabs.dev/ annotation must be stripped")
+	if _, exists := podTmpl.Annotations["training.scclabs.dev/spoofed"]; exists {
+		t.Fatal("reserved training.scclabs.dev/ annotation must be stripped")
 	}
 }
 
 func TestRenderDatasetMountVolumeAttributes(t *testing.T) {
-	task := &trainjobv1alpha1.TrainTask{
+	task := &trainingv1alpha1.TrainTask{
 		Name:      "ds-attrs",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "busybox:1.36",
 			Command: []string{"ls /datasets/corpus"},
 			Workers: 1,
-			DatasetMounts: []trainjobv1alpha1.DatasetMountSpec{{
+			DatasetMounts: []trainingv1alpha1.DatasetMountSpec{{
 				Name: "corpus",
 				URI:  "s3://attrs-bucket/v1",
 				VolumeAttributes: map[string]string{
@@ -120,10 +120,10 @@ func TestRenderDebugRetainCommandSignalForwarding(t *testing.T) {
 }
 
 func TestRenderStandaloneJobSet(t *testing.T) {
-	task := &trainjobv1alpha1.TrainTask{
+	task := &trainingv1alpha1.TrainTask{
 		Name:      "standalone-js",
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "busybox:1.36",
 			Command: []string{"echo ok"},
 			Workers: 2,

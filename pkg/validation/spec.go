@@ -25,11 +25,11 @@ import (
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/naming"
 )
 
-func validateRoles(root *field.Path, spec *trainjobv1alpha1.TrainTaskSpec) field.ErrorList {
+func validateRoles(root *field.Path, spec *trainingv1alpha1.TrainTaskSpec) field.ErrorList {
 	var errs field.ErrorList
 	p := root.Child("roles")
 	seen := make(map[string]bool, len(spec.Roles))
@@ -71,7 +71,7 @@ func validateRoles(root *field.Path, spec *trainjobv1alpha1.TrainTaskSpec) field
 	return errs
 }
 
-func validatePorts(p *field.Path, ports []trainjobv1alpha1.ContainerPortSpec) field.ErrorList {
+func validatePorts(p *field.Path, ports []trainingv1alpha1.ContainerPortSpec) field.ErrorList {
 	var errs field.ErrorList
 	seenName := make(map[string]bool, len(ports))
 	seenNum := make(map[string]bool, len(ports))
@@ -109,11 +109,11 @@ func normalizeProtocol(p corev1.Protocol) corev1.Protocol {
 
 // validateCrossContainerExposedPorts prevents duplicate ServicePort names or
 // (protocol, port) collisions across worker ports and sidecar ports on the same Service.
-func validateCrossContainerExposedPorts(root *field.Path, spec *trainjobv1alpha1.TrainTaskSpec) field.ErrorList {
+func validateCrossContainerExposedPorts(root *field.Path, spec *trainingv1alpha1.TrainTaskSpec) field.ErrorList {
 	if len(spec.Sidecars) == 0 {
 		return nil
 	}
-	checkGroup := func(workerPorts []trainjobv1alpha1.ContainerPortSpec, isLeader bool) field.ErrorList {
+	checkGroup := func(workerPorts []trainingv1alpha1.ContainerPortSpec, isLeader bool) field.ErrorList {
 		var errs field.ErrorList
 		seenName := make(map[string]bool, len(workerPorts)+len(spec.Sidecars))
 		seenNum := make(map[string]bool, len(workerPorts)+len(spec.Sidecars))
@@ -159,8 +159,8 @@ func validateCrossContainerExposedPorts(root *field.Path, spec *trainjobv1alpha1
 
 func validateSidecars(
 	p *field.Path,
-	sidecars []trainjobv1alpha1.SidecarSpec,
-	inits []trainjobv1alpha1.InitContainerSpec,
+	sidecars []trainingv1alpha1.SidecarSpec,
+	inits []trainingv1alpha1.InitContainerSpec,
 ) field.ErrorList {
 	var errs field.ErrorList
 	seen := make(map[string]bool, len(sidecars)+len(inits))
@@ -207,7 +207,7 @@ func validateSidecars(
 
 func validateInitContainers(
 	p *field.Path,
-	inits []trainjobv1alpha1.InitContainerSpec,
+	inits []trainingv1alpha1.InitContainerSpec,
 ) field.ErrorList {
 	var errs field.ErrorList
 	seen := make(map[string]bool, len(inits))
@@ -234,7 +234,7 @@ func validateInitContainers(
 	return errs
 }
 
-func validatePreflight(p *field.Path, pf *trainjobv1alpha1.PreflightCheckSpec) field.ErrorList {
+func validatePreflight(p *field.Path, pf *trainingv1alpha1.PreflightCheckSpec) field.ErrorList {
 	if pf == nil {
 		return nil
 	}
@@ -249,7 +249,7 @@ func validatePreflight(p *field.Path, pf *trainjobv1alpha1.PreflightCheckSpec) f
 	return errs
 }
 
-func validateDebug(p *field.Path, d *trainjobv1alpha1.DebugSpec) field.ErrorList {
+func validateDebug(p *field.Path, d *trainingv1alpha1.DebugSpec) field.ErrorList {
 	if d == nil {
 		return nil
 	}
@@ -274,7 +274,7 @@ func validateExcludedNodes(p *field.Path, nodes []string) field.ErrorList {
 	return errs
 }
 
-func validateResources(resPath *field.Path, res trainjobv1alpha1.WorkerResources) field.ErrorList {
+func validateResources(resPath *field.Path, res trainingv1alpha1.WorkerResources) field.ErrorList {
 	var errs field.ErrorList
 	checkPos := func(fieldName, raw string) {
 		if raw == "" {
@@ -394,9 +394,9 @@ func validatePodAnnotations(p *field.Path, anns map[string]string) field.ErrorLi
 		errs = append(errs, field.TooMany(p, len(anns), 32))
 	}
 	for k, v := range anns {
-		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, TrainJobPrefix) {
+		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, TrainingPrefix) {
 			errs = append(errs, field.Forbidden(p.Key(k),
-				"reserved kueue.x-k8s.io/ and trainjob.scclabs.dev/ prefixes are forbidden in podAnnotations"))
+				"reserved kueue.x-k8s.io/ and training.scclabs.dev/ prefixes are forbidden in podAnnotations"))
 			continue
 		}
 		if keyErrs := k8svalidation.IsQualifiedName(k); len(keyErrs) > 0 {
@@ -409,7 +409,7 @@ func validatePodAnnotations(p *field.Path, anns map[string]string) field.ErrorLi
 	return errs
 }
 
-func validateTopology(p *field.Path, topo *trainjobv1alpha1.TopologySpec) field.ErrorList {
+func validateTopology(p *field.Path, topo *trainingv1alpha1.TopologySpec) field.ErrorList {
 	if topo == nil {
 		return nil
 	}

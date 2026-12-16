@@ -32,7 +32,7 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func TestManagerSchemeCoversWatchedTypes(t *testing.T) {
@@ -41,8 +41,8 @@ func TestManagerSchemeCoversWatchedTypes(t *testing.T) {
 		&corev1.Pod{},
 		&corev1.Service{},
 		&networkingv1.NetworkPolicy{},
-		&trainjobv1alpha1.TrainTask{},
-		&trainjobv1alpha1.TrainTaskGroup{},
+		&trainingv1alpha1.TrainTask{},
+		&trainingv1alpha1.TrainTaskGroup{},
 		&trainerv1alpha1.TrainJob{},
 		&trainerv1alpha1.TrainingRuntime{},
 		&jobsetv1alpha2.JobSet{},
@@ -154,7 +154,7 @@ func TestManagerCacheServiceAndNetworkPolicyTransforms(t *testing.T) {
 }
 
 func TestManagerCacheWatchNamespacesAndShardSelector(t *testing.T) {
-	opts, err := buildManagerCacheOptions([]string{"ns-a", "ns-b"}, "trainjob.scclabs.dev/shard=0")
+	opts, err := buildManagerCacheOptions([]string{"ns-a", "ns-b"}, "training.scclabs.dev/shard=0")
 	if err != nil {
 		t.Fatalf("buildManagerCacheOptions: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestManagerCacheWatchNamespacesAndShardSelector(t *testing.T) {
 	}
 	var hasTaskSel bool
 	for k, v := range opts.ByObject {
-		if _, ok := k.(*trainjobv1alpha1.TrainTask); ok && v.Label != nil && !v.Label.Empty() {
+		if _, ok := k.(*trainingv1alpha1.TrainTask); ok && v.Label != nil && !v.Label.Empty() {
 			hasTaskSel = true
 		}
 	}
@@ -181,16 +181,16 @@ func TestManagerCacheDefaultTransformPreservesLastAppliedConfig(t *testing.T) {
 		t.Fatal("DefaultTransform must be configured")
 	}
 
-	task := &trainjobv1alpha1.TrainTask{}
+	task := &trainingv1alpha1.TrainTask{}
 	task.Name = "t"
 	task.Namespace = "ns"
 	task.ManagedFields = []metav1.ManagedFieldsEntry{{
 		Manager:    "kubectl",
 		Operation:  metav1.ManagedFieldsOperationApply,
-		APIVersion: "trainjob.scclabs.dev/v1alpha1",
+		APIVersion: "training.scclabs.dev/v1alpha1",
 	}}
 	task.Annotations = map[string]string{
-		lastAppliedConfigAnnotation: `{"apiVersion":"trainjob.scclabs.dev/v1alpha1"}`,
+		lastAppliedConfigAnnotation: `{"apiVersion":"training.scclabs.dev/v1alpha1"}`,
 		"custom/key":                "val",
 	}
 
@@ -198,7 +198,7 @@ func TestManagerCacheDefaultTransformPreservesLastAppliedConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultTransform(TrainTask): %v", err)
 	}
-	outTask := outObj.(*trainjobv1alpha1.TrainTask)
+	outTask := outObj.(*trainingv1alpha1.TrainTask)
 	if len(outTask.ManagedFields) != 0 {
 		t.Fatalf("DefaultTransform should strip ManagedFields, got %+v", outTask.ManagedFields)
 	}
@@ -211,7 +211,7 @@ func TestManagerCacheDefaultTransformPreservesLastAppliedConfig(t *testing.T) {
 }
 
 func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "charts", "trainjob", "templates", "rbac.yaml"))
+	raw, err := os.ReadFile(filepath.Join("..", "charts", "training", "templates", "rbac.yaml"))
 	if err != nil {
 		t.Fatalf("read helm rbac.yaml: %v", err)
 	}
@@ -239,7 +239,7 @@ func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
 	if err != nil {
 		return
 	}
-	chartDir := filepath.Join("..", "charts", "trainjob")
+	chartDir := filepath.Join("..", "charts", "training")
 	standaloneOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/rbac.yaml").CombinedOutput()
 	if err != nil {
 		t.Fatalf("helm template standalone rbac failed: %v\n%s", err, standaloneOut)
@@ -282,7 +282,7 @@ func TestHelmDeploymentFlagsMatchMainCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read config.go: %v", err)
 	}
-	deploySrc, err := os.ReadFile(filepath.Join("..", "charts", "trainjob", "templates", "deployment.yaml"))
+	deploySrc, err := os.ReadFile(filepath.Join("..", "charts", "training", "templates", "deployment.yaml"))
 	if err != nil {
 		t.Fatalf("read deployment.yaml: %v", err)
 	}

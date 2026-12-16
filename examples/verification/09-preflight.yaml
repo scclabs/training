@@ -2,7 +2,7 @@
 #   - verify-preflight-pass: 自定义预检通过 → Succeeded
 #   - verify-preflight-fail: 预检失败且 maxNodeFailures=0 → 仅消耗 nodeFailureCount=1（restartCount=0），
 #     排除故障节点并以 Interrupted/NodeFailuresExhausted 结束。
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-preflight-pass
@@ -23,7 +23,7 @@ spec:
     autoRestart: false
     maxRuntimeSeconds: 300
 ---
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-preflight-fail

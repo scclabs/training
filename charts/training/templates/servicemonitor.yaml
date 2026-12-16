@@ -2,17 +2,17 @@
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ include "trainjob.fullname" . }}
+  name: {{ include "training.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
     {{- with .Values.metrics.serviceMonitor.additionalLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
   selector:
     matchLabels:
-      {{- include "trainjob.selectorLabels" . | nindent 6 }}
+      {{- include "training.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: metrics
   endpoints:
     - port: metrics

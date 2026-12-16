@@ -35,15 +35,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/pkg/batch"
-	"github.com/scclabs/trainjob/pkg/validation"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/batch"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 const (
 	// GroupLabel identifies the owning TrainTaskGroup on child TrainTasks.
-	GroupLabel = "trainjob.scclabs.dev/group"
+	GroupLabel = "training.scclabs.dev/group"
 
 	condGroupReady    = "Ready"
 	groupFanoutWorker = 16
@@ -64,8 +64,8 @@ type TrainTaskGroupReconciler struct {
 	createLimit *rate.Limiter
 }
 
-// +kubebuilder:rbac:groups=trainjob.scclabs.dev,resources=traintaskgroups,verbs=get;list;watch
-// +kubebuilder:rbac:groups=trainjob.scclabs.dev,resources=traintaskgroups/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=training.scclabs.dev,resources=traintaskgroups,verbs=get;list;watch
+// +kubebuilder:rbac:groups=training.scclabs.dev,resources=traintaskgroups/status,verbs=get;update;patch
 
 func (r *TrainTaskGroupReconciler) rateLimiter() *rate.Limiter {
 	if r.GroupCreateQPS <= 0 {
@@ -84,7 +84,7 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	var grp trainjobv1alpha1.TrainTaskGroup
+	var grp trainingv1alpha1.TrainTaskGroup
 	if err := r.Get(ctx, req.NamespacedName, &grp); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -95,17 +95,17 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	origGrp := grp.DeepCopy()
 	alreadyValidated := grp.Status.ObservedGeneration == grp.Generation &&
 		grp.Status.ObservedGeneration > 0 &&
-		grp.Status.Phase != trainjobv1alpha1.GroupPhaseFailed
+		grp.Status.Phase != trainingv1alpha1.GroupPhaseFailed
 	grp.Status.ObservedGeneration = grp.Generation
 
-	existingList := &trainjobv1alpha1.TrainTaskList{}
+	existingList := &trainingv1alpha1.TrainTaskList{}
 	if err := r.List(ctx, existingList,
 		client.InNamespace(grp.Namespace),
 		client.MatchingFields{GroupIndexField: grp.Name},
 	); err != nil {
 		return ctrl.Result{}, err
 	}
-	existingByName := make(map[string]*trainjobv1alpha1.TrainTask, len(existingList.Items))
+	existingByName := make(map[string]*trainingv1alpha1.TrainTask, len(existingList.Items))
 	for i := range existingList.Items {
 		item := &existingList.Items[i]
 		existingByName[item.Name] = item
@@ -118,7 +118,7 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		r.ValidationOptions,
 	)
 	if err != nil {
-		grp.Status.Phase = trainjobv1alpha1.GroupPhaseFailed
+		grp.Status.Phase = trainingv1alpha1.GroupPhaseFailed
 		meta.SetStatusCondition(&grp.Status.Conditions, metav1.Condition{
 			Type:               condGroupReady,
 			Status:             metav1.ConditionFalse,
@@ -139,7 +139,7 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	for _, member := range members {
 		desiredNames[member.Name] = struct{}{}
 	}
-	var toDelete []*trainjobv1alpha1.TrainTask
+	var toDelete []*trainingv1alpha1.TrainTask
 	for name, cur := range existingByName {
 		if _, ok := desiredNames[name]; ok {
 			continue
@@ -157,7 +157,7 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	failureLimit := effectiveMaxFailedTasks(grp.Spec.FailurePolicy)
 	var preFailed int32
 	for _, cur := range existingByName {
-		if classifyPhase(cur) == trainjobv1alpha1.PhaseFailed {
+		if classifyPhase(cur) == trainingv1alpha1.PhaseFailed {
 			preFailed++
 		}
 	}
@@ -181,7 +181,7 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	grp.Status.FailedTasks = failed
 
 	if failThresholdReached && !grp.Spec.Suspend {
-		grp.Status.Phase = trainjobv1alpha1.GroupPhaseFailed
+		grp.Status.Phase = trainingv1alpha1.GroupPhaseFailed
 		meta.SetStatusCondition(&grp.Status.Conditions, metav1.Condition{
 			Type:               condGroupReady,
 			Status:             metav1.ConditionFalse,
@@ -209,7 +209,7 @@ func (r *TrainTaskGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	return ctrl.Result{}, nil
 }
 
-func effectiveMaxFailedTasks(policy *trainjobv1alpha1.GroupFailurePolicy) int32 {
+func effectiveMaxFailedTasks(policy *trainingv1alpha1.GroupFailurePolicy) int32 {
 	if policy == nil {
 		return 0
 	}
@@ -227,11 +227,11 @@ func effectiveMaxFailedTasks(policy *trainjobv1alpha1.GroupFailurePolicy) int32 
 
 func (r *TrainTaskGroupReconciler) syncGroupMembers(
 	ctx context.Context,
-	grp *trainjobv1alpha1.TrainTaskGroup,
+	grp *trainingv1alpha1.TrainTaskGroup,
 	members []batch.MemberSpec,
-	existingByName map[string]*trainjobv1alpha1.TrainTask,
+	existingByName map[string]*trainingv1alpha1.TrainTask,
 	failThresholdReached bool,
-) ([]*trainjobv1alpha1.TrainTask, error) {
+) ([]*trainingv1alpha1.TrainTask, error) {
 	maxParallel := int32(0)
 	if grp.Spec.MaxParallelism != nil && *grp.Spec.MaxParallelism > 0 {
 		maxParallel = *grp.Spec.MaxParallelism
@@ -240,7 +240,7 @@ func (r *TrainTaskGroupReconciler) syncGroupMembers(
 	var activeSlots int32
 	for _, member := range members {
 		cur, ok := existingByName[member.Name]
-		if ok && !cur.Status.Phase.IsTerminal() && cur.Status.Phase != trainjobv1alpha1.PhaseStopped &&
+		if ok && !cur.Status.Phase.IsTerminal() && cur.Status.Phase != trainingv1alpha1.PhaseStopped &&
 			cur.Spec.WantsRunning() {
 			activeSlots++
 		}
@@ -249,10 +249,10 @@ func (r *TrainTaskGroupReconciler) syncGroupMembers(
 	type syncOp struct {
 		idx            int
 		member         batch.MemberSpec
-		cur            *trainjobv1alpha1.TrainTask
+		cur            *trainingv1alpha1.TrainTask
 		desiredRunning bool
 	}
-	results := make([]*trainjobv1alpha1.TrainTask, len(members))
+	results := make([]*trainingv1alpha1.TrainTask, len(members))
 	var pending []syncOp
 	for i, member := range members {
 		cur := existingByName[member.Name]
@@ -268,7 +268,7 @@ func (r *TrainTaskGroupReconciler) syncGroupMembers(
 			continue
 		}
 		desiredRunning := nextMemberDesiredState(grp, cur, maxParallel, &activeSlots)
-		if cur == nil || ((!cur.Status.Phase.IsTerminal() || cur.Status.Phase == trainjobv1alpha1.PhaseStopped) &&
+		if cur == nil || ((!cur.Status.Phase.IsTerminal() || cur.Status.Phase == trainingv1alpha1.PhaseStopped) &&
 			cur.Spec.WantsRunning() != desiredRunning) {
 			pending = append(pending, syncOp{idx: i, member: member, cur: cur, desiredRunning: desiredRunning})
 			continue
@@ -298,14 +298,14 @@ func (r *TrainTaskGroupReconciler) syncGroupMembers(
 	return results, nil
 }
 
-func countMemberPhases(results []*trainjobv1alpha1.TrainTask) (queued, running, succeeded, failed int32) {
+func countMemberPhases(results []*trainingv1alpha1.TrainTask) (queued, running, succeeded, failed int32) {
 	for _, synced := range results {
 		switch classifyPhase(synced) {
-		case trainjobv1alpha1.PhaseSucceeded:
+		case trainingv1alpha1.PhaseSucceeded:
 			succeeded++
-		case trainjobv1alpha1.PhaseFailed:
+		case trainingv1alpha1.PhaseFailed:
 			failed++
-		case trainjobv1alpha1.PhaseRunning:
+		case trainingv1alpha1.PhaseRunning:
 			running++
 		default:
 			queued++
@@ -314,7 +314,7 @@ func countMemberPhases(results []*trainjobv1alpha1.TrainTask) (queued, running, 
 	return queued, running, succeeded, failed
 }
 
-func (r *TrainTaskGroupReconciler) deleteExtraMembers(ctx context.Context, items []*trainjobv1alpha1.TrainTask) error {
+func (r *TrainTaskGroupReconciler) deleteExtraMembers(ctx context.Context, items []*trainingv1alpha1.TrainTask) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -378,8 +378,8 @@ func runBounded(ctx context.Context, count, workers int, fn func(context.Context
 }
 
 func nextMemberDesiredState(
-	grp *trainjobv1alpha1.TrainTaskGroup,
-	cur *trainjobv1alpha1.TrainTask,
+	grp *trainingv1alpha1.TrainTaskGroup,
+	cur *trainingv1alpha1.TrainTask,
 	maxParallel int32,
 	activeSlots *int32,
 ) bool {
@@ -391,8 +391,8 @@ func nextMemberDesiredState(
 	}
 	exists := cur != nil
 	alreadyCounted := exists && !cur.Status.Phase.IsTerminal() &&
-		cur.Status.Phase != trainjobv1alpha1.PhaseStopped && cur.Spec.WantsRunning()
-	finished := exists && cur.Status.Phase.IsTerminal() && cur.Status.Phase != trainjobv1alpha1.PhaseStopped
+		cur.Status.Phase != trainingv1alpha1.PhaseStopped && cur.Spec.WantsRunning()
+	finished := exists && cur.Status.Phase.IsTerminal() && cur.Status.Phase != trainingv1alpha1.PhaseStopped
 	if alreadyCounted || finished {
 		return true
 	}
@@ -405,11 +405,11 @@ func nextMemberDesiredState(
 
 func (r *TrainTaskGroupReconciler) syncMemberTask(
 	ctx context.Context,
-	grp *trainjobv1alpha1.TrainTaskGroup,
+	grp *trainingv1alpha1.TrainTaskGroup,
 	member batch.MemberSpec,
-	cur *trainjobv1alpha1.TrainTask,
+	cur *trainingv1alpha1.TrainTask,
 	desiredRunning bool,
-) (*trainjobv1alpha1.TrainTask, error) {
+) (*trainingv1alpha1.TrainTask, error) {
 	logger := log.FromContext(ctx)
 	if cur == nil {
 		if lim := r.rateLimiter(); lim != nil {
@@ -424,7 +424,7 @@ func (r *TrainTaskGroupReconciler) syncMemberTask(
 			map[string]string{GroupLabel: grp.Name},
 			r.PassthroughLabelPrefixes...,
 		)
-		child := &trainjobv1alpha1.TrainTask{
+		child := &trainingv1alpha1.TrainTask{
 			Name:        member.Name,
 			Namespace:   grp.Namespace,
 			Labels:      labels,
@@ -438,7 +438,7 @@ func (r *TrainTaskGroupReconciler) syncMemberTask(
 			if !apierrors.IsAlreadyExists(err) {
 				return nil, err
 			}
-			var refetch trainjobv1alpha1.TrainTask
+			var refetch trainingv1alpha1.TrainTask
 			if err := r.Get(ctx, types.NamespacedName{Namespace: grp.Namespace, Name: member.Name}, &refetch); err != nil {
 				return nil, fmt.Errorf("get existing train task: %w", err)
 			}
@@ -447,7 +447,7 @@ func (r *TrainTaskGroupReconciler) syncMemberTask(
 		logger.V(1).Info("Created TrainTask for group", "group", grp.Name, "task", child.Name)
 		return child, nil
 	}
-	if (!cur.Status.Phase.IsTerminal() || cur.Status.Phase == trainjobv1alpha1.PhaseStopped) &&
+	if (!cur.Status.Phase.IsTerminal() || cur.Status.Phase == trainingv1alpha1.PhaseStopped) &&
 		cur.Spec.WantsRunning() != desiredRunning {
 		orig := cur.DeepCopy()
 		applyRunControl(&cur.Spec, desiredRunning)
@@ -458,42 +458,42 @@ func (r *TrainTaskGroupReconciler) syncMemberTask(
 	return cur, nil
 }
 
-func classifyPhase(tk *trainjobv1alpha1.TrainTask) trainjobv1alpha1.TrainTaskPhase {
+func classifyPhase(tk *trainingv1alpha1.TrainTask) trainingv1alpha1.TrainTaskPhase {
 	if tk == nil {
-		return trainjobv1alpha1.PhaseQueued
+		return trainingv1alpha1.PhaseQueued
 	}
 	switch tk.Status.Phase {
-	case trainjobv1alpha1.PhaseSucceeded:
-		return trainjobv1alpha1.PhaseSucceeded
-	case trainjobv1alpha1.PhaseFailed, trainjobv1alpha1.PhaseInterrupted:
-		return trainjobv1alpha1.PhaseFailed
-	case trainjobv1alpha1.PhaseRunning, trainjobv1alpha1.PhaseStarting,
-		trainjobv1alpha1.PhaseRecovering, trainjobv1alpha1.PhaseDebugHolding:
-		return trainjobv1alpha1.PhaseRunning
+	case trainingv1alpha1.PhaseSucceeded:
+		return trainingv1alpha1.PhaseSucceeded
+	case trainingv1alpha1.PhaseFailed, trainingv1alpha1.PhaseInterrupted:
+		return trainingv1alpha1.PhaseFailed
+	case trainingv1alpha1.PhaseRunning, trainingv1alpha1.PhaseStarting,
+		trainingv1alpha1.PhaseRecovering, trainingv1alpha1.PhaseDebugHolding:
+		return trainingv1alpha1.PhaseRunning
 	default:
-		return trainjobv1alpha1.PhaseQueued
+		return trainingv1alpha1.PhaseQueued
 	}
 }
 
-func summarizeGroupPhase(suspend bool, total, _, running, succeeded, failed int32) trainjobv1alpha1.TrainTaskGroupPhase {
+func summarizeGroupPhase(suspend bool, total, _, running, succeeded, failed int32) trainingv1alpha1.TrainTaskGroupPhase {
 	switch {
 	case suspend:
-		return trainjobv1alpha1.GroupPhaseSuspended
+		return trainingv1alpha1.GroupPhaseSuspended
 	case total > 0 && succeeded == total:
-		return trainjobv1alpha1.GroupPhaseSucceeded
+		return trainingv1alpha1.GroupPhaseSucceeded
 	case total > 0 && failed > 0 && succeeded+failed == total:
-		return trainjobv1alpha1.GroupPhaseFailed
+		return trainingv1alpha1.GroupPhaseFailed
 	case running > 0:
-		return trainjobv1alpha1.GroupPhaseRunning
+		return trainingv1alpha1.GroupPhaseRunning
 	default:
-		return trainjobv1alpha1.GroupPhasePending
+		return trainingv1alpha1.GroupPhasePending
 	}
 }
 
 func (r *TrainTaskGroupReconciler) patchGroupStatus(
 	ctx context.Context,
-	orig *trainjobv1alpha1.TrainTaskGroup,
-	grp *trainjobv1alpha1.TrainTaskGroup,
+	orig *trainingv1alpha1.TrainTaskGroup,
+	grp *trainingv1alpha1.TrainTaskGroup,
 ) error {
 	if equalGroupStatus(&orig.Status, &grp.Status) {
 		return nil
@@ -501,7 +501,7 @@ func (r *TrainTaskGroupReconciler) patchGroupStatus(
 	return r.Status().Patch(ctx, grp, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
 }
 
-func equalGroupStatus(a, b *trainjobv1alpha1.TrainTaskGroupStatus) bool {
+func equalGroupStatus(a, b *trainingv1alpha1.TrainTaskGroupStatus) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -515,7 +515,7 @@ func equalGroupStatus(a, b *trainjobv1alpha1.TrainTaskGroupStatus) bool {
 		equalConditions(a.Conditions, b.Conditions)
 }
 
-func applyRunControl(spec *trainjobv1alpha1.TrainTaskSpec, run bool) {
+func applyRunControl(spec *trainingv1alpha1.TrainTaskSpec, run bool) {
 	spec.Suspend = !run
 }
 
@@ -523,7 +523,7 @@ func applyRunControl(spec *trainjobv1alpha1.TrainTaskSpec, run bool) {
 func (r *TrainTaskGroupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(
 		context.Background(),
-		&trainjobv1alpha1.TrainTask{},
+		&trainingv1alpha1.TrainTask{},
 		GroupIndexField,
 		ExtractGroupLabel,
 	); err != nil {
@@ -535,8 +535,8 @@ func (r *TrainTaskGroupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		workers = 4
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&trainjobv1alpha1.TrainTaskGroup{}, builder.WithPredicates(specOrDeletionPredicate())).
-		Owns(&trainjobv1alpha1.TrainTask{}, builder.WithPredicates(groupChildEventPredicate())).
+		For(&trainingv1alpha1.TrainTaskGroup{}, builder.WithPredicates(specOrDeletionPredicate())).
+		Owns(&trainingv1alpha1.TrainTask{}, builder.WithPredicates(groupChildEventPredicate())).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: workers}).
 		Named("traintaskgroup").
 		Complete(r)

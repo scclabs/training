@@ -22,8 +22,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 func TestWebhookBlocksKueueAndWorkspaceSpoofing(t *testing.T) {
@@ -32,35 +32,35 @@ func TestWebhookBlocksKueueAndWorkspaceSpoofing(t *testing.T) {
 
 	cases := []struct {
 		name   string
-		mutate func(*trainjobv1alpha1.TrainTask)
+		mutate func(*trainingv1alpha1.TrainTask)
 	}{
 		{
 			name: "spoofed prebuilt workload label",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Labels = map[string]string{"kueue.x-k8s.io/prebuilt-workload-name": "admitted-wl"}
 			},
 		},
 		{
 			name: "spoofed parent workload annotation",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Annotations = map[string]string{"kueue.x-k8s.io/parent-workload": "other-wl"}
 			},
 		},
 		{
 			name: "queue opt-out none when default queue enforced",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Labels = map[string]string{render.QueueNameLabel: render.NoQueue}
 			},
 		},
 		{
 			name: "forged instanceType label without spec.instanceTypeRef",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Labels = map[string]string{render.LabelInstanceType: testFlavorH100}
 			},
 		},
 		{
 			name: "forged mismatched instanceType label",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Spec.InstanceTypeRef = "cpu-4c"
 				tk.Labels = map[string]string{render.LabelInstanceType: testFlavorH100}
 			},
@@ -97,72 +97,72 @@ func TestWebhookBlocksPathTraversalAndUnsafeRefs(t *testing.T) {
 
 	cases := []struct {
 		name   string
-		mutate func(*trainjobv1alpha1.TrainTask)
+		mutate func(*trainingv1alpha1.TrainTask)
 	}{
 		{
 			name: "sharedStorage subPath traversal",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
-				tk.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
 					{ClaimName: testPVCClaim, MountPath: "/data", SubPath: "../../etc"},
 				}
 			},
 		},
 		{
 			name: "sharedStorage absolute subPath",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
-				tk.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
 					{ClaimName: testPVCClaim, MountPath: "/data", SubPath: "/etc/passwd"},
 				}
 			},
 		},
 		{
 			name: "workingDir relative",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Spec.WorkingDir = "relative/dir"
 			},
 		},
 		{
 			name: "workingDir traversal",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Spec.WorkingDir = "/workspace/../etc"
 			},
 		},
 		{
 			name: "instanceTypeRef path slash",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Spec.InstanceTypeRef = "ns/flavor"
 			},
 		},
 		{
 			name: "modelMounts overlapping sharedStorage",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
-				tk.Spec.SharedStorage = []trainjobv1alpha1.StorageMount{
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
 					{ClaimName: testPVCClaim, MountPath: "/models"},
 				}
-				tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{
+				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{
 					{ModelCache: testQwen2Cache},
 				}
 			},
 		},
 		{
 			name: "modelMounts overlapping /dev/shm",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
-				tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{
 					{ModelCache: testQwen2Cache, MountPath: "/dev/shm/models"},
 				}
 			},
 		},
 		{
 			name: "modelMounts slash in cache name",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
-				tk.Spec.ModelMounts = []trainjobv1alpha1.ModelMountSpec{
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{
 					{ModelCache: "../secret"},
 				}
 			},
 		},
 		{
 			name: "envFrom prefix injection",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				cmRef := &corev1.ConfigMapEnvSource{}
 				cmRef.Name = "cm"
 				tk.Spec.EnvFrom = []corev1.EnvFromSource{{
@@ -173,13 +173,13 @@ func TestWebhookBlocksPathTraversalAndUnsafeRefs(t *testing.T) {
 		},
 		{
 			name: "empty imagePullSecrets name",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: ""}}
 			},
 		},
 		{
 			name: "env secretKeyRef missing key",
-			mutate: func(tk *trainjobv1alpha1.TrainTask) {
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				secRef := &corev1.SecretKeySelector{}
 				secRef.Name = "sec"
 				tk.Spec.Env = []corev1.EnvVar{{

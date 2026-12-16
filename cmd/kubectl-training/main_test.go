@@ -30,33 +30,33 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 const testCLITaskName = "hello"
 
 func TestCLIDeclarativeLifecycleAndFromPod(t *testing.T) {
 	scheme := runtime.NewScheme()
-	_ = trainjobv1alpha1.AddToScheme(scheme)
+	_ = trainingv1alpha1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
 
-	task := &trainjobv1alpha1.TrainTask{
+	task := &trainingv1alpha1.TrainTask{
 		Name:      testCLITaskName,
 		Namespace: "ml",
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "busybox",
 			Command: []string{"echo"},
 			Workers: 2,
 			RunID:   1,
-			Debug:   &trainjobv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
+			Debug:   &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
 		},
-		Status: trainjobv1alpha1.TrainTaskStatus{
-			Phase:             trainjobv1alpha1.PhaseRunning,
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase:             trainingv1alpha1.PhaseRunning,
 			Round:             1,
 			CurrentWorkers:    2,
 			ResolvedTotalGPUs: 12,
 			MeteredSeconds:    30,
-			Workers: []trainjobv1alpha1.WorkerPod{
+			Workers: []trainingv1alpha1.WorkerPod{
 				{Name: "hello-head-0-0", Role: "head", WorkerIndex: 0, Node: "gn-01"},
 				{Name: "hello-worker-0-0", Role: "worker", WorkerIndex: 0, Node: "gn-02"},
 				{Name: "hello-worker-0-1", Role: "worker", WorkerIndex: 1, Node: "gn-03"},
@@ -109,7 +109,7 @@ func TestCLIDeclarativeLifecycleAndFromPod(t *testing.T) {
 	if err := cmdStop(context.Background(), c, "ml", testCLITaskName, &out); err != nil {
 		t.Fatalf("cmdStop failed: %v", err)
 	}
-	var updated trainjobv1alpha1.TrainTask
+	var updated trainingv1alpha1.TrainTask
 	key := types.NamespacedName{Namespace: "ml", Name: testCLITaskName}
 	if err := c.Get(context.Background(), key, &updated); err != nil {
 		t.Fatalf("get updated task: %v", err)

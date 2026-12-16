@@ -26,26 +26,26 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 const (
 	// ReservedContainerNode is the main training container name.
 	ReservedContainerNode = "node"
 	// ReservedContainerPreflight is the pre-start preflight init container name.
-	ReservedContainerPreflight = "trainjob-preflight"
+	ReservedContainerPreflight = "training-preflight"
 
 	// QueueNameLabel is the Kueue LocalQueue label key.
 	QueueNameLabel = "kueue.x-k8s.io/queue-name"
 	// KueuePrefix matches Kueue control labels and annotations.
 	KueuePrefix = "kueue.x-k8s.io/"
-	// TrainJobPrefix matches platform-managed TrainJob labels and annotations.
-	TrainJobPrefix = "trainjob.scclabs.dev/"
+	// TrainingPrefix matches platform-managed Training labels and annotations.
+	TrainingPrefix = "training.scclabs.dev/"
 	// NoQueue opts a task out of default queueing when allowed.
 	NoQueue = "none"
 	// LabelInstanceType stamps the selected flavor onto rendered objects.
-	LabelInstanceType = "trainjob.scclabs.dev/instance-type"
+	LabelInstanceType = "training.scclabs.dev/instance-type"
 )
 
 var (
@@ -135,13 +135,13 @@ var MutableSpecFields = map[string]bool{
 }
 
 // ValidateTrainTaskCreate validates a TrainTask on creation (and controller defense-in-depth).
-func ValidateTrainTaskCreate(task *trainjobv1alpha1.TrainTask, opts Options) field.ErrorList {
+func ValidateTrainTaskCreate(task *trainingv1alpha1.TrainTask, opts Options) field.ErrorList {
 	errs := validateMetadata(task, opts)
 	return append(errs, ValidateTrainTaskSpec(&task.Spec, field.NewPath("spec"), opts)...)
 }
 
 // ValidateTrainTaskUpdate validates an update transition from oldTask to newTask.
-func ValidateTrainTaskUpdate(oldTask, newTask *trainjobv1alpha1.TrainTask, opts Options) field.ErrorList {
+func ValidateTrainTaskUpdate(oldTask, newTask *trainingv1alpha1.TrainTask, opts Options) field.ErrorList {
 	errs := ValidateTrainTaskCreate(newTask, opts)
 	if newTask.Spec.RunID < oldTask.Spec.RunID {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "runID"), newTask.Spec.RunID,
@@ -154,7 +154,7 @@ func ValidateTrainTaskUpdate(oldTask, newTask *trainjobv1alpha1.TrainTask, opts 
 }
 
 // ValidateRunIDImmutability enforces that worker/runtime fields do not mutate within the same runID.
-func ValidateRunIDImmutability(oldSpec, newSpec *trainjobv1alpha1.TrainTaskSpec) field.ErrorList {
+func ValidateRunIDImmutability(oldSpec, newSpec *trainingv1alpha1.TrainTaskSpec) field.ErrorList {
 	specPath := field.NewPath("spec")
 	const msg = "can only change with a re-run (increment spec.runID)"
 	checks := []struct {
@@ -225,7 +225,7 @@ func ValidateRunIDImmutability(oldSpec, newSpec *trainjobv1alpha1.TrainTaskSpec)
 
 // ValidateTrainTaskSpec validates a TrainTaskSpec at root path p.
 func ValidateTrainTaskSpec(
-	spec *trainjobv1alpha1.TrainTaskSpec,
+	spec *trainingv1alpha1.TrainTaskSpec,
 	p *field.Path,
 	opts Options,
 ) field.ErrorList {
@@ -286,7 +286,7 @@ func ValidateTrainTaskSpec(
 	return errs
 }
 
-func validateMetadata(task *trainjobv1alpha1.TrainTask, opts Options) field.ErrorList {
+func validateMetadata(task *trainingv1alpha1.TrainTask, opts Options) field.ErrorList {
 	var errs field.ErrorList
 	labelsPath := field.NewPath("metadata", "labels")
 	for k, v := range task.Labels {
@@ -300,7 +300,7 @@ func validateMetadata(task *trainjobv1alpha1.TrainTask, opts Options) field.Erro
 		}
 		if k == LabelInstanceType && v != task.Spec.InstanceTypeRef {
 			errs = append(errs, field.Forbidden(labelsPath.Key(k),
-				"trainjob.scclabs.dev/instance-type label cannot be spoofed; use spec.instanceTypeRef"))
+				"training.scclabs.dev/instance-type label cannot be spoofed; use spec.instanceTypeRef"))
 		}
 	}
 	annPath := field.NewPath("metadata", "annotations")

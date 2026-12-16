@@ -36,8 +36,8 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 func TestPrometheusGPUReaderHotReloadTokenAndCustomMetric(t *testing.T) {
@@ -138,16 +138,16 @@ func TestFailureBackoffJitterBounds(t *testing.T) {
 }
 
 func TestJobSetExecutionBackendLifecycle(t *testing.T) {
-	tk := &trainjobv1alpha1.TrainTask{
+	tk := &trainingv1alpha1.TrainTask{
 		Name:      "native-js",
 		Namespace: testNamespace,
 		UID:       types.UID("uid-native-js"),
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{"echo ok"},
 			Workers: 1,
 			RunID:   1,
-			FaultTolerance: trainjobv1alpha1.FaultTolerance{
+			FaultTolerance: trainingv1alpha1.FaultTolerance{
 				AutoRestart: true,
 				MaxRestarts: 2,
 			},
@@ -161,7 +161,7 @@ func TestJobSetExecutionBackendLifecycle(t *testing.T) {
 	// 1. Creates suspended JobSet (zero TrainJob / TrainingRuntime objects).
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseQueued {
+	if got.Status.Phase != trainingv1alpha1.PhaseQueued {
 		t.Fatalf("phase = %s, want Queued", got.Status.Phase)
 	}
 
@@ -200,7 +200,7 @@ func TestJobSetExecutionBackendLifecycle(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 	got = getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseRunning {
+	if got.Status.Phase != trainingv1alpha1.PhaseRunning {
 		t.Fatalf("phase = %s, want Running", got.Status.Phase)
 	}
 
@@ -213,25 +213,25 @@ func TestJobSetExecutionBackendLifecycle(t *testing.T) {
 	}
 	reconcileOnce(t, r, tk.Name)
 	got = getTask(t, c, tk.Name)
-	if got.Status.Phase != trainjobv1alpha1.PhaseSucceeded {
+	if got.Status.Phase != trainingv1alpha1.PhaseSucceeded {
 		t.Fatalf("phase = %s, want Succeeded", got.Status.Phase)
 	}
 }
 
 func TestDeleteFinishedTasksAfterSeconds(t *testing.T) {
 	completedAt := metav1.NewTime(fixedNow.Add(-5 * time.Minute))
-	tk := &trainjobv1alpha1.TrainTask{
+	tk := &trainingv1alpha1.TrainTask{
 		Name:      "gc-done",
 		Namespace: testNamespace,
 		UID:       types.UID("uid-gc-done"),
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{"echo done"},
 			Workers: 1,
 			RunID:   1,
 		},
-		Status: trainjobv1alpha1.TrainTaskStatus{
-			Phase:          trainjobv1alpha1.PhaseSucceeded,
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase:          trainingv1alpha1.PhaseSucceeded,
 			RunID:          1,
 			Round:          1,
 			CompletionTime: &completedAt,
@@ -252,7 +252,7 @@ func TestDeleteFinishedTasksAfterSeconds(t *testing.T) {
 	r.Now = func() time.Time { return fixedNow.Add(6 * time.Minute) }
 	reconcileOnce(t, r, tk.Name)
 
-	var check trainjobv1alpha1.TrainTask
+	var check trainingv1alpha1.TrainTask
 	err := c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: tk.Name}, &check)
 	if !apierrors.IsNotFound(err) {
 		t.Fatalf("expected finished TrainTask to be garbage-collected, got err=%v", err)
@@ -262,8 +262,8 @@ func TestDeleteFinishedTasksAfterSeconds(t *testing.T) {
 func TestEqualStatusSemanticAndConditionChurn(t *testing.T) {
 	t1 := metav1.NewTime(fixedNow)
 	t2 := metav1.NewTime(fixedNow.Add(10 * time.Second))
-	a := &trainjobv1alpha1.TrainTaskStatus{
-		Phase:             trainjobv1alpha1.PhaseRunning,
+	a := &trainingv1alpha1.TrainTaskStatus{
+		Phase:             trainingv1alpha1.PhaseRunning,
 		ResolvedTotalGPUs: 8,
 		Conditions: []metav1.Condition{{
 			Type:               ConditionWorkersReady,
@@ -285,18 +285,18 @@ func TestEqualStatusSemanticAndConditionChurn(t *testing.T) {
 }
 
 func TestStartedRoundCacheLagAvoidsPhantomPreemption(t *testing.T) {
-	tk := &trainjobv1alpha1.TrainTask{
+	tk := &trainingv1alpha1.TrainTask{
 		Name:      "cache-lag",
 		Namespace: testNamespace,
 		UID:       types.UID("uid-cache-lag"),
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{"echo hi"},
 			Workers: 1,
 			RunID:   1,
 		},
-		Status: trainjobv1alpha1.TrainTaskStatus{
-			Phase:        trainjobv1alpha1.PhaseQueued,
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase:        trainingv1alpha1.PhaseQueued,
 			RunID:        1,
 			Round:        1,
 			StartedRound: 1,
@@ -309,7 +309,7 @@ func TestStartedRoundCacheLagAvoidsPhantomPreemption(t *testing.T) {
 	// Uncached APIReader sees the owned TrainJob already persisted in apiserver.
 	tj := render.TrainJob(tk, render.Round{RunID: 1, Round: 1}, render.Options{DefaultQueueName: "q"})
 	tj.OwnerReferences = []metav1.OwnerReference{{
-		APIVersion: trainjobv1alpha1.GroupVersion.String(),
+		APIVersion: trainingv1alpha1.GroupVersion.String(),
 		Kind:       testTrainTaskKind,
 		Name:       tk.Name,
 		UID:        tk.UID,
@@ -323,7 +323,7 @@ func TestStartedRoundCacheLagAvoidsPhantomPreemption(t *testing.T) {
 		t.Fatalf("expected 200ms cache-sync requeue, got %v", res.RequeueAfter)
 	}
 	got := getTask(t, c, tk.Name)
-	if got.Status.PreemptionCount != 0 || got.Status.Round != 1 || got.Status.Phase != trainjobv1alpha1.PhaseQueued {
+	if got.Status.PreemptionCount != 0 || got.Status.Round != 1 || got.Status.Phase != trainingv1alpha1.PhaseQueued {
 		t.Fatalf("cache lag caused phantom preemption: phase=%s round=%d preemptions=%d",
 			got.Status.Phase, got.Status.Round, got.Status.PreemptionCount)
 	}

@@ -1,12 +1,12 @@
 # 整任务成组排队：3 个任务各要 1 个 worker、每 worker 3 张 GPU。
 # 排队与准入交给 Kueue：先执行
 #   kubectl apply -f examples/kueue/queues-gpu-small.yaml
-# 它在本命名空间（trainjob-demo）建出名为 gpu-small 的 LocalQueue，下面 kueue.x-k8s.io/queue-name 标签指向它。
+# 它在本命名空间（training-demo）建出名为 gpu-small 的 LocalQueue，下面 kueue.x-k8s.io/queue-name 标签指向它。
 # 该 ClusterQueue 的 nvidia.com/gpu 配额只有 3：3 个任务各要 3 张卡、合计 9 张卡放不下，
 # 所以只有第一个能被准入，其余停在 Queued。
 # 期望：verify-queue-1 进入 Running，其余停在 Queued（等待 Kueue 准入）；
 # 删掉 verify-queue-1 腾出配额后，verify-queue-2 被准入并开始。顺序由 Kueue 的 FIFO 决定。
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-queue-1
@@ -26,7 +26,7 @@ spec:
       operator: Exists
       effect: NoSchedule
 ---
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-queue-2
@@ -46,7 +46,7 @@ spec:
       operator: Exists
       effect: NoSchedule
 ---
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-queue-3

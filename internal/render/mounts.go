@@ -25,7 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func sharedMemoryVolume(memory resource.Quantity, ratio float64) corev1.Volume {
@@ -45,7 +45,7 @@ func sharedMemoryVolume(memory resource.Quantity, ratio float64) corev1.Volume {
 func appendStorage(
 	volumes []corev1.Volume,
 	mounts []corev1.VolumeMount,
-	items []trainjobv1alpha1.StorageMount,
+	items []trainingv1alpha1.StorageMount,
 	prefix string,
 ) ([]corev1.Volume, []corev1.VolumeMount) {
 	for i, s := range items {
@@ -70,7 +70,7 @@ func appendStorage(
 func appendDatasetMounts(
 	volumes []corev1.Volume,
 	mounts []corev1.VolumeMount,
-	items []trainjobv1alpha1.DatasetMountSpec,
+	items []trainingv1alpha1.DatasetMountSpec,
 	prefix string,
 	opts Options,
 ) ([]corev1.Volume, []corev1.VolumeMount) {
@@ -138,7 +138,7 @@ func appendDatasetMounts(
 func appendConfigMounts(
 	volumes []corev1.Volume,
 	mounts []corev1.VolumeMount,
-	items []trainjobv1alpha1.ConfigMount,
+	items []trainingv1alpha1.ConfigMount,
 	prefix string,
 ) ([]corev1.Volume, []corev1.VolumeMount) {
 	for i, c := range items {
@@ -178,7 +178,7 @@ func appendConfigMounts(
 func appendScratchMounts(
 	volumes []corev1.Volume,
 	mounts []corev1.VolumeMount,
-	items []trainjobv1alpha1.ScratchMount,
+	items []trainingv1alpha1.ScratchMount,
 	prefix string,
 ) ([]corev1.Volume, []corev1.VolumeMount) {
 	for i, s := range items {

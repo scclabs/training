@@ -2,9 +2,9 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ printf "%s-metrics-auth" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-metrics-auth" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 rules:
   - apiGroups:
     - authentication.k8s.io
@@ -22,15 +22,15 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ printf "%s-metrics-auth" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-metrics-auth" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ printf "%s-metrics-auth" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-metrics-auth" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "trainjob.serviceAccountName" . }}
+    name: {{ include "training.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}

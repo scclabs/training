@@ -19,11 +19,11 @@ cat >"$out" <<'YAML'
 # nothing but the nccl-tests devel image.
 #
 # Regenerate with: make example-multi-node
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: nccl-multi
-  namespace: trainjob-demo
+  namespace: training-demo
 spec:
   description: 双节点 16 卡 NCCL all_reduce（跨节点 RoCE）
   image: mir.blsc.cn/library/coreweave/nccl-tests:12.9.1-devel-ubuntu22.04-nccl2.27.6-1-7c12c62

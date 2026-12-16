@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 : "${KUBECONFIG:?set KUBECONFIG to the target cluster}"
-NS=${E2E_NS:-trainjob-demo}
+NS=${E2E_NS:-training-demo}
 ONLY=${E2E_ONLY:-}
 V=examples/verification
 FAILS=0
@@ -22,7 +22,7 @@ has_phase() { [[ "$(field "$1" '{.status.phase}')" == "$2" ]]; }
 not_queued() { local p; p=$(field "$1" '{.status.phase}'); [[ -n "$p" && "$p" != "Queued" ]]; }
 # Not `grep -q`: it exits on the first match, which SIGPIPEs kubectl and, under
 # pipefail, turns a found line into a failed check.
-logs_have() { k logs -l "trainjob.scclabs.dev/task=$1" --tail=-1 2>/dev/null | grep -- "$2" >/dev/null; }
+logs_have() { k logs -l "training.scclabs.dev/task=$1" --tail=-1 2>/dev/null | grep -- "$2" >/dev/null; }
 
 # wait_for TIMEOUT CMD...: poll CMD until it succeeds or the timeout passes.
 wait_for() {
@@ -179,7 +179,7 @@ s08_debug_hold() {
   if expect verify-debug-hold "DebugHolding" 300 has_phase verify-debug-hold DebugHolding; then
     local pod
     pod=$(field verify-debug-hold '{.status.workers[0].name}')
-    check "kubectl exec reads exit code 42" bash -c "test \"\$(kubectl -n '$NS' exec '$pod' -c node -- cat /tmp/.trainjob-debug-holding)\" = 42"
+    check "kubectl exec reads exit code 42" bash -c "test \"\$(kubectl -n '$NS' exec '$pod' -c node -- cat /tmp/.training-debug-holding)\" = 42"
     k patch traintask verify-debug-hold --type=merge -p '{"spec":{"debug":{"release":true}}}' >/dev/null
     if expect verify-debug-hold "Failed after release" 180 has_phase verify-debug-hold Failed; then
       check "reason = RestartsExhausted" test "$(field verify-debug-hold '{.status.reason}')" = RestartsExhausted
@@ -203,7 +203,7 @@ s09_preflight() {
     check "failed node excluded" test -n "$excluded"
   fi
   delete_tasks verify-preflight-pass verify-preflight-fail
-  kubectl delete nodereports.nodehealth.scclabs.dev -l "trainjob.scclabs.dev/task=verify-preflight-fail" --ignore-not-found >/dev/null 2>&1 || true
+  kubectl delete nodereports.nodehealth.scclabs.dev -l "training.scclabs.dev/task=verify-preflight-fail" --ignore-not-found >/dev/null 2>&1 || true
 }
 
 s10_elastic_spot() {
@@ -220,7 +220,7 @@ s10_elastic_spot() {
     fi
   fi
   delete_tasks verify-elastic-spot
-  kubectl delete nodereports.nodehealth.scclabs.dev -l "trainjob.scclabs.dev/task=verify-elastic-spot" --ignore-not-found >/dev/null 2>&1 || true
+  kubectl delete nodereports.nodehealth.scclabs.dev -l "training.scclabs.dev/task=verify-elastic-spot" --ignore-not-found >/dev/null 2>&1 || true
 }
 
 s11_batch_group() {

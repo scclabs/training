@@ -2,7 +2,7 @@
 # 与同目录的 queues.yaml（GPU 版）互不影响，可以并存：
 #   - queues.yaml 的 ClusterQueue 覆盖 cpu / memory / nvidia.com/gpu，LocalQueue 名为 gpu；
 #   - 本文件的 ClusterQueue 只覆盖 cpu / memory，LocalQueue 名为 cpu。
-# TrainJob 只引用队列名（metadata.labels["kueue.x-k8s.io/queue-name"]），不创建下面这些对象。
+# Training 只引用队列名（metadata.labels["kueue.x-k8s.io/queue-name"]），不创建下面这些对象。
 #
 # 配额设计（让第二个任务必须等待）：
 #   每个任务 1 个 worker，请求 cpu 2、memory 4Gi；
@@ -16,20 +16,20 @@
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:
-  name: trainjob-cpu
+  name: training-cpu
 spec: {}
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
 metadata:
-  name: trainjob-cpu
+  name: training-cpu
 spec:
   namespaceSelector: {}
   queueingStrategy: BestEffortFIFO
   resourceGroups:
     - coveredResources: ["cpu", "memory"]
       flavors:
-        - name: trainjob-cpu
+        - name: training-cpu
           resources:
             - name: cpu
               nominalQuota: "2"
@@ -40,6 +40,6 @@ apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue
 metadata:
   name: cpu
-  namespace: trainjob-demo
+  namespace: training-demo
 spec:
-  clusterQueue: trainjob-cpu
+  clusterQueue: training-cpu

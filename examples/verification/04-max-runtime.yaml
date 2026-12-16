@@ -1,7 +1,7 @@
 # 最长运行时长：任务一直在跑，maxRuntimeSeconds=120。
 # 期望：约 2 分钟后 Phase=Failed、Reason=MaxRuntimeExceeded，worker 被回收，
 # meteredSeconds ≥ 120，计量按段落结算。
-apiVersion: trainjob.scclabs.dev/v1alpha1
+apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-max-runtime

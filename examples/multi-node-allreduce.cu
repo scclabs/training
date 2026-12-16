@@ -1,4 +1,4 @@
-// A self-contained multi-node NCCL all-reduce, used to verify TrainJob's
+// A self-contained multi-node NCCL all-reduce, used to verify Training's
 // multi-node rendering (NNODES / NODE_RANK / MASTER_ADDR, hostNetwork, RDMA).
 //
 // It exists because the usual multi-node NCCL test needs MPI plus an SSH mesh,

@@ -22,7 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func BenchmarkTrainingRuntimeAndTrainJob(b *testing.B) {
@@ -30,18 +30,18 @@ func BenchmarkTrainingRuntimeAndTrainJob(b *testing.B) {
 	for i := range 64 {
 		env = append(env, corev1.EnvVar{Name: fmt.Sprintf("VAR_%02d", i), Value: "val"})
 	}
-	tk := &trainjobv1alpha1.TrainTask{
-		Spec: trainjobv1alpha1.TrainTaskSpec{
+	tk := &trainingv1alpha1.TrainTask{
+		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "example/train:v1",
 			Command: []string{"python train.py"},
 			Workers: 8,
-			Resources: trainjobv1alpha1.WorkerResources{
+			Resources: trainingv1alpha1.WorkerResources{
 				GPUsPerWorker: 8,
 				CPU:           "64",
 				Memory:        "512Gi",
 			},
 			Env: env,
-			SharedStorage: []trainjobv1alpha1.StorageMount{
+			SharedStorage: []trainingv1alpha1.StorageMount{
 				{ClaimName: testDataClaim, MountPath: "/data"},
 				{ClaimName: "ckpt", MountPath: "/ckpt"},
 			},

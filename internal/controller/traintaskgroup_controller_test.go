@@ -28,7 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 const sweepImage = "pytorch/pytorch:2.4.0"
@@ -38,7 +38,7 @@ func newGroupReconciler(t *testing.T, objs ...client.Object) (*TrainTaskGroupRec
 	s := testScheme(t)
 	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
-		WithStatusSubresource(&trainjobv1alpha1.TrainTaskGroup{}, &trainjobv1alpha1.TrainTask{}).
+		WithStatusSubresource(&trainingv1alpha1.TrainTaskGroup{}, &trainingv1alpha1.TrainTask{}).
 		WithObjects(objs...)).
 		Build()
 	return &TrainTaskGroupReconciler{Client: c, Scheme: s}, c
@@ -50,18 +50,18 @@ func TestTrainTaskGroupMaxParallelismAndSuspend(t *testing.T) {
 		grpName      = "grid-exp"
 		instanceType = "gpu.h100.8x"
 	)
-	grp := &trainjobv1alpha1.TrainTaskGroup{
+	grp := &trainingv1alpha1.TrainTaskGroup{
 		Name:      grpName,
 		Namespace: testNamespace,
 		Labels:    map[string]string{"workspace.scclabs.dev/name": "ws-alpha"},
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
 			MaxParallelism: &maxParallel,
-			Template: trainjobv1alpha1.TrainTaskSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image:           sweepImage,
 				Command:         []string{testTrainCommand},
 				InstanceTypeRef: instanceType,
 			},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{
+			Members: []trainingv1alpha1.TrainTaskGroupMember{
 				{Name: "m1"},
 				{Name: "m2"},
 				{Name: "m3"},
@@ -77,7 +77,7 @@ func TestTrainTaskGroupMaxParallelismAndSuspend(t *testing.T) {
 		t.Fatalf("reconcile 1: %v", err)
 	}
 
-	var tasks trainjobv1alpha1.TrainTaskList
+	var tasks trainingv1alpha1.TrainTaskList
 	if err := c.List(ctx, &tasks, client.InNamespace(testNamespace)); err != nil {
 		t.Fatalf("list tasks: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestTrainTaskGroupMaxParallelismAndSuspend(t *testing.T) {
 	}
 
 	// Mark the first trial Succeeded and verify the third trial is promoted to Running.
-	tasks.Items[0].Status.Phase = trainjobv1alpha1.PhaseSucceeded
+	tasks.Items[0].Status.Phase = trainingv1alpha1.PhaseSucceeded
 	if err := c.Status().Update(ctx, &tasks.Items[0]); err != nil {
 		t.Fatalf("update status: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestTrainTaskGroupMaxParallelismAndSuspend(t *testing.T) {
 	}
 
 	// Suspend pauses active children and reports Suspended phase.
-	var latest trainjobv1alpha1.TrainTaskGroup
+	var latest trainingv1alpha1.TrainTaskGroup
 	if err := c.Get(ctx, req.NamespacedName, &latest); err != nil {
 		t.Fatalf("get group: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestTrainTaskGroupMaxParallelismAndSuspend(t *testing.T) {
 	if err := c.Get(ctx, req.NamespacedName, &latest); err != nil {
 		t.Fatalf("get group after suspend: %v", err)
 	}
-	if latest.Status.Phase != trainjobv1alpha1.GroupPhaseSuspended {
+	if latest.Status.Phase != trainingv1alpha1.GroupPhaseSuspended {
 		t.Fatalf("phase = %q, want Suspended", latest.Status.Phase)
 	}
 }
@@ -142,15 +142,15 @@ func TestTrainTaskGroupMaxParallelismAndSuspend(t *testing.T) {
 // surface the error instead of continuing with a zero-value TrainTask.
 func TestTrainTaskGroupGetErrorAfterAlreadyExists(t *testing.T) {
 	const grpName = "race-group"
-	grp := &trainjobv1alpha1.TrainTaskGroup{
+	grp := &trainingv1alpha1.TrainTaskGroup{
 		Name:      grpName,
 		Namespace: testNamespace,
-		Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-			Template: trainjobv1alpha1.TrainTaskSpec{
+		Spec: trainingv1alpha1.TrainTaskGroupSpec{
+			Template: trainingv1alpha1.TrainTaskSpec{
 				Image:   sweepImage,
 				Command: []string{"python train.py"},
 			},
-			Members: []trainjobv1alpha1.TrainTaskGroupMember{{Name: "a"}},
+			Members: []trainingv1alpha1.TrainTaskGroupMember{{Name: "a"}},
 		},
 	}
 
@@ -159,20 +159,20 @@ func TestTrainTaskGroupGetErrorAfterAlreadyExists(t *testing.T) {
 	createHits, getHits := 0, 0
 	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
-		WithStatusSubresource(&trainjobv1alpha1.TrainTaskGroup{}, &trainjobv1alpha1.TrainTask{}).
+		WithStatusSubresource(&trainingv1alpha1.TrainTaskGroup{}, &trainingv1alpha1.TrainTask{}).
 		WithObjects(grp)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok {
+				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok {
 					createHits++
 					return apierrors.NewAlreadyExists(
-						schema.GroupResource{Group: trainjobv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
 						obj.GetName())
 				}
 				return cl.Create(ctx, obj, opts...)
 			},
 			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, ok := obj.(*trainjobv1alpha1.TrainTask); ok {
+				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok {
 					getHits++
 					return getErr
 				}

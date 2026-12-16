@@ -1,7 +1,7 @@
 # 队列与成组调度的参考配置，给集群管理员用。
 # 本文件是管理员通用参考（配额 32，能同时放下多个整任务）；验收场景 05 需要
 # 「一个 Running、其余 Queued」，用的是同目录的 queues-gpu-small.yaml（配额 3）。
-# TrainJob 只引用队列名（kueue.x-k8s.io/queue-name 标签或 --default-queue-name），不创建下面这些对象。
+# Training 只引用队列名（kueue.x-k8s.io/queue-name 标签或 --default-queue-name），不创建下面这些对象。
 #
 # 1) ResourceFlavor 选中可用 GPU 的节点，nodeLabels 按集群实际标签调整。
 # 2) ClusterQueue 定义配额；配额定多少，就能同时放下多少张 GPU 的整任务。
@@ -11,7 +11,7 @@
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:
-  name: trainjob-a100
+  name: training-a100
 spec:
   nodeLabels:
     nvidia.com/gpu.product: NVIDIA-A100-SXM4-80GB
@@ -19,14 +19,14 @@ spec:
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
 metadata:
-  name: trainjob-gpu
+  name: training-gpu
 spec:
   namespaceSelector: {}
   queueingStrategy: BestEffortFIFO
   resourceGroups:
     - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
       flavors:
-        - name: trainjob-a100
+        - name: training-a100
           resources:
             - name: cpu
               nominalQuota: "256"
@@ -39,6 +39,6 @@ apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue
 metadata:
   name: gpu
-  namespace: trainjob-demo
+  namespace: training-demo
 spec:
-  clusterQueue: trainjob-gpu
+  clusterQueue: training-gpu

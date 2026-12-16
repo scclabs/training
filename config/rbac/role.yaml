@@ -99,7 +99,7 @@ rules:
   verbs:
   - get
 - apiGroups:
-  - trainjob.scclabs.dev
+  - training.scclabs.dev
   resources:
   - traintaskgroups
   verbs:
@@ -107,7 +107,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - trainjob.scclabs.dev
+  - training.scclabs.dev
   resources:
   - traintaskgroups/status
   - traintasks/status
@@ -116,7 +116,7 @@ rules:
   - patch
   - update
 - apiGroups:
-  - trainjob.scclabs.dev
+  - training.scclabs.dev
   resources:
   - traintasks
   verbs:

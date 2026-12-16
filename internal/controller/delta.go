@@ -22,9 +22,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/metrics"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/metrics"
+	"github.com/scclabs/training/internal/render"
 )
 
 type deferredEvent struct {
@@ -85,14 +85,14 @@ func (d *roundMetricDelta) roundTermination(reason string) {
 	d.roundTerminations[reason]++
 }
 
-func (d *roundMetricDelta) terminalTransition(phase trainjobv1alpha1.TrainTaskPhase, reason string) {
+func (d *roundMetricDelta) terminalTransition(phase trainingv1alpha1.TrainTaskPhase, reason string) {
 	if d.taskTerminal == nil {
 		d.taskTerminal = map[terminalKey]int{}
 	}
 	d.taskTerminal[terminalKey{phase: string(phase), reason: reason}]++
 }
 
-func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainjobv1alpha1.TrainTask) {
+func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainingv1alpha1.TrainTask) {
 	for reason, n := range d.roundTerminations {
 		metrics.RoundTerminationsTotal.WithLabelValues(reason).Add(float64(n))
 	}
@@ -117,7 +117,7 @@ func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainjobv1alpha1.
 
 func (r *TrainTaskReconciler) runDeferredDeletes(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	delta *roundMetricDelta,
 ) {
 	for _, round := range delta.deletions {
@@ -131,7 +131,7 @@ func (r *TrainTaskReconciler) runDeferredDeletes(
 }
 
 func (r *TrainTaskReconciler) setCondition(
-	task *trainjobv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	condType string,
 	status metav1.ConditionStatus,
 	reason, message string,
@@ -146,7 +146,7 @@ func (r *TrainTaskReconciler) setCondition(
 	})
 }
 
-func (r *TrainTaskReconciler) event(task *trainjobv1alpha1.TrainTask, eventType, reason, message string) {
+func (r *TrainTaskReconciler) event(task *trainingv1alpha1.TrainTask, eventType, reason, message string) {
 	if r.Recorder == nil {
 		return
 	}

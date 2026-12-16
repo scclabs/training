@@ -1,10 +1,10 @@
 {{/* Chart name, overridable. */}}
-{{- define "trainjob.name" -}}
+{{- define "training.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
 {{/* Fully qualified app name. */}}
-{{- define "trainjob.fullname" -}}
+{{- define "training.fullname" -}}
 {{- if .Values.fullnameOverride -}}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
 {{- else -}}
@@ -17,40 +17,40 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "trainjob.chart" -}}
+{{- define "training.chart" -}}
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- define "trainjob.labels" -}}
-helm.sh/chart: {{ include "trainjob.chart" . }}
-{{ include "trainjob.selectorLabels" . }}
+{{- define "training.labels" -}}
+helm.sh/chart: {{ include "training.chart" . }}
+{{ include "training.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/component: controller-manager
 {{- end -}}
 
-{{- define "trainjob.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "trainjob.name" . }}
+{{- define "training.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "training.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 control-plane: controller-manager
 {{- end -}}
 
-{{- define "trainjob.serviceAccountName" -}}
+{{- define "training.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}
-{{- default (printf "%s-manager" (include "trainjob.fullname" .)) .Values.serviceAccount.name -}}
+{{- default (printf "%s-manager" (include "training.fullname" .)) .Values.serviceAccount.name -}}
 {{- else -}}
 {{- default "default" .Values.serviceAccount.name -}}
 {{- end -}}
 {{- end -}}
 
-{{- define "trainjob.image" -}}
+{{- define "training.image" -}}
 {{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
 {{- end -}}
 
-{{- define "trainjob.webhookServiceName" -}}
-{{- printf "%s-webhook" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- define "training.webhookServiceName" -}}
+{{- printf "%s-webhook" (include "training.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- define "trainjob.webhookCertName" -}}
-{{- printf "%s-webhook-cert" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- define "training.webhookCertName" -}}
+{{- printf "%s-webhook-cert" (include "training.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}

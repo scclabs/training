@@ -40,10 +40,10 @@ import (
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/adapters/modelhub"
-	"github.com/scclabs/trainjob/internal/adapters/workspace"
-	"github.com/scclabs/trainjob/internal/render"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/adapters/modelhub"
+	"github.com/scclabs/training/internal/adapters/workspace"
+	"github.com/scclabs/training/internal/render"
 )
 
 const (
@@ -54,7 +54,7 @@ const (
 func benchScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
-	utilruntime.Must(trainjobv1alpha1.AddToScheme(s))
+	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
 	utilruntime.Must(trainerv1alpha1.AddToScheme(s))
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
 	s.AddKnownTypeWithName(workspace.InstanceTypeGVK, &unstructured.Unstructured{})
@@ -115,15 +115,15 @@ func (c *indexedCacheClient) List(ctx context.Context, list client.ObjectList, o
 		reqs := listOpts.FieldSelector.Requirements()
 		if len(reqs) == 1 {
 			switch l := list.(type) {
-			case *trainjobv1alpha1.TrainTaskList:
-				if idx, ok := c.indexers[reflect.TypeFor[*trainjobv1alpha1.TrainTask]()]; ok {
+			case *trainingv1alpha1.TrainTaskList:
+				if idx, ok := c.indexers[reflect.TypeFor[*trainingv1alpha1.TrainTask]()]; ok {
 					items, err := idx.ByIndex(reqs[0].Field, reqs[0].Value)
 					if err != nil {
 						return err
 					}
-					l.Items = make([]trainjobv1alpha1.TrainTask, 0, len(items))
+					l.Items = make([]trainingv1alpha1.TrainTask, 0, len(items))
 					for _, raw := range items {
-						tk := raw.(*trainjobv1alpha1.TrainTask)
+						tk := raw.(*trainingv1alpha1.TrainTask)
 						if listOpts.Namespace == "" || tk.Namespace == listOpts.Namespace {
 							l.Items = append(l.Items, *tk)
 						}
@@ -167,22 +167,22 @@ func makeScaleTasks(n int) []client.Object {
 		nodeName := fmt.Sprintf("gpu-node-%03d", i%500)
 		cacheName := fmt.Sprintf("model-%03d", i%200)
 		flavorName := fmt.Sprintf("flavor-%02d", i%50)
-		tk := &trainjobv1alpha1.TrainTask{
-			Spec: trainjobv1alpha1.TrainTaskSpec{
+		tk := &trainingv1alpha1.TrainTask{
+			Spec: trainingv1alpha1.TrainTaskSpec{
 				Image:           "example/train:v1",
 				Command:         []string{testTrainCommand},
 				Workers:         2,
 				InstanceTypeRef: flavorName,
-				ModelMounts: []trainjobv1alpha1.ModelMountSpec{{
+				ModelMounts: []trainingv1alpha1.ModelMountSpec{{
 					ModelCache: cacheName,
 					Namespace:  "modelhub-public",
 				}},
 			},
-			Status: trainjobv1alpha1.TrainTaskStatus{
-				Phase: trainjobv1alpha1.PhaseRunning,
+			Status: trainingv1alpha1.TrainTaskStatus{
+				Phase: trainingv1alpha1.PhaseRunning,
 				RunID: 1,
 				Round: 1,
-				Workers: []trainjobv1alpha1.WorkerPod{
+				Workers: []trainingv1alpha1.WorkerPod{
 					{Name: fmt.Sprintf("task-%05d-node-0-0", i), WorkerIndex: 0, Node: nodeName, Phase: testRunningPhase, Ready: true},
 					{Name: fmt.Sprintf("task-%05d-node-0-1", i), WorkerIndex: 1, Node: fmt.Sprintf("gpu-node-%03d", (i+1)%500), Phase: testRunningPhase, Ready: true},
 				},
@@ -199,7 +199,7 @@ func makeScaleTasks(n int) []client.Object {
 func buildBenchTaskClient(s *runtime.Scheme, objs []client.Object) *indexedCacheClient {
 	base := fake.NewClientBuilder().WithScheme(s).Build()
 	ic := newIndexedCacheClient(base)
-	ic.addIndexer(&trainjobv1alpha1.TrainTask{}, toolscache.Indexers{
+	ic.addIndexer(&trainingv1alpha1.TrainTask{}, toolscache.Indexers{
 		InstanceTypeIndexField: wrapWithIndex(ExtractInstanceTypeRef),
 		ModelCacheIndexField:   wrapWithIndex(ExtractModelCacheRefs),
 		WorkerNodeIndexField:   wrapWithIndex(ExtractActiveWorkerNodes),
@@ -304,7 +304,7 @@ func BenchmarkRoundPods(b *testing.B) {
 				PodTaskRoundIndexField: wrapWithIndex(ExtractPodTaskRound),
 			}, objs)
 			r := &TrainTaskReconciler{Client: ic, Scheme: s}
-			tk := &trainjobv1alpha1.TrainTask{}
+			tk := &trainingv1alpha1.TrainTask{}
 			tk.Name = "task-00005"
 			tk.Namespace = testBenchNS
 			tj := &trainerv1alpha1.TrainJob{}
@@ -328,13 +328,13 @@ func BenchmarkTrainTaskGroupReconcileSteadyState(b *testing.B) {
 	for _, n := range []int{100, 256} {
 		b.Run(fmt.Sprintf("Trials=%d", n), func(b *testing.B) {
 			s := benchScheme()
-			members := make([]trainjobv1alpha1.TrainTaskGroupMember, n)
+			members := make([]trainingv1alpha1.TrainTaskGroupMember, n)
 			for i := range n {
-				members[i] = trainjobv1alpha1.TrainTaskGroupMember{Name: fmt.Sprintf("m-%d", i)}
+				members[i] = trainingv1alpha1.TrainTaskGroupMember{Name: fmt.Sprintf("m-%d", i)}
 			}
-			grp := &trainjobv1alpha1.TrainTaskGroup{
-				Spec: trainjobv1alpha1.TrainTaskGroupSpec{
-					Template: trainjobv1alpha1.TrainTaskSpec{
+			grp := &trainingv1alpha1.TrainTaskGroup{
+				Spec: trainingv1alpha1.TrainTaskGroupSpec{
+					Template: trainingv1alpha1.TrainTaskSpec{
 						Image:   "example/train:v1",
 						Command: []string{testTrainCommand},
 						Workers: 1,
@@ -348,17 +348,17 @@ func BenchmarkTrainTaskGroupReconcileSteadyState(b *testing.B) {
 			grp.Generation = 1
 			objs := []client.Object{grp}
 			for i := range n {
-				child := &trainjobv1alpha1.TrainTask{
+				child := &trainingv1alpha1.TrainTask{
 					Spec: grp.Spec.Template,
-					Status: trainjobv1alpha1.TrainTaskStatus{
-						Phase: trainjobv1alpha1.PhaseRunning,
+					Status: trainingv1alpha1.TrainTaskStatus{
+						Phase: trainingv1alpha1.PhaseRunning,
 					},
 				}
 				child.Name = fmt.Sprintf("batch-grp-m-%d", i)
 				child.Namespace = testBenchNS
 				child.Labels = map[string]string{GroupLabel: grp.Name}
 				child.OwnerReferences = []metav1.OwnerReference{{
-					APIVersion: trainjobv1alpha1.GroupVersion.String(),
+					APIVersion: trainingv1alpha1.GroupVersion.String(),
 					Kind:       "TrainTaskGroup",
 					Name:       grp.Name,
 					UID:        grp.UID,
@@ -368,7 +368,7 @@ func BenchmarkTrainTaskGroupReconcileSteadyState(b *testing.B) {
 			}
 			cl := withControllerIndexes(fake.NewClientBuilder().
 				WithScheme(s).
-				WithStatusSubresource(&trainjobv1alpha1.TrainTaskGroup{}).
+				WithStatusSubresource(&trainingv1alpha1.TrainTaskGroup{}).
 				WithObjects(objs...)).
 				Build()
 			r := &TrainTaskGroupReconciler{Client: cl, Scheme: s}
@@ -394,9 +394,9 @@ func BenchmarkTrainTaskGroupReconcileSteadyState(b *testing.B) {
 
 func BenchmarkEqualStatus(b *testing.B) {
 	now := metav1.NewTime(time.Now())
-	mk := func() *trainjobv1alpha1.TrainTaskStatus {
-		return &trainjobv1alpha1.TrainTaskStatus{
-			Phase:        trainjobv1alpha1.PhaseRunning,
+	mk := func() *trainingv1alpha1.TrainTaskStatus {
+		return &trainingv1alpha1.TrainTaskStatus{
+			Phase:        trainingv1alpha1.PhaseRunning,
 			RunID:        1,
 			Round:        1,
 			StartedRound: 1,
@@ -404,7 +404,7 @@ func BenchmarkEqualStatus(b *testing.B) {
 				{Type: ConditionQueued, Status: metav1.ConditionTrue, Reason: ConditionReasonAdmitted, LastTransitionTime: now},
 				{Type: ConditionWorkersReady, Status: metav1.ConditionTrue, Reason: "AllRunning", LastTransitionTime: now},
 			},
-			Workers: []trainjobv1alpha1.WorkerPod{
+			Workers: []trainingv1alpha1.WorkerPod{
 				{Name: "p0", WorkerIndex: 0, Node: "n0", Phase: testRunningPhase, Ready: true},
 				{Name: "p1", WorkerIndex: 1, Node: "n1", Phase: testRunningPhase, Ready: true},
 			},

@@ -24,8 +24,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/pkg/naming"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 func debugRetainCommand(script string, retainSec int64) []string {
@@ -40,7 +40,7 @@ func debugRetainCommand(script string, retainSec int64) []string {
 			`break; done; `+
 			`if [ "$rc" -ne 0 ] && [ -z "$sig" ]; then `+
 			`printf '%%d\n' "$rc" > %s; `+
-			`echo "[trainjob-debug] command exited with code $rc; retaining container for %ds (touch %s to release early)" >&2; `+
+			`echo "[training-debug] command exited with code $rc; retaining container for %ds (touch %s to release early)" >&2; `+
 			`trap 'exit "$rc"' TERM INT; `+
 			`rem=%d; `+
 			`while [ "$rem" -gt 0 ] && [ ! -f %s ]; do sleep 2; rem=$((rem - 2)); done; `+
@@ -55,7 +55,7 @@ func debugRetainCommand(script string, retainSec int64) []string {
 }
 
 func renderPreflightContainer(
-	spec *trainjobv1alpha1.TrainTaskSpec,
+	spec *trainingv1alpha1.TrainTaskSpec,
 	rr resolvedRole,
 	workerLimits corev1.ResourceList,
 	rdmaOn bool,
@@ -91,7 +91,7 @@ func renderPreflightContainer(
 				qp, qp,
 			))
 			if !s.ReadOnly {
-				probe := naming.ShellSingleQuote(p + "/.trainjob-preflight")
+				probe := naming.ShellSingleQuote(p + "/.training-preflight")
 				lines = append(lines, fmt.Sprintf(
 					`touch %s.$$ && rm -f %s.$$ || { printf 'preflight: storage path %%s not writable\n' %s >&2; exit 1; }`,
 					probe, probe, qp,

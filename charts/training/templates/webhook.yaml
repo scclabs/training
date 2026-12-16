@@ -2,12 +2,12 @@
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: {{ include "trainjob.webhookCertName" . }}
+  name: {{ include "training.webhookCertName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
 spec:
-  secretName: {{ include "trainjob.webhookCertName" . }}
+  secretName: {{ include "training.webhookCertName" . }}
   duration: 8760h
   renewBefore: 720h
   privateKey:
@@ -16,10 +16,10 @@ spec:
   usages:
     - server auth
   dnsNames:
-    - {{ include "trainjob.webhookServiceName" . }}
-    - {{ include "trainjob.webhookServiceName" . }}.{{ .Release.Namespace }}
-    - {{ include "trainjob.webhookServiceName" . }}.{{ .Release.Namespace }}.svc
-    - {{ include "trainjob.webhookServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local
+    - {{ include "training.webhookServiceName" . }}
+    - {{ include "training.webhookServiceName" . }}.{{ .Release.Namespace }}
+    - {{ include "training.webhookServiceName" . }}.{{ .Release.Namespace }}.svc
+    - {{ include "training.webhookServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local
   issuerRef:
     {{- toYaml .Values.webhook.certManager.issuerRef | nindent 4 }}
 {{- end }}
@@ -28,15 +28,15 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
-  name: {{ printf "%s-traintask" (include "trainjob.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-traintask" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
-    {{- include "trainjob.labels" . | nindent 4 }}
+    {{- include "training.labels" . | nindent 4 }}
   {{- if .Values.webhook.certManager.enabled }}
   annotations:
-    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "trainjob.webhookCertName" . }}
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "training.webhookCertName" . }}
   {{- end }}
 webhooks:
-  - name: vtraintask.trainjob.scclabs.dev
+  - name: vtraintask.training.scclabs.dev
     admissionReviewVersions: ["v1"]
     sideEffects: None
     failurePolicy: {{ .Values.webhook.failurePolicy }}
@@ -51,17 +51,17 @@ webhooks:
             - {{ .Release.Namespace }}
     clientConfig:
       service:
-        name: {{ include "trainjob.webhookServiceName" . }}
+        name: {{ include "training.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
-        path: /validate-trainjob-scclabs-dev-v1alpha1-traintask
+        path: /validate-training-scclabs-dev-v1alpha1-traintask
         port: 443
     rules:
-      - apiGroups: ["trainjob.scclabs.dev"]
+      - apiGroups: ["training.scclabs.dev"]
         apiVersions: ["v1alpha1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["traintasks"]
         scope: Namespaced
-  - name: vtraintaskgroup.trainjob.scclabs.dev
+  - name: vtraintaskgroup.training.scclabs.dev
     admissionReviewVersions: ["v1"]
     sideEffects: None
     failurePolicy: {{ .Values.webhook.failurePolicy }}
@@ -76,12 +76,12 @@ webhooks:
             - {{ .Release.Namespace }}
     clientConfig:
       service:
-        name: {{ include "trainjob.webhookServiceName" . }}
+        name: {{ include "training.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
-        path: /validate-trainjob-scclabs-dev-v1alpha1-traintaskgroup
+        path: /validate-training-scclabs-dev-v1alpha1-traintaskgroup
         port: 443
     rules:
-      - apiGroups: ["trainjob.scclabs.dev"]
+      - apiGroups: ["training.scclabs.dev"]
         apiVersions: ["v1alpha1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["traintaskgroups"]

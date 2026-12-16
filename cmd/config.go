@@ -24,9 +24,9 @@ import (
 
 	"sigs.k8s.io/yaml"
 
-	"github.com/scclabs/trainjob/internal/controller"
-	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/pkg/naming"
+	"github.com/scclabs/training/internal/controller"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 // managerFlags holds operator configuration loadable from either a structured
@@ -228,7 +228,7 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Total number of horizontal controller shards (1 disables sharding).")
 	fs.IntVar(&f.ShardID, "shard-id", f.ShardID, "Zero-based shard index owned by this replica when --shard-count > 1.")
 	fs.StringVar(&f.ShardLabelSelector, "shard-label-selector", f.ShardLabelSelector,
-		"Optional label selector (e.g. 'trainjob.scclabs.dev/shard=0') applied to TrainTask/TrainTaskGroup caches.")
+		"Optional label selector (e.g. 'training.scclabs.dev/shard=0') applied to TrainTask/TrainTaskGroup caches.")
 	fs.BoolVar(&f.EnableWebhook, "enable-webhook", f.EnableWebhook,
 		"Serve TrainTask and TrainTaskGroup admission webhooks.")
 	fs.Float64Var(&f.KubeAPIQPS, "kube-api-qps", f.KubeAPIQPS, "QPS limit for Kubernetes API client calls.")

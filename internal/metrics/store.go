@@ -23,7 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/client-go/tools/cache"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 type nsGPUKey struct {
@@ -39,7 +39,7 @@ type nsTierKey struct {
 type taskEntry struct {
 	namespace            string
 	name                 string
-	phase                trainjobv1alpha1.TrainTaskPhase
+	phase                trainingv1alpha1.TrainTaskPhase
 	capacityType         string
 	runID                int32
 	activeGPUs           int64
@@ -62,7 +62,7 @@ type Store struct {
 	mu                        sync.RWMutex
 	tasks                     map[string]taskEntry
 	recentPerTask             map[string]taskEntry
-	phaseCounts               map[trainjobv1alpha1.TrainTaskPhase]int64
+	phaseCounts               map[trainingv1alpha1.TrainTaskPhase]int64
 	activeGPUs                int64
 	activeGPUsByNS            map[nsGPUKey]int64
 	excludedNodes             int64
@@ -80,7 +80,7 @@ func NewStore(disablePerTaskSeries bool) *Store {
 	return &Store{
 		tasks:                     make(map[string]taskEntry, 128),
 		recentPerTask:             make(map[string]taskEntry, 64),
-		phaseCounts:               make(map[trainjobv1alpha1.TrainTaskPhase]int64, len(allPhases)),
+		phaseCounts:               make(map[trainingv1alpha1.TrainTaskPhase]int64, len(allPhases)),
 		activeGPUsByNS:            make(map[nsGPUKey]int64, 16),
 		nsPersistedGPUSeconds:     make(map[string]int64, 16),
 		nsTierPersistedGPUSeconds: make(map[nsTierKey]int64, 16),
@@ -110,12 +110,12 @@ func (s *Store) EventHandler() cache.ResourceEventHandler {
 	}
 }
 
-func extractTask(obj any) (*trainjobv1alpha1.TrainTask, bool) {
-	if t, ok := obj.(*trainjobv1alpha1.TrainTask); ok {
+func extractTask(obj any) (*trainingv1alpha1.TrainTask, bool) {
+	if t, ok := obj.(*trainingv1alpha1.TrainTask); ok {
 		return t, true
 	}
 	if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		if t, ok := d.Obj.(*trainjobv1alpha1.TrainTask); ok {
+		if t, ok := d.Obj.(*trainingv1alpha1.TrainTask); ok {
 			return t, true
 		}
 	}
@@ -130,7 +130,7 @@ func (s *Store) now() time.Time {
 }
 
 // Upsert incrementally updates aggregate counters for task t.
-func (s *Store) Upsert(t *trainjobv1alpha1.TrainTask) {
+func (s *Store) Upsert(t *trainingv1alpha1.TrainTask) {
 	if s.ShardFilter != nil && !s.ShardFilter(t.Namespace, t.Name) {
 		return
 	}
@@ -161,10 +161,10 @@ func (s *Store) Delete(namespace, name string) {
 	s.mu.Unlock()
 }
 
-func buildTaskEntry(t *trainjobv1alpha1.TrainTask) taskEntry {
+func buildTaskEntry(t *trainingv1alpha1.TrainTask) taskEntry {
 	phase := t.Status.Phase
 	if phase == "" {
-		phase = trainjobv1alpha1.PhaseQueued
+		phase = trainingv1alpha1.PhaseQueued
 	}
 	gpuType := t.Status.GPUType
 	if gpuType == "" {
@@ -175,7 +175,7 @@ func buildTaskEntry(t *trainjobv1alpha1.TrainTask) taskEntry {
 	}
 
 	var activeGPUs int64
-	if phase == trainjobv1alpha1.PhaseRunning || phase == trainjobv1alpha1.PhaseDebugHolding {
+	if phase == trainingv1alpha1.PhaseRunning || phase == trainingv1alpha1.PhaseDebugHolding {
 		activeGPUs = taskActiveGPUs(t)
 	}
 	var excl int64

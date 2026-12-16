@@ -27,10 +27,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	trainjobv1alpha1 "github.com/scclabs/trainjob/api/v1alpha1"
-	"github.com/scclabs/trainjob/internal/render"
-	"github.com/scclabs/trainjob/pkg/naming"
-	"github.com/scclabs/trainjob/pkg/validation"
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 const (
@@ -42,7 +42,7 @@ const (
 
 // ExtractInstanceTypeRef returns all referenced flavor names for field indexing.
 func ExtractInstanceTypeRef(rawObj client.Object) []string {
-	task, ok := rawObj.(*trainjobv1alpha1.TrainTask)
+	task, ok := rawObj.(*trainingv1alpha1.TrainTask)
 	if !ok {
 		return nil
 	}
@@ -62,7 +62,7 @@ func ExtractInstanceTypeRef(rawObj client.Object) []string {
 	return refs
 }
 
-func taskUsesAnyFlavorOrModel(task *trainjobv1alpha1.TrainTask) (hasFlavor, hasModel bool) {
+func taskUsesAnyFlavorOrModel(task *trainingv1alpha1.TrainTask) (hasFlavor, hasModel bool) {
 	if strings.TrimSpace(task.Spec.InstanceTypeRef) != "" {
 		hasFlavor = true
 	} else {
@@ -82,8 +82,8 @@ func taskUsesAnyFlavorOrModel(task *trainjobv1alpha1.TrainTask) (hasFlavor, hasM
 // model mount is configured, it avoids allocating a DeepCopy on the hot path.
 func (r *TrainTaskReconciler) resolveFlavor(
 	ctx context.Context,
-	task *trainjobv1alpha1.TrainTask,
-) (*trainjobv1alpha1.TrainTask, *render.FlavorShape, map[string]*render.FlavorShape, error) {
+	task *trainingv1alpha1.TrainTask,
+) (*trainingv1alpha1.TrainTask, *render.FlavorShape, map[string]*render.FlavorShape, error) {
 	hasFlavor, hasModel := taskUsesAnyFlavorOrModel(task)
 	if !hasFlavor {
 		task.Status.InstanceType = ""
@@ -152,7 +152,7 @@ func (r *TrainTaskReconciler) resolveFlavor(
 	return effective, topFlavor, roleFlavors, nil
 }
 
-func (r *TrainTaskReconciler) markFlavorFailed(task *trainjobv1alpha1.TrainTask, err error) {
+func (r *TrainTaskReconciler) markFlavorFailed(task *trainingv1alpha1.TrainTask, err error) {
 	task.Status.Message = "Flavor unavailable: " + err.Error()
 	r.setCondition(task, ConditionInstanceTypeReady, metav1.ConditionFalse,
 		"InstanceTypeUnavailable", err.Error())
@@ -162,7 +162,7 @@ func (r *TrainTaskReconciler) markFlavorFailed(task *trainjobv1alpha1.TrainTask,
 // and verifies zero mount-path conflicts against ALL other mount types.
 func (r *TrainTaskReconciler) resolveModelMounts(
 	ctx context.Context,
-	task, effective *trainjobv1alpha1.TrainTask,
+	task, effective *trainingv1alpha1.TrainTask,
 ) bool {
 	if len(task.Spec.ModelMounts) == 0 {
 		task.Status.ModelMounts = nil
@@ -175,7 +175,7 @@ func (r *TrainTaskReconciler) resolveModelMounts(
 	}
 
 	taken := validation.CollectNonModelMountPaths(&effective.Spec)
-	resolved := make([]trainjobv1alpha1.ResolvedModelMount, 0, len(task.Spec.ModelMounts))
+	resolved := make([]trainingv1alpha1.ResolvedModelMount, 0, len(task.Spec.ModelMounts))
 	for _, mount := range task.Spec.ModelMounts {
 		res, err := r.ModelMountResolver.Resolve(ctx, task.Namespace, mount)
 		if err != nil {
@@ -206,13 +206,13 @@ func (r *TrainTaskReconciler) resolveModelMounts(
 		}
 		taken = append(taken, cleaned)
 
-		resolved = append(resolved, trainjobv1alpha1.ResolvedModelMount{
+		resolved = append(resolved, trainingv1alpha1.ResolvedModelMount{
 			ModelCache: res.ModelCache,
 			ClaimName:  res.ClaimName,
 			MountPath:  cleaned,
 			SubPath:    res.SubPath,
 		})
-		effective.Spec.SharedStorage = append(effective.Spec.SharedStorage, trainjobv1alpha1.StorageMount{
+		effective.Spec.SharedStorage = append(effective.Spec.SharedStorage, trainingv1alpha1.StorageMount{
 			ClaimName: res.ClaimName,
 			MountPath: cleaned,
 			ReadOnly:  true,
@@ -226,7 +226,7 @@ func (r *TrainTaskReconciler) resolveModelMounts(
 	return true
 }
 
-func (r *TrainTaskReconciler) markModelMountsPending(task *trainjobv1alpha1.TrainTask, reason, message string) bool {
+func (r *TrainTaskReconciler) markModelMountsPending(task *trainingv1alpha1.TrainTask, reason, message string) bool {
 	task.Status.ModelMounts = nil
 	task.Status.Message = "Model cache unavailable: " + message
 	r.setCondition(task, ConditionModelMountsReady, metav1.ConditionFalse, reason, message)

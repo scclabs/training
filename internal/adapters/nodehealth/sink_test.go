@@ -25,7 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/scclabs/trainjob/internal/core"
+	"github.com/scclabs/training/internal/core"
 )
 
 func TestSinkRedactsSecretsAndAvoidsCrossNamespaceCollisions(t *testing.T) {
@@ -42,7 +42,7 @@ func TestSinkRedactsSecretsAndAvoidsCrossNamespaceCollisions(t *testing.T) {
 		RunID:         1,
 		Round:         1,
 		NodeName:      "gn-01",
-		Source:        "trainjob",
+		Source:        "training",
 		Reason:        "NCCLFault",
 		Evidence:      rawEvidence,
 	}); err != nil {
@@ -54,7 +54,7 @@ func TestSinkRedactsSecretsAndAvoidsCrossNamespaceCollisions(t *testing.T) {
 		RunID:         1,
 		Round:         1,
 		NodeName:      "gn-01",
-		Source:        "trainjob",
+		Source:        "training",
 		Reason:        "NCCLFault",
 		Evidence:      "Xid 79",
 	}); err != nil {
