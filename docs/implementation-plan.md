@@ -123,7 +123,7 @@
 ### 4.1 认证鉴权与传输安全
 - **Metrics 端点**：保持默认 HTTPS + `filters.WithAuthenticationAndAuthorization`（TokenReview/SAR），并补齐 Helm Metrics Service 使安全抓取端到端可用。
 - **TLS 最低版本加固**：在 `cmd/main.go` 的 `tlsOpts` 中显式设置 `c.MinVersion = tls.VersionTLS12`（叠加默认禁用 HTTP/2 抵御 CVE-2023-44487），同时保护 Webhook 与 Metrics 服务。
-- **证书文件权限最小化**：`charts/training/templates/deployment.yaml` 将 `webhook-certs` Secret 卷 `defaultMode` 从 `420`（`0644`）收紧为 `256`（`0400`）；为控制器 `/tmp` `emptyDir` 增加 `sizeLimit: 64Mi` 防止磁盘写满 DoS。
+- **证书文件权限最小化**：`charts/training/templates/deployment.yaml` 将 `webhook-certs` Secret 卷 `defaultMode` 从 `420`（`0644`）收紧为 `292`（`0444` 只读，去除写位并保持 `runAsNonRoot` UID `65532` 对 `root:root` Secret 卷可读）；为控制器 `/tmp` `emptyDir` 增加 `sizeLimit: 64Mi` 防止磁盘写满 DoS。
 
 ### 4.2 最小权限原则（RBAC）
 - `traintasks`：`get;list;watch;delete`（移除永不使用的 `create;update;patch`，从权限层彻底保证控制器绝不篡改用户 Spec）。

@@ -100,7 +100,7 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 	}
 
 	// Metrics Service renders with matching ServiceMonitor labels/port,
-	// POD_NAMESPACE, 0400 webhook secret, and /tmp sizeLimit.
+	// POD_NAMESPACE, 0444 read-only webhook secret (nonroot 65532 readable), and /tmp sizeLimit.
 	metricsOut, err := exec.Command(helmBin, "template", "tj", chartDir,
 		"--set", "metrics.serviceMonitor.enabled=true",
 	).CombinedOutput()
@@ -108,12 +108,15 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 		t.Fatalf("helm template metrics/serviceMonitor failed: %v\n%s", err, metricsOut)
 	}
 	metricsText := string(metricsOut)
+	if strings.Contains(metricsText, "defaultMode: 256") {
+		t.Fatal("webhook-certs must not use 0400 (256) with runAsNonRoot (root:root Secret volume causes EACCES)")
+	}
 	for _, want := range []string{
 		"name: tj-training-metrics",
 		"app.kubernetes.io/component: metrics",
 		"name: metrics",
 		"name: POD_NAMESPACE",
-		"defaultMode: 256",
+		"defaultMode: 292",
 		"sizeLimit: 64Mi",
 		"terminationGracePeriodSeconds: 30",
 	} {

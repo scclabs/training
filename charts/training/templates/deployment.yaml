@@ -169,7 +169,9 @@ spec:
         - name: webhook-certs
           secret:
             secretName: {{ include "training.webhookCertName" . }}
-            defaultMode: 256
+            # 0444 read-only (no write/exec bits); K8s Secret volumes are always root:root
+            # and ignore fsGroup, so nonroot UID 65532 requires world-read permission.
+            defaultMode: 292
         {{- end }}
         - name: tmp
           emptyDir:
