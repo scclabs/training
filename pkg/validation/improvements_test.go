@@ -20,10 +20,16 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
+
+func qty(s string) *resource.Quantity {
+	q := resource.MustParse(s)
+	return &q
+}
 
 func TestValidateNewFieldsAndImmutability(t *testing.T) {
 	base := &trainingv1alpha1.TrainTask{
@@ -33,12 +39,12 @@ func TestValidateNewFieldsAndImmutability(t *testing.T) {
 			Image:           "pytorch/pytorch:2.4.0",
 			ImagePullPolicy: corev1.PullIfNotPresent,
 			Command:         []string{"python train.py"},
-			Workers:         1,
+			Workers:         new(int32(1)),
 			RunID:           1,
 			Resources: trainingv1alpha1.WorkerResources{
-				CPU:              "4",
-				Memory:           "16Gi",
-				EphemeralStorage: "100Gi",
+				CPU:              qty("4"),
+				Memory:           qty("16Gi"),
+				EphemeralStorage: qty("100Gi"),
 			},
 			PodAnnotations: map[string]string{
 				"prometheus.io/scrape": "true",
@@ -58,7 +64,7 @@ func TestValidateNewFieldsAndImmutability(t *testing.T) {
 	}
 
 	badEph := base.DeepCopy()
-	badEph.Spec.Resources.EphemeralStorage = "-5Gi"
+	badEph.Spec.Resources.EphemeralStorage = qty("-5Gi")
 	if errs := ValidateTrainTaskSpec(&badEph.Spec, field.NewPath("spec"), opts); len(errs) == 0 {
 		t.Fatal("expected error for negative ephemeralStorage")
 	}

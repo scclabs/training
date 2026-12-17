@@ -39,8 +39,8 @@ func TestB01LeaderCompletionFollowerDeletionNotPreempted(t *testing.T) {
 	tk := task("leader-done", 1, 0)
 	tk.Spec.CompletionPolicy = trainingv1alpha1.CompletionPolicyLeader
 	tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
-		{Name: "head", Replicas: 1, Command: []string{"ray start --head"}},
-		{Name: "worker", Replicas: 1, Command: []string{"ray start"}},
+		{Name: testRoleHead, Replicas: 1, Command: []string{"ray start --head"}},
+		{Name: testRoleWorker, Replicas: 1, Command: []string{"ray start"}},
 	}
 	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1
@@ -216,24 +216,25 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 	}
 }
 
-// B10: resolveModelMounts must reject overlap with volumes (PVC, ConfigMap, EmptyDir).
+// B10: resolveModelMounts must reject exact duplicate paths with volumes (PVC, ConfigMap, EmptyDir),
+// while allowing valid nested sub-mounts such as /datasets/ds1 + /datasets/ds1/sub.
 func TestB10ModelMountConflictAgainstVolumes(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate func(*trainingv1alpha1.TrainTask)
 	}{
 		{
-			name: "overlaps PVC volume",
+			name: "duplicates PVC volume mountPath",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
 					Name: "ds1", MountPath: "/datasets/ds1",
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ds-pvc"},
 				}}
-				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/datasets/ds1/sub"}}
+				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/datasets/ds1"}}
 			},
 		},
 		{
-			name: "overlaps configMap volume",
+			name: "duplicates configMap volume mountPath",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
 					Name: "cfg", MountPath: "/etc/train",
@@ -243,13 +244,13 @@ func TestB10ModelMountConflictAgainstVolumes(t *testing.T) {
 			},
 		},
 		{
-			name: "overlaps emptyDir volume",
+			name: "duplicates emptyDir volume mountPath",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
 					Name: "scratch", MountPath: "/tmp/scratch",
 					EmptyDir: &corev1.EmptyDirVolumeSource{},
 				}}
-				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/tmp/scratch/m"}}
+				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/tmp/scratch"}}
 			},
 		},
 	}
@@ -264,6 +265,20 @@ func TestB10ModelMountConflictAgainstVolumes(t *testing.T) {
 				t.Fatalf("B10 %s: condition = %+v, want MountPathConflict", tc.name, cond)
 			}
 		})
+	}
+
+	// Nested sub-mount under a PVC (/workspace + /workspace/models/qwen) is allowed.
+	nested := freshTask("b10-nested-ok", 1, 1)
+	nested.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+		Name: "ws", MountPath: "/workspace",
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ws-pvc"},
+	}}
+	nested.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/workspace/models/qwen"}}
+	r, c := newReconciler(t, nested, modelCache(testCacheName, "Ready", testClaimName, ""))
+	reconcileOnce(t, r, nested.Name)
+	cond := meta.FindStatusCondition(getTask(t, c, nested.Name).Status.Conditions, ConditionModelMountsReady)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("nested modelMount under PVC should succeed, got condition=%+v", cond)
 	}
 }
 
@@ -315,7 +330,7 @@ func TestB13BeginRunWithSuspendTrueNoGhostTermination(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{testFeatureEchoCmd},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 			Suspend: true,
 		},
@@ -431,8 +446,8 @@ func TestStartingRoundPrioritizesDoneOverAllRunning(t *testing.T) {
 // schedule RequeueAfter when DeleteFinishedTasksAfterSeconds is configured.
 func TestBudgetExhaustedTerminalSchedulesAutoGC(t *testing.T) {
 	tk := task("fail-gc", 1, 0)
-	tk.Spec.FaultTolerance.AutoRestart = false
-	tk.Spec.FaultTolerance.MaxRestarts = 0
+	tk.Spec.FaultTolerance.AutoRestart = new(false)
+	tk.Spec.FaultTolerance.MaxRestarts = new(int32(0))
 	tk.Status.StartedRound = 2
 
 	js := &jobsetv1alpha2.JobSet{

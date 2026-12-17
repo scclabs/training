@@ -21,9 +21,15 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
+
+func qtyPtr(s string) *resource.Quantity {
+	q := resource.MustParse(s)
+	return &q
+}
 
 const testMetricsNS = "ns-a"
 
@@ -54,8 +60,8 @@ func TestStoreEmitsExpectedGauges(t *testing.T) {
 	running := &trainingv1alpha1.TrainTask{
 		Name: "run-1", Namespace: testMetricsNS,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Workers:   2,
-			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: 8},
+			Workers:   new(int32(2)),
+			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(8))},
 			RunID:     1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
@@ -67,7 +73,7 @@ func TestStoreEmitsExpectedGauges(t *testing.T) {
 	}
 	failed := &trainingv1alpha1.TrainTask{
 		Name: "fail-1", Namespace: testMetricsNS,
-		Spec: trainingv1alpha1.TrainTaskSpec{Workers: 1, RunID: 1},
+		Spec: trainingv1alpha1.TrainTaskSpec{Workers: new(int32(1)), RunID: 1},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:         trainingv1alpha1.PhaseFailed,
 			RunID:         1,
@@ -98,36 +104,36 @@ func TestStoreUsesEffectiveStatusResourcesAndResolvedTotalGPUs(t *testing.T) {
 	flavored := &trainingv1alpha1.TrainTask{
 		Name: "flavored-run", Namespace: testMetricsNS,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Workers:         2,
+			Workers:         new(int32(2)),
 			InstanceTypeRef: "gpu-5090-8x",
-			Resources:       trainingv1alpha1.WorkerResources{GPUsPerWorker: 1},
+			Resources:       trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1))},
 			RunID:           1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:     trainingv1alpha1.PhaseRunning,
 			RunID:     1,
-			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 8, CPU: "125", Memory: "990Gi"},
+			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(8)), CPU: qtyPtr("125"), Memory: qtyPtr("990Gi")},
 		},
 	}
 	cpuOnly := &trainingv1alpha1.TrainTask{
 		Name: "cpu-run", Namespace: testMetricsNS,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Workers:         4,
+			Workers:         new(int32(4)),
 			InstanceTypeRef: "cpu-16c61g",
-			Resources:       trainingv1alpha1.WorkerResources{GPUsPerWorker: 1},
+			Resources:       trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1))},
 			RunID:           1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:     trainingv1alpha1.PhaseRunning,
 			RunID:     1,
-			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "16", Memory: "61Gi"},
+			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: qtyPtr("16"), Memory: qtyPtr("61Gi")},
 		},
 	}
 	multiRole := &trainingv1alpha1.TrainTask{
 		Name: "hetero-run", Namespace: testMetricsNS,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Workers:   1,
-			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: 1},
+			Workers:   new(int32(1)),
+			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1))},
 			RunID:     1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{

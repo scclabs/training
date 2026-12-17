@@ -22,4 +22,6 @@ const (
 	testTrainCommand   = "python train.py"
 	testHoldFinalizer  = "test/hold"
 	testUserPinnedNode = "user-pinned-1"
+	testRoleHead       = "head"
+	testRoleWorker     = "worker"
 )

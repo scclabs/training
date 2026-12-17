@@ -44,6 +44,11 @@ func (r *TrainTaskReconciler) observeDebugHoldingRound(
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
 		return r.concludeRound(ctx, task, round, now, reason, delta)
 	}
+	if tok := debugReleaseToken(task); tok != "" && tok != task.Status.ObservedDebugReleaseToken {
+		task.Status.ObservedDebugReleaseToken = tok
+		delta.deferEvent(corev1.EventTypeNormal, "DebugHoldReleased", "debug hold released by user")
+		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
+	}
 	if task.Spec.Debug != nil && task.Spec.Debug.Release {
 		delta.deferEvent(corev1.EventTypeNormal, "DebugHoldReleased", "debug hold released by user")
 		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
@@ -133,7 +138,7 @@ func (r *TrainTaskReconciler) enterDebugHolding(
 	task.Status.Reason = trainingv1alpha1.ReasonDebugHolding
 	task.Status.DebugHoldUntil = timePtr(until)
 	task.Status.Message = fmt.Sprintf(
-		"DebugHolding: worker %s exited non-zero, retained until %s (set spec.debug.release=true to release early)",
+		"DebugHolding: worker %s exited non-zero, retained until %s (set spec.debug.releaseToken to release early)",
 		holdPod.Name, until.UTC().Format(time.RFC3339),
 	)
 	r.setCondition(task, ConditionDebugHolding, metav1.ConditionTrue, "RetainOnFailure",
@@ -329,7 +334,7 @@ func (r *TrainTaskReconciler) queueExpired(
 	now time.Time,
 	delta *roundMetricDelta,
 ) bool {
-	timeout := time.Duration(task.Spec.FaultTolerance.QueueTimeoutSeconds) * time.Second
+	timeout := time.Duration(task.Spec.EffectiveQueueTimeoutSeconds()) * time.Second
 	if timeout <= 0 || task.Status.QueuedSince == nil || now.Sub(task.Status.QueuedSince.Time) <= timeout {
 		return false
 	}
@@ -338,7 +343,7 @@ func (r *TrainTaskReconciler) queueExpired(
 	task.Status.Reason = trainingv1alpha1.ReasonQueueTimeout
 	task.Status.Message = "Interrupted: queue wait timeout exceeded"
 	task.Status.CompletionTime = timePtr(now)
-	r.setCondition(task, ConditionQueued, metav1.ConditionFalse, trainingv1alpha1.ReasonQueueTimeout, "queue timeout")
+	r.setAdmittedCondition(task, metav1.ConditionFalse, trainingv1alpha1.ReasonQueueTimeout, "queue timeout")
 	r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, trainingv1alpha1.ReasonQueueTimeout, "queue wait timeout exceeded")
 	delta.terminalTransition(trainingv1alpha1.PhaseInterrupted, trainingv1alpha1.ReasonQueueTimeout)
 	delta.deferEvent(corev1.EventTypeWarning, "QueueTimeout", "task waited longer than the queue timeout")

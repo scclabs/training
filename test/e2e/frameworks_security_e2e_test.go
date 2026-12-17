@@ -56,10 +56,10 @@ func TestE2E_Volumes_Checkpoint_PETEnv_And_MultiRole(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:            e2eTestImage,
 			Command:          []string{e2eTestCmd},
-			Workers:          2,
+			Workers:          new(int32(2)),
 			RuntimeClassName: "nvidia",
 			PodAnnotations:   map[string]string{"custom.example.com/trace": "enabled"},
-			Resources:        trainingv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "4", Memory: e2eMem16Gi},
+			Resources:        trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: e2eQty("4"), Memory: e2eQty(e2eMem16Gi)},
 			Ports:            []trainingv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9090, Expose: true}},
 			Volumes: []trainingv1alpha1.TrainTaskVolume{
 				{
@@ -132,13 +132,13 @@ func TestE2E_Volumes_Checkpoint_PETEnv_And_MultiRole(t *testing.T) {
 					Name:      e2eRoleHead,
 					Replicas:  1,
 					Command:   []string{e2eTestCmd},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "2", Memory: e2eMem8Gi},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: e2eQty("2"), Memory: e2eQty(e2eMem8Gi)},
 				},
 				{
 					Name:      e2eRoleWorker,
 					Replicas:  2,
 					Command:   []string{e2eTestCmd},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "2", Memory: e2eMem8Gi},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: e2eQty("2"), Memory: e2eQty(e2eMem8Gi)},
 				},
 			},
 		},
@@ -226,8 +226,8 @@ func TestE2E_HardeningFlags_RDMA_TAS_AntiAffinity_PerRoleFlavor(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:     e2eTestImage,
 			Command:   []string{e2eTestCmd},
-			Workers:   2,
-			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "2", Memory: e2eMem8Gi},
+			Workers:   new(int32(2)),
+			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: e2eQty("2"), Memory: e2eQty(e2eMem8Gi)},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), queuedTask); err != nil {
@@ -249,8 +249,8 @@ func TestE2E_HardeningFlags_RDMA_TAS_AntiAffinity_PerRoleFlavor(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:     e2eTestImage,
 			Command:   []string{e2eTestCmd},
-			Workers:   2,
-			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "2", Memory: e2eMem8Gi},
+			Workers:   new(int32(2)),
+			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: e2eQty("2"), Memory: e2eQty(e2eMem8Gi)},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), standaloneTask); err != nil {
@@ -271,7 +271,7 @@ func TestE2E_HardeningFlags_RDMA_TAS_AntiAffinity_PerRoleFlavor(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:           e2eTestImage,
 			Command:         []string{e2eTestCmd},
-			Workers:         2,
+			Workers:         new(int32(2)),
 			InstanceTypeRef: rdmaFlavorName,
 		},
 	}
@@ -301,7 +301,7 @@ func TestE2E_HardeningFlags_RDMA_TAS_AntiAffinity_PerRoleFlavor(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:           e2eTestImage,
 			Command:         []string{e2eTestCmd},
-			Workers:         1,
+			Workers:         new(int32(1)),
 			InstanceTypeRef: rdmaFlavorName,
 			RDMA:            new(false),
 		},
@@ -321,7 +321,7 @@ func TestE2E_HardeningFlags_RDMA_TAS_AntiAffinity_PerRoleFlavor(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:           e2eTestImage,
 			Command:         []string{e2eTestCmd},
-			Workers:         1,
+			Workers:         new(int32(1)),
 			InstanceTypeRef: noRDMAFlavorName,
 			RDMA:            new(true),
 		},

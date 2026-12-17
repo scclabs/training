@@ -8,9 +8,13 @@ metadata:
 spec:
   group: training.scclabs.dev
   names:
+    categories:
+    - all
     kind: TrainTask
     listKind: TrainTaskList
     plural: traintasks
+    shortNames:
+    - tt
     singular: traintask
   scope: Namespaced
   versions:
@@ -26,14 +30,14 @@ spec:
       type: integer
     - jsonPath: .status.restartCount
       name: Restarts
-      type: string
+      type: integer
     - jsonPath: .status.preemptionCount
       name: Preemptions
-      type: string
+      type: integer
     - jsonPath: .status.nodeFailureCount
       name: NodeFailures
       priority: 1
-      type: string
+      type: integer
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -100,8 +104,9 @@ spec:
                     && !self.dir.contains('..')
               command:
                 description: |-
-                  Command is the default startup command. Joined and run by POSIX shell / bash -lc.
-                  Required unless every role specifies its own command.
+                  Command is the default startup command lines joined with newlines and run via POSIX shell / bash -lc.
+                  Note: unlike corev1.Container.Command, array elements are shell lines, not argv tokens;
+                  prefer spec.script for multi-line shell scripts. Mutually exclusive with spec.script.
                 items:
                   type: string
                 maxItems: 64
@@ -121,9 +126,16 @@ spec:
                 properties:
                   release:
                     description: |-
-                      Release ends an active DebugHolding window early and transitions the failed round
-                      into normal recovery or terminal failure handling.
+                      Release ends an active DebugHolding window early (deprecated: prefer releaseToken so
+                      subsequent auto-restarted rounds continue to retain on failure).
                     type: boolean
+                  releaseToken:
+                    description: |-
+                      ReleaseToken is an edge-triggered declarative token that ends an active DebugHolding window
+                      early without disabling failure retention on subsequent rounds. Set to any new non-empty value
+                      different from status.observedDebugReleaseToken.
+                    maxLength: 64
+                    type: string
                   retainOnFailureSeconds:
                     description: |-
                       RetainOnFailureSeconds keeps a failed worker container alive for up to this
@@ -302,6 +314,9 @@ spec:
                   type: object
                 maxItems: 256
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               envFrom:
                 description: EnvFrom populates environment variables from ConfigMaps
                   or Secrets.
@@ -360,6 +375,7 @@ spec:
                   type: string
                 maxItems: 32
                 type: array
+                x-kubernetes-list-type: set
               faultTolerance:
                 default: {}
                 description: FaultTolerance configures automatic restarts and runtime/queue
@@ -369,7 +385,7 @@ spec:
                     default: true
                     description: |-
                       AutoRestart restarts the task after process failures, startup check failures
-                      and node failures.
+                      and node failures (default true).
                     type: boolean
                   maxNodeFailures:
                     default: 20
@@ -402,18 +418,25 @@ spec:
                     default: 604800
                     description: |-
                       MaxRuntimeSeconds bounds the accumulated active runtime of one run
-                      (1-720 hours, default 168h).
+                      (0 disables limit, or 60-2592000s / 720h; default 168h).
                     format: int64
                     maximum: 2592000
-                    minimum: 60
+                    minimum: 0
                     type: integer
+                    x-kubernetes-validations:
+                    - message: maxRuntimeSeconds must be 0 (unlimited) or between
+                        60 and 2592000
+                      rule: self == 0 || (self >= 60 && self <= 2592000)
                   queueTimeoutSeconds:
                     default: 86400
                     description: QueueTimeoutSeconds bounds a single wait in the queue
-                      (default 24h).
+                      (0 disables timeout, or >= 60s; default 24h).
                     format: int64
-                    minimum: 60
+                    minimum: 0
                     type: integer
+                    x-kubernetes-validations:
+                    - message: queueTimeoutSeconds must be 0 (unlimited) or >= 60
+                      rule: self == 0 || self >= 60
                 type: object
               gpuType:
                 description: GPUType pins workers to nodes exposing this GPU type,
@@ -630,6 +653,9 @@ spec:
                         type: object
                       maxItems: 64
                       type: array
+                      x-kubernetes-list-map-keys:
+                      - name
+                      x-kubernetes-list-type: map
                     envFrom:
                       description: EnvFrom populates environment variables from ConfigMaps
                         or Secrets.
@@ -698,10 +724,13 @@ spec:
                   x-kubernetes-validations:
                   - message: initContainer.env cannot override reserved platform variables
                       or PET_* variables
-                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
+                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
                       && !e.name.startsWith(''PET_''))'
                 maxItems: 4
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               instanceTypeRef:
                 description: |-
                   InstanceTypeRef names an optional cluster-scoped compute flavor resolved via the
@@ -765,13 +794,21 @@ spec:
                 maxProperties: 32
                 type: object
               ports:
-                description: Ports exposes container ports on single-role workers
-                  and optionally creates a Service.
+                description: |-
+                  Ports exposes container ports on single-role workers and optionally creates a Service.
+                  Cannot be set when Roles is configured (declare ports per role in spec.roles[].ports).
                 items:
                   description: |-
                     ContainerPortSpec exposes a container port on workers and optionally creates a Service
-                    targeting the leader / rank-0 pod for TensorBoard, Ray Dashboard, or profiling.
+                    targeting the leader / rank-0 pod (or all role pods) for TensorBoard, Ray Dashboard, or profiling.
                   properties:
+                    appProtocol:
+                      description: |-
+                        AppProtocol optionally names the application protocol (e.g. "http", "https", "grpc", "tcp", "ssh"),
+                        propagated to ServicePort.appProtocol and used as the URL scheme in status.endpoints[].
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$
+                      type: string
                     containerPort:
                       description: ContainerPort is the TCP/UDP port number inside
                         the container (1-65535).
@@ -780,9 +817,17 @@ spec:
                       minimum: 1
                       type: integer
                     expose:
-                      description: Expose creates a ClusterIP Service pointing at
-                        the rank-0 / leader pod of this role.
+                      description: Expose creates a ClusterIP Service exposing this
+                        port.
                       type: boolean
+                    exposeTarget:
+                      description: |-
+                        ExposeTarget selects whether the created Service targets only the rank-0 / leader pod ("Leader", default)
+                        or load-balances across all replicas of the role ("All"). Only valid when Expose is true.
+                      enum:
+                      - Leader
+                      - All
+                      type: string
                     name:
                       description: Name uniquely identifies the port within the task
                         (RFC-1123 label, <=15 chars).
@@ -800,38 +845,66 @@ spec:
                   - containerPort
                   - name
                   type: object
+                  x-kubernetes-validations:
+                  - message: exposeTarget requires expose=true
+                    rule: '!has(self.exposeTarget) || (has(self.expose) && self.expose)'
                 maxItems: 16
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               rdma:
                 description: |-
                   RDMA explicitly enables or disables RDMA devices and networking.
                   Nil inherits from flavor RDMA (or auto-enables for standalone workers > 1 && gpusPerWorker >= 8).
                 type: boolean
               resources:
-                default: {}
                 description: Resources is the default per-worker compute shape.
                 properties:
                   cpu:
-                    default: "8"
-                    description: CPU is the CPU request/limit per worker, e.g. "16".
-                    type: string
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      CPU is the CPU request/limit per worker, e.g. "16" or 16.
+                      Defaults to "8" when unset and no InstanceType is applied.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                   ephemeralStorage:
-                    description: EphemeralStorage optionally sets the local ephemeral
-                      storage request/limit per worker, e.g. "50Gi".
-                    type: string
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      EphemeralStorage optionally sets the local ephemeral storage request/limit per worker, e.g. "50Gi".
+                      Overrides any flavor default when explicitly set.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                   gpusPerWorker:
-                    default: 1
-                    description: GPUsPerWorker is the number of GPUs attached to every
-                      worker.
+                    description: |-
+                      GPUsPerWorker is the number of GPUs attached to every worker.
+                      Defaults to 1 when unset and no InstanceType is applied; set explicitly to 0 for CPU-only workers.
                     format: int32
                     minimum: 0
                     type: integer
                   memory:
-                    default: 32Gi
-                    description: Memory is the memory request/limit per worker, e.g.
-                      "64Gi".
-                    type: string
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      Memory is the memory request/limit per worker, e.g. "64Gi".
+                      Defaults to "32Gi" when unset and no InstanceType is applied.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                 type: object
+                x-kubernetes-validations:
+                - message: resources.cpu must be a valid quantity greater than zero
+                  rule: '!has(self.cpu) || quantity(string(self.cpu)).isGreaterThan(quantity(''0''))'
+                - message: resources.memory must be a valid quantity greater than
+                    zero
+                  rule: '!has(self.memory) || quantity(string(self.memory)).isGreaterThan(quantity(''0''))'
+                - message: resources.ephemeralStorage must be a valid quantity greater
+                    than zero
+                  rule: '!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity(''0''))'
               resumeToken:
                 description: |-
                   ResumeToken declaratively continues a terminal task (Failed/Interrupted/Succeeded)
@@ -849,12 +922,20 @@ spec:
                     actor/rollout/reference, launcher/worker, ps/worker).
                   properties:
                     command:
-                      description: Command overrides spec.command for this role.
+                      description: |-
+                        Command overrides spec.command / spec.script for this role (joined with newlines and run via POSIX shell).
+                        Mutually exclusive with role.script.
                       items:
                         type: string
                       maxItems: 64
                       minItems: 1
                       type: array
+                    completionRequired:
+                      description: |-
+                        CompletionRequired explicitly marks whether this role must exit 0 for the round to succeed.
+                        When set on any role, only roles with completionRequired=true determine round completion
+                        (cannot be combined with spec.completionPolicy=Leader).
+                      type: boolean
                     env:
                       description: Env appends/overrides role-specific environment
                         variables.
@@ -1017,6 +1098,59 @@ spec:
                         type: object
                       maxItems: 128
                       type: array
+                      x-kubernetes-list-map-keys:
+                      - name
+                      x-kubernetes-list-type: map
+                    envFrom:
+                      description: EnvFrom appends role-specific ConfigMap or Secret
+                        environment sources.
+                      items:
+                        description: EnvFromSource represents the source of a set
+                          of ConfigMaps or Secrets
+                        properties:
+                          configMapRef:
+                            description: The ConfigMap to select from
+                            properties:
+                              name:
+                                default: ""
+                                description: |-
+                                  Name of the referent.
+                                  This field is effectively required, but due to backwards compatibility is
+                                  allowed to be empty. Instances of this type with an empty value here are
+                                  almost certainly wrong.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                type: string
+                              optional:
+                                description: Specify whether the ConfigMap must be
+                                  defined
+                                type: boolean
+                            type: object
+                            x-kubernetes-map-type: atomic
+                          prefix:
+                            description: |-
+                              Optional text to prepend to the name of each environment variable.
+                              May consist of any printable ASCII characters except '='.
+                            type: string
+                          secretRef:
+                            description: The Secret to select from
+                            properties:
+                              name:
+                                default: ""
+                                description: |-
+                                  Name of the referent.
+                                  This field is effectively required, but due to backwards compatibility is
+                                  allowed to be empty. Instances of this type with an empty value here are
+                                  almost certainly wrong.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                type: string
+                              optional:
+                                description: Specify whether the Secret must be defined
+                                type: boolean
+                            type: object
+                            x-kubernetes-map-type: atomic
+                        type: object
+                      maxItems: 32
+                      type: array
                     gpuType:
                       description: GPUType overrides spec.gpuType for this role.
                       type: string
@@ -1047,8 +1181,15 @@ spec:
                       items:
                         description: |-
                           ContainerPortSpec exposes a container port on workers and optionally creates a Service
-                          targeting the leader / rank-0 pod for TensorBoard, Ray Dashboard, or profiling.
+                          targeting the leader / rank-0 pod (or all role pods) for TensorBoard, Ray Dashboard, or profiling.
                         properties:
+                          appProtocol:
+                            description: |-
+                              AppProtocol optionally names the application protocol (e.g. "http", "https", "grpc", "tcp", "ssh"),
+                              propagated to ServicePort.appProtocol and used as the URL scheme in status.endpoints[].
+                            maxLength: 63
+                            pattern: ^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$
+                            type: string
                           containerPort:
                             description: ContainerPort is the TCP/UDP port number
                               inside the container (1-65535).
@@ -1057,9 +1198,17 @@ spec:
                             minimum: 1
                             type: integer
                           expose:
-                            description: Expose creates a ClusterIP Service pointing
-                              at the rank-0 / leader pod of this role.
+                            description: Expose creates a ClusterIP Service exposing
+                              this port.
                             type: boolean
+                          exposeTarget:
+                            description: |-
+                              ExposeTarget selects whether the created Service targets only the rank-0 / leader pod ("Leader", default)
+                              or load-balances across all replicas of the role ("All"). Only valid when Expose is true.
+                            enum:
+                            - Leader
+                            - All
+                            type: string
                           name:
                             description: Name uniquely identifies the port within
                               the task (RFC-1123 label, <=15 chars).
@@ -1077,8 +1226,14 @@ spec:
                         - containerPort
                         - name
                         type: object
+                        x-kubernetes-validations:
+                        - message: exposeTarget requires expose=true
+                          rule: '!has(self.exposeTarget) || (has(self.expose) && self.expose)'
                       maxItems: 16
                       type: array
+                      x-kubernetes-list-map-keys:
+                      - name
+                      x-kubernetes-list-type: map
                     rdma:
                       description: RDMA overrides spec.rdma for this role.
                       type: boolean
@@ -1089,30 +1244,61 @@ spec:
                       minimum: 1
                       type: integer
                     resources:
-                      description: Resources overrides spec.resources for this role.
+                      description: Resources overrides spec.resources for this role
+                        (unset sub-fields inherit from spec.resources).
                       properties:
                         cpu:
-                          default: "8"
-                          description: CPU is the CPU request/limit per worker, e.g.
-                            "16".
-                          type: string
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            CPU is the CPU request/limit per worker, e.g. "16" or 16.
+                            Defaults to "8" when unset and no InstanceType is applied.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
                         ephemeralStorage:
-                          description: EphemeralStorage optionally sets the local
-                            ephemeral storage request/limit per worker, e.g. "50Gi".
-                          type: string
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            EphemeralStorage optionally sets the local ephemeral storage request/limit per worker, e.g. "50Gi".
+                            Overrides any flavor default when explicitly set.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
                         gpusPerWorker:
-                          default: 1
-                          description: GPUsPerWorker is the number of GPUs attached
-                            to every worker.
+                          description: |-
+                            GPUsPerWorker is the number of GPUs attached to every worker.
+                            Defaults to 1 when unset and no InstanceType is applied; set explicitly to 0 for CPU-only workers.
                           format: int32
                           minimum: 0
                           type: integer
                         memory:
-                          default: 32Gi
-                          description: Memory is the memory request/limit per worker,
-                            e.g. "64Gi".
-                          type: string
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            Memory is the memory request/limit per worker, e.g. "64Gi".
+                            Defaults to "32Gi" when unset and no InstanceType is applied.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
                       type: object
+                      x-kubernetes-validations:
+                      - message: resources.cpu must be a valid quantity greater than
+                          zero
+                        rule: '!has(self.cpu) || quantity(string(self.cpu)).isGreaterThan(quantity(''0''))'
+                      - message: resources.memory must be a valid quantity greater
+                          than zero
+                        rule: '!has(self.memory) || quantity(string(self.memory)).isGreaterThan(quantity(''0''))'
+                      - message: resources.ephemeralStorage must be a valid quantity
+                          greater than zero
+                        rule: '!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity(''0''))'
+                    script:
+                      description: |-
+                        Script overrides spec.command / spec.script for this role as a single POSIX shell script string.
+                        Mutually exclusive with role.command.
+                      maxLength: 65536
+                      minLength: 1
+                      type: string
                     tolerations:
                       description: Tolerations appends role-specific tolerations.
                       items:
@@ -1154,17 +1340,37 @@ spec:
                         type: object
                       maxItems: 32
                       type: array
+                    workingDir:
+                      description: WorkingDir overrides spec.workingDir for this role.
+                      maxLength: 512
+                      type: string
                   required:
                   - name
                   - replicas
                   type: object
                   x-kubernetes-validations:
+                  - message: role.name cannot collide with reserved platform environment
+                      prefixes (role, pet, pet-*)
+                    rule: self.name != 'role' && self.name != 'pet' && !self.name.startsWith('pet-')
+                  - message: role.command and role.script are mutually exclusive
+                    rule: '!(has(self.command) && size(self.command) > 0 && has(self.script)
+                      && size(self.script) > 0)'
+                  - message: role.workingDir must be an absolute path without '..'
+                    rule: '!has(self.workingDir) || size(self.workingDir) == 0 ||
+                      (self.workingDir.startsWith(''/'') && !self.workingDir.contains(''..''))'
                   - message: role.env cannot override reserved platform variables
                       or PET_* variables
-                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
+                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
                       && !e.name.startsWith(''PET_''))'
+                  - message: each role.envFrom entry must set exactly one of configMapRef
+                      or secretRef
+                    rule: '!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef)
+                      != has(s.secretRef))'
                 maxItems: 8
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               runID:
                 default: 1
                 description: |-
@@ -1177,6 +1383,13 @@ spec:
                 description: RuntimeClassName sets the Kubernetes RuntimeClass for
                   worker pods.
                 maxLength: 253
+                type: string
+              script:
+                description: |-
+                  Script is the default startup shell script executed via POSIX shell / bash -lc.
+                  Mutually exclusive with spec.command.
+                maxLength: 65536
+                minLength: 1
                 type: string
               serviceAccountName:
                 description: ServiceAccountName overrides the worker pod ServiceAccount
@@ -1201,9 +1414,13 @@ spec:
                       minItems: 1
                       type: array
                     cpu:
+                      anyOf:
+                      - type: integer
+                      - type: string
                       description: CPU optionally caps CPU limit (default "1", max
                         "8").
-                      type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
                     env:
                       description: Env injects extra environment variables into the
                         sidecar container.
@@ -1366,6 +1583,9 @@ spec:
                         type: object
                       maxItems: 64
                       type: array
+                      x-kubernetes-list-map-keys:
+                      - name
+                      x-kubernetes-list-type: map
                     envFrom:
                       description: EnvFrom populates environment variables from ConfigMaps
                         or Secrets.
@@ -1421,13 +1641,18 @@ spec:
                       minLength: 1
                       type: string
                     leaderOnly:
-                      description: LeaderOnly runs this sidecar only on the leader
-                        / rank-0 role when multi-role is configured.
+                      description: |-
+                        LeaderOnly runs this sidecar only on the leader / rank-0 role when multi-role is configured.
+                        Mutually exclusive with Roles.
                       type: boolean
                     memory:
+                      anyOf:
+                      - type: integer
+                      - type: string
                       description: Memory optionally caps memory limit (default "2Gi",
                         max "32Gi").
-                      type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
                     name:
                       description: Name identifies the sidecar container within the
                         pod.
@@ -1441,8 +1666,15 @@ spec:
                       items:
                         description: |-
                           ContainerPortSpec exposes a container port on workers and optionally creates a Service
-                          targeting the leader / rank-0 pod for TensorBoard, Ray Dashboard, or profiling.
+                          targeting the leader / rank-0 pod (or all role pods) for TensorBoard, Ray Dashboard, or profiling.
                         properties:
+                          appProtocol:
+                            description: |-
+                              AppProtocol optionally names the application protocol (e.g. "http", "https", "grpc", "tcp", "ssh"),
+                              propagated to ServicePort.appProtocol and used as the URL scheme in status.endpoints[].
+                            maxLength: 63
+                            pattern: ^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$
+                            type: string
                           containerPort:
                             description: ContainerPort is the TCP/UDP port number
                               inside the container (1-65535).
@@ -1451,9 +1683,17 @@ spec:
                             minimum: 1
                             type: integer
                           expose:
-                            description: Expose creates a ClusterIP Service pointing
-                              at the rank-0 / leader pod of this role.
+                            description: Expose creates a ClusterIP Service exposing
+                              this port.
                             type: boolean
+                          exposeTarget:
+                            description: |-
+                              ExposeTarget selects whether the created Service targets only the rank-0 / leader pod ("Leader", default)
+                              or load-balances across all replicas of the role ("All"). Only valid when Expose is true.
+                            enum:
+                            - Leader
+                            - All
+                            type: string
                           name:
                             description: Name uniquely identifies the port within
                               the task (RFC-1123 label, <=15 chars).
@@ -1471,20 +1711,47 @@ spec:
                         - containerPort
                         - name
                         type: object
+                        x-kubernetes-validations:
+                        - message: exposeTarget requires expose=true
+                          rule: '!has(self.exposeTarget) || (has(self.expose) && self.expose)'
                       maxItems: 8
                       type: array
+                      x-kubernetes-list-map-keys:
+                      - name
+                      x-kubernetes-list-type: map
+                    roles:
+                      description: |-
+                        Roles restricts this sidecar to the listed multi-role names in spec.roles[].
+                        Mutually exclusive with LeaderOnly.
+                      items:
+                        type: string
+                      maxItems: 8
+                      type: array
+                      x-kubernetes-list-type: set
                   required:
                   - command
                   - image
                   - name
                   type: object
                   x-kubernetes-validations:
+                  - message: sidecar.leaderOnly and sidecar.roles are mutually exclusive
+                    rule: '!(has(self.leaderOnly) && self.leaderOnly && has(self.roles)
+                      && size(self.roles) > 0)'
+                  - message: sidecar.cpu must be > 0 and <= 8
+                    rule: '!has(self.cpu) || (quantity(string(self.cpu)).isGreaterThan(quantity(''0''))
+                      && !quantity(string(self.cpu)).isGreaterThan(quantity(''8'')))'
+                  - message: sidecar.memory must be > 0 and <= 32Gi
+                    rule: '!has(self.memory) || (quantity(string(self.memory)).isGreaterThan(quantity(''0''))
+                      && !quantity(string(self.memory)).isGreaterThan(quantity(''32Gi'')))'
                   - message: sidecar.env cannot override reserved platform variables
                       or PET_* variables
-                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
+                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
                       && !e.name.startsWith(''PET_''))'
                 maxItems: 4
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               suspend:
                 description: |-
                   Suspend stops the underlying JobSet and releases workers without deleting
@@ -1872,10 +2139,9 @@ spec:
                   rule: self.all(v, self.filter(w, w.mountPath == v.mountPath).size()
                     == 1)
               workers:
-                default: 1
                 description: |-
-                  Workers is the number of workers (>= 1) for single-role jobs.
-                  Ignored when Roles is set.
+                  Workers is the number of workers (1-256, defaults to 1 when unset) for single-role jobs.
+                  Cannot be set when Roles is configured.
                 format: int32
                 maximum: 256
                 minimum: 1
@@ -1890,10 +2156,33 @@ spec:
               rule: '(has(self.roles) && size(self.roles) > 0) ? self.roles.all(r,
                 (has(r.image) && size(r.image) > 0) || (has(self.image) && size(self.image)
                 > 0)) : (has(self.image) && size(self.image) > 0)'
-            - message: spec.command is required (or set command on every role)
+            - message: spec.command and spec.script are mutually exclusive
+              rule: '!(has(self.command) && size(self.command) > 0 && has(self.script)
+                && size(self.script) > 0)'
+            - message: spec.command or spec.script is required (or set command/script
+                on every role)
               rule: '(has(self.roles) && size(self.roles) > 0) ? self.roles.all(r,
-                (has(r.command) && size(r.command) > 0) || (has(self.command) && size(self.command)
-                > 0)) : (has(self.command) && size(self.command) > 0)'
+                (has(r.command) && size(r.command) > 0) || (has(r.script) && size(r.script)
+                > 0) || (has(self.command) && size(self.command) > 0) || (has(self.script)
+                && size(self.script) > 0)) : ((has(self.command) && size(self.command)
+                > 0) || (has(self.script) && size(self.script) > 0))'
+            - message: spec.workers cannot be set when spec.roles is configured; set
+                replicas on each role
+              rule: '!(has(self.roles) && size(self.roles) > 0 && has(self.workers))'
+            - message: spec.ports cannot be set when spec.roles is configured; declare
+                ports per role in spec.roles[].ports
+              rule: '!(has(self.roles) && size(self.roles) > 0 && has(self.ports)
+                && size(self.ports) > 0)'
+            - message: role.completionRequired cannot be combined with completionPolicy=Leader
+                and at least one role must set completionRequired=true
+              rule: '!(has(self.roles) && self.roles.exists(r, has(r.completionRequired)))
+                || ((!has(self.completionPolicy) || self.completionPolicy != ''Leader'')
+                && self.roles.exists(r, has(r.completionRequired) && r.completionRequired))'
+            - message: sidecars[].roles entries must reference defined spec.roles[].name
+                values
+              rule: '!has(self.sidecars) || self.sidecars.all(s, !has(s.roles) ||
+                size(s.roles) == 0 || (has(self.roles) && size(self.roles) > 0 &&
+                s.roles.all(rn, self.roles.exists(r, r.name == rn))))'
             - message: spec.checkpoint.dir must reside under a writable persistentVolumeClaim
                 in spec.volumes
               rule: '!has(self.checkpoint) || (has(self.volumes) && self.volumes.exists(v,
@@ -1903,13 +2192,30 @@ spec:
                 + ''/''))))'
             - message: spec.runID cannot decrease
               rule: self.runID >= oldSelf.runID
-            - message: image, command, workers, and resources can only change with
-                a re-run (increment spec.runID)
+            - message: image, command, script, and workers can only change with a
+                re-run (increment spec.runID)
               rule: self.runID != oldSelf.runID || (has(self.image) == has(oldSelf.image)
                 && (!has(self.image) || self.image == oldSelf.image) && has(self.command)
                 == has(oldSelf.command) && (!has(self.command) || self.command ==
-                oldSelf.command) && self.workers == oldSelf.workers && self.resources
-                == oldSelf.resources)
+                oldSelf.command) && has(self.script) == has(oldSelf.script) && (!has(self.script)
+                || self.script == oldSelf.script) && has(self.workers) == has(oldSelf.workers)
+                && (!has(self.workers) || self.workers == oldSelf.workers))
+            - message: resources can only change with a re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (((has(self.resources) && has(self.resources.gpusPerWorker))
+                == (has(oldSelf.resources) && has(oldSelf.resources.gpusPerWorker))
+                && (!(has(self.resources) && has(self.resources.gpusPerWorker)) ||
+                self.resources.gpusPerWorker == oldSelf.resources.gpusPerWorker))
+                && ((has(self.resources) && has(self.resources.cpu)) == (has(oldSelf.resources)
+                && has(oldSelf.resources.cpu)) && (!(has(self.resources) && has(self.resources.cpu))
+                || quantity(string(self.resources.cpu)).compareTo(quantity(string(oldSelf.resources.cpu)))
+                == 0)) && ((has(self.resources) && has(self.resources.memory)) ==
+                (has(oldSelf.resources) && has(oldSelf.resources.memory)) && (!(has(self.resources)
+                && has(self.resources.memory)) || quantity(string(self.resources.memory)).compareTo(quantity(string(oldSelf.resources.memory)))
+                == 0)) && ((has(self.resources) && has(self.resources.ephemeralStorage))
+                == (has(oldSelf.resources) && has(oldSelf.resources.ephemeralStorage))
+                && (!(has(self.resources) && has(self.resources.ephemeralStorage))
+                || quantity(string(self.resources.ephemeralStorage)).compareTo(quantity(string(oldSelf.resources.ephemeralStorage)))
+                == 0)))
             - message: gpuType, instanceTypeRef, workingDir, masterPort, and rdma
                 can only change with a re-run (increment spec.runID)
               rule: self.runID != oldSelf.runID || (has(self.gpuType) == has(oldSelf.gpuType)
@@ -1983,7 +2289,7 @@ spec:
                 && !k.startsWith(''training.scclabs.dev/''))'
             - message: spec.env cannot override reserved platform variables or PET_*
                 variables
-              rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
+              rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
                 && !e.name.startsWith(''PET_''))'
             - message: each spec.envFrom entry must set exactly one of configMapRef
                 or secretRef
@@ -2059,6 +2365,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               currentWorkers:
                 format: int32
                 type: integer
@@ -2070,6 +2379,8 @@ spec:
                   description: ServiceEndpoint describes an exposed port endpoint
                     created for a TrainTask.
                   properties:
+                    appProtocol:
+                      type: string
                     name:
                       type: string
                     port:
@@ -2092,10 +2403,12 @@ spec:
                   - url
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
               excludedNodes:
                 items:
                   type: string
                 type: array
+                x-kubernetes-list-type: set
               gpuType:
                 type: string
               instanceType:
@@ -2141,6 +2454,8 @@ spec:
               nodeFailureCount:
                 format: int32
                 type: integer
+              observedDebugReleaseToken:
+                type: string
               observedGeneration:
                 format: int64
                 type: integer
@@ -2163,32 +2478,130 @@ spec:
                 format: int32
                 type: integer
               resources:
-                description: WorkerResources describes the per-worker compute shape.
+                description: |-
+                  WorkerResources describes the per-worker compute shape.
+                  Unset fields fall back to InstanceType (when instanceTypeRef is set) or operator defaults
+                  (gpusPerWorker=1, cpu="8", memory="32Gi") at render time without mutating spec.
                 properties:
                   cpu:
-                    default: "8"
-                    description: CPU is the CPU request/limit per worker, e.g. "16".
-                    type: string
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      CPU is the CPU request/limit per worker, e.g. "16" or 16.
+                      Defaults to "8" when unset and no InstanceType is applied.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                   ephemeralStorage:
-                    description: EphemeralStorage optionally sets the local ephemeral
-                      storage request/limit per worker, e.g. "50Gi".
-                    type: string
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      EphemeralStorage optionally sets the local ephemeral storage request/limit per worker, e.g. "50Gi".
+                      Overrides any flavor default when explicitly set.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                   gpusPerWorker:
-                    default: 1
-                    description: GPUsPerWorker is the number of GPUs attached to every
-                      worker.
+                    description: |-
+                      GPUsPerWorker is the number of GPUs attached to every worker.
+                      Defaults to 1 when unset and no InstanceType is applied; set explicitly to 0 for CPU-only workers.
                     format: int32
                     minimum: 0
                     type: integer
                   memory:
-                    default: 32Gi
-                    description: Memory is the memory request/limit per worker, e.g.
-                      "64Gi".
-                    type: string
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      Memory is the memory request/limit per worker, e.g. "64Gi".
+                      Defaults to "32Gi" when unset and no InstanceType is applied.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                 type: object
+                x-kubernetes-validations:
+                - message: resources.cpu must be a valid quantity greater than zero
+                  rule: '!has(self.cpu) || quantity(string(self.cpu)).isGreaterThan(quantity(''0''))'
+                - message: resources.memory must be a valid quantity greater than
+                    zero
+                  rule: '!has(self.memory) || quantity(string(self.memory)).isGreaterThan(quantity(''0''))'
+                - message: resources.ephemeralStorage must be a valid quantity greater
+                    than zero
+                  rule: '!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity(''0''))'
               restartCount:
                 format: int32
                 type: integer
+              roles:
+                items:
+                  description: |-
+                    RoleResourceSummary records the effective resolved compute shape of one role
+                    in a multi-role TrainTask (bounded by the 8-role CRD limit, preserving O(1) status).
+                  properties:
+                    gpuType:
+                      type: string
+                    instanceType:
+                      type: string
+                    name:
+                      type: string
+                    replicas:
+                      format: int32
+                      type: integer
+                    resources:
+                      description: |-
+                        WorkerResources describes the per-worker compute shape.
+                        Unset fields fall back to InstanceType (when instanceTypeRef is set) or operator defaults
+                        (gpusPerWorker=1, cpu="8", memory="32Gi") at render time without mutating spec.
+                      properties:
+                        cpu:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            CPU is the CPU request/limit per worker, e.g. "16" or 16.
+                            Defaults to "8" when unset and no InstanceType is applied.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        ephemeralStorage:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            EphemeralStorage optionally sets the local ephemeral storage request/limit per worker, e.g. "50Gi".
+                            Overrides any flavor default when explicitly set.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        gpusPerWorker:
+                          description: |-
+                            GPUsPerWorker is the number of GPUs attached to every worker.
+                            Defaults to 1 when unset and no InstanceType is applied; set explicitly to 0 for CPU-only workers.
+                          format: int32
+                          minimum: 0
+                          type: integer
+                        memory:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            Memory is the memory request/limit per worker, e.g. "64Gi".
+                            Defaults to "32Gi" when unset and no InstanceType is applied.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                      type: object
+                      x-kubernetes-validations:
+                      - message: resources.cpu must be a valid quantity greater than
+                          zero
+                        rule: '!has(self.cpu) || quantity(string(self.cpu)).isGreaterThan(quantity(''0''))'
+                      - message: resources.memory must be a valid quantity greater
+                          than zero
+                        rule: '!has(self.memory) || quantity(string(self.memory)).isGreaterThan(quantity(''0''))'
+                      - message: resources.ephemeralStorage must be a valid quantity
+                          greater than zero
+                        rule: '!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity(''0''))'
+                  required:
+                  - name
+                  - replicas
+                  type: object
+                maxItems: 8
+                type: array
               round:
                 format: int32
                 type: integer

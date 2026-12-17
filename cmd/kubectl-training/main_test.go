@@ -55,7 +55,7 @@ func TestCLIDeclarativeLifecycle(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "busybox",
 			Command: []string{"echo"},
-			Workers: 2,
+			Workers: new(int32(2)),
 			RunID:   1,
 			Debug:   &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
 		},
@@ -129,16 +129,16 @@ func TestCLIDeclarativeLifecycle(t *testing.T) {
 		t.Fatalf("expected gn-02 (role=worker idx=0) in spec.excludedNodes, got %v", updated.Spec.ExcludedNodes)
 	}
 
-	// Declarative release-debug
+	// Declarative release-debug uses edge-triggered releaseToken
 	out.Reset()
-	if err := cmdReleaseDebug(context.Background(), c, "ml", testCLITaskName, &out); err != nil {
+	if err := cmdReleaseDebug(context.Background(), c, "ml", testCLITaskName, "rel-tok-1", &out); err != nil {
 		t.Fatalf("cmdReleaseDebug failed: %v", err)
 	}
 	if err := c.Get(context.Background(), key, &updated); err != nil {
 		t.Fatalf("get task after release-debug: %v", err)
 	}
-	if updated.Spec.Debug == nil || !updated.Spec.Debug.Release {
-		t.Fatalf("expected spec.debug.release=true, got %+v", updated.Spec.Debug)
+	if updated.Spec.Debug == nil || updated.Spec.Debug.ReleaseToken != "rel-tok-1" || updated.Spec.Debug.Release {
+		t.Fatalf("expected spec.debug.releaseToken=rel-tok-1, got %+v", updated.Spec.Debug)
 	}
 
 	// Declarative rerun increments runID and resets suspend & debug.release

@@ -147,7 +147,7 @@ func dispatchSubcmd(
 		if len(pos) < 1 {
 			return fmt.Errorf("usage: kubectl training release-debug <name> [-n namespace]")
 		}
-		return cmdReleaseDebug(ctx, c, ns, pos[0], stdout)
+		return cmdReleaseDebug(ctx, c, ns, pos[0], strconv.FormatInt(time.Now().UnixNano(), 10), stdout)
 	case "exclude-node", "report-node":
 		if len(pos) < 2 {
 			return fmt.Errorf("usage: kubectl training exclude-node <name> <node-name> [-n namespace]")
@@ -239,7 +239,7 @@ func displayTaskGPUs(t *trainingv1alpha1.TrainTask, workers int32) int32 {
 		return t.Status.ResolvedTotalGPUs
 	}
 	if len(t.Spec.Roles) == 0 && t.Status.Resources != nil {
-		return workers * t.Status.Resources.GPUsPerWorker
+		return workers * t.Status.Resources.EffectiveGPUsPerWorker()
 	}
 	return render.TotalGPUsForRound(t, render.Round{EffectiveWorkers: workers})
 }
@@ -293,7 +293,7 @@ func cmdRerun(ctx context.Context, c client.Client, namespace, name string, out 
 	return nil
 }
 
-func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
+func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name, token string, out io.Writer) error {
 	var task trainingv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
@@ -302,7 +302,8 @@ func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name strin
 	if task.Spec.Debug == nil {
 		task.Spec.Debug = &trainingv1alpha1.DebugSpec{}
 	}
-	task.Spec.Debug.Release = true
+	task.Spec.Debug.ReleaseToken = token
+	task.Spec.Debug.Release = false
 	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
 		return err
 	}

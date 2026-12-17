@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 // CompletionPolicy controls which roles determine round success.
@@ -40,29 +41,91 @@ const (
 	CapacitySpot       CapacityType = "Spot"
 )
 
+// PortExposeTarget selects which pods receive traffic from an exposed port Service.
+// +kubebuilder:validation:Enum=Leader;All
+type PortExposeTarget string
+
+const (
+	// PortExposeTargetLeader routes Service traffic to the rank-0 / leader pod of the role (default).
+	PortExposeTargetLeader PortExposeTarget = "Leader"
+	// PortExposeTargetAll load-balances Service traffic across all replicas of the role.
+	PortExposeTargetAll PortExposeTarget = "All"
+)
+
 // WorkerResources describes the per-worker compute shape.
+// Unset fields fall back to InstanceType (when instanceTypeRef is set) or operator defaults
+// (gpusPerWorker=1, cpu="8", memory="32Gi") at render time without mutating spec.
+// +kubebuilder:validation:XValidation:rule="!has(self.cpu) || quantity(string(self.cpu)).isGreaterThan(quantity('0'))",message="resources.cpu must be a valid quantity greater than zero"
+// +kubebuilder:validation:XValidation:rule="!has(self.memory) || quantity(string(self.memory)).isGreaterThan(quantity('0'))",message="resources.memory must be a valid quantity greater than zero"
+// +kubebuilder:validation:XValidation:rule="!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity('0'))",message="resources.ephemeralStorage must be a valid quantity greater than zero"
 type WorkerResources struct {
 	// GPUsPerWorker is the number of GPUs attached to every worker.
+	// Defaults to 1 when unset and no InstanceType is applied; set explicitly to 0 for CPU-only workers.
 	// +optional
-	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=0
-	GPUsPerWorker int32 `json:"gpusPerWorker"`
+	GPUsPerWorker *int32 `json:"gpusPerWorker,omitempty"`
 
-	// CPU is the CPU request/limit per worker, e.g. "16".
-	// +kubebuilder:default="8"
-	CPU string `json:"cpu,omitempty"`
+	// CPU is the CPU request/limit per worker, e.g. "16" or 16.
+	// Defaults to "8" when unset and no InstanceType is applied.
+	// +optional
+	CPU *resource.Quantity `json:"cpu,omitempty"`
 
 	// Memory is the memory request/limit per worker, e.g. "64Gi".
-	// +kubebuilder:default="32Gi"
-	Memory string `json:"memory,omitempty"`
+	// Defaults to "32Gi" when unset and no InstanceType is applied.
+	// +optional
+	Memory *resource.Quantity `json:"memory,omitempty"`
 
 	// EphemeralStorage optionally sets the local ephemeral storage request/limit per worker, e.g. "50Gi".
+	// Overrides any flavor default when explicitly set.
 	// +optional
-	EphemeralStorage string `json:"ephemeralStorage,omitempty"`
+	EphemeralStorage *resource.Quantity `json:"ephemeralStorage,omitempty"`
+}
+
+// EffectiveGPUsPerWorker returns the configured GPU count, defaulting to 1 when unset.
+func (r WorkerResources) EffectiveGPUsPerWorker() int32 {
+	if r.GPUsPerWorker == nil {
+		return 1
+	}
+	return *r.GPUsPerWorker
+}
+
+// IsEmpty reports whether no resource field is explicitly set.
+func (r WorkerResources) IsEmpty() bool {
+	return r.GPUsPerWorker == nil && r.CPU == nil && r.Memory == nil && r.EphemeralStorage == nil
+}
+
+// HasFlavorOverriddenFields reports whether any field superseded by InstanceType
+// (gpusPerWorker, cpu, or memory) is explicitly set.
+func (r WorkerResources) HasFlavorOverriddenFields() bool {
+	return r.GPUsPerWorker != nil || r.CPU != nil || r.Memory != nil
+}
+
+// SemanticEqual compares two WorkerResources values using Kubernetes Quantity semantics
+// (so "1000m" == "1" and "1024Mi" == "1Gi").
+func (r WorkerResources) SemanticEqual(other WorkerResources) bool {
+	return int32PtrEqual(r.GPUsPerWorker, other.GPUsPerWorker) &&
+		quantityPtrEqual(r.CPU, other.CPU) &&
+		quantityPtrEqual(r.Memory, other.Memory) &&
+		quantityPtrEqual(r.EphemeralStorage, other.EphemeralStorage)
+}
+
+func int32PtrEqual(a, b *int32) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func quantityPtrEqual(a, b *resource.Quantity) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Cmp(*b) == 0
 }
 
 // ContainerPortSpec exposes a container port on workers and optionally creates a Service
-// targeting the leader / rank-0 pod for TensorBoard, Ray Dashboard, or profiling.
+// targeting the leader / rank-0 pod (or all role pods) for TensorBoard, Ray Dashboard, or profiling.
+// +kubebuilder:validation:XValidation:rule="!has(self.exposeTarget) || (has(self.expose) && self.expose)",message="exposeTarget requires expose=true"
 type ContainerPortSpec struct {
 	// Name uniquely identifies the port within the task (RFC-1123 label, <=15 chars).
 	// +kubebuilder:validation:MinLength=1
@@ -80,14 +143,38 @@ type ContainerPortSpec struct {
 	// +kubebuilder:validation:Enum=TCP;UDP
 	Protocol corev1.Protocol `json:"protocol,omitempty"`
 
-	// Expose creates a ClusterIP Service pointing at the rank-0 / leader pod of this role.
+	// AppProtocol optionally names the application protocol (e.g. "http", "https", "grpc", "tcp", "ssh"),
+	// propagated to ServicePort.appProtocol and used as the URL scheme in status.endpoints[].
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$`
+	AppProtocol string `json:"appProtocol,omitempty"`
+
+	// Expose creates a ClusterIP Service exposing this port.
 	// +optional
 	Expose bool `json:"expose,omitempty"`
+
+	// ExposeTarget selects whether the created Service targets only the rank-0 / leader pod ("Leader", default)
+	// or load-balances across all replicas of the role ("All"). Only valid when Expose is true.
+	// +optional
+	ExposeTarget PortExposeTarget `json:"exposeTarget,omitempty"`
+}
+
+// EffectiveExposeTarget returns Leader unless All is explicitly requested.
+func (p ContainerPortSpec) EffectiveExposeTarget() PortExposeTarget {
+	if p.ExposeTarget == PortExposeTargetAll {
+		return PortExposeTargetAll
+	}
+	return PortExposeTargetLeader
 }
 
 // RoleSpec defines one heterogeneous role inside a multi-role TrainTask (e.g. head/worker,
 // actor/rollout/reference, launcher/worker, ps/worker).
-// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN']) && !e.name.startsWith('PET_'))",message="role.env cannot override reserved platform variables or PET_* variables"
+// +kubebuilder:validation:XValidation:rule="self.name != 'role' && self.name != 'pet' && !self.name.startsWith('pet-')",message="role.name cannot collide with reserved platform environment prefixes (role, pet, pet-*)"
+// +kubebuilder:validation:XValidation:rule="!(has(self.command) && size(self.command) > 0 && has(self.script) && size(self.script) > 0)",message="role.command and role.script are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!has(self.workingDir) || size(self.workingDir) == 0 || (self.workingDir.startsWith('/') && !self.workingDir.contains('..'))",message="role.workingDir must be an absolute path without '..'"
+// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN']) && !e.name.startsWith('PET_'))",message="role.env cannot override reserved platform variables or PET_* variables"
+// +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each role.envFrom entry must set exactly one of configMapRef or secretRef"
 type RoleSpec struct {
 	// Name uniquely identifies the role (e.g. "head", "worker", "actor", "rollout").
 	// +kubebuilder:validation:MinLength=1
@@ -100,18 +187,37 @@ type RoleSpec struct {
 	// +kubebuilder:validation:Maximum=256
 	Replicas int32 `json:"replicas"`
 
+	// CompletionRequired explicitly marks whether this role must exit 0 for the round to succeed.
+	// When set on any role, only roles with completionRequired=true determine round completion
+	// (cannot be combined with spec.completionPolicy=Leader).
+	// +optional
+	CompletionRequired *bool `json:"completionRequired,omitempty"`
+
 	// Image overrides spec.image for this role.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	Image string `json:"image,omitempty"`
 
-	// Command overrides spec.command for this role.
+	// Command overrides spec.command / spec.script for this role (joined with newlines and run via POSIX shell).
+	// Mutually exclusive with role.script.
 	// +optional
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=64
 	Command []string `json:"command,omitempty"`
 
-	// Resources overrides spec.resources for this role.
+	// Script overrides spec.command / spec.script for this role as a single POSIX shell script string.
+	// Mutually exclusive with role.command.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=65536
+	Script string `json:"script,omitempty"`
+
+	// WorkingDir overrides spec.workingDir for this role.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	WorkingDir string `json:"workingDir,omitempty"`
+
+	// Resources overrides spec.resources for this role (unset sub-fields inherit from spec.resources).
 	// +optional
 	Resources *WorkerResources `json:"resources,omitempty"`
 
@@ -130,13 +236,22 @@ type RoleSpec struct {
 
 	// Ports exposes ports on this role's containers.
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
 	Ports []ContainerPortSpec `json:"ports,omitempty"`
 
 	// Env appends/overrides role-specific environment variables.
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=128
 	Env []corev1.EnvVar `json:"env,omitempty"`
+
+	// EnvFrom appends role-specific ConfigMap or Secret environment sources.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
 
 	// NodeSelector merges role-specific node selector constraints.
 	// +optional
@@ -150,7 +265,10 @@ type RoleSpec struct {
 
 // SidecarSpec defines a restricted native Kubernetes sidecar container (restartPolicy=Always
 // initContainer) that runs alongside the worker and terminates cleanly when the main container exits.
-// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN']) && !e.name.startsWith('PET_'))",message="sidecar.env cannot override reserved platform variables or PET_* variables"
+// +kubebuilder:validation:XValidation:rule="!(has(self.leaderOnly) && self.leaderOnly && has(self.roles) && size(self.roles) > 0)",message="sidecar.leaderOnly and sidecar.roles are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!has(self.cpu) || (quantity(string(self.cpu)).isGreaterThan(quantity('0')) && !quantity(string(self.cpu)).isGreaterThan(quantity('8')))",message="sidecar.cpu must be > 0 and <= 8"
+// +kubebuilder:validation:XValidation:rule="!has(self.memory) || (quantity(string(self.memory)).isGreaterThan(quantity('0')) && !quantity(string(self.memory)).isGreaterThan(quantity('32Gi')))",message="sidecar.memory must be > 0 and <= 32Gi"
+// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN']) && !e.name.startsWith('PET_'))",message="sidecar.env cannot override reserved platform variables or PET_* variables"
 type SidecarSpec struct {
 	// Name identifies the sidecar container within the pod.
 	// +kubebuilder:validation:MinLength=1
@@ -169,11 +287,15 @@ type SidecarSpec struct {
 
 	// Ports optionally exposes ports served by the sidecar (e.g. TensorBoard :6006).
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=8
 	Ports []ContainerPortSpec `json:"ports,omitempty"`
 
 	// Env injects extra environment variables into the sidecar container.
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=64
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
@@ -184,15 +306,23 @@ type SidecarSpec struct {
 
 	// CPU optionally caps CPU limit (default "1", max "8").
 	// +optional
-	CPU string `json:"cpu,omitempty"`
+	CPU *resource.Quantity `json:"cpu,omitempty"`
 
 	// Memory optionally caps memory limit (default "2Gi", max "32Gi").
 	// +optional
-	Memory string `json:"memory,omitempty"`
+	Memory *resource.Quantity `json:"memory,omitempty"`
 
 	// LeaderOnly runs this sidecar only on the leader / rank-0 role when multi-role is configured.
+	// Mutually exclusive with Roles.
 	// +optional
 	LeaderOnly bool `json:"leaderOnly,omitempty"`
+
+	// Roles restricts this sidecar to the listed multi-role names in spec.roles[].
+	// Mutually exclusive with LeaderOnly.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=8
+	Roles []string `json:"roles,omitempty"`
 }
 
 // DebugSpec configures failure inspection ("hold-on-failure") behavior.
@@ -205,8 +335,15 @@ type DebugSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == 0 || (self >= 60 && self <= 14400)",message="retainOnFailureSeconds must be 0 or between 60 and 14400"
 	RetainOnFailureSeconds int64 `json:"retainOnFailureSeconds,omitempty"`
 
-	// Release ends an active DebugHolding window early and transitions the failed round
-	// into normal recovery or terminal failure handling.
+	// ReleaseToken is an edge-triggered declarative token that ends an active DebugHolding window
+	// early without disabling failure retention on subsequent rounds. Set to any new non-empty value
+	// different from status.observedDebugReleaseToken.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	ReleaseToken string `json:"releaseToken,omitempty"`
+
+	// Release ends an active DebugHolding window early (deprecated: prefer releaseToken so
+	// subsequent auto-restarted rounds continue to retain on failure).
 	// +optional
 	Release bool `json:"release,omitempty"`
 }
@@ -321,7 +458,7 @@ type CheckpointSpec struct {
 }
 
 // InitContainerSpec defines a restricted pre-start container that shares the worker's volumes.
-// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN']) && !e.name.startsWith('PET_'))",message="initContainer.env cannot override reserved platform variables or PET_* variables"
+// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN']) && !e.name.startsWith('PET_'))",message="initContainer.env cannot override reserved platform variables or PET_* variables"
 type InitContainerSpec struct {
 	// Name identifies the init container within the pod.
 	// +kubebuilder:validation:MinLength=1
@@ -340,6 +477,8 @@ type InitContainerSpec struct {
 
 	// Env injects extra environment variables into the init container.
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=64
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
@@ -349,13 +488,13 @@ type InitContainerSpec struct {
 	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
 }
 
-// FaultTolerance captures the automatic restart configuration.
+// FaultTolerance captures the automatic restart and runtime/queue timeout configuration.
 type FaultTolerance struct {
 	// AutoRestart restarts the task after process failures, startup check failures
-	// and node failures.
+	// and node failures (default true).
 	// +optional
 	// +kubebuilder:default=true
-	AutoRestart bool `json:"autoRestart"`
+	AutoRestart *bool `json:"autoRestart,omitempty"`
 
 	// MaxRestarts bounds failure-class automatic restarts (0-100, default 10).
 	// Preemptions do not consume this budget.
@@ -363,7 +502,7 @@ type FaultTolerance struct {
 	// +kubebuilder:default=10
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
-	MaxRestarts int32 `json:"maxRestarts"`
+	MaxRestarts *int32 `json:"maxRestarts,omitempty"`
 
 	// MaxPreemptions is the platform-side re-queue budget consumed by preemptions
 	// (default 40).
@@ -381,17 +520,21 @@ type FaultTolerance struct {
 	// +kubebuilder:validation:Maximum=1000
 	MaxNodeFailures *int32 `json:"maxNodeFailures,omitempty"`
 
-	// QueueTimeoutSeconds bounds a single wait in the queue (default 24h).
+	// QueueTimeoutSeconds bounds a single wait in the queue (0 disables timeout, or >= 60s; default 24h).
+	// +optional
 	// +kubebuilder:default=86400
-	// +kubebuilder:validation:Minimum=60
-	QueueTimeoutSeconds int64 `json:"queueTimeoutSeconds,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:XValidation:rule="self == 0 || self >= 60",message="queueTimeoutSeconds must be 0 (unlimited) or >= 60"
+	QueueTimeoutSeconds *int64 `json:"queueTimeoutSeconds,omitempty"`
 
 	// MaxRuntimeSeconds bounds the accumulated active runtime of one run
-	// (1-720 hours, default 168h).
+	// (0 disables limit, or 60-2592000s / 720h; default 168h).
+	// +optional
 	// +kubebuilder:default=604800
-	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=2592000
-	MaxRuntimeSeconds int64 `json:"maxRuntimeSeconds,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="self == 0 || (self >= 60 && self <= 2592000)",message="maxRuntimeSeconds must be 0 (unlimited) or between 60 and 2592000"
+	MaxRuntimeSeconds *int64 `json:"maxRuntimeSeconds,omitempty"`
 }
 
 // TrainTaskSpec defines the desired state of TrainTask.
@@ -415,28 +558,38 @@ type TrainTaskSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	Image string `json:"image,omitempty"`
 
-	// Command is the default startup command. Joined and run by POSIX shell / bash -lc.
-	// Required unless every role specifies its own command.
+	// Command is the default startup command lines joined with newlines and run via POSIX shell / bash -lc.
+	// Note: unlike corev1.Container.Command, array elements are shell lines, not argv tokens;
+	// prefer spec.script for multi-line shell scripts. Mutually exclusive with spec.script.
 	// +optional
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=64
 	Command []string `json:"command,omitempty"`
 
-	// Workers is the number of workers (>= 1) for single-role jobs.
-	// Ignored when Roles is set.
-	// +kubebuilder:default=1
+	// Script is the default startup shell script executed via POSIX shell / bash -lc.
+	// Mutually exclusive with spec.command.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=65536
+	Script string `json:"script,omitempty"`
+
+	// Workers is the number of workers (1-256, defaults to 1 when unset) for single-role jobs.
+	// Cannot be set when Roles is configured.
+	// +optional
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=256
-	Workers int32 `json:"workers,omitempty"`
+	Workers *int32 `json:"workers,omitempty"`
 
 	// Roles defines a heterogeneous multi-role distributed job (e.g. Ray head+worker,
 	// RLHF actor+rollout+ref, MPI launcher+worker).
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=8
 	Roles []RoleSpec `json:"roles,omitempty"`
 
 	// Resources is the default per-worker compute shape.
-	// +kubebuilder:default={}
+	// +optional
 	Resources WorkerResources `json:"resources,omitempty"`
 
 	// GPUType pins workers to nodes exposing this GPU type, matched against --gpu-node-label.
@@ -475,6 +628,9 @@ type TrainTaskSpec struct {
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
 	// Env is injected into every worker pod as-is; never place plaintext credentials here.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=256
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
@@ -483,7 +639,10 @@ type TrainTaskSpec struct {
 	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
 
 	// Ports exposes container ports on single-role workers and optionally creates a Service.
+	// Cannot be set when Roles is configured (declare ports per role in spec.roles[].ports).
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
 	Ports []ContainerPortSpec `json:"ports,omitempty"`
 
@@ -503,12 +662,16 @@ type TrainTaskSpec struct {
 
 	// InitContainers defines restricted pre-start containers sharing the worker's volumes.
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=4
 	InitContainers []InitContainerSpec `json:"initContainers,omitempty"`
 
 	// Sidecars defines restricted native Kubernetes sidecar containers (e.g. TensorBoard)
 	// sharing task volumes and automatically stopping when the main container exits.
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=4
 	Sidecars []SidecarSpec `json:"sidecars,omitempty"`
 
@@ -566,6 +729,7 @@ type TrainTaskSpec struct {
 	// Newly added nodes hosting active pods trigger a NodeFailure reschedule and optional
 	// user-sourced fault report.
 	// +optional
+	// +listType=set
 	// +kubebuilder:validation:MaxItems=32
 	ExcludedNodes []string `json:"excludedNodes,omitempty"`
 

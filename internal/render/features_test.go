@@ -25,6 +25,11 @@ import (
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
+func qtyPtr(s string) *resource.Quantity {
+	q := resource.MustParse(s)
+	return &q
+}
+
 const (
 	testFeatureImage   = "pytorch:latest"
 	testTopologyRack   = "cloud.provider.com/rack"
@@ -44,7 +49,7 @@ func TestTopologyKueueAndFallback(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureImage,
 			Command: []string{testEchoOK},
-			Workers: 2,
+			Workers: new(int32(2)),
 			Topology: &trainingv1alpha1.TopologySpec{
 				Required: testTopologyRack,
 			},
@@ -79,7 +84,7 @@ func TestCheckpointEnvPreStopAndGrace(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureImage,
 			Command: []string{"train.py"},
-			Workers: 1,
+			Workers: new(int32(1)),
 			Volumes: []trainingv1alpha1.TrainTaskVolume{
 				{Name: testDataClaim, MountPath: testCheckpointRoot, PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testDataClaim}},
 			},
@@ -116,7 +121,7 @@ func TestConfigScratchInitAndServiceAccount(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureImage,
 			Command: []string{"train.py"},
-			Workers: 1,
+			Workers: new(int32(1)),
 			Volumes: []trainingv1alpha1.TrainTaskVolume{
 				{Name: "train-cfg", MountPath: "/etc/train", ConfigMap: &corev1.ConfigMapVolumeSource{Name: "train-cfg"}},
 				{Name: testSSHKeyName, MountPath: "/etc/ssh-key", Secret: &corev1.SecretVolumeSource{SecretName: testSSHKeyName}},
@@ -172,7 +177,7 @@ func TestConfigScratchInitAndServiceAccount(t *testing.T) {
 	}
 
 	// Verify parameterized GPU resource name.
-	task.Spec.Resources.GPUsPerWorker = 2
+	task.Spec.Resources.GPUsPerWorker = new(int32(2))
 	specGPU := WorkerPodSpec(task, Round{RunID: 1, Round: 1}, Options{GPUResourceName: "amd.com/gpu"})
 	if _, ok := specGPU.Containers[0].Resources.Limits[corev1.ResourceName("amd.com/gpu")]; !ok {
 		t.Fatalf("expected amd.com/gpu limit, got %+v", specGPU.Containers[0].Resources.Limits)
@@ -189,14 +194,14 @@ func TestMultiRoleLeaderAndEndpointsRendering(t *testing.T) {
 					Name:      testRoleHead,
 					Replicas:  1,
 					Command:   []string{"ray start --head"},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "4", Memory: "16Gi"},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: qtyPtr("4"), Memory: qtyPtr("16Gi")},
 					Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: "dashboard", ContainerPort: 8265, Expose: true}},
 				},
 				{
 					Name:      testRoleWorker,
 					Replicas:  2,
 					Command:   []string{"ray start --address=${PET_MASTER_ADDR}:6379"},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 4, CPU: "32", Memory: "128Gi"},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(4)), CPU: qtyPtr("32"), Memory: qtyPtr("128Gi")},
 				},
 			},
 			Sidecars: []trainingv1alpha1.SidecarSpec{
@@ -266,9 +271,9 @@ func TestDebugSpotAndVolumes(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:        testFeatureImage,
 			Command:      []string{"torchrun train.py"},
-			Workers:      3,
+			Workers:      new(int32(3)),
 			CapacityType: trainingv1alpha1.CapacitySpot,
-			Resources:    trainingv1alpha1.WorkerResources{GPUsPerWorker: 2, CPU: "8", Memory: "32Gi"},
+			Resources:    trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(2)), CPU: qtyPtr("8"), Memory: qtyPtr("32Gi")},
 			Debug: &trainingv1alpha1.DebugSpec{
 				RetainOnFailureSeconds: 600,
 			},
@@ -339,7 +344,7 @@ func TestKueuePriorityClassStandardLabelAndSkipDefault(t *testing.T) {
 			Spec: trainingv1alpha1.TrainTaskSpec{
 				Image:        testFeatureImage,
 				Command:      []string{testEchoOK},
-				Workers:      1,
+				Workers:      new(int32(1)),
 				CapacityType: capType,
 			},
 		}

@@ -36,6 +36,12 @@ func (r *TrainTaskReconciler) maybeCleanupTTL(
 	now time.Time,
 	delta *roundMetricDelta,
 ) ctrl.Result {
+	// Suspended (PhaseStopped) tasks are paused/resumable and must never be garbage-collected
+	// by DeleteFinishedTasksAfterSeconds, while still sweeping any leftover round orphans.
+	if task.Status.Phase == trainingv1alpha1.PhaseStopped {
+		r.sweepTerminalOrphans(ctx, task, delta)
+		return ctrl.Result{}
+	}
 	if task.Status.CompletionTime == nil {
 		return ctrl.Result{}
 	}

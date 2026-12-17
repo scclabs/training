@@ -144,12 +144,12 @@ func TestWebhookBlocksPathTraversalAndUnsafeRefs(t *testing.T) {
 			},
 		},
 		{
-			name: "modelMounts overlapping volumes",
+			name: "modelMounts duplicating volume mountPath",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
 				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
 					{
 						Name:                  "models",
-						MountPath:             "/models",
+						MountPath:             "/models/" + testQwen2Cache,
 						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testPVCClaim},
 					},
 				}

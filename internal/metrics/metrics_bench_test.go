@@ -31,7 +31,7 @@ func BenchmarkStoreCollectAggregateOnly(b *testing.B) {
 			st := NewStore()
 			for i := range n {
 				tk := &trainingv1alpha1.TrainTask{
-					Spec: trainingv1alpha1.TrainTaskSpec{Workers: 2, RunID: 1},
+					Spec: trainingv1alpha1.TrainTaskSpec{Workers: new(int32(2)), RunID: 1},
 				}
 				tk.Name = fmt.Sprintf("task-%06d", i)
 				tk.Namespace = fmt.Sprintf("ns-%d", i%10)

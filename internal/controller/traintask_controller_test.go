@@ -81,7 +81,7 @@ func TestPreemptionsExhaustedInterrupts(t *testing.T) {
 // Restart budget exhaustion fails the task.
 func TestRestartsExhaustedFails(t *testing.T) {
 	tk := task("crash-loop", 1, 0)
-	tk.Spec.FaultTolerance.MaxRestarts = 1
+	tk.Spec.FaultTolerance.MaxRestarts = new(int32(1))
 	tk.Status.StartedRound = 2
 	tk.Status.RestartCount = 1
 	js := &jobsetv1alpha2.JobSet{
@@ -168,7 +168,7 @@ func TestCompletedJobSetSucceedsFromStarting(t *testing.T) {
 // Metering tracks cumulative running duration; exceeding max runtime ends the run.
 func TestMaxRuntimeIsEnforcedOnMeteredTime(t *testing.T) {
 	tk := task("long-run", 2, 0)
-	tk.Spec.FaultTolerance.MaxRuntimeSeconds = 1800
+	tk.Spec.FaultTolerance.MaxRuntimeSeconds = new(int64(1800))
 	tk.Status.StartedRound = 2
 	tk.Status.SegmentStartedAt = timePtr(fixedNow.Add(-time.Hour))
 	js := &jobsetv1alpha2.JobSet{
@@ -197,7 +197,7 @@ func TestMaxRuntimeIsEnforcedOnMeteredTime(t *testing.T) {
 // a metered segment open.
 func TestQueueTimeoutInterrupts(t *testing.T) {
 	tk := task("no-capacity", 1, 8)
-	tk.Spec.FaultTolerance.QueueTimeoutSeconds = 3600
+	tk.Spec.FaultTolerance.QueueTimeoutSeconds = new(int64(3600))
 	tk.Status.Phase = trainingv1alpha1.PhaseQueued
 	tk.Status.StartedRound = 0
 	tk.Status.QueuedSince = timePtr(fixedNow.Add(-2 * time.Hour))
@@ -222,6 +222,7 @@ func TestQueueTimeoutInterrupts(t *testing.T) {
 // open and the startup clock has not started.
 func TestSuspendedJobSetKeepsTaskQueued(t *testing.T) {
 	tk := task("waiting", 2, 8)
+	tk.Spec.FaultTolerance.QueueTimeoutSeconds = new(int64(0))
 	tk.Status = trainingv1alpha1.TrainTaskStatus{
 		RunID: 1, Round: 1, StartedRound: 1,
 		Phase:       trainingv1alpha1.PhaseQueued,
@@ -246,11 +247,11 @@ func TestSuspendedJobSetKeepsTaskQueued(t *testing.T) {
 		t.Fatal("the startup clock must not start before admission")
 	}
 	if res.RequeueAfter != 0 {
-		t.Fatalf("queued task without QueueTimeoutSeconds should wait purely on Watch events, got RequeueAfter=%v", res.RequeueAfter)
+		t.Fatalf("queued task with QueueTimeoutSeconds=0 (unlimited) should wait purely on Watch events, got RequeueAfter=%v", res.RequeueAfter)
 	}
 
 	// With QueueTimeoutSeconds configured, RequeueAfter targets the exact deadline.
-	got.Spec.FaultTolerance.QueueTimeoutSeconds = 1800
+	got.Spec.FaultTolerance.QueueTimeoutSeconds = new(int64(1800))
 	if err := c.Update(context.Background(), got); err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +265,7 @@ func TestSuspendedJobSetKeepsTaskQueued(t *testing.T) {
 // started.
 func TestSuspendedJobSetTimesOut(t *testing.T) {
 	tk := task("no-quota", 2, 8)
-	tk.Spec.FaultTolerance.QueueTimeoutSeconds = 3600
+	tk.Spec.FaultTolerance.QueueTimeoutSeconds = new(int64(3600))
 	tk.Status = trainingv1alpha1.TrainTaskStatus{
 		RunID: 1, Round: 1, StartedRound: 1,
 		Phase:       trainingv1alpha1.PhaseQueued,
@@ -753,8 +754,8 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 	tk := task("kueue-mutated", 1, 0)
 	tk.Status = trainingv1alpha1.TrainTaskStatus{}
 	tk.Labels = map[string]string{render.QueueNameLabel: render.NoQueue}
-	tk.Spec.FaultTolerance.AutoRestart = false
-	tk.Spec.FaultTolerance.MaxRestarts = 0
+	tk.Spec.FaultTolerance.AutoRestart = new(false)
+	tk.Spec.FaultTolerance.MaxRestarts = new(int32(0))
 
 	s := testScheme(t)
 	c := withControllerIndexes(fake.NewClientBuilder().

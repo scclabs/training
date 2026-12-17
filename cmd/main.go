@@ -235,6 +235,8 @@ func main() {
 		if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
 			EnforceDefaultQueue:       enforceQueue,
 			AllowCustomServiceAccount: f.AllowCustomServiceAccount,
+			DisallowInstanceTypeRef:   !f.EnableWorkspaceIntegration,
+			DisallowModelMounts:       !f.EnableModelHubIntegration,
 		}); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "TrainTask")
 			os.Exit(1)

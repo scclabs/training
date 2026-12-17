@@ -32,7 +32,8 @@ import (
 
 var (
 	reservedVolumeNames = []string{"dshm", "shm"}
-	forbiddenMountPaths = []string{naming.PlatformShmPath, "/proc", "/sys", "/dev"}
+	// ForbiddenMountPaths lists platform/kernel mount paths that user volumes and model mounts must never overlap.
+	ForbiddenMountPaths = []string{naming.PlatformShmPath, "/proc", "/sys", "/dev"}
 )
 
 type mountPathTracker struct {
@@ -53,7 +54,7 @@ func (m *mountPathTracker) check(idx *field.Path, rawPath string, requireNormali
 		}
 	}
 	cleaned := path.Clean(rawPath)
-	for _, forbidden := range forbiddenMountPaths {
+	for _, forbidden := range ForbiddenMountPaths {
 		if naming.PathOverlaps(cleaned, forbidden) {
 			m.errs = append(m.errs, field.Invalid(idx, rawPath,
 				fmt.Sprintf("cannot mount over reserved path %s", forbidden)))
@@ -61,8 +62,8 @@ func (m *mountPathTracker) check(idx *field.Path, rawPath string, requireNormali
 		}
 	}
 	for _, prev := range m.taken {
-		if naming.PathOverlaps(cleaned, prev) {
-			m.errs = append(m.errs, field.Invalid(idx, rawPath, fmt.Sprintf("overlaps with %s", prev)))
+		if cleaned == prev {
+			m.errs = append(m.errs, field.Duplicate(idx, rawPath))
 		}
 	}
 	m.taken = append(m.taken, cleaned)

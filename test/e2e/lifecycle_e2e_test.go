@@ -80,11 +80,11 @@ func TestE2E_CoreLifecycle_Kueue_StartingSteps_Metering_Metrics(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   e2eTestImage,
 			Command: []string{e2eTestCmd},
-			Workers: 2,
+			Workers: new(int32(2)),
 			Resources: trainingv1alpha1.WorkerResources{
-				GPUsPerWorker: 2,
-				CPU:           "4",
-				Memory:        e2eMem16Gi,
+				GPUsPerWorker: new(int32(2)),
+				CPU:           e2eQty("4"),
+				Memory:        e2eQty(e2eMem16Gi),
 			},
 		},
 	}
@@ -233,14 +233,14 @@ func TestE2E_MultiRole_LeaderCompletion_Sidecar_Endpoints_Cleanup(t *testing.T) 
 					Name:      e2eRoleHead,
 					Replicas:  1,
 					Command:   []string{"ray start --head && python train.py"},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "2", Memory: "4Gi"},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: e2eQty("2"), Memory: e2eQty("4Gi")},
 					Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: "dashboard", ContainerPort: 8265, Expose: true}},
 				},
 				{
 					Name:      e2eRoleWorker,
 					Replicas:  2,
 					Command:   []string{"ray start --address=${PET_MASTER_ADDR}:6379 --block"},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "4", Memory: e2eMem16Gi},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: e2eQty("4"), Memory: e2eQty(e2eMem16Gi)},
 				},
 			},
 			Sidecars: []trainingv1alpha1.SidecarSpec{{
@@ -331,11 +331,11 @@ func TestE2E_DeclarativeLifecycle_And_KubectlTrainingCLI(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   e2eTestImage,
 			Command: []string{e2eTestCmd},
-			Workers: 1,
+			Workers: new(int32(1)),
 			Resources: trainingv1alpha1.WorkerResources{
-				GPUsPerWorker: 0,
-				CPU:           "4",
-				Memory:        e2eMem8Gi,
+				GPUsPerWorker: new(int32(0)),
+				CPU:           e2eQty("4"),
+				Memory:        e2eQty(e2eMem8Gi),
 			},
 			Ports: []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
 		},
@@ -454,9 +454,9 @@ func TestE2E_DebugHold_Spot_And_ReportWorker(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{"exit 42"},
-			Workers:        1,
+			Workers:        new(int32(1)),
 			Debug:          &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), debugTask); err != nil {
@@ -509,9 +509,9 @@ func TestE2E_DebugHold_Spot_And_ReportWorker(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        2,
+			Workers:        new(int32(2)),
 			CapacityType:   trainingv1alpha1.CapacitySpot,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 2},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), spotTask); err != nil {
@@ -644,7 +644,7 @@ allowedModelNamespaces: %s
 			Command: []string{e2eTestCmd},
 			Volumes: []trainingv1alpha1.TrainTaskVolume{{
 				Name:                  "models",
-				MountPath:             "/models",
+				MountPath:             "/models/qwen",
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-pvc"},
 			}},
 			ModelMounts: []trainingv1alpha1.ModelMountSpec{{
@@ -663,7 +663,7 @@ allowedModelNamespaces: %s
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:           e2eTestImage,
 			Command:         []string{e2eTestCmd},
-			Workers:         1,
+			Workers:         new(int32(1)),
 			InstanceTypeRef: itName,
 			ModelMounts: []trainingv1alpha1.ModelMountSpec{{
 				ModelCache: mcName, Namespace: e2eModelSharedNS, MountPath: "/models/qwen",

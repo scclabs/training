@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/core"
@@ -255,10 +256,7 @@ func EffectiveWorkers(task *trainingv1alpha1.TrainTask, r Round) int32 {
 	if task == nil {
 		return 1
 	}
-	if task.Spec.Workers > 0 {
-		return task.Spec.Workers
-	}
-	return 1
+	return task.Spec.EffectiveWorkers()
 }
 
 func rdmaEnabledFor(explicit *bool, flavor *FlavorShape, totalWorkers, gpusPerWorker int32) bool {
@@ -317,12 +315,67 @@ func ApplyFlavorToRole(role *trainingv1alpha1.RoleSpec, shape FlavorShape) {
 
 func applyShapeToResources(res *trainingv1alpha1.WorkerResources, shape FlavorShape) {
 	if shape.CPU != "" {
-		res.CPU = shape.CPU
+		if qty, err := resource.ParseQuantity(shape.CPU); err == nil {
+			res.CPU = &qty
+		}
 	}
 	if shape.Memory != "" {
-		res.Memory = shape.Memory
+		if qty, err := resource.ParseQuantity(shape.Memory); err == nil {
+			res.Memory = &qty
+		}
 	}
-	res.GPUsPerWorker = shape.GPUs
+	res.GPUsPerWorker = new(shape.GPUs)
+}
+
+// MergeWorkerResources merges optional per-role overrides onto base resources.
+func MergeWorkerResources(
+	base trainingv1alpha1.WorkerResources,
+	override *trainingv1alpha1.WorkerResources,
+) trainingv1alpha1.WorkerResources {
+	out := *base.DeepCopy()
+	if override == nil {
+		return out
+	}
+	if override.GPUsPerWorker != nil {
+		out.GPUsPerWorker = new(*override.GPUsPerWorker)
+	}
+	if override.CPU != nil {
+		q := override.CPU.DeepCopy()
+		out.CPU = &q
+	}
+	if override.Memory != nil {
+		q := override.Memory.DeepCopy()
+		out.Memory = &q
+	}
+	if override.EphemeralStorage != nil {
+		q := override.EphemeralStorage.DeepCopy()
+		out.EphemeralStorage = &q
+	}
+	return out
+}
+
+// EffectiveWorkerResources materializes default CPU/Memory/GPUsPerWorker and optional
+// flavor EphemeralStorage so status reflects the exact compute shape rendered to pods.
+func EffectiveWorkerResources(
+	res trainingv1alpha1.WorkerResources,
+	flavor *FlavorShape,
+) *trainingv1alpha1.WorkerResources {
+	out := *res.DeepCopy()
+	gpus := out.EffectiveGPUsPerWorker()
+	if flavor != nil {
+		gpus = flavor.GPUs
+	}
+	out.GPUsPerWorker = new(gpus)
+	cpu := quantityOrDefault(out.CPU, defaultWorkerCPU)
+	out.CPU = &cpu
+	mem := quantityOrDefault(out.Memory, defaultWorkerMemory)
+	out.Memory = &mem
+	if out.EphemeralStorage == nil && flavor != nil && flavor.EphemeralStorage != "" {
+		if qty, err := resource.ParseQuantity(flavor.EphemeralStorage); err == nil && qty.Sign() > 0 {
+			out.EphemeralStorage = &qty
+		}
+	}
+	return &out
 }
 
 func mergeNodeSelectors(base, override map[string]string) map[string]string {

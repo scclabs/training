@@ -152,14 +152,15 @@ func TestInstanceTypeRefSeedsWorkerShape(t *testing.T) {
 	if got.Status.InstanceType != testFlavorName {
 		t.Fatalf("status.instanceType = %q", got.Status.InstanceType)
 	}
-	if got.Status.Resources == nil || got.Status.Resources.GPUsPerWorker != 8 ||
-		got.Status.Resources.CPU != "64" || got.Status.Resources.Memory != testFlavorMem512 {
+	if got.Status.Resources == nil || got.Status.Resources.EffectiveGPUsPerWorker() != 8 ||
+		got.Status.Resources.CPU == nil || got.Status.Resources.CPU.String() != "64" ||
+		got.Status.Resources.Memory == nil || got.Status.Resources.Memory.String() != testFlavorMem512 {
 		t.Fatalf("status.resources = %+v, want resolved 64C/512Gi/8GPU", got.Status.Resources)
 	}
 	if got.Status.GPUType != testFlavorH100 {
 		t.Fatalf("status.gpuType = %q, want %s", got.Status.GPUType, testFlavorH100)
 	}
-	if got.Spec.Resources.CPU != "4" || got.Spec.Resources.GPUsPerWorker != 1 {
+	if got.Spec.Resources.CPU == nil || got.Spec.Resources.CPU.String() != "4" || got.Spec.Resources.EffectiveGPUsPerWorker() != 1 {
 		t.Fatalf("stored spec = %+v, want the user's bytes untouched", got.Spec.Resources)
 	}
 	if got.Status.Phase != trainingv1alpha1.PhaseStarting && got.Status.Phase != trainingv1alpha1.PhaseQueued {
@@ -188,7 +189,7 @@ func TestInstanceTypeRefCPUOnlyOverridesDefaultGPU(t *testing.T) {
 		t.Fatalf("cpu request = %q, want 16", got)
 	}
 	got := getTask(t, c, tk.Name)
-	if got.Status.Resources == nil || got.Status.Resources.GPUsPerWorker != 0 {
+	if got.Status.Resources == nil || got.Status.Resources.EffectiveGPUsPerWorker() != 0 {
 		t.Fatalf("status.resources = %+v, want gpusPerWorker=0", got.Status.Resources)
 	}
 }
@@ -292,7 +293,7 @@ func TestWorkspaceDefaultInstanceTypeAndQueuePriority(t *testing.T) {
 
 	tk := freshTask("default-it", 1, 0)
 	tk.Labels = map[string]string{render.QueueNameLabel: "reserved"}
-	tk.Spec.Resources = trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "1", Memory: testMem1Gi}
+	tk.Spec.Resources = trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: qtyPtr("1"), Memory: qtyPtr(testMem1Gi)}
 
 	r, c := newReconciler(t, tk, testWorkspace(defaultIT), pinnedCPUFlavor(defaultIT, pinnedHost))
 	r.GuaranteedPriorityClass = testPriorityOnDemand
@@ -333,7 +334,8 @@ func TestWorkspaceDefaultInstanceTypeAndQueuePriority(t *testing.T) {
 	if got.Spec.InstanceTypeRef != "" {
 		t.Fatalf("stored spec.instanceTypeRef mutated to %q, want empty", got.Spec.InstanceTypeRef)
 	}
-	if got.Status.InstanceType != defaultIT || got.Status.Resources == nil || got.Status.Resources.CPU != "2" {
+	if got.Status.InstanceType != defaultIT || got.Status.Resources == nil ||
+		got.Status.Resources.CPU == nil || got.Status.Resources.CPU.String() != "2" {
 		t.Fatalf("status = %+v, want resolved defaultInstanceType %s", got.Status, defaultIT)
 	}
 	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionInstanceTypeReady)
@@ -347,12 +349,13 @@ func TestWorkspaceDefaultInstanceTypeMultiRoleFallback(t *testing.T) {
 	const pinnedHost = "gn-10-243-145-103"
 
 	tk := freshTask("multirole-default-it", 1, 0)
+	tk.Spec.Workers = nil
 	tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{
 			Name:      testRoleLeader,
 			Replicas:  1,
 			Command:   []string{"echo leader"},
-			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "1", Memory: testMem1Gi},
+			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: qtyPtr("1"), Memory: qtyPtr(testMem1Gi)},
 		},
 		{
 			Name:            testRoleCompute,
@@ -409,13 +412,13 @@ func TestAdmissionRejectionSurfacedInStatusAndRecovers(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "example/train:latest",
 			Command: []string{"echo hi"},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 			Resources: trainingv1alpha1.WorkerResources{
-				GPUsPerWorker: 0, CPU: "1", Memory: testMem1Gi,
+				GPUsPerWorker: new(int32(0)), CPU: qtyPtr("1"), Memory: qtyPtr(testMem1Gi),
 			},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{
-				QueueTimeoutSeconds: 3600,
+				QueueTimeoutSeconds: new(int64(3600)),
 			},
 		},
 	}
@@ -467,9 +470,9 @@ func TestAdmissionRejectionSurfacedInStatusAndRecovers(t *testing.T) {
 		!strings.Contains(got.Status.Message, "workspace.scclabs.dev/instance-type") {
 		t.Fatalf("status.message = %q, want admission rejection detail", got.Status.Message)
 	}
-	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionQueued)
+	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionAdmitted)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ConditionReasonAdmissionRejected {
-		t.Fatalf("Queued condition = %+v, want False/%s", cond, ConditionReasonAdmissionRejected)
+		t.Fatalf("Admitted condition = %+v, want False/%s", cond, ConditionReasonAdmissionRejected)
 	}
 
 	// One Warning event emitted; repeat reconcile suppresses duplicate events.

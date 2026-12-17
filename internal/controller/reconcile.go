@@ -46,25 +46,27 @@ import (
 )
 
 const (
-	// ConditionQueued reports admission state.
-	ConditionQueued = "Queued"
+	// ConditionAdmitted reports Kueue admission state (True = admitted, False = queued/rejected).
+	ConditionAdmitted = trainingv1alpha1.ConditionAdmitted
 	// ConditionWorkersReady reports whether all workers of the round are running.
-	ConditionWorkersReady = "WorkersReady"
+	ConditionWorkersReady = trainingv1alpha1.ConditionWorkersReady
 	// ConditionStopped reports the user-requested stop.
-	ConditionStopped = "Stopped"
+	ConditionStopped = trainingv1alpha1.ConditionStopped
 	// ConditionDebugHolding reports an active hold-on-failure inspection window.
-	ConditionDebugHolding = "DebugHolding"
+	ConditionDebugHolding = trainingv1alpha1.ConditionDebugHolding
 	// ConditionSpecValid reports defense-in-depth spec validation state.
-	ConditionSpecValid = "SpecValid"
+	ConditionSpecValid = trainingv1alpha1.ConditionSpecValid
 	// ConditionInstanceTypeReady reports whether spec.instanceTypeRef resolved.
-	ConditionInstanceTypeReady = "InstanceTypeReady"
+	ConditionInstanceTypeReady = trainingv1alpha1.ConditionInstanceTypeReady
 	// ConditionModelMountsReady reports whether spec.modelMounts resolved.
-	ConditionModelMountsReady = "ModelMountsReady"
+	ConditionModelMountsReady = trainingv1alpha1.ConditionModelMountsReady
 
-	// ConditionReasonAdmitted / NotAdmitted / AdmissionRejected qualify ConditionQueued.
-	ConditionReasonAdmitted          = "Admitted"
-	ConditionReasonNotAdmitted       = "NotAdmitted"
-	ConditionReasonAdmissionRejected = "AdmissionRejected"
+	// ConditionReasonAdmitted / NotAdmitted / AdmissionRejected qualify ConditionAdmitted.
+	ConditionReasonAdmitted          = trainingv1alpha1.ConditionReasonAdmitted
+	ConditionReasonNotAdmitted       = trainingv1alpha1.ConditionReasonNotAdmitted
+	ConditionReasonAdmissionRejected = trainingv1alpha1.ConditionReasonAdmissionRejected
+
+	legacyConditionQueued = "Queued"
 
 	taskLabel  = render.TaskLabel
 	roundLabel = render.RoundLabel
@@ -137,7 +139,7 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	delta := &roundMetricDelta{}
 
 	if task.Spec.RunID != task.Status.RunID {
-		if err := r.beginRun(ctx, &task, now, delta); err != nil {
+		if err := r.beginRun(ctx, &task, delta); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -203,7 +205,6 @@ func (r *TrainTaskReconciler) applyResumeToken(task *trainingv1alpha1.TrainTask)
 func (r *TrainTaskReconciler) beginRun(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
-	now time.Time,
 	delta *roundMetricDelta,
 ) error {
 	oldRun := task.Status.RunID
@@ -227,9 +228,11 @@ func (r *TrainTaskReconciler) beginRun(
 	task.Status.LastFailureSummary = ""
 	task.Status.ExcludedNodes = slices.Clone(task.Spec.ExcludedNodes)
 	task.Status.ObservedResumeToken = strings.TrimSpace(task.Spec.ResumeToken)
+	task.Status.ObservedDebugReleaseToken = debugReleaseToken(task)
 	task.Status.MeteredSeconds = 0
 	task.Status.WorkerSummary = nil
 	task.Status.Endpoints = nil
+	task.Status.Roles = nil
 	task.Status.StartedAt = nil
 	task.Status.CompletionTime = nil
 	task.Status.SegmentStartedAt = nil
@@ -245,7 +248,7 @@ func (r *TrainTaskReconciler) beginRun(
 		task.Status.Phase = trainingv1alpha1.PhaseStopped
 		task.Status.Reason = trainingv1alpha1.ReasonUserStopped
 		task.Status.Message = "Stopped: created or started in suspended state"
-		task.Status.CompletionTime = timePtr(now)
+		task.Status.CompletionTime = nil
 		r.setCondition(task, ConditionStopped, metav1.ConditionTrue, "UserStopped", "stopped by the user")
 		r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, "Stopped", "task stopped by user")
 		return nil
@@ -406,6 +409,7 @@ func equalStatusStrings(a, b *trainingv1alpha1.TrainTaskStatus) bool {
 		a.StartingStep == b.StartingStep &&
 		a.LastFailureSummary == b.LastFailureSummary &&
 		a.ObservedResumeToken == b.ObservedResumeToken &&
+		a.ObservedDebugReleaseToken == b.ObservedDebugReleaseToken &&
 		a.InstanceType == b.InstanceType &&
 		a.GPUType == b.GPUType
 }
@@ -439,10 +443,27 @@ func equalStatusTimes(a, b *trainingv1alpha1.TrainTaskStatus) bool {
 func equalStatusComposites(a, b *trainingv1alpha1.TrainTaskStatus) bool {
 	return equalWorkerSummary(a.WorkerSummary, b.WorkerSummary) &&
 		equalWorkerResources(a.Resources, b.Resources) &&
+		equalRoleResourceSummaries(a.Roles, b.Roles) &&
 		slices.Equal(a.ExcludedNodes, b.ExcludedNodes) &&
 		slices.Equal(a.Endpoints, b.Endpoints) &&
 		slices.Equal(a.ModelMounts, b.ModelMounts) &&
 		equalConditions(a.Conditions, b.Conditions)
+}
+
+func equalRoleResourceSummaries(a, b []trainingv1alpha1.RoleResourceSummary) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			a[i].Replicas != b[i].Replicas ||
+			a[i].InstanceType != b[i].InstanceType ||
+			a[i].GPUType != b[i].GPUType ||
+			!equalWorkerResources(a[i].Resources, b[i].Resources) {
+			return false
+		}
+	}
+	return true
 }
 
 func equalTimePtr(a, b *metav1.Time) bool {
@@ -463,7 +484,23 @@ func equalWorkerResources(a, b *trainingv1alpha1.WorkerResources) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return *a == *b
+	return a.SemanticEqual(*b)
+}
+
+func debugReleaseToken(task *trainingv1alpha1.TrainTask) string {
+	if task == nil || task.Spec.Debug == nil {
+		return ""
+	}
+	return strings.TrimSpace(task.Spec.Debug.ReleaseToken)
+}
+
+func (r *TrainTaskReconciler) setAdmittedCondition(
+	task *trainingv1alpha1.TrainTask,
+	status metav1.ConditionStatus,
+	reason, message string,
+) {
+	meta.RemoveStatusCondition(&task.Status.Conditions, legacyConditionQueued)
+	r.setCondition(task, ConditionAdmitted, status, reason, message)
 }
 
 func (r *TrainTaskReconciler) now() time.Time {

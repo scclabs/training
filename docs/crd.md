@@ -153,42 +153,45 @@ spec:
 
 ### 平台保留环境变量
 
-以下变量由平台自动注入，禁止在 `spec.env` 中覆盖：`TASK_ID`、`RUN_ID`、`RESTART_COUNT`、`NNODES`、`NODE_RANK`、`MASTER_ADDR`、`MASTER_PORT`、`JOBSET_DNS_SUBDOMAIN`、`CHECKPOINT_DIR`、`ROLE_NAME`、`ROLE_INDEX`、`ROLE_REPLICAS`、`TOTAL_WORKERS`、`LEADER_ADDR` 及 `PET_*`。
+以下变量由平台自动注入，禁止在 `spec.env` 中覆盖：`TASK_ID`、`RUN_ID`、`RESTART_COUNT`、`NNODES`、`NODE_RANK`、`MASTER_ADDR`、`MASTER_PORT`、`JOBSET_DNS_SUBDOMAIN`、`CHECKPOINT_DIR`、`ROLE_NAME`、`ROLE_INDEX`、`ROLE_REPLICAS`、`ROLE_LEADER_ADDR`、`TOTAL_WORKERS`、`LEADER_ADDR` 及 `PET_*`。
+
+> 多角色拓扑下：`MASTER_ADDR` / `PET_MASTER_ADDR` / `LEADER_ADDR` 指向首个角色（`roles[0]`）的 rank-0（适用于 Ray Head / MPI Launcher）；若需要在某个多副本角色内部独立启动 `torchrun`，请使用该角色自身的 `ROLE_LEADER_ADDR`、`ROLE_REPLICAS` 与 `ROLE_INDEX`。角色名禁止与保留变量前缀碰撞（`role`、`pet`、`pet-*`）。
 
 可由用户在 `spec.env` 覆盖的默认协调变量：`TORCH_NCCL_ASYNC_ERROR_HANDLING=1`（AMD/Ascend 自动切换对应变量）及多角色 `<ROLE>_HOST` / `<ROLE>_REPLICAS`。
 
 ## CRD 字段参考
 
-### `TrainTask` (`training.scclabs.dev/v1alpha1`, Namespaced)
+### `TrainTask` (`training.scclabs.dev/v1alpha1`, Namespaced, shortName: `tt`)
 
 **`spec` 主要字段**：
 
 | 字段 | 类型 | 默认 | 约束 / 说明 |
 | --- | --- | --- | --- |
-| `completionPolicy` | enum | `All` | `All`（所有角色退出 0）或 `Leader`（首个角色退出 0 即成功） |
+| `completionPolicy` | enum | `All` | `All`（所有角色退出 0）或 `Leader`（首个角色退出 0 即成功）；亦可通过 `roles[].completionRequired` 指定任意成功角色子集（与 `Leader` 互斥） |
 | `capacityType` | enum | `Guaranteed` | `Guaranteed` / `Spot`，用于 Kueue 优先级、Spot 容忍与标签标注 |
-| `image` / `command` | string / []string | 单角色必填 | 多角色时可作为默认值，或由每个 `role` 单独指定 |
+| `image` | string | 单角色必填 | 默认容器镜像；多角色时可由每个 `role` 单独覆盖 |
+| `command` / `script` | []string / string | 单角色二选一 | 两者互斥；`command` 元素按换行拼接经 POSIX shell 执行（非 K8s argv，多行脚本推荐 `script`）；多角色时可按 `role` 覆盖 |
 | `imagePullPolicy` | enum | — | `Always` / `IfNotPresent` / `Never`（同 `runID` 内冻结） |
 | `podAnnotations` | map[string]string | — | 自定义 worker Pod 注解（最多 32 项，禁止 `kueue.x-k8s.io/` 与 `training.scclabs.dev/` 保留前缀，同 `runID` 内冻结） |
-| `workers` | int32 | `1` | `1–256`（单角色静态规模） |
-| `roles` | []RoleSpec | — | 最多 8 个异构角色（与单角色 `workers` 分开使用） |
-| `resources` | WorkerResources | `{gpusPerWorker:1, cpu:"8", memory:"32Gi"}` | 每 worker 默认算力，可选 `ephemeralStorage`（如 `"50Gi"`），`/dev/shm` 按 `--shared-memory-ratio` 挂载 |
-| `gpuType` / `instanceTypeRef` | string | — | 节点 GPU 标签筛选或集群级 `InstanceType` 只读展开 |
-| `ports` | []ContainerPortSpec | — | 最多 16 个端口，`expose: true` 自动创建指向 Rank-0 的 ClusterIP Service |
-| `volumes` | []TrainTaskVolume | — | 与 DevBox 一致的统一卷列表（最多 32 项，每项一选一 `persistentVolumeClaim`/`secret`/`configMap`/`emptyDir`） |
-| `modelMounts` | []ModelMountSpec | — | 可选 `ModelCache` 只读挂载（需开启 `--enable-modelhub-integration=true`） |
-| `initContainers` / `sidecars` | []InitContainerSpec / []SidecarSpec | — | 最多各 4 个；`sidecars` 为 K8s 原生 Sidecar（`restartPolicy=Always`），支持 `leaderOnly` |
-| `debug` | *DebugSpec | — | `{retainOnFailureSeconds, release}`，失败保留现场（`release` 在同 `runID` 内可变） |
+| `workers` | *int32 | `1`（渲染默认） | `1–256`（单角色静态规模，配置 `roles` 时禁止设置） |
+| `roles` | []RoleSpec | — | 最多 8 个异构角色（支持 `script`、`workingDir`、`envFrom`、`completionRequired`、独立 `resources`/`instanceTypeRef`/`ports`） |
+| `resources` | WorkerResources | 渲染默认 `{gpusPerWorker:1, cpu:"8", memory:"32Gi"}` | 每 worker 算力（`resource.Quantity` 类型，支持数值/语义等价比对，未填项不向 `spec` 写假默认值；`ephemeralStorage` 可覆盖机型默认） |
+| `gpuType` / `instanceTypeRef` | string | — | 节点 GPU 标签筛选或集群级 `InstanceType` 只读展开（关闭 `--enable-workspace-integration` 时 Webhook 直接拒绝） |
+| `ports` | []ContainerPortSpec | — | 最多 16 个端口（多角色时改写至 `roles[].ports`）；支持 `appProtocol`（写入 `ServicePort.appProtocol` 与 endpoint scheme）及 `exposeTarget`（`Leader` 默认或 `All` 全副本负载均衡） |
+| `volumes` | []TrainTaskVolume | — | 与 DevBox 一致的统一卷列表（最多 32 项，每项一选一 `persistentVolumeClaim`/`secret`/`configMap`/`emptyDir`，禁止重复 `mountPath` 与内核保留路径，支持合法嵌套子挂载） |
+| `modelMounts` | []ModelMountSpec | — | 可选 `ModelCache` 只读挂载（关闭 `--enable-modelhub-integration` 时 Webhook 直接拒绝） |
+| `initContainers` / `sidecars` | []InitContainerSpec / []SidecarSpec | — | 最多各 4 个；`sidecars` 为 K8s 原生 Sidecar（`restartPolicy=Always`），`cpu`/`memory` 为 `resource.Quantity`，支持 `leaderOnly` 或 `roles[]` 定向绑定 |
+| `debug` | *DebugSpec | — | `{retainOnFailureSeconds, releaseToken, release}`，失败保留现场；推荐边沿触发 `releaseToken` 提前释放单轮（兼容旧 `release`，同 `runID` 内可变） |
 | `topology` | *TopologySpec | — | `{required\|preferred}`（Kueue TAS / `podAffinity`） |
 | `checkpoint` | *CheckpointSpec | — | `{dir, preStopCommand}`，注入 `CHECKPOINT_DIR` 并默认提升宽限期至 `120s` |
 | `rdma` | *bool | 继承 | 单一优先级：`spec.rdma` > `InstanceType.rdma` > 独立多机 ≥8 卡自动开启 |
-| `faultTolerance` | FaultTolerance | — | `autoRestart`、`maxRestarts`(10)、`maxPreemptions`(40)、`maxNodeFailures`(20)、`queueTimeoutSeconds`(86400)、`maxRuntimeSeconds`(604800) |
-| `excludedNodes` | []string | — | 声明式人工排除节点（同 `runID` 内可变）；命中活跃 worker 时上报 `NodeReport(source=user)` 并重排 |
+| `faultTolerance` | FaultTolerance | — | 指针语义保留显式 `0`/`false`：`autoRestart`(true)、`maxRestarts`(10)、`maxPreemptions`(40)、`maxNodeFailures`(20)、`queueTimeoutSeconds`(86400，`0` 不限时)、`maxRuntimeSeconds`(604800，`0` 不限时) |
+| `excludedNodes` | []string | — | 声明式人工排除节点（`+listType=set`，同 `runID` 内可变）；命中活跃 worker 时上报 `NodeReport(source=user)` 并重排 |
 | `resumeToken` | string | — | 声明式从终态继续运行（同 `runID` 内可变），保留累计控制面计时并重置预算 |
-| `suspend` | bool | `false` | 暂停/恢复任务 |
+| `suspend` | bool | `false` | 暂停/恢复任务（暂停不写 `completionTime`，不受 `deleteFinishedTasksAfterSeconds` GC 误删） |
 | `runID` | int32 | `1` | `>= 1`，单调不减；递增时解锁全部冻结字段并重新开跑 |
 
-**`status` 关键字段（O(1) 常数空间）**：`phase`（含 `DebugHolding`）、`startingStep`、`message`、`reason`、`runID`、`round`、`startedRound`、`resolvedTotalGPUs`、`workerSummary`（`{total, pending, running, ready, succeeded, failed}`）、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`debugHoldUntil`、`endpoints[]`、`meteredSeconds`（控制面累计运行秒数，用于 `maxRuntimeSeconds`）、`instanceType`、`modelMounts[]`、`conditions[]`。
+**`status` 关键字段（O(1) 常数空间）**：`phase`（含 `DebugHolding`）、`startingStep`、`message`、`reason`、`runID`、`round`、`startedRound`、`resolvedTotalGPUs`、`workerSummary`（`{total, pending, running, ready, succeeded, failed}`）、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`observedDebugReleaseToken`、`debugHoldUntil`、`endpoints[]`、`meteredSeconds`（控制面累计运行秒数，用于 `maxRuntimeSeconds`）、`instanceType`、`resources`（单角色）、`roles[]`（多角色有界 `<=8` 规格摘要）、`modelMounts[]`、`conditions[]`（`Admitted`、`WorkersReady`、`Stopped`、`DebugHolding`、`SpecValid`、`InstanceTypeReady`、`ModelMountsReady`）。
 
 ## v0.8.x → v0.9.0 迁移指南
 

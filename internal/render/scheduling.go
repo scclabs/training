@@ -138,7 +138,7 @@ func affinity(
 			LabelSelector: antiSelector,
 			TopologyKey:   HostnameLabel,
 		}
-		useSoft := (len(task.Spec.Roles) > 0 && rr.resources.GPUsPerWorker == 0) ||
+		useSoft := (len(task.Spec.Roles) > 0 && rr.resources.EffectiveGPUsPerWorker() == 0) ||
 			(queueEnabled && !useHostNetwork)
 		if useSoft {
 			a.PodAntiAffinity = &corev1.PodAntiAffinity{
@@ -201,13 +201,9 @@ func gpuLabel(opts Options) string {
 	return opts.GPULabel
 }
 
-func parseQuantityOrDefault(s string, fallback resource.Quantity) resource.Quantity {
-	if s == "" {
+func quantityOrDefault(q *resource.Quantity, fallback resource.Quantity) resource.Quantity {
+	if q == nil || q.Sign() <= 0 {
 		return fallback.DeepCopy()
 	}
-	q, err := resource.ParseQuantity(s)
-	if err != nil {
-		return fallback.DeepCopy()
-	}
-	return q
+	return q.DeepCopy()
 }

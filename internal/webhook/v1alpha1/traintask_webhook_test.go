@@ -22,9 +22,15 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
+
+func qtyPtr(s string) *resource.Quantity {
+	q := resource.MustParse(s)
+	return &q
+}
 
 const (
 	testMount      = "/data"
@@ -40,7 +46,7 @@ func mkTask() *trainingv1alpha1.TrainTask {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "busybox:1.36",
 			Command: []string{"echo hi"},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 		},
 	}
@@ -123,25 +129,27 @@ func TestCreateRejectsMountPathProblems(t *testing.T) {
 	}
 }
 
-func TestCreateRejectsOverlappingMounts(t *testing.T) {
+func TestCreateRejectsDuplicateAndAllowsNestedMounts(t *testing.T) {
 	w := &TrainTaskWebhook{}
+	// Exact duplicate mountPath must be rejected.
 	task := mkTask()
 	task.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
 		{Name: "a", MountPath: testMount, PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "a"}},
-		{Name: "b", MountPath: "/data/nested", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "b"}},
+		{Name: "b", MountPath: testMount, PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "b"}},
 	}
 	if _, err := w.ValidateCreate(context.Background(), task); err == nil {
-		t.Fatal("nested mounts must be rejected")
+		t.Fatal("duplicate mountPaths must be rejected")
 	}
 
-	// Sibling paths are fine.
+	// Nested sub-mounts (e.g. ConfigMap subPath under a workspace PVC) and sibling paths are valid.
 	task = mkTask()
 	task.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
 		{Name: "a", MountPath: testMount, PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "a"}},
-		{Name: "b", MountPath: "/data2", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "b"}},
+		{Name: "b", MountPath: "/data/nested", SubPath: "cfg.yaml", ConfigMap: &corev1.ConfigMapVolumeSource{Name: "cm"}},
+		{Name: "c", MountPath: "/data2", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "c"}},
 	}
 	if _, err := w.ValidateCreate(context.Background(), task); err != nil {
-		t.Fatalf("sibling mounts rejected: %v", err)
+		t.Fatalf("nested/sibling mounts rejected: %v", err)
 	}
 }
 
@@ -194,23 +202,23 @@ func TestUpdateAllowsStopAndContinue(t *testing.T) {
 
 func TestCreateRejectsInvalidQuantities(t *testing.T) {
 	w := &TrainTaskWebhook{}
-	for _, cpu := range []string{"0", "-1", "not-a-qty"} {
+	for _, cpu := range []string{"0", "-1"} {
 		tk := mkTask()
-		tk.Spec.Resources.CPU = cpu
+		tk.Spec.Resources.CPU = qtyPtr(cpu)
 		if _, err := w.ValidateCreate(context.Background(), tk); err == nil {
 			t.Fatalf("cpu %q must be rejected", cpu)
 		}
 	}
-	for _, mem := range []string{"0", "-1Gi", "64GB"} {
+	for _, mem := range []string{"0", "-1Gi"} {
 		tk := mkTask()
-		tk.Spec.Resources.Memory = mem
+		tk.Spec.Resources.Memory = qtyPtr(mem)
 		if _, err := w.ValidateCreate(context.Background(), tk); err == nil {
 			t.Fatalf("memory %q must be rejected", mem)
 		}
 	}
 	tk := mkTask()
-	tk.Spec.Resources.CPU = "4"
-	tk.Spec.Resources.Memory = "16Gi"
+	tk.Spec.Resources.CPU = qtyPtr("4")
+	tk.Spec.Resources.Memory = qtyPtr("16Gi")
 	if _, err := w.ValidateCreate(context.Background(), tk); err != nil {
 		t.Fatalf("valid resources rejected: %v", err)
 	}
@@ -262,8 +270,8 @@ func TestUpdateFreezesStructuralFieldsWithinARun(t *testing.T) {
 	oldTask := mkTask()
 
 	mutators := map[string]func(*trainingv1alpha1.TrainTask){
-		"workers":    func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Workers = 4 },
-		"resources":  func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Resources.GPUsPerWorker = 2 },
+		"workers":    func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Workers = new(int32(4)) },
+		"resources":  func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Resources.GPUsPerWorker = new(int32(2)) },
 		"gpuType":    func(tk *trainingv1alpha1.TrainTask) { tk.Spec.GPUType = "H100" },
 		"workingDir": func(tk *trainingv1alpha1.TrainTask) { tk.Spec.WorkingDir = "/app" },
 		"rdma":       func(tk *trainingv1alpha1.TrainTask) { tk.Spec.RDMA = new(true) },
@@ -299,8 +307,8 @@ func TestUpdateFreezesStructuralFieldsWithinARun(t *testing.T) {
 	newTask.Spec.Suspend = true
 	newTask.Spec.ResumeToken = "resume-1"
 	newTask.Spec.ExcludedNodes = []string{"gn-01"}
-	newTask.Spec.Debug.Release = true
-	newTask.Spec.FaultTolerance.MaxRestarts = 5
+	newTask.Spec.Debug.ReleaseToken = "rel-1"
+	newTask.Spec.FaultTolerance.MaxRestarts = new(int32(5))
 	ttl := int32(300)
 	newTask.Spec.TTLSecondsAfterFinished = &ttl
 	if _, err := w.ValidateUpdate(context.Background(), oldWithDebug, newTask); err != nil {
@@ -313,6 +321,7 @@ func TestValidateMultiRoleSidecarsPortsAndDebug(t *testing.T) {
 
 	// Valid multi-role + sidecar + volumes + debug.
 	okTask := mkTask()
+	okTask.Spec.Workers = nil
 	okTask.Spec.CompletionPolicy = trainingv1alpha1.CompletionPolicyLeader
 	okTask.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{Name: "head", Replicas: 1, Command: []string{"ray start --head"}, Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}}},

@@ -32,9 +32,9 @@ func TestIncrementalMetricsStore(t *testing.T) {
 		Name:      "t1",
 		Namespace: "ml",
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Workers:   2,
+			Workers:   new(int32(2)),
 			RunID:     1,
-			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: 8},
+			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(8))},
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:         trainingv1alpha1.PhaseRunning,
@@ -67,7 +67,7 @@ func TestStoreExcludedNodesDeduplicatesAcrossTasks(t *testing.T) {
 		return &trainingv1alpha1.TrainTask{
 			Name:      name,
 			Namespace: "ml",
-			Spec:      trainingv1alpha1.TrainTaskSpec{Workers: 1, RunID: 1},
+			Spec:      trainingv1alpha1.TrainTaskSpec{Workers: new(int32(1)), RunID: 1},
 			Status:    trainingv1alpha1.TrainTaskStatus{Phase: trainingv1alpha1.PhaseRunning, ExcludedNodes: excluded},
 		}
 	}
@@ -100,9 +100,9 @@ func BenchmarkMetricsStore10000Tasks(b *testing.B) {
 			Name:      fmt.Sprintf("task-%05d", i),
 			Namespace: fmt.Sprintf("ns-%02d", i%10),
 			Spec: trainingv1alpha1.TrainTaskSpec{
-				Workers:   1,
+				Workers:   new(int32(1)),
 				RunID:     1,
-				Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: 8},
+				Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(8))},
 			},
 			Status: trainingv1alpha1.TrainTaskStatus{
 				Phase:          trainingv1alpha1.PhaseSucceeded,
