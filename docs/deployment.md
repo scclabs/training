@@ -31,7 +31,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `controller.sharedMemoryRatio` | `0.5` | `/dev/shm` 占内存上限比例 |
 | `controller.workerServiceAccount` / `allowCustomServiceAccount` | `""` / `false` | worker Pod ServiceAccount 与任务级自定义开关 |
 | `controller.defaultQueueName` / `enforceDefaultQueue` | `""` / `false` | 全局默认 LocalQueue 及是否禁止 `queue-name=none` 跳过 |
-| `controller.allowHostNetwork` / `strictWorkerSecurity` | `true` / `true` | `hostNetwork` 许可与严格容器安全上下文 |
+| `controller.allowHostNetwork` / `allowRDMAIPCLock` / `allowPreflightInitDevices` / `strictWorkerSecurity` | `true` / `true` / `true` / `true` | `hostNetwork` 许可、RDMA `IPC_LOCK` 能力注入（PSA `baseline` 节点级 `RLIMIT_MEMLOCK` 集群设为 `false`）、预检 initContainer 设备申请（关闭或使用 `InstanceType` 时自动在主容器前置执行硬件预检）与严格容器安全上下文 |
 | `controller.enableTaskNetworkPolicy` | `false` | 单任务 NetworkPolicy（同任务互访 + 同命名空间及白名单命名空间暴露端口入站 + 拦截 AWS/GCP/Azure/阿里云/IPv6 云元数据出站） |
 | `controller.exposedPortIngressNamespaces` | `""` | 允许访问任务暴露端口的额外命名空间白名单（逗号分隔） |
 | `controller.passthroughLabelPrefixes` | `""` | 非 Kueue 标签透传白名单前缀（逗号分隔，如 `workspace.scclabs.dev/`） |
@@ -60,7 +60,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 - **Webhook 强一致与纵深防御**：默认 `webhook.failurePolicy: Fail` 覆盖 `TrainTask`；即使集群无 cert-manager 关闭 Webhook，控制器仍复用 `pkg/validation` 在调谐入口执行纵深校验。
 - **节点与跨组件权限**：对 `nodes` 仅只读（`get/list/watch`），开启 `enableNodeReporting` 后对 `nodereports` 仅 `create` 且写入前强制执行 `naming.RedactSecrets` 凭据脱敏；对 `services` 仅管理任务自身暴露端口的 ClusterIP Service 并在终态自动清理。
 - **凭据与网络安全**：`envFrom`、`configMounts` 与 `datasetMounts[].secretRef` 均由 kubelet / CSI 驱动在节点侧消费；内置预检（无 `customCommand`）不注入 `envFrom` 且对路径执行 POSIX 单引号转义；`TaskNetworkPolicy` 限制暴露端口仅同命名空间及白名单命名空间可访问，并阻断 `169.254.0.0/16`、`100.100.100.200/32`、`fd00:ec2::254/128` 与 `fe80::/10`。
-- **Worker 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]`（RDMA 保留 `IPC_LOCK`）与 `seccompProfile: RuntimeDefault`。
+- **Worker 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]`（RDMA 按 `allowRDMAIPCLock` 决定是否保留 `IPC_LOCK`，PSA `baseline` 集群可设 `false`）与 `seccompProfile: RuntimeDefault`。
 
 ## 可选联动独立组件 `scclabs/nodehealth`
 

@@ -112,6 +112,21 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 			tk.Spec.Roles = []trainingv1alpha1.RoleSpec{{Name: e2eRoleHead, Replicas: 1, Command: []string{e2eTestCmd}}}
 			tk.Spec.Elastic = &trainingv1alpha1.ElasticSpec{MinWorkers: 1, MaxWorkers: 2}
 		}},
+		{"reserved-pod-annotation-kueue", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.PodAnnotations = map[string]string{"kueue.x-k8s.io/podset-preferred-topology": "hack"}
+		}},
+		{"reserved-pod-annotation-training", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.PodAnnotations = map[string]string{"training.scclabs.dev/debug-hold": e2eValTrue}
+		}},
+		{"checkpoint-outside-writable-storage", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{{
+				ClaimName: "ro-pvc", MountPath: "/ckpt", ReadOnly: true,
+			}}
+			tk.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: "/ckpt/run1"}
+		}},
+		{"working-dir-traversal", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.WorkingDir = "/workspace/../../etc"
+		}},
 	}
 
 	for _, tc := range cases {
@@ -148,8 +163,33 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 	if err := e2eClient.Patch(testCtx(t), curGood, client.MergeFrom(origGood)); err != nil {
 		t.Fatalf("mutable spec.debug.release rejected: %v", err)
 	}
+	// Monotonic runID: advancing to 2 succeeds, decreasing back to 1 must be rejected.
+	curGood = getTask(t, ns, good.Name)
+	origGood = curGood.DeepCopy()
+	curGood.Spec.RunID = 2
+	if err := e2eClient.Patch(testCtx(t), curGood, client.MergeFrom(origGood)); err != nil {
+		t.Fatalf("incrementing spec.runID to 2 rejected: %v", err)
+	}
+	curGood = getTask(t, ns, good.Name)
+	origGood = curGood.DeepCopy()
+	curGood.Spec.RunID = 1
+	if err := e2eClient.Patch(testCtx(t), curGood, client.MergeFrom(origGood)); err == nil {
+		t.Fatal("expected decreasing spec.runID from 2 to 1 to be rejected")
+	}
 	// Clean up valid task.
 	_ = e2eClient.Delete(testCtx(t), good)
+
+	// Verify kubectl-training CLI negative paths return non-zero errors cleanly.
+	for _, cliArgs := range [][]string{
+		{"unknown-subcmd"},
+		{"stop"},
+		{"stop", "nonexistent-task", "-n", ns},
+		{"report-worker", "nonexistent-task", "not-an-int", "-n", ns},
+	} {
+		if _, err := runCLI(t, cliArgs...); err == nil {
+			t.Fatalf("expected kubectl-training %v to fail, but succeeded", cliArgs)
+		}
+	}
 
 	// Defense-in-depth without Webhook: controller rejects policy violation & creates zero workloads.
 	noWhNS := newTestNamespace(t, "defense")
@@ -442,10 +482,10 @@ func TestE2E_DependencyOutage_Timeout_Disconnect_And_Recovery(t *testing.T) {
 
 	// Supply missing InstanceType -> now waits on ModelCacheNotReady.
 	instType := makeInstanceType(itName, map[string]any{
-		"cpu":      "8",
-		"memory":   "32Gi",
-		"gpu":      int64(1),
-		"gpuModel": e2eGPUModel,
+		e2eKeyCPU:      "8",
+		e2eKeyMemory:   "32Gi",
+		e2eKeyGPU:      int64(1),
+		e2eKeyGPUModel: e2eGPUModel,
 	})
 	if err := e2eClient.Create(testCtx(t), instType); err != nil {
 		t.Fatalf("create delayed InstanceType: %v", err)
@@ -498,6 +538,31 @@ func TestE2E_DependencyOutage_Timeout_Disconnect_And_Recovery(t *testing.T) {
 	waitTaskPhase(t, ns, depTask.Name, trainingv1alpha1.PhaseRunning)
 	completeTrainJob(t, ns, dr2, true)
 	waitTaskPhase(t, ns, depTask.Name, trainingv1alpha1.PhaseSucceeded)
+
+	// --- D. Controller defense-in-depth MountPathConflict without Webhook ---
+	clashTask := &trainingv1alpha1.TrainTask{
+		Name:      "mc-mount-clash",
+		Namespace: ns,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:   e2eTestImage,
+			Command: []string{e2eTestCmd},
+			SharedStorage: []trainingv1alpha1.StorageMount{{
+				ClaimName: "data-pvc", MountPath: "/models",
+			}},
+			ModelMounts: []trainingv1alpha1.ModelMountSpec{{
+				ModelCache: mcName, MountPath: "/models/clash",
+			}},
+		},
+	}
+	if err := e2eClient.Create(testCtx(t), clashTask); err != nil {
+		t.Fatalf("create clashTask without webhook: %v", err)
+	}
+	waitFor(t, "controller MountPathConflict condition", func() (bool, error) {
+		cur := getTask(t, ns, clashTask.Name)
+		cond := meta.FindStatusCondition(cur.Status.Conditions, controller.ConditionModelMountsReady)
+		return cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "MountPathConflict", nil
+	})
+	assertNoTaskRoundWorkloads(t, ns, clashTask.Name)
 }
 
 // TestE2E_ProcessRestartRecovery_HardKill verifies true process crash recovery:
@@ -540,7 +605,7 @@ func TestE2E_ProcessRestartRecovery_HardKill(t *testing.T) {
 			},
 		}
 		if exposed {
-			tk.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "http", ContainerPort: 8080, Expose: true}}
+			tk.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}}
 		}
 		if err := e2eClient.Create(testCtx(t), tk); err != nil {
 			t.Fatalf("create %s: %v", name, err)
@@ -723,7 +788,7 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 			Image:   e2eTestImage,
 			Command: []string{e2eTestCmd},
 			Workers: 1,
-			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: "http", ContainerPort: 8080, Expose: true}},
+			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), abrupt); err != nil {
@@ -776,4 +841,60 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		}
 		return true, nil
 	})
+
+	// --- D. Abrupt suspend during DebugHolding clears DebugHolding condition & deletes all resources ---
+	holdStop := &trainingv1alpha1.TrainTask{
+		Name:      "suspend-in-debughold",
+		Namespace: ns,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:   e2eTestImage,
+			Command: []string{"exit 1"},
+			Workers: 1,
+			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			Debug:   &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
+		},
+	}
+	if err := e2eClient.Create(testCtx(t), holdStop); err != nil {
+		t.Fatalf("create holdStop task: %v", err)
+	}
+	hR1 := render.Names(holdStop.Name, render.Round{RunID: 1, Round: 1})
+	hTJ := waitTrainJob(t, ns, hR1)
+	hJS := ensureBackingJobSet(t, hTJ)
+	st := time.Now().Add(-10 * time.Second)
+	upsertWorkerPod(t, podSpecInput{
+		ns: ns, taskName: holdStop.Name, roundName: hR1, runID: 1, round: 1,
+		index: 0, nodeName: e2eNode0, jobSetUID: hJS.UID, debugHold: true,
+		status: runningReadyPodStatus(st),
+	})
+	waitTaskPhase(t, ns, holdStop.Name, trainingv1alpha1.PhaseRunning)
+	mt := metav1.NewTime(st)
+	upsertWorkerPod(t, podSpecInput{
+		ns: ns, taskName: holdStop.Name, roundName: hR1, runID: 1, round: 1,
+		index: 0, nodeName: e2eNode0, jobSetUID: hJS.UID, debugHold: true,
+		status: corev1.PodStatus{
+			Phase:     corev1.PodRunning,
+			StartTime: &mt,
+			Conditions: []corev1.PodCondition{{
+				Type: corev1.PodReady, Status: corev1.ConditionFalse,
+			}},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  render.NodeContainerName,
+				Ready: false,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: mt}},
+			}},
+		},
+	})
+	waitTaskPhase(t, ns, holdStop.Name, trainingv1alpha1.PhaseDebugHolding)
+	curH := getTask(t, ns, holdStop.Name)
+	origH := curH.DeepCopy()
+	curH.Spec.Suspend = true
+	if err := e2eClient.Patch(testCtx(t), curH, client.MergeFrom(origH)); err != nil {
+		t.Fatalf("suspend holdStop: %v", err)
+	}
+	stoppedH := waitTaskPhase(t, ns, holdStop.Name, trainingv1alpha1.PhaseStopped)
+	if meta.FindStatusCondition(stoppedH.Status.Conditions, controller.ConditionDebugHolding) != nil {
+		t.Fatal("DebugHolding condition must be removed when suspended")
+	}
+	assertNoTaskRoundWorkloads(t, ns, holdStop.Name)
+	assertNoTaskNetworkResources(t, ns, holdStop.Name)
 }

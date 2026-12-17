@@ -48,7 +48,13 @@ controller:
   enforceDefaultQueue: false
   # Allow worker pods to enable hostNetwork when RDMA mode is HostNetwork.
   allowHostNetwork: true
-  # Drop all container capabilities (preserving IPC_LOCK when RDMA is enabled) and
+  # Add IPC_LOCK capability to RDMA worker containers; set false on PSA baseline clusters
+  # where memlock is provided via node RLIMIT_MEMLOCK.
+  allowRDMAIPCLock: true
+  # Allow preflight initContainer to request GPU/RDMA devices; set false to run hardware
+  # preflight inside the main worker container (automatic for InstanceType-backed tasks).
+  allowPreflightInitDevices: true
+  # Drop all container capabilities (preserving IPC_LOCK when RDMA is enabled and allowed) and
   # set allowPrivilegeEscalation=false on worker containers.
   strictWorkerSecurity: true
   # Create a per-TrainTask NetworkPolicy restricting ingress and blocking metadata egress.

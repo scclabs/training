@@ -33,6 +33,8 @@ executionBackend: jobset
 shardCount: 4
 shardID: 2
 deleteFinishedTasksAfterSeconds: 3600
+allowRDMAIPCLock: false
+allowPreflightInitDevices: false
 `
 	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
 		t.Fatalf("write config file: %v", err)
@@ -60,6 +62,12 @@ deleteFinishedTasksAfterSeconds: 3600
 	}
 	if f.DeleteFinishedTasksAfterSeconds != 3600 {
 		t.Fatalf("DeleteFinishedTasksAfterSeconds = %d, want 3600", f.DeleteFinishedTasksAfterSeconds)
+	}
+	if f.AllowRDMAIPCLock {
+		t.Fatal("AllowRDMAIPCLock = true, want false from config")
+	}
+	if f.AllowPreflightInitDevices {
+		t.Fatal("AllowPreflightInitDevices = true, want false from config")
 	}
 
 	// Unknown keys in strict YAML must fail fast.
@@ -102,6 +110,8 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 	out, err := exec.Command(helmBin, "template", "tj", chartDir,
 		"--set", "podDisruptionBudget.enabled=true",
 		"--set", "controller.gpuUtilMetric=rocm_gpu_busy_percent",
+		"--set", "controller.allowRDMAIPCLock=false",
+		"--set", "controller.allowPreflightInitDevices=false",
 		"--set", "controller.configFile=/etc/training/config.yaml",
 		"--set", "extraVolumes[0].name=cfg",
 		"--set", "extraVolumes[0].configMap.name=training-cfg",
@@ -115,6 +125,8 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 	for _, want := range []string{
 		"kind: PodDisruptionBudget",
 		"--gpu-util-metric=rocm_gpu_busy_percent",
+		"--allow-rdma-ipc-lock=false",
+		"--allow-preflight-init-devices=false",
 		"--config=/etc/training/config.yaml",
 		"mountPath: /etc/training",
 	} {

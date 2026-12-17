@@ -455,7 +455,7 @@ func TestTelemetryProberBatchPromQLAndNoRedirectSSRF(t *testing.T) {
 		LogInactivitySeconds:     3600,
 		MinGPUUtilizationPercent: new(int32(10)),
 		GPUIdleDurationSeconds:   60,
-		Action:                   "Restart",
+		Action:                   testStallActionRestart,
 	}
 	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1

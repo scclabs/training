@@ -102,8 +102,8 @@ func (r *TrainTaskReconciler) roundPods(
 		if v, ok := p.Labels[render.RunIDLabel]; ok && v != wantRun {
 			continue
 		}
-		if currentJobSet != "" {
-			if v, ok := p.Labels[jobsetv1alpha2.JobSetUIDKey]; ok && v != string(currentJobSet) {
+		if v, ok := p.Labels[jobsetv1alpha2.JobSetUIDKey]; ok && v != "" {
+			if currentJobSet == "" || v != string(currentJobSet) {
 				continue
 			}
 		}

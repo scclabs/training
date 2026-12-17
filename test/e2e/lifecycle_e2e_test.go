@@ -28,6 +28,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -89,7 +90,7 @@ func TestE2E_CoreLifecycle_Kueue_StartingSteps_Metering_Metrics(t *testing.T) {
 			Resources: trainingv1alpha1.WorkerResources{
 				GPUsPerWorker: 2,
 				CPU:           "4",
-				Memory:        "16Gi",
+				Memory:        e2eMem16Gi,
 			},
 			PreflightCheck: &trainingv1alpha1.PreflightCheckSpec{Enabled: true},
 		},
@@ -165,11 +166,31 @@ func TestE2E_CoreLifecycle_Kueue_StartingSteps_Metering_Metrics(t *testing.T) {
 
 	assertStep(corev1.PodStatus{
 		Phase: corev1.PodPending,
+		ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  render.NodeContainerName,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePulling"}},
+		}},
+	}, trainingv1alpha1.StepPullingImage)
+
+	assertStep(corev1.PodStatus{
+		Phase: corev1.PodPending,
 		InitContainerStatuses: []corev1.ContainerStatus{{
 			Name:  render.PreflightContainerName,
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 		}},
 	}, trainingv1alpha1.StepPreflightCheck)
+
+	assertStep(corev1.PodStatus{
+		Phase: corev1.PodRunning,
+		Conditions: []corev1.PodCondition{{
+			Type: corev1.PodReady, Status: corev1.ConditionFalse,
+		}},
+		ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  render.NodeContainerName,
+			Ready: false,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}},
+	}, trainingv1alpha1.StepStartingContainers)
 
 	// 5. Transition both workers to Running & Ready -> PhaseRunning.
 	startTime := time.Now().Add(-3 * time.Second)
@@ -247,7 +268,7 @@ func TestE2E_MultiRole_LeaderCompletion_Sidecar_Endpoints_Cleanup(t *testing.T) 
 					Name:      e2eRoleWorker,
 					Replicas:  2,
 					Command:   []string{"ray start --address=${RAY_HEAD_ADDR} --block"},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "4", Memory: "16Gi"},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "4", Memory: e2eMem16Gi},
 				},
 			},
 			Sidecars: []trainingv1alpha1.SidecarSpec{{
@@ -348,7 +369,7 @@ func TestE2E_DeclarativeLifecycle_And_KubectlTrainingCLI(t *testing.T) {
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("4"),
-						corev1.ResourceMemory: resource.MustParse("8Gi"),
+						corev1.ResourceMemory: resource.MustParse(e2eMem8Gi),
 					},
 				},
 			}},
@@ -669,13 +690,13 @@ func TestE2E_SPIAdapters_InstanceType_ModelCache_And_JobSetBackend(t *testing.T)
 	// Seed InstanceType (cluster-scoped) and ModelCache (in allowlisted e2eModelSharedNS).
 	itName := fmt.Sprintf("h100-rdma-%d", e2eNSSeq.Add(1))
 	instType := makeInstanceType(itName, map[string]any{
-		"cpu":      "16",
-		"memory":   "64Gi",
-		"gpu":      int64(4),
-		"gpuModel": e2eGPUModel,
+		e2eKeyCPU:      "16",
+		e2eKeyMemory:   "64Gi",
+		e2eKeyGPU:      int64(4),
+		e2eKeyGPUModel: e2eGPUModel,
 		"rdma": map[string]any{
 			"mode":      "IB",
-			"resources": map[string]any{"rdma/hca": "2"},
+			"resources": map[string]any{e2eRDMAResource: "2"},
 			"env":       map[string]any{"NCCL_IB_DISABLE": "0"},
 		},
 	})
@@ -738,6 +759,26 @@ allowedModelNamespaces: %s
 		return cond != nil && cond.Status == metav1.ConditionFalse &&
 			cond.Reason == "CrossNamespaceModelMountForbidden", nil
 	})
+	assertNoTaskJobSets(t, ns, badTask.Name)
+
+	// 1b. ModelCache mountPath conflicting with sharedStorage must be rejected at admission by Webhook.
+	clashTask := &trainingv1alpha1.TrainTask{
+		Name: "clash-mc-task", Namespace: ns,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:   e2eTestImage,
+			Command: []string{e2eTestCmd},
+			SharedStorage: []trainingv1alpha1.StorageMount{{
+				ClaimName: "data-pvc", MountPath: "/models",
+			}},
+			ModelMounts: []trainingv1alpha1.ModelMountSpec{{
+				ModelCache: mcName, Namespace: e2eModelSharedNS, MountPath: "/models/qwen",
+			}},
+		},
+	}
+	if err := e2eClient.Create(testCtx(t), clashTask); err == nil || !apierrors.IsInvalid(err) {
+		t.Fatalf("expected Webhook Invalid rejection for overlapping modelMount/sharedStorage, got %v", err)
+	}
+	assertNoTaskJobSets(t, ns, clashTask.Name)
 
 	// 2. Valid SPI task runs directly on native JobSet backend (zero TrainJob created).
 	tk := &trainingv1alpha1.TrainTask{

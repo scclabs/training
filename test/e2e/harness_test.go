@@ -80,21 +80,32 @@ import (
 )
 
 const (
-	e2eDefaultTimeout = 25 * time.Second
-	e2ePollInterval   = 50 * time.Millisecond
-	e2eNode0          = "e2e-gpu-node-0"
-	e2eNode1          = "e2e-gpu-node-1"
-	e2eNode2          = "e2e-gpu-node-2"
-	e2eModelSharedNS  = "e2e-model-shared"
-	e2eDefaultQueue   = "e2e-default-q"
-	e2eTestImage      = "registry.local/train:v1"
-	e2eTestCmd        = "python train.py"
-	e2eGPUModel       = "NVIDIA-H100-80GB"
-	e2eRoleHead       = "head"
-	e2eRoleWorker     = "worker"
-	e2eEnvtestCtx     = "envtest"
-	e2eKeyNamespace   = "namespace"
-	e2eKeyPhase       = "phase"
+	e2eDefaultTimeout  = 25 * time.Second
+	e2ePollInterval    = 50 * time.Millisecond
+	e2eNode0           = "e2e-gpu-node-0"
+	e2eNode1           = "e2e-gpu-node-1"
+	e2eNode2           = "e2e-gpu-node-2"
+	e2eModelSharedNS   = "e2e-model-shared"
+	e2eDefaultQueue    = "e2e-default-q"
+	e2eTestImage       = "registry.local/train:v1"
+	e2eTestCmd         = "python train.py"
+	e2eGPUModel        = "NVIDIA-H100-80GB"
+	e2eRoleHead        = "head"
+	e2eRoleWorker      = "worker"
+	e2eEnvtestCtx      = "envtest"
+	e2eKeyNamespace    = "namespace"
+	e2eKeyPhase        = "phase"
+	e2eValTrue         = "true"
+	e2ePortHTTP        = "http"
+	e2eMem8Gi          = "8Gi"
+	e2eMem16Gi         = "16Gi"
+	e2eEnvLeaderAddr   = "LEADER_ADDR"
+	e2eEnvTotalWorkers = "TOTAL_WORKERS"
+	e2eKeyCPU          = "cpu"
+	e2eKeyMemory       = "memory"
+	e2eKeyGPU          = "gpu"
+	e2eKeyGPUModel     = "gpuModel"
+	e2eRDMAResource    = "rdma/hca"
 )
 
 var (
@@ -401,31 +412,40 @@ func (b *syncBuffer) String() string {
 }
 
 type managerOpts struct {
-	watchNamespaces          []string
-	configFile               string
-	enableWebhook            bool
-	webhookNamespace         string
-	enableLeaderElection     bool
-	leaderElectionNamespace  string
-	defaultQueueName         string
-	enforceDefaultQueue      bool
-	executionBackend         string
-	enableNetworkPolicy      bool
-	enableWorkspace          bool
-	enableModelHub           bool
-	allowedModelNamespaces   []string
-	enableNodeReporting      bool
-	prometheusURL            string
-	prometheusTokenFile      string
-	enablePerTaskMetrics     bool
-	defaultTTLSeconds        *int
-	deleteFinishedAfterSecs  *int
-	allowCustomSA            bool
-	datasetCSIDriver         string
-	spotPriorityClass        string
-	guaranteedPriorityClass  string
-	passthroughLabelPrefixes []string
-	extraArgs                []string
+	watchNamespaces           []string
+	configFile                string
+	enableWebhook             bool
+	webhookNamespace          string
+	enableLeaderElection      bool
+	leaderElectionNamespace   string
+	defaultQueueName          string
+	enforceDefaultQueue       bool
+	executionBackend          string
+	enableNetworkPolicy       bool
+	exposedPortIngressNS      []string
+	enableWorkspace           bool
+	enableModelHub            bool
+	allowedModelNamespaces    []string
+	enableNodeReporting       bool
+	prometheusURL             string
+	prometheusTokenFile       string
+	enablePerTaskMetrics      bool
+	defaultTTLSeconds         *int
+	deleteFinishedAfterSecs   *int
+	allowCustomSA             bool
+	allowHostNetwork          *bool
+	allowRDMAIPCLock          *bool
+	allowPreflightInitDevices *bool
+	compactWorkerStatus       bool
+	datasetCSIDriver          string
+	spotPriorityClass         string
+	guaranteedPriorityClass   string
+	passthroughLabelPrefixes  []string
+	unhealthyNodeConditions   []string
+	unhealthyNodeTaints       []string
+	shardCount                int
+	shardID                   int
+	extraArgs                 []string
 }
 
 type managerProcess struct {
@@ -439,61 +459,61 @@ type managerProcess struct {
 	stopped     atomic.Bool
 }
 
-func startManager(t *testing.T, opts managerOpts) *managerProcess {
-	t.Helper()
-	probePort := freeTCPPort(t)
-	metricsPort := freeTCPPort(t)
-	probeAddr := fmt.Sprintf("127.0.0.1:%d", probePort)
-	metricsAddr := fmt.Sprintf("127.0.0.1:%d", metricsPort)
-
+func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string {
 	args := []string{
 		"--health-probe-bind-address=" + probeAddr,
 		"--metrics-bind-address=" + metricsAddr,
 		"--metrics-secure=false",
+		fmt.Sprintf("--leader-elect=%t", opts.enableLeaderElection),
 	}
-	if opts.configFile != "" {
-		args = append(args, "--config="+opts.configFile)
+	for _, pair := range []struct{ flag, val string }{
+		{"--config", opts.configFile},
+		{"--watch-namespaces", strings.Join(opts.watchNamespaces, ",")},
+		{"--default-queue-name", opts.defaultQueueName},
+		{"--execution-backend", opts.executionBackend},
+		{"--exposed-port-ingress-namespaces", strings.Join(opts.exposedPortIngressNS, ",")},
+		{"--allowed-model-namespaces", strings.Join(opts.allowedModelNamespaces, ",")},
+		{"--prometheus-url", opts.prometheusURL},
+		{"--prometheus-bearer-token-file", opts.prometheusTokenFile},
+		{"--dataset-csi-driver", opts.datasetCSIDriver},
+		{"--spot-priority-class", opts.spotPriorityClass},
+		{"--guaranteed-priority-class", opts.guaranteedPriorityClass},
+		{"--passthrough-label-prefixes", strings.Join(opts.passthroughLabelPrefixes, ",")},
+		{"--unhealthy-node-conditions", strings.Join(opts.unhealthyNodeConditions, ",")},
+		{"--unhealthy-node-taints", strings.Join(opts.unhealthyNodeTaints, ",")},
+	} {
+		if pair.val != "" {
+			args = append(args, pair.flag+"="+pair.val)
+		}
 	}
-	if len(opts.watchNamespaces) > 0 {
-		args = append(args, "--watch-namespaces="+strings.Join(opts.watchNamespaces, ","))
+	for _, pair := range []struct {
+		flag string
+		on   bool
+	}{
+		{"--enforce-default-queue", opts.enforceDefaultQueue},
+		{"--enable-task-network-policy", opts.enableNetworkPolicy},
+		{"--enable-workspace-integration", opts.enableWorkspace},
+		{"--enable-modelhub-integration", opts.enableModelHub},
+		{"--enable-node-reporting", opts.enableNodeReporting},
+		{"--enable-per-task-metrics", opts.enablePerTaskMetrics},
+		{"--allow-custom-service-account", opts.allowCustomSA},
+		{"--compact-worker-status", opts.compactWorkerStatus},
+	} {
+		if pair.on {
+			args = append(args, pair.flag+"=true")
+		}
 	}
-	if opts.enableLeaderElection {
-		args = append(args, "--leader-elect=true")
-	} else {
-		args = append(args, "--leader-elect=false")
-	}
-	if opts.defaultQueueName != "" {
-		args = append(args, "--default-queue-name="+opts.defaultQueueName)
-	}
-	if opts.enforceDefaultQueue {
-		args = append(args, "--enforce-default-queue=true")
-	}
-	if opts.executionBackend != "" {
-		args = append(args, "--execution-backend="+opts.executionBackend)
-	}
-	if opts.enableNetworkPolicy {
-		args = append(args, "--enable-task-network-policy=true")
-	}
-	if opts.enableWorkspace {
-		args = append(args, "--enable-workspace-integration=true")
-	}
-	if opts.enableModelHub {
-		args = append(args, "--enable-modelhub-integration=true")
-	}
-	if len(opts.allowedModelNamespaces) > 0 {
-		args = append(args, "--allowed-model-namespaces="+strings.Join(opts.allowedModelNamespaces, ","))
-	}
-	if opts.enableNodeReporting {
-		args = append(args, "--enable-node-reporting=true")
-	}
-	if opts.prometheusURL != "" {
-		args = append(args, "--prometheus-url="+opts.prometheusURL)
-	}
-	if opts.prometheusTokenFile != "" {
-		args = append(args, "--prometheus-bearer-token-file="+opts.prometheusTokenFile)
-	}
-	if opts.enablePerTaskMetrics {
-		args = append(args, "--enable-per-task-metrics=true")
+	for _, pair := range []struct {
+		flag string
+		val  *bool
+	}{
+		{"--allow-host-network", opts.allowHostNetwork},
+		{"--allow-rdma-ipc-lock", opts.allowRDMAIPCLock},
+		{"--allow-preflight-init-devices", opts.allowPreflightInitDevices},
+	} {
+		if pair.val != nil {
+			args = append(args, fmt.Sprintf("%s=%t", pair.flag, *pair.val))
+		}
 	}
 	if opts.defaultTTLSeconds != nil {
 		args = append(args, "--default-ttl-seconds-after-finished="+strconv.Itoa(*opts.defaultTTLSeconds))
@@ -501,21 +521,23 @@ func startManager(t *testing.T, opts managerOpts) *managerProcess {
 	if opts.deleteFinishedAfterSecs != nil {
 		args = append(args, "--delete-finished-tasks-after-seconds="+strconv.Itoa(*opts.deleteFinishedAfterSecs))
 	}
-	if opts.allowCustomSA {
-		args = append(args, "--allow-custom-service-account=true")
+	if opts.shardCount > 1 {
+		args = append(args,
+			"--shard-count="+strconv.Itoa(opts.shardCount),
+			"--shard-id="+strconv.Itoa(opts.shardID),
+		)
 	}
-	if opts.datasetCSIDriver != "" {
-		args = append(args, "--dataset-csi-driver="+opts.datasetCSIDriver)
-	}
-	if opts.spotPriorityClass != "" {
-		args = append(args, "--spot-priority-class="+opts.spotPriorityClass)
-	}
-	if opts.guaranteedPriorityClass != "" {
-		args = append(args, "--guaranteed-priority-class="+opts.guaranteedPriorityClass)
-	}
-	if len(opts.passthroughLabelPrefixes) > 0 {
-		args = append(args, "--passthrough-label-prefixes="+strings.Join(opts.passthroughLabelPrefixes, ","))
-	}
+	return args
+}
+
+func startManager(t *testing.T, opts managerOpts) *managerProcess {
+	t.Helper()
+	probePort := freeTCPPort(t)
+	metricsPort := freeTCPPort(t)
+	probeAddr := fmt.Sprintf("127.0.0.1:%d", probePort)
+	metricsAddr := fmt.Sprintf("127.0.0.1:%d", metricsPort)
+
+	args := buildManagerArgs(opts, probeAddr, metricsAddr)
 
 	var webhookPort int
 	var caPEM []byte
@@ -793,6 +815,117 @@ func waitJobSet(t *testing.T, ns, name string) *jobsetv1alpha2.JobSet {
 	return &js
 }
 
+func waitTrainingRuntime(t *testing.T, ns, name string) *trainerv1alpha1.TrainingRuntime {
+	t.Helper()
+	var rt trainerv1alpha1.TrainingRuntime
+	waitFor(t, fmt.Sprintf("TrainingRuntime %s/%s", ns, name), func() (bool, error) {
+		err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: name}, &rt)
+		return err == nil, err
+	})
+	return &rt
+}
+
+func createTestNode(t *testing.T, prefix string) string {
+	t.Helper()
+	name := fmt.Sprintf("e2e-node-%s-%d", prefix, e2eNSSeq.Add(1))
+	n := &corev1.Node{
+		Name: name,
+		Labels: map[string]string{
+			render.HostnameLabel: name,
+			render.GPULabel:      e2eGPUModel,
+		},
+	}
+	if err := e2eClient.Create(testCtx(t), n); err != nil {
+		t.Fatalf("create test node %s: %v", name, err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = e2eClient.Delete(ctx, &corev1.Node{Name: name})
+	})
+	var live corev1.Node
+	if err := e2eClient.Get(testCtx(t), types.NamespacedName{Name: name}, &live); err != nil {
+		t.Fatalf("get test node %s: %v", name, err)
+	}
+	live.Status.Allocatable = corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("64"),
+		corev1.ResourceMemory: resource.MustParse("512Gi"),
+		render.GPUKey:         resource.MustParse("8"),
+	}
+	live.Status.Conditions = []corev1.NodeCondition{{
+		Type:   corev1.NodeReady,
+		Status: corev1.ConditionTrue,
+	}}
+	if err := e2eClient.Status().Update(testCtx(t), &live); err != nil {
+		t.Fatalf("update test node status %s: %v", name, err)
+	}
+	return name
+}
+
+func setNodeConditions(t *testing.T, nodeName string, conds []corev1.NodeCondition) {
+	t.Helper()
+	waitFor(t, fmt.Sprintf("update node %s conditions", nodeName), func() (bool, error) {
+		var live corev1.Node
+		if err := e2eClient.Get(testCtx(t), types.NamespacedName{Name: nodeName}, &live); err != nil {
+			return false, err
+		}
+		orig := live.DeepCopy()
+		live.Status.Conditions = conds
+		if err := e2eClient.Status().Patch(testCtx(t), &live, client.MergeFrom(orig)); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
+func setNodeTaints(t *testing.T, nodeName string, taints []corev1.Taint) {
+	t.Helper()
+	waitFor(t, fmt.Sprintf("update node %s taints", nodeName), func() (bool, error) {
+		var live corev1.Node
+		if err := e2eClient.Get(testCtx(t), types.NamespacedName{Name: nodeName}, &live); err != nil {
+			return false, err
+		}
+		orig := live.DeepCopy()
+		live.Spec.Taints = taints
+		if err := e2eClient.Patch(testCtx(t), &live, client.MergeFrom(orig)); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
+func setJobSetSuspend(t *testing.T, ns, name string, suspend bool) *jobsetv1alpha2.JobSet {
+	t.Helper()
+	var js jobsetv1alpha2.JobSet
+	waitFor(t, fmt.Sprintf("patch JobSet %s/%s suspend=%v", ns, name, suspend), func() (bool, error) {
+		if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: name}, &js); err != nil {
+			return false, err
+		}
+		orig := js.DeepCopy()
+		js.Spec.Suspend = new(suspend)
+		if err := e2eClient.Patch(testCtx(t), &js, client.MergeFrom(orig)); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+	return &js
+}
+
+func cleanupNodeReportsForTask(t *testing.T, taskName string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var nr unstructured.UnstructuredList
+		nr.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
+		if err := e2eClient.List(ctx, &nr, client.MatchingLabels{render.TaskLabel: taskName}); err == nil {
+			for i := range nr.Items {
+				_ = e2eClient.Delete(ctx, &nr.Items[i])
+			}
+		}
+	})
+}
+
 func setTrainJobSuspend(t *testing.T, ns, name string, suspend bool) *trainerv1alpha1.TrainJob {
 	t.Helper()
 	var tj trainerv1alpha1.TrainJob
@@ -864,16 +997,13 @@ func completeJobSet(t *testing.T, ns, name string, succeeded bool) {
 	})
 }
 
-// ensureBackingJobSet mimics Trainer creating a JobSet owned by TrainJob.
+// ensureBackingJobSet mimics Kubeflow Trainer v2 creating a JobSet owned by TrainJob
+// (with no managed-by label on JobSet.metadata so cache filtering regressions are caught).
 func ensureBackingJobSet(t *testing.T, tj *trainerv1alpha1.TrainJob) *jobsetv1alpha2.JobSet {
 	t.Helper()
 	js := &jobsetv1alpha2.JobSet{
 		Name:      tj.Name,
 		Namespace: tj.Namespace,
-		Labels: map[string]string{
-			render.TaskLabel:      tj.Labels[render.TaskLabel],
-			render.ManagedByLabel: render.ManagedByValue,
-		},
 		OwnerReferences: []metav1.OwnerReference{{
 			APIVersion: trainerv1alpha1.GroupVersion.String(),
 			Kind:       "TrainJob",
@@ -893,20 +1023,21 @@ func ensureBackingJobSet(t *testing.T, tj *trainerv1alpha1.TrainJob) *jobsetv1al
 }
 
 type podSpecInput struct {
-	ns        string
-	taskName  string
-	roundName string
-	runID     int32
-	round     int32
-	role      string
-	index     int
-	nodeName  string
-	jobSetUID types.UID
-	debugHold bool
-	status    corev1.PodStatus
+	ns         string
+	taskName   string
+	roundName  string
+	runID      int32
+	round      int32
+	role       string
+	index      int
+	nodeName   string
+	jobSetUID  types.UID
+	debugHold  bool
+	finalizers []string
+	status     corev1.PodStatus
 }
 
-func upsertWorkerPod(t *testing.T, in podSpecInput) {
+func upsertWorkerPod(t *testing.T, in podSpecInput) string {
 	t.Helper()
 	role := in.role
 	if role == "" {
@@ -917,7 +1048,7 @@ func upsertWorkerPod(t *testing.T, in podSpecInput) {
 		"batch.kubernetes.io/job-completion-index": strconv.Itoa(in.index),
 	}
 	if in.debugHold {
-		anns[render.DebugHoldAnnotation] = "true"
+		anns[render.DebugHoldAnnotation] = e2eValTrue
 	}
 	labels := map[string]string{
 		render.TaskLabel:                 in.taskName,
@@ -943,6 +1074,7 @@ func upsertWorkerPod(t *testing.T, in podSpecInput) {
 			Namespace:   in.ns,
 			Labels:      labels,
 			Annotations: anns,
+			Finalizers:  in.finalizers,
 			Spec: corev1.PodSpec{
 				NodeName: in.nodeName,
 				Containers: []corev1.Container{{
@@ -964,6 +1096,7 @@ func upsertWorkerPod(t *testing.T, in podSpecInput) {
 	if err := e2eClient.Status().Patch(testCtx(t), &existing, client.MergeFrom(orig)); err != nil {
 		t.Fatalf("patch worker pod status %s: %v", podName, err)
 	}
+	return podName
 }
 
 func runningReadyPodStatus(startTime time.Time) corev1.PodStatus {
@@ -1015,6 +1148,10 @@ func countListItems(list client.ObjectList) (int, error) {
 		return len(l.Items), nil
 	case *trainerv1alpha1.TrainingRuntimeList:
 		return len(l.Items), nil
+	case *jobsetv1alpha2.JobSetList:
+		return len(l.Items), nil
+	case *corev1.PodList:
+		return len(l.Items), nil
 	default:
 		return 0, fmt.Errorf("unsupported list type %T", list)
 	}
@@ -1030,6 +1167,12 @@ func assertNoTaskRoundWorkloads(t *testing.T, ns, taskName string) {
 	t.Helper()
 	assertZeroTaskObjects(t, fmt.Sprintf("cleanup round workloads for %s/%s", ns, taskName),
 		ns, taskName, &trainerv1alpha1.TrainJobList{}, &trainerv1alpha1.TrainingRuntimeList{})
+}
+
+func assertNoTaskJobSets(t *testing.T, ns, taskName string) {
+	t.Helper()
+	assertZeroTaskObjects(t, fmt.Sprintf("cleanup JobSets for %s/%s", ns, taskName),
+		ns, taskName, &jobsetv1alpha2.JobSetList{})
 }
 
 func makeInstanceType(name string, spec map[string]any) *unstructured.Unstructured {
@@ -1067,12 +1210,16 @@ type mockPromServer struct {
 	hits          atomic.Int64
 	expectedToken atomic.Value
 	mu            sync.RWMutex
-	podUtils      map[string]float64 // "ns/pod" -> util %
+	podUtils      map[string]float64   // "ns/pod" -> util % (direct namespace/pod)
+	exportedUtils map[string][]float64 // "ns/pod" -> multi-GPU series (exported_namespace/exported_pod)
 }
 
 func newMockPromServer(t *testing.T, bearerToken string) *mockPromServer {
 	t.Helper()
-	m := &mockPromServer{podUtils: map[string]float64{}}
+	m := &mockPromServer{
+		podUtils:      map[string]float64{},
+		exportedUtils: map[string][]float64{},
+	}
 	m.expectedToken.Store(bearerToken)
 	m.srv = httptest.NewServer(http.HandlerFunc(m.handle))
 	t.Cleanup(m.srv.Close)
@@ -1087,6 +1234,12 @@ func (m *mockPromServer) SetPodUtil(ns, pod string, pct float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.podUtils[ns+"/"+pod] = pct
+}
+
+func (m *mockPromServer) SetExportedPodUtils(ns, pod string, utils []float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.exportedUtils[ns+"/"+pod] = append([]float64(nil), utils...)
 }
 
 func (m *mockPromServer) Hits() int64 { return m.hits.Load() }
@@ -1115,13 +1268,27 @@ func (m *mockPromServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m.mu.RLock()
-	results := make([]map[string]any, 0, len(m.podUtils))
+	results := make([]map[string]any, 0, len(m.podUtils)+len(m.exportedUtils))
 	for k, v := range m.podUtils {
 		ns, pod, _ := strings.Cut(k, "/")
 		results = append(results, map[string]any{
 			"metric": map[string]string{e2eKeyNamespace: ns, "pod": pod},
 			"value":  []any{float64(time.Now().Unix()), fmt.Sprintf("%.1f", v)},
 		})
+	}
+	for k, vals := range m.exportedUtils {
+		ns, pod, _ := strings.Cut(k, "/")
+		for gpuIdx, v := range vals {
+			results = append(results, map[string]any{
+				"metric": map[string]string{
+					e2eKeyNamespace:      "gpu-operator",
+					"pod":                fmt.Sprintf("dcgm-exporter-%d", gpuIdx),
+					"exported_namespace": ns,
+					"exported_pod":       pod,
+				},
+				"value": []any{float64(time.Now().Unix()), fmt.Sprintf("%.1f", v)},
+			})
+		}
 	}
 	m.mu.RUnlock()
 

@@ -164,7 +164,8 @@ func TrainingRuntime(task *trainingv1alpha1.TrainTask, r Round, opts Options) *t
 		Spec: trainerv1alpha1.TrainingRuntimeSpec{
 			MLPolicy: mlPolicy,
 			Template: trainerv1alpha1.JobSetTemplateSpec{
-				Spec: jsSpec,
+				ObjectMeta: metav1.ObjectMeta{Labels: runtimeLabels},
+				Spec:       jsSpec,
 			},
 		},
 	}

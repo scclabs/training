@@ -256,7 +256,9 @@ func (p *PrometheusGPUReader) query(ctx context.Context, expr string) (*promQuer
 	return &parsed, nil
 }
 
-// MaxGPUUtilization queries max(<metric>{namespace=...,pod=~...}) via HTTP POST.
+// MaxGPUUtilization queries max GPU utilization for the target pods via HTTP POST,
+// matching both exported_namespace/exported_pod (default when Prometheus/vmagent scrapes
+// dcgm-exporter without honorLabels: true) and namespace/pod labels.
 func (p *PrometheusGPUReader) MaxGPUUtilization(ctx context.Context, namespace string, podNames []string) (float64, bool, error) {
 	if p == nil || strings.TrimSpace(p.BaseURL) == "" || len(podNames) == 0 {
 		return 0, false, nil
@@ -265,7 +267,10 @@ func (p *PrometheusGPUReader) MaxGPUUtilization(ctx context.Context, namespace s
 	for _, name := range podNames {
 		escaped = append(escaped, strings.ReplaceAll(name, ".", `\.`))
 	}
-	expr := fmt.Sprintf(`max(%s{namespace=%q,pod=~%q})`, p.metricName(), namespace, strings.Join(escaped, "|"))
+	pattern := strings.Join(escaped, "|")
+	metric := p.metricName()
+	expr := fmt.Sprintf(`max(%s{exported_namespace=%q,exported_pod=~%q} or %s{namespace=%q,pod=~%q})`,
+		metric, namespace, pattern, metric, namespace, pattern)
 	parsed, err := p.query(ctx, expr)
 	if err != nil || len(parsed.Data.Result) == 0 || len(parsed.Data.Result[0].Value) < 2 {
 		return 0, false, err
@@ -281,20 +286,24 @@ func (p *PrometheusGPUReader) MaxGPUUtilization(ctx context.Context, namespace s
 	return val, true, nil
 }
 
-// BatchPodGPUUtilization fetches per-pod max GPU utilization across the cluster in ONE query.
+// BatchPodGPUUtilization fetches per-pod max GPU utilization across the cluster in ONE query,
+// preferring exported_namespace/exported_pod (when scraped without honorLabels: true) and
+// falling back to namespace/pod.
 func (p *PrometheusGPUReader) BatchPodGPUUtilization(ctx context.Context) (map[string]float64, error) {
 	if p == nil || strings.TrimSpace(p.BaseURL) == "" {
 		return nil, nil
 	}
-	expr := fmt.Sprintf(`max by (namespace, pod) (%s)`, p.metricName())
+	expr := fmt.Sprintf(`max by (exported_namespace, exported_pod, namespace, pod) (%s)`, p.metricName())
 	parsed, err := p.query(ctx, expr)
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]float64, len(parsed.Data.Result))
 	for _, r := range parsed.Data.Result {
-		ns := r.Metric["namespace"]
-		pod := r.Metric["pod"]
+		ns, pod := r.Metric["exported_namespace"], r.Metric["exported_pod"]
+		if ns == "" || pod == "" {
+			ns, pod = r.Metric["namespace"], r.Metric["pod"]
+		}
 		if ns == "" || pod == "" || len(r.Value) < 2 {
 			continue
 		}
@@ -303,7 +312,10 @@ func (p *PrometheusGPUReader) BatchPodGPUUtilization(ctx context.Context) (map[s
 			continue
 		}
 		if val, err := strconv.ParseFloat(valStr, 64); err == nil {
-			out[ns+"/"+pod] = val
+			key := ns + "/" + pod
+			if prev, exists := out[key]; !exists || val > prev {
+				out[key] = val
+			}
 		}
 	}
 	return out, nil

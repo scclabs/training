@@ -113,7 +113,7 @@ func affinity(
 	r Round,
 	rr resolvedRole,
 	totalWorkers int32,
-	queueEnabled bool,
+	queueEnabled, useHostNetwork bool,
 ) *corev1.Affinity {
 	a := &corev1.Affinity{}
 	roundSelector := &metav1.LabelSelector{
@@ -125,9 +125,10 @@ func affinity(
 	}
 
 	// Anti-affinity spreads pods of the same role across distinct hosts when replicas > 1.
-	// Single-role and GPU multi-role workloads enforce hard anti-affinity; CPU-only
-	// multi-role workloads use soft anti-affinity (weight 100) so small dev clusters
-	// can co-locate CPU workers when a node is temporarily full.
+	// Standalone GPU workloads and hostNetwork RDMA pods enforce hard anti-affinity.
+	// Queued non-hostNetwork workloads and CPU-only multi-role workloads use soft
+	// anti-affinity (weight 100) so Kueue TAS hostname topology assignments (which pack
+	// sub-node GPU pods onto one host for locality) never deadlock against hard anti-affinity.
 	if rr.replicas > 1 {
 		antiSelector := roundSelector.DeepCopy()
 		if len(task.Spec.Roles) > 0 {
@@ -137,7 +138,9 @@ func affinity(
 			LabelSelector: antiSelector,
 			TopologyKey:   HostnameLabel,
 		}
-		if len(task.Spec.Roles) > 0 && rr.resources.GPUsPerWorker == 0 {
+		useSoft := (len(task.Spec.Roles) > 0 && rr.resources.GPUsPerWorker == 0) ||
+			(queueEnabled && !useHostNetwork)
+		if useSoft {
 			a.PodAntiAffinity = &corev1.PodAntiAffinity{
 				PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
 					Weight:          100,
