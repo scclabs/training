@@ -35,7 +35,6 @@ import (
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	ctrl "sigs.k8s.io/controller-runtime/pkg/reconcile"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
@@ -203,7 +202,6 @@ func buildBenchTaskClient(s *runtime.Scheme, objs []client.Object) *indexedCache
 		InstanceTypeIndexField: wrapWithIndex(ExtractInstanceTypeRef),
 		ModelCacheIndexField:   wrapWithIndex(ExtractModelCacheRefs),
 		WorkerNodeIndexField:   wrapWithIndex(ExtractActiveWorkerNodes),
-		GroupIndexField:        wrapWithIndex(ExtractGroupLabel),
 	}, objs)
 	return ic
 }
@@ -318,74 +316,6 @@ func BenchmarkRoundPods(b *testing.B) {
 				pods, err := r.roundPods(ctx, tk, "", round)
 				if err != nil || len(pods) != 2 {
 					b.Fatalf("pods=%d err=%v", len(pods), err)
-				}
-			}
-		})
-	}
-}
-
-func BenchmarkTrainTaskGroupReconcileSteadyState(b *testing.B) {
-	for _, n := range []int{100, 256} {
-		b.Run(fmt.Sprintf("Trials=%d", n), func(b *testing.B) {
-			s := benchScheme()
-			members := make([]trainingv1alpha1.TrainTaskGroupMember, n)
-			for i := range n {
-				members[i] = trainingv1alpha1.TrainTaskGroupMember{Name: fmt.Sprintf("m-%d", i)}
-			}
-			grp := &trainingv1alpha1.TrainTaskGroup{
-				Spec: trainingv1alpha1.TrainTaskGroupSpec{
-					Template: trainingv1alpha1.TrainTaskSpec{
-						Image:   "example/train:v1",
-						Command: []string{testTrainCommand},
-						Workers: 1,
-					},
-					Members: members,
-				},
-			}
-			grp.Name = "batch-grp"
-			grp.Namespace = testBenchNS
-			grp.UID = "uid-grp"
-			grp.Generation = 1
-			objs := []client.Object{grp}
-			for i := range n {
-				child := &trainingv1alpha1.TrainTask{
-					Spec: grp.Spec.Template,
-					Status: trainingv1alpha1.TrainTaskStatus{
-						Phase: trainingv1alpha1.PhaseRunning,
-					},
-				}
-				child.Name = fmt.Sprintf("batch-grp-m-%d", i)
-				child.Namespace = testBenchNS
-				child.Labels = map[string]string{GroupLabel: grp.Name}
-				child.OwnerReferences = []metav1.OwnerReference{{
-					APIVersion: trainingv1alpha1.GroupVersion.String(),
-					Kind:       "TrainTaskGroup",
-					Name:       grp.Name,
-					UID:        grp.UID,
-					Controller: new(true),
-				}}
-				objs = append(objs, child)
-			}
-			cl := withControllerIndexes(fake.NewClientBuilder().
-				WithScheme(s).
-				WithStatusSubresource(&trainingv1alpha1.TrainTaskGroup{}).
-				WithObjects(objs...)).
-				Build()
-			r := &TrainTaskGroupReconciler{Client: cl, Scheme: s}
-			var req ctrl.Request
-			req.Namespace = testBenchNS
-			req.Name = grp.Name
-			ctx := context.Background()
-			// Prime group status once.
-			if _, err := r.Reconcile(ctx, req); err != nil {
-				b.Fatal(err)
-			}
-
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				if _, err := r.Reconcile(ctx, req); err != nil {
-					b.Fatal(err)
 				}
 			}
 		})

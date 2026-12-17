@@ -63,15 +63,24 @@ delete_tasks() { k delete traintask "$@" --ignore-not-found --wait=false >/dev/n
 # objects still terminating from an earlier run make the operator observe a
 # round it did not start and charge it as a preemption.
 reset_namespace() {
-  k delete traintaskgroup --all --wait=true --timeout=120s >/dev/null 2>&1 || true
   k delete traintask --all --wait=true --timeout=180s >/dev/null 2>&1 || true
   local left
   for _ in $(seq 1 60); do
-    left=$(k get trainjob,jobset,job,pod,workloads.kueue.x-k8s.io --no-headers 2>/dev/null | wc -l | tr -d ' ')
-    [[ "$left" == 0 ]] && return 0
+    left=$(k get trainjob,trainingruntime,jobset,job,pod,svc,networkpolicy,workloads.kueue.x-k8s.io -l training.scclabs.dev/managed-by=training-controller --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    local pods
+    pods=$(k get trainjob,jobset,job,pod,workloads.kueue.x-k8s.io --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    [[ "$left" == 0 && "$pods" == 0 ]] && return 0
     sleep 5
   done
-  echo "  WARN namespace $NS still has $left objects after reset"
+  echo "  WARN namespace $NS still has leftover objects after reset"
+}
+
+assert_zero_orphans() {
+  local task=$1
+  wait_for 120 bash -c "
+    left=\$(kubectl -n '$NS' get trainjob,trainingruntime,jobset,pod,svc,networkpolicy -l 'training.scclabs.dev/task=$task' --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    [[ \"\$left\" == 0 ]]
+  "
 }
 
 selected() { [[ -z "$ONLY" || "$1" == "$ONLY" ]]; }
@@ -223,29 +232,67 @@ s10_elastic_spot() {
   kubectl delete nodereports.nodehealth.scclabs.dev -l "training.scclabs.dev/task=verify-elastic-spot" --ignore-not-found >/dev/null 2>&1 || true
 }
 
-s11_batch_group() {
-  echo "== 11 batch TrainTaskGroup override preservation + maxParallelism + failFast"
-  k apply -f "$V/11-batch-group.yaml" >/dev/null
-  if expect_group() {
-    local end=$((SECONDS + 300))
-    until [[ "$(k get traintaskgroup verify-batch-group -o jsonpath='{.status.phase}' 2>/dev/null || true)" == "Failed" ]]; do
-      ((SECONDS < end)) || return 1
-      sleep 3
-    done
-  }; expect_group; then
-    echo "  PASS verify-batch-group: Failed (failFast)"
-    check "m1 inherited autoRestart=false" test "$(field verify-batch-group-m1 '{.spec.faultTolerance.autoRestart}')" = false
-    check "m1 succeeded" has_phase verify-batch-group-m1 Succeeded
-    check "m2 failed" has_phase verify-batch-group-m2 Failed
-    check "m3 kept Stopped by failFast" has_phase verify-batch-group-m3 Stopped
-    local m3_started
-    m3_started=$(field verify-batch-group-m3 '{.status.startedAt}')
-    check "m3 never started" test -z "$m3_started"
-  else
-    echo "  FAIL verify-batch-group: did not reach Failed"
-    FAILS=$((FAILS + 1))
+s11_lifecycle_and_negative() {
+  echo "== 11 declarative suspend/resume/continue/rerun + invalid input rejection + zero-orphan cleanup"
+  # 1. Invalid inputs rejected by Webhook / CRD CEL.
+  check "reject reserved env TASK_ID" bash -c "! kubectl -n '$NS' apply -f - >/dev/null 2>&1 <<'EOF'
+apiVersion: training.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: verify-invalid-env
+spec:
+  image: busybox:1.36
+  command: ['echo hi']
+  workers: 1
+  resources: {gpusPerWorker: 0, cpu: '250m', memory: 256Mi}
+  env: [{name: TASK_ID, value: spoof}]
+EOF"
+  check "reject /dev/shm mount overlap" bash -c "! kubectl -n '$NS' apply -f - >/dev/null 2>&1 <<'EOF'
+apiVersion: training.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: verify-invalid-shm
+spec:
+  image: busybox:1.36
+  command: ['echo hi']
+  workers: 1
+  resources: {gpusPerWorker: 0, cpu: '250m', memory: 256Mi}
+  sharedStorage: [{claimName: p, mountPath: /dev/shm/x}]
+EOF"
+
+  # 2. Live suspend -> zero orphan workloads -> resume -> Succeeded -> continue -> rerun -> delete cleanup.
+  kubectl -n "$NS" apply -f - >/dev/null <<'EOF'
+apiVersion: training.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: verify-lifecycle
+spec:
+  image: busybox:1.36
+  command: ["if [ \"${RESTART_COUNT}\" = \"0\" ] && [ \"${RUN_ID}\" = \"1\" ]; then echo running-r1; sleep 180; fi; echo done-run-${RUN_ID}; sleep 2"]
+  workers: 1
+  resources: {gpusPerWorker: 0, cpu: "250m", memory: 256Mi}
+  ports: [{name: metrics, containerPort: 9090, expose: true}]
+  faultTolerance: {autoRestart: true, maxRestarts: 2, maxRuntimeSeconds: 300}
+EOF
+  if expect verify-lifecycle "Running round 1" 300 has_phase verify-lifecycle Running; then
+    k patch traintask verify-lifecycle --type=merge -p '{"spec":{"suspend":true}}' >/dev/null
+    if expect verify-lifecycle "Stopped after suspend" 180 has_phase verify-lifecycle Stopped; then
+      check "zero orphan resources while Stopped" assert_zero_orphans verify-lifecycle
+    fi
+    # Frozen field update rejected within same runID.
+    check "reject frozen image change in same runID" bash -c "! kubectl -n '$NS' patch traintask verify-lifecycle --type=merge -p '{\"spec\":{\"image\":\"busybox:1.37\"}}' >/dev/null 2>&1"
+    # Rerun (runID=2, suspend=false) unlocks image & runs cleanly to Succeeded.
+    k patch traintask verify-lifecycle --type=merge -p '{"spec":{"runID":2,"suspend":false}}' >/dev/null
+    if expect verify-lifecycle "Succeeded on runID=2" 300 has_phase verify-lifecycle Succeeded; then
+      check "runID = 2" test "$(field verify-lifecycle '{.status.runID}')" = 2
+      check "Service/NetworkPolicy cleaned on Succeeded" wait_for 120 bash -c "
+        left=\$(kubectl -n '$NS' get svc,networkpolicy -l 'training.scclabs.dev/task=verify-lifecycle' --no-headers 2>/dev/null | wc -l | tr -d ' ')
+        [[ \"\$left\" == 0 ]]
+      "
+    fi
   fi
-  k delete traintaskgroup verify-batch-group --ignore-not-found --wait=false >/dev/null
+  k delete traintask verify-lifecycle --wait=true --timeout=120s >/dev/null 2>&1 || true
+  check "zero orphan resources after delete" assert_zero_orphans verify-lifecycle
 }
 
 main() {
@@ -260,7 +307,7 @@ main() {
   selected 08 && { reset_namespace; s08_debug_hold; }
   selected 09 && { reset_namespace; s09_preflight; }
   selected 10 && { reset_namespace; s10_elastic_spot; }
-  selected 11 && { reset_namespace; s11_batch_group; }
+  selected 11 && { reset_namespace; s11_lifecycle_and_negative; }
   echo
   if ((FAILS > 0)); then
     echo "RESULT: $FAILS assertion(s) failed"

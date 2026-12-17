@@ -53,6 +53,7 @@ type roundMetricDelta struct {
 	taskTerminal      map[terminalKey]int
 	deletions         []render.Round
 	cleanupNetwork    bool
+	deleteTask        bool
 	events            []deferredEvent
 	queueWaits        []queueWaitObs
 	startups          []startupObs
@@ -64,6 +65,10 @@ func (d *roundMetricDelta) deferDelete(round render.Round) {
 
 func (d *roundMetricDelta) deferNetworkCleanup() {
 	d.cleanupNetwork = true
+}
+
+func (d *roundMetricDelta) deferDeleteTask() {
+	d.deleteTask = true
 }
 
 func (d *roundMetricDelta) deferEvent(eventType, reason, message string) {
@@ -127,6 +132,10 @@ func (r *TrainTaskReconciler) runDeferredDeletes(
 	if delta.cleanupNetwork {
 		r.cleanupTaskNetworkResources(ctx, task)
 		delta.cleanupNetwork = false
+	}
+	if delta.deleteTask {
+		delta.deleteTask = false
+		_ = r.Delete(ctx, task)
 	}
 }
 

@@ -31,9 +31,9 @@ import (
 )
 
 func (r *TrainTaskReconciler) maybeCleanupTTL(
-	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	now time.Time,
+	delta *roundMetricDelta,
 ) ctrl.Result {
 	if task.Status.CompletionTime == nil {
 		return ctrl.Result{}
@@ -53,10 +53,11 @@ func (r *TrainTaskReconciler) maybeCleanupTTL(
 				requeue = remaining
 			} else {
 				round := render.Round{RunID: task.Status.RunID, Round: task.Status.StartedRound}
-				r.deleteRound(ctx, task, round)
-				r.cleanupTaskNetworkResources(ctx, task)
+				task.Status.StartedRound = 0
 				task.Status.Endpoints = nil
-				r.event(task, "Normal", "TTLCleanup", fmt.Sprintf("cleaned up round %d resources after TTL", round.Round))
+				delta.deferDelete(round)
+				delta.deferNetworkCleanup()
+				delta.deferEvent("Normal", "TTLCleanup", fmt.Sprintf("cleaned up round %d resources after TTL", round.Round))
 			}
 		}
 	}
@@ -68,9 +69,8 @@ func (r *TrainTaskReconciler) maybeCleanupTTL(
 				requeue = remaining
 			}
 		} else {
-			if err := r.Delete(ctx, task); err == nil {
-				return ctrl.Result{}
-			}
+			delta.deferDeleteTask()
+			return ctrl.Result{}
 		}
 	}
 

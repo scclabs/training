@@ -323,7 +323,7 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 		}
 	}
 	if affectedRunning && !task.Status.Phase.IsTerminal() {
-		return true, r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonNodeFailure, "", delta)
+		return true, r.finishRound(task, round, now, trainingv1alpha1.ReasonNodeFailure, "", delta)
 	}
 	return false, ctrl.Result{}
 }

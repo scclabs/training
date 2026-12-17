@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestWorkerPodSecurityHardening(t *testing.T) {
@@ -130,18 +129,5 @@ func TestKueueAndWorkspaceMetadataSpoofingBlocked(t *testing.T) {
 	tjNoPrefix := TrainJob(tk, Round{RunID: 1, Round: 1}, Options{})
 	if _, ok := tjNoPrefix.Labels[testWorkspaceNameLabel]; ok {
 		t.Fatalf("unconfigured prefix label leaked onto TrainJob: %+v", tjNoPrefix.Labels)
-	}
-
-	// PropagateChildMetadata also enforces the same allowlist.
-	meta := &metav1.ObjectMeta{Labels: tk.Labels, Annotations: tk.Annotations}
-	childLabels, childAnns := PropagateChildMetadata(meta, map[string]string{"group": "g"}, "workspace.scclabs.dev/")
-	if _, ok := childLabels["kueue.x-k8s.io/prebuilt-workload-name"]; ok {
-		t.Fatalf("PropagateChildMetadata leaked prebuilt-workload-name: %+v", childLabels)
-	}
-	if _, ok := childLabels[LabelInstanceType]; ok {
-		t.Fatalf("PropagateChildMetadata leaked forged instance-type label: %+v", childLabels)
-	}
-	if _, ok := childAnns["kueue.x-k8s.io/parent-workload"]; ok {
-		t.Fatalf("PropagateChildMetadata leaked parent-workload annotation: %+v", childAnns)
 	}
 }

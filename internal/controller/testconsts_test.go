@@ -16,24 +16,10 @@ limitations under the License.
 
 package controller
 
-// Fixture literals shared by the TrainTaskGroup and BenchmarkSuite unit tests.
+// Fixture literals shared by controller unit tests and benchmarks.
 const (
 	testTrainTaskKind  = "TrainTask"
-	testWorkspaceLabel = "workspace.scclabs.dev/name"
-	testQueueName      = "gpu-q"
-	testPriorityHigh   = "high"
-	testNoteKey        = "note"
-	testInstanceType   = "gpu.h100.8x"
-	testSuiteName      = "nccl"
-	testBenchCommand   = "all_reduce_perf -b 1M"
 	testTrainCommand   = "python train.py"
-	testStepTaskW1     = "s-w1"
-	testEffBase        = "100.00"
-	testEff90          = "90.00"
-	testLR1e4          = "1e-4"
-	testLR1e3          = "1e-3"
-	testLR3e4          = "3e-4"
-	testPriorityKey    = "kueue.x-k8s.io/priority"
 	testHoldFinalizer  = "test/hold"
 	testUserPinnedNode = "user-pinned-1"
 )

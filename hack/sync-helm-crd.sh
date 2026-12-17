@@ -4,7 +4,6 @@ set -euo pipefail
 dst="charts/training/templates/crd.yaml"
 crds=(
   "config/crd/bases/training.scclabs.dev_traintasks.yaml:traintasks.training.scclabs.dev"
-  "config/crd/bases/training.scclabs.dev_traintaskgroups.yaml:traintaskgroups.training.scclabs.dev"
 )
 
 {

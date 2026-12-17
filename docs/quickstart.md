@@ -30,7 +30,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 ```bash
 kubectl -n training-system rollout status deploy/training
 kubectl -n training-system get lease training.scclabs.dev
-kubectl get crd traintasks.training.scclabs.dev traintaskgroups.training.scclabs.dev
+kubectl get crd traintasks.training.scclabs.dev
 ```
 
 ## 3. 第一个任务：CPU 冒烟

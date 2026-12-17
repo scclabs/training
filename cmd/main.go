@@ -50,7 +50,6 @@ import (
 	"github.com/scclabs/training/internal/metrics"
 	"github.com/scclabs/training/internal/render"
 	webhookv1alpha1 "github.com/scclabs/training/internal/webhook/v1alpha1"
-	"github.com/scclabs/training/pkg/validation"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -158,6 +157,7 @@ func main() {
 		HealthProbeBindAddress:        f.ProbeAddr,
 		LeaderElection:                f.EnableLeaderElection,
 		LeaderElectionID:              leaderID,
+		LeaderElectionNamespace:       strings.TrimSpace(os.Getenv("POD_NAMESPACE")),
 		LeaderElectionReleaseOnCancel: true,
 		Cache:                         cacheOpts,
 	})
@@ -306,28 +306,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	valOpts := validation.Options{
-		EnforceDefaultQueue:       enforceQueue,
-		AllowCustomServiceAccount: f.AllowCustomServiceAccount,
-		AllowedDatasetSchemes:     allowedSchemes,
-		RequireDatasetCSIDriver:   true,
-		DatasetCSIDriver:          datasetCSI,
-	}
-
-	if err := (&controller.TrainTaskGroupReconciler{
-		Client:                   mgr.GetClient(),
-		Scheme:                   mgr.GetScheme(),
-		PassthroughLabelPrefixes: passthroughPrefixes,
-		ValidationOptions:        valOpts,
-		MaxConcurrentReconciles:  f.ConcurrentGroupReconciles,
-		ShardCount:               f.ShardCount,
-		ShardID:                  f.ShardID,
-		GroupCreateQPS:           f.GroupCreateQPS,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "traintaskgroup")
-		os.Exit(1)
-	}
-
 	if f.EnableWebhook {
 		if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
 			EnforceDefaultQueue:       enforceQueue,
@@ -337,16 +315,6 @@ func main() {
 			DatasetCSIDriver:          datasetCSI,
 		}); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "TrainTask")
-			os.Exit(1)
-		}
-		if err := webhookv1alpha1.SetupTrainTaskGroupWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskGroupWebhook{
-			EnforceDefaultQueue:       enforceQueue,
-			AllowCustomServiceAccount: f.AllowCustomServiceAccount,
-			AllowedDatasetSchemes:     allowedSchemes,
-			RequireDatasetCSIDriver:   true,
-			DatasetCSIDriver:          datasetCSI,
-		}); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "TrainTaskGroup")
 			os.Exit(1)
 		}
 	}

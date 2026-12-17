@@ -129,8 +129,6 @@ spec:
             - --kube-api-qps={{ .Values.controller.kubeAPIQPS | default 50 }}
             - --kube-api-burst={{ .Values.controller.kubeAPIBurst | default 100 }}
             - --concurrent-traintask-reconciles={{ .Values.controller.concurrentTrainTaskReconciles | default 16 }}
-            - --concurrent-group-reconciles={{ .Values.controller.concurrentGroupReconciles | default 4 }}
-            - --group-create-qps={{ if hasKey .Values.controller "groupCreateQPS" }}{{ .Values.controller.groupCreateQPS }}{{ else }}20{{ end }}
             {{- if .Values.metrics.enabled }}
             - --metrics-bind-address=:{{ .Values.metrics.port }}
             - --metrics-secure={{ .Values.metrics.secure }}

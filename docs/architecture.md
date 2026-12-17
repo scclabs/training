@@ -3,9 +3,6 @@
 ## 整体架构
 
 ```text
-TrainTaskGroup (批量作业集 + 零默认值 Override + 并发限流 / 快停)
-       │
-       ▼
 TrainTask (training.scclabs.dev/v1alpha1)
    │  预算 / 分层计量 / 声明式生命周期 / 节点隔离 / 保留现场 / 端点 Service
    │  TrainJob 打队列与优先级标签并以 suspend 创建
@@ -68,7 +65,6 @@ Queued → Starting → Running ────────────────
 ## Conditions 与 Prometheus 指标
 
 - `TrainTask` Conditions：`SpecValid`、`Queued`、`WorkersReady`、`Stopped`、`DebugHolding`、`GPUUtilizationLow`、`InstanceTypeReady`、`ModelMountsReady`。
-- `TrainTaskGroup` Condition：`Ready`。
 - Prometheus 指标（端口 `8443`，默认 HTTPS+TokenReview/SAR 鉴权）：
   - `training_round_terminations_total{reason}`
   - `training_task_terminal_total{phase,reason}`

@@ -50,13 +50,10 @@ const (
 
 	// JobSetNameIndexField indexes batch Jobs by jobset-name label.
 	JobSetNameIndexField = "metadata.labels.jobset-name"
-
-	// GroupIndexField indexes child TrainTasks by TrainTaskGroup label.
-	GroupIndexField = "metadata.labels.group"
 )
 
 // OwnsShard deterministically assigns <namespace>/<name> to a shard via FNV-32a.
-// Shared across TrainTaskReconciler, TrainTaskGroupReconciler, and MetricsStore.
+// Shared across TrainTaskReconciler and MetricsStore.
 func OwnsShard(namespace, name string, shardCount, shardID int) bool {
 	if shardCount <= 1 {
 		return true
@@ -126,14 +123,6 @@ func ExtractTaskLabel(rawObj client.Object) []string {
 func ExtractJobSetName(rawObj client.Object) []string {
 	if name := rawObj.GetLabels()["jobset.sigs.k8s.io/jobset-name"]; name != "" {
 		return []string{name}
-	}
-	return nil
-}
-
-// ExtractGroupLabel indexes a TrainTask by its owning TrainTaskGroup label.
-func ExtractGroupLabel(rawObj client.Object) []string {
-	if grp := rawObj.GetLabels()[GroupLabel]; grp != "" {
-		return []string{grp}
 	}
 	return nil
 }
@@ -354,44 +343,6 @@ func deleteOrCreateOrDeletingPredicate() predicate.Predicate {
 			return e.ObjectOld != nil && e.ObjectNew != nil &&
 				(e.ObjectOld.GetUID() != e.ObjectNew.GetUID() ||
 					e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero())
-		},
-		GenericFunc: func(_ event.GenericEvent) bool { return false },
-	}
-}
-
-// specOrDeletionPredicate fires on Create, Delete, Generation, or DeletionTimestamp change.
-func specOrDeletionPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(_ event.CreateEvent) bool { return true },
-		DeleteFunc: func(_ event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectOld == nil || e.ObjectNew == nil {
-				return true
-			}
-			return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
-				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
-		},
-		GenericFunc: func(_ event.GenericEvent) bool { return false },
-	}
-}
-
-// groupChildEventPredicate wakes TrainTaskGroup only when a child TrainTask's
-// classified phase, suspend/running state, or deletion changes.
-func groupChildEventPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(_ event.CreateEvent) bool { return true },
-		DeleteFunc: func(_ event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldTK, ok1 := e.ObjectOld.(*trainingv1alpha1.TrainTask)
-			newTK, ok2 := e.ObjectNew.(*trainingv1alpha1.TrainTask)
-			if !ok1 || !ok2 {
-				return true
-			}
-			return classifyPhase(oldTK) != classifyPhase(newTK) ||
-				(oldTK.Status.Phase != newTK.Status.Phase &&
-					(oldTK.Status.Phase == trainingv1alpha1.PhaseStopped || newTK.Status.Phase == trainingv1alpha1.PhaseStopped)) ||
-				oldTK.Spec.WantsRunning() != newTK.Spec.WantsRunning() ||
-				oldTK.DeletionTimestamp.IsZero() != newTK.DeletionTimestamp.IsZero()
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}

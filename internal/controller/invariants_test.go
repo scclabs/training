@@ -26,36 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/pkg/batch"
 )
-
-func TestGroupMergePreservesTemplateAutoRestartFalse(t *testing.T) {
-	grp := &trainingv1alpha1.TrainTaskGroup{
-		Name: "ff-preserve", Namespace: "ml",
-		Spec: trainingv1alpha1.TrainTaskGroupSpec{
-			Template: trainingv1alpha1.TrainTaskSpec{
-				Image:          testFeatureBusybox,
-				Workers:        1,
-				FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false},
-			},
-			Members: []trainingv1alpha1.TrainTaskGroupMember{
-				{
-					Name: "m1",
-					Spec: trainingv1alpha1.TrainTaskSpecOverride{
-						Command: []string{"exit 1"},
-					},
-				},
-			},
-		},
-	}
-	members, err := batch.ExpandGroup(grp)
-	if err != nil {
-		t.Fatalf("ExpandGroup failed: %v", err)
-	}
-	if members[0].Spec.FaultTolerance.AutoRestart {
-		t.Fatalf("expected template autoRestart=false to be preserved when override omits faultTolerance")
-	}
-}
 
 func TestDecoupledIntegrationSwitchesAndSharding(t *testing.T) {
 	r := &TrainTaskReconciler{

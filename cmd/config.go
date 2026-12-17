@@ -90,8 +90,6 @@ type managerFlags struct {
 	KubeAPIQPS                      float64 `json:"kubeAPIQPS,omitempty"`
 	KubeAPIBurst                    int     `json:"kubeAPIBurst,omitempty"`
 	ConcurrentTrainTaskReconciles   int     `json:"concurrentTrainTaskReconciles,omitempty"`
-	ConcurrentGroupReconciles       int     `json:"concurrentGroupReconciles,omitempty"`
-	GroupCreateQPS                  float64 `json:"groupCreateQPS,omitempty"`
 }
 
 func defaultManagerFlags() *managerFlags {
@@ -124,8 +122,6 @@ func defaultManagerFlags() *managerFlags {
 		KubeAPIQPS:                      50,
 		KubeAPIBurst:                    100,
 		ConcurrentTrainTaskReconciles:   16,
-		ConcurrentGroupReconciles:       4,
-		GroupCreateQPS:                  20,
 	}
 }
 
@@ -228,17 +224,13 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Total number of horizontal controller shards (1 disables sharding).")
 	fs.IntVar(&f.ShardID, "shard-id", f.ShardID, "Zero-based shard index owned by this replica when --shard-count > 1.")
 	fs.StringVar(&f.ShardLabelSelector, "shard-label-selector", f.ShardLabelSelector,
-		"Optional label selector (e.g. 'training.scclabs.dev/shard=0') applied to TrainTask/TrainTaskGroup caches.")
+		"Optional label selector (e.g. 'training.scclabs.dev/shard=0') applied to TrainTask caches.")
 	fs.BoolVar(&f.EnableWebhook, "enable-webhook", f.EnableWebhook,
-		"Serve TrainTask and TrainTaskGroup admission webhooks.")
+		"Serve TrainTask admission webhook.")
 	fs.Float64Var(&f.KubeAPIQPS, "kube-api-qps", f.KubeAPIQPS, "QPS limit for Kubernetes API client calls.")
 	fs.IntVar(&f.KubeAPIBurst, "kube-api-burst", f.KubeAPIBurst, "Burst limit for Kubernetes API client calls.")
 	fs.IntVar(&f.ConcurrentTrainTaskReconciles, "concurrent-traintask-reconciles", f.ConcurrentTrainTaskReconciles,
 		"Maximum concurrent reconciles for TrainTask.")
-	fs.IntVar(&f.ConcurrentGroupReconciles, "concurrent-group-reconciles", f.ConcurrentGroupReconciles,
-		"Maximum concurrent reconciles for TrainTaskGroup.")
-	fs.Float64Var(&f.GroupCreateQPS, "group-create-qps", f.GroupCreateQPS,
-		"Maximum child TrainTask creations per second per TrainTaskGroup reconciler (0 disables limit).")
 }
 
 // applyConfigFile loads an optional YAML config file into f while preserving
