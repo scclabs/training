@@ -112,7 +112,6 @@ func withControllerIndexes(b *fake.ClientBuilder) *fake.ClientBuilder {
 		WithIndex(&trainingv1alpha1.TrainTask{}, WorkerNodeIndexField, ExtractActiveWorkerNodes).
 		WithIndex(&trainingv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef).
 		WithIndex(&trainingv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs).
-		WithIndex(&trainingv1alpha1.TrainTask{}, GroupIndexField, ExtractGroupLabel).
 		WithIndex(&corev1.Pod{}, PodTaskRoundIndexField, ExtractPodTaskRound).
 		WithIndex(&corev1.Service{}, TaskLabelIndexField, ExtractTaskLabel).
 		WithIndex(&trainerv1alpha1.TrainJob{}, TaskLabelIndexField, ExtractTaskLabel).

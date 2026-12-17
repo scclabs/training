@@ -14,9 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package validation is the single source of truth for TrainTask and
-// TrainTaskGroup validation shared across admission webhooks, controllers,
-// batch expansion, and contract consistency tests.
+// Package validation is the single source of truth for TrainTask validation
+// shared across admission webhooks, controllers, and contract consistency tests.
 package validation
 
 import (

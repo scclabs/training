@@ -257,8 +257,7 @@ func TestTrainTaskDefaults(t *testing.T) {
 	}
 
 	// Typed Go client creating a TrainTask with explicit zero FaultTolerance values
-	// (e.g. TrainTaskGroupReconciler copying template) must preserve false/0 without
-	// apiserver re-defaulting them back to true/10.
+	// must preserve false/0 without apiserver re-defaulting them back to true/10.
 	explicit := &trainingv1alpha1.TrainTask{
 		Name:      "explicit-no-restart",
 		Namespace: testNamespace,
@@ -661,58 +660,6 @@ func TestMultiRoleAndNewFeaturesContract(t *testing.T) {
 	bad.Spec.Elastic = &trainingv1alpha1.ElasticSpec{MinWorkers: 1, MaxWorkers: 2}
 	if err := k8sClient.Create(ctx(t), bad); err == nil || !apierrors.IsInvalid(err) {
 		t.Fatalf("roles+elastic must be rejected by CEL, got %v", err)
-	}
-}
-
-// TestTrainTaskGroupCELValidation checks that TrainTaskGroup requires at least
-// one member and uses zero-default TrainTaskSpecOverride.
-func TestTrainTaskGroupCELValidation(t *testing.T) {
-	empty := &trainingv1alpha1.TrainTaskGroup{
-		Spec: trainingv1alpha1.TrainTaskGroupSpec{
-			Template: trainingv1alpha1.TrainTaskSpec{Image: "example/train:v1", Command: []string{"echo hi"}},
-		},
-	}
-	empty.Name = "cel-grp-empty"
-	empty.Namespace = testNamespace
-	if err := k8sClient.Create(ctx(t), empty); err == nil || !apierrors.IsInvalid(err) {
-		t.Fatalf("group without members: got %v, want Invalid", err)
-	}
-
-	valid := &trainingv1alpha1.TrainTaskGroup{
-		Spec: trainingv1alpha1.TrainTaskGroupSpec{
-			Template: trainingv1alpha1.TrainTaskSpec{
-				Image:          "example/train:v1",
-				Command:        []string{"echo hi"},
-				FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false},
-			},
-			Members: []trainingv1alpha1.TrainTaskGroupMember{
-				{Name: "m1", Spec: trainingv1alpha1.TrainTaskSpecOverride{
-					Env: []corev1.EnvVar{{Name: "LR", Value: "1e-4"}},
-				}},
-			},
-		},
-	}
-	valid.Name = "cel-grp-members"
-	valid.Namespace = testNamespace
-	if err := k8sClient.Create(ctx(t), valid); err != nil {
-		t.Fatalf("valid batch group rejected: %v", err)
-	}
-	var fetched trainingv1alpha1.TrainTaskGroup
-	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(valid), &fetched); err != nil {
-		t.Fatalf("get group: %v", err)
-	}
-	// Verify apiserver did NOT inject CRD defaults onto member.spec.faultTolerance!
-	if fetched.Spec.Members[0].Spec.FaultTolerance != nil || fetched.Spec.Members[0].Spec.Workers != nil {
-		t.Fatalf("apiserver injected unexpected defaults on TrainTaskSpecOverride: %+v", fetched.Spec.Members[0].Spec)
-	}
-
-	// Duplicate member names must be rejected by TrainTaskGroup CEL.
-	dup := valid.DeepCopy()
-	dup.Name = "cel-grp-dup"
-	dup.ResourceVersion = ""
-	dup.Spec.Members = append(dup.Spec.Members, trainingv1alpha1.TrainTaskGroupMember{Name: "m1"})
-	if err := k8sClient.Create(ctx(t), dup); err == nil || !apierrors.IsInvalid(err) {
-		t.Fatalf("group with duplicate member names: got %v, want Invalid", err)
 	}
 }
 

@@ -26,7 +26,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/core"
@@ -409,32 +408,4 @@ func ObjectLabels(taskName string, r Round) map[string]string {
 		RoundLabel:        strconv.Itoa(int(r.Round)),
 		ManagedByLabel:    ManagedByValue,
 	}
-}
-
-// PropagateChildMetadata extracts allowlisted Kueue and passthrough labels and
-// annotations from a parent TrainTaskGroup onto child TrainTasks.
-func PropagateChildMetadata(
-	meta *metav1.ObjectMeta,
-	baseLabels map[string]string,
-	passthroughPrefixes ...string,
-) (map[string]string, map[string]string) {
-	labels := make(map[string]string, len(baseLabels)+4)
-	maps.Copy(labels, baseLabels)
-	var annotations map[string]string
-	if meta != nil {
-		for k, v := range meta.Labels {
-			if IsAllowedPassthroughLabel(k, passthroughPrefixes) {
-				labels[k] = v
-			}
-		}
-		for k, v := range meta.Annotations {
-			if IsAllowedKueueAnnotation(k) {
-				if annotations == nil {
-					annotations = map[string]string{}
-				}
-				annotations[k] = v
-			}
-		}
-	}
-	return labels, annotations
 }

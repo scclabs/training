@@ -44,17 +44,17 @@ func (r *TrainTaskReconciler) observeDebugHoldingRound(
 ) ctrl.Result {
 	if h.done {
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
-		return r.concludeRound(ctx, task, round, now, reason, delta)
+		return r.concludeRound(task, round, now, reason, delta)
 	}
 	if task.Spec.Debug != nil && task.Spec.Debug.Release {
 		delta.deferEvent(corev1.EventTypeNormal, "DebugHoldReleased", "debug hold released by user")
-		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
+		return r.finishRound(task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
 	}
 	if task.Status.DebugHoldUntil != nil && !now.Before(task.Status.DebugHoldUntil.Time) {
-		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
+		return r.finishRound(task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
 	}
 	if failed := r.detectWorkerFailure(ctx, task, round, pods, now, delta); failed != "" {
-		return r.finishRound(ctx, task, round, now, failed, "", delta)
+		return r.finishRound(task, round, now, failed, "", delta)
 	}
 	if task.Status.DebugHoldUntil != nil {
 		return ctrl.Result{RequeueAfter: max(task.Status.DebugHoldUntil.Sub(now), time.Second)}
@@ -73,13 +73,13 @@ func (r *TrainTaskReconciler) observeRunningRound(
 ) ctrl.Result {
 	if h.done {
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
-		return r.concludeRound(ctx, task, round, now, reason, delta)
+		return r.concludeRound(task, round, now, reason, delta)
 	}
 	if holdPod, _ := detectDebugHoldPod(task, pods, now); holdPod != nil {
 		return r.enterDebugHolding(task, holdPod, now, delta)
 	}
 	if failed := r.detectWorkerFailure(ctx, task, round, pods, now, delta); failed != "" {
-		return r.finishRound(ctx, task, round, now, failed, "", delta)
+		return r.finishRound(task, round, now, failed, "", delta)
 	}
 	outcome := r.evaluateStall(ctx, task, pods, now)
 	if outcome.gpuRecovered {
@@ -108,9 +108,9 @@ func (r *TrainTaskReconciler) observeRunningRound(
 			} else {
 				task.Status.Message = "Failed: training stall detected"
 			}
-			return r.maybeCleanupTTL(ctx, task, now)
+			return r.maybeCleanupTTL(task, now, delta)
 		}
-		return r.finishRound(ctx, task, round, now, outcome.reason, "", delta)
+		return r.finishRound(task, round, now, outcome.reason, "", delta)
 	}
 	res := r.runningRequeueResult(task, now)
 	if outcome.requeueAfter > 0 && (res.RequeueAfter == 0 || outcome.requeueAfter < res.RequeueAfter) {
@@ -178,7 +178,6 @@ func (r *TrainTaskReconciler) enterDebugHolding(
 }
 
 func (r *TrainTaskReconciler) finishRound(
-	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	now time.Time,
@@ -201,7 +200,7 @@ func (r *TrainTaskReconciler) finishRound(
 		delta.deferNetworkCleanup()
 		delta.terminalTransition(trainingv1alpha1.PhaseSucceeded, reason)
 		delta.deferEvent(corev1.EventTypeNormal, "Succeeded", "all target workers exited successfully")
-		return r.maybeCleanupTTL(ctx, task, now)
+		return r.maybeCleanupTTL(task, now, delta)
 	}
 
 	var failureClassCount int32
@@ -261,6 +260,9 @@ func (r *TrainTaskReconciler) finishRound(
 
 	task.Status.StartedRound = 0
 	delta.deferDelete(round)
+	if terminalReason != "" {
+		res = r.maybeCleanupTTL(task, now, delta)
+	}
 	if preemptNote != "" {
 		delta.deferEvent(corev1.EventTypeWarning, "Preempted", preemptNote)
 	}
@@ -381,7 +383,6 @@ func (r *TrainTaskReconciler) queueExpired(
 }
 
 func (r *TrainTaskReconciler) concludeRound(
-	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	now time.Time,
@@ -390,9 +391,9 @@ func (r *TrainTaskReconciler) concludeRound(
 ) ctrl.Result {
 	if reason == trainingv1alpha1.ReasonMaxRuntimeExceeded {
 		r.endRun(task, now, reason, delta)
-		return r.maybeCleanupTTL(ctx, task, now)
+		return r.maybeCleanupTTL(task, now, delta)
 	}
-	return r.finishRound(ctx, task, round, now, reason, "", delta)
+	return r.finishRound(task, round, now, reason, "", delta)
 }
 
 func (r *TrainTaskReconciler) refreshWorkers(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) {

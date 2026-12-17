@@ -3,16 +3,16 @@
 ## 目录结构
 
 ```text
-cmd/{main,config,cache}.go            training 控制器入口、YAML/CLI 配置加载与缓存裁剪（TrainTask + TrainTaskGroup + TelemetryProber + Webhook + Metrics）
+cmd/{main,config,cache}.go            training 控制器入口、YAML/CLI 配置加载与缓存裁剪（TrainTask + TelemetryProber + Webhook + Metrics）
 cmd/kubectl-training/                 零外部耦合声明式 CLI 插件（含 from-pod / release-debug / report-worker --role / logs）
-api/v1alpha1/                         TrainTask（traintask_spec.go / traintask_status.go / traintask_types.go）、TrainTaskGroup Schema 与 CEL 校验
+api/v1alpha1/                         TrainTask（traintask_spec.go / traintask_status.go / traintask_types.go）Schema 与 CEL 校验
 internal/core/                        零外部依赖 SPI 抽象接口（FlavorResolver / ModelMountResolver / FaultSink）
 internal/adapters/{workspace,modelhub,nodehealth}/  可选外部生态适配器（默认全部关闭）
-internal/controller/                  模块化调谐器（reconcile / backend / lifecycle / observe / node_health / fault_diagnosis / adapters_bridge / cleanup / prometheus_reader / stall_tracker / telemetry_prober / metering / indexes / delta / queries）与 TrainTaskGroup 控制器
+internal/controller/                  模块化调谐器（reconcile / backend / lifecycle / observe / node_health / fault_diagnosis / adapters_bridge / cleanup / prometheus_reader / stall_tracker / telemetry_prober / metering / indexes / delta / queries）
 internal/render/                      模块化渲染引擎（types / runtime / pod / preflight_debug / mounts / scheduling / network）
-internal/webhook/v1alpha1/            TrainTask 与 TrainTaskGroup 准入校验（复用 pkg/validation）
+internal/webhook/v1alpha1/            TrainTask 准入校验（复用 pkg/validation）
 internal/metrics/                     精确 int64 O(1) 锁外发送增量 Prometheus MetricsStore（含分片过滤与分档计量）
-pkg/{naming,validation,batch}/        共享命名截断、凭据脱敏、模块化单源校验引擎与惰性批量成员展开
+pkg/{naming,validation}/              共享命名截断、凭据脱敏与模块化单源校验引擎
 charts/training/                      Helm Chart（条件最小权限 RBAC、Fail 策略 Webhook、可选 PDB 与 extraVolumes）
 ```
 

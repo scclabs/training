@@ -59,7 +59,7 @@ func (r *TrainTaskReconciler) reconcile(
 			delta.terminalTransition(trainingv1alpha1.PhaseStopped, trainingv1alpha1.ReasonUserStopped)
 			delta.deferEvent(corev1.EventTypeNormal, "Stopped", "task stopped by user")
 		}
-		return r.maybeCleanupTTL(ctx, task, now), nil
+		return r.maybeCleanupTTL(task, now, delta), nil
 	}
 
 	if task.Status.Phase == trainingv1alpha1.PhaseStopped {
@@ -83,7 +83,7 @@ func (r *TrainTaskReconciler) reconcile(
 	}
 
 	if task.Status.Phase.IsTerminal() {
-		return r.maybeCleanupTTL(ctx, task, now), nil
+		return r.maybeCleanupTTL(task, now, delta), nil
 	}
 
 	if !r.validateDefenseInDepth(task) {
@@ -109,7 +109,7 @@ func (r *TrainTaskReconciler) reconcile(
 	liveSec, _ := task.Status.LiveMeteredTotals(now)
 	if limit := task.Spec.FaultTolerance.MaxRuntimeSeconds; limit > 0 && liveSec >= limit {
 		r.endRun(task, now, trainingv1alpha1.ReasonMaxRuntimeExceeded, delta)
-		return r.maybeCleanupTTL(ctx, task, now), nil
+		return r.maybeCleanupTTL(task, now, delta), nil
 	}
 
 	if task.Status.Phase == trainingv1alpha1.PhaseRecovering && task.Status.NextRoundAfter != nil {
@@ -137,7 +137,7 @@ func (r *TrainTaskReconciler) reconcile(
 			}
 			log.FromContext(ctx).V(1).Info("Round workload vanished",
 				"trainTask", task.Name, "round", round.Round, "phase", task.Status.Phase)
-			return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonPreempted,
+			return r.finishRound(task, round, now, trainingv1alpha1.ReasonPreempted,
 				fmt.Sprintf("round %d was removed by the platform", round.Round), delta), nil
 		}
 		if free, freeErr := backend.RoundNameAvailable(ctx, task, round); freeErr != nil {
@@ -183,7 +183,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 		task.Status.QueuedSince = timePtr(now)
 	}
 	if r.queueExpired(task, now, delta) {
-		return r.maybeCleanupTTL(ctx, task, now), nil
+		return r.maybeCleanupTTL(task, now, delta), nil
 	}
 
 	h, err := r.startRound(ctx, task, effective, round, delta)
@@ -243,12 +243,12 @@ func (r *TrainTaskReconciler) observeRound(
 		return ctrl.Result{}, err
 	}
 
-	if res, handled := r.observeQueuedRound(ctx, task, h, now, delta); handled {
+	if res, handled := r.observeQueuedRound(task, h, now, delta); handled {
 		return res, nil
 	}
 
 	if h.suspended {
-		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonPreempted,
+		return r.finishRound(task, round, now, trainingv1alpha1.ReasonPreempted,
 			fmt.Sprintf("Kueue suspended the %s to reclaim its quota", h.kind), delta), nil
 	}
 
@@ -265,7 +265,6 @@ func (r *TrainTaskReconciler) observeRound(
 }
 
 func (r *TrainTaskReconciler) observeQueuedRound(
-	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	h roundHandle,
 	now time.Time,
@@ -280,7 +279,7 @@ func (r *TrainTaskReconciler) observeQueuedRound(
 			task.Status.QueuedSince = timePtr(now)
 		}
 		if r.queueExpired(task, now, delta) {
-			return r.maybeCleanupTTL(ctx, task, now), true
+			return r.maybeCleanupTTL(task, now, delta), true
 		}
 		task.Status.Phase = trainingv1alpha1.PhaseQueued
 		task.Status.Message = "Queued: waiting for Kueue admission"
@@ -326,6 +325,11 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	now time.Time,
 	delta *roundMetricDelta,
 ) ctrl.Result {
+	if h.done {
+		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
+		r.openSegmentFromPods(task, effective, round, pods, now)
+		return r.concludeRound(task, round, now, reason, delta)
+	}
 	if allRunning(pods, wantWorkers) {
 		if task.Status.StartingSince != nil {
 			it := task.Status.InstanceType
@@ -344,14 +348,9 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	} else if wait > 0 {
 		return ctrl.Result{RequeueAfter: wait}
 	}
-	if h.done {
-		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
-		r.openSegmentFromPods(task, effective, round, pods, now)
-		return r.concludeRound(ctx, task, round, now, reason, delta)
-	}
 	r.updateStartingStep(task, pods)
 	if stepFailed := r.detectStartupFailure(ctx, task, round, pods, now, delta); stepFailed != "" {
-		return r.finishRound(ctx, task, round, now, stepFailed, "", delta)
+		return r.finishRound(task, round, now, stepFailed, "", delta)
 	}
 	return startingRequeueResult(task, pods, now)
 }

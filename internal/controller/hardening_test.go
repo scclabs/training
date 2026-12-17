@@ -29,7 +29,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -419,63 +418,6 @@ func TestB14PredicateTriggersOnAllowlistedKueueAnnotations(t *testing.T) {
 	}
 }
 
-// B15: TrainTaskGroup sharding ignores unowned groups, and rate limiter caps child creations per reconcile.
-func TestB15GroupShardingAndCreateRateLimit(t *testing.T) {
-	s := testScheme(t)
-	members := make([]trainingv1alpha1.TrainTaskGroupMember, 12)
-	for i := range members {
-		members[i] = trainingv1alpha1.TrainTaskGroupMember{Name: "m" + string(rune('a'+i))}
-	}
-	grp := &trainingv1alpha1.TrainTaskGroup{
-		Name: "b15-grp", Namespace: "ml", UID: "uid-b15",
-		Spec: trainingv1alpha1.TrainTaskGroupSpec{
-			Template: trainingv1alpha1.TrainTaskSpec{
-				Image: testFeatureBusybox, Command: []string{testFeatureEchoCmd}, Workers: 1, RunID: 1,
-			},
-			Members: members,
-		},
-	}
-	c := withControllerIndexes(fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(grp).WithObjects(grp)).Build()
-
-	// Wrong shard must skip completely.
-	ownerShard := 0
-	for id := range 4 {
-		if OwnsShard(grp.Namespace, grp.Name, 4, id) {
-			ownerShard = id
-		}
-	}
-	wrongShard := (ownerShard + 1) % 4
-	rWrong := &TrainTaskGroupReconciler{Client: c, Scheme: s, ShardCount: 4, ShardID: wrongShard}
-	if _, err := rWrong.Reconcile(context.Background(), ctrl.Request{
-		Namespace: "ml", Name: grp.Name,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var list trainingv1alpha1.TrainTaskList
-	if err := c.List(context.Background(), &list, client.InNamespace("ml")); err != nil {
-		t.Fatal(err)
-	}
-	if len(list.Items) != 0 {
-		t.Fatalf("B15: wrong shard created %d children, want 0", len(list.Items))
-	}
-
-	// Owner shard creates members cleanly and supports GroupCreateQPS rate limiting.
-	rOwner := &TrainTaskGroupReconciler{
-		Client: c, Scheme: s, ShardCount: 4, ShardID: ownerShard, GroupCreateQPS: 1000,
-	}
-	if _, err := rOwner.Reconcile(context.Background(), ctrl.Request{
-		Namespace: "ml", Name: grp.Name,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.List(context.Background(), &list, client.InNamespace("ml")); err != nil {
-		t.Fatal(err)
-	}
-	if len(list.Items) != 12 {
-		t.Fatalf("owner shard created %d children, want 12", len(list.Items))
-	}
-}
-
 // Async TelemetryProber uses batch PromQL query and emits GenericEvent only on state transitions.
 func TestTelemetryProberBatchPromQLAndNoRedirectSSRF(t *testing.T) {
 	// 1. URL validation rejects non-http/https schemes.
@@ -584,6 +526,81 @@ func TestNativeSidecarSIGTERMNotMisclassifiedAsStartupFailure(t *testing.T) {
 	if got.Status.Phase == trainingv1alpha1.PhaseFailed || got.Status.Phase == trainingv1alpha1.PhaseRecovering {
 		t.Fatalf("native sidecar SIGTERM teardown must not trigger StartupCheckFailed, got phase=%s reason=%s",
 			got.Status.Phase, got.Status.Reason)
+	}
+}
+
+// TestStartingRoundPrioritizesDoneOverAllRunning ensures a fast TrainJob that completes
+// before the Starting->Running transition is reconciled concludes immediately rather than
+// getting stuck in Running until MaxRuntimeSeconds.
+func TestStartingRoundPrioritizesDoneOverAllRunning(t *testing.T) {
+	tk := task("fast-done", 1, 0)
+	tk.Status.Phase = trainingv1alpha1.PhaseStarting
+	tk.Status.StartedRound = 2
+	tk.Status.StartingSince = timePtr(fixedNow.Add(-5 * time.Second))
+
+	tj := &trainerv1alpha1.TrainJob{
+		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
+		Namespace: tk.Namespace,
+		Status: trainerv1alpha1.TrainJobStatus{
+			Conditions: []metav1.Condition{{
+				Type:   trainerv1alpha1.TrainJobComplete,
+				Status: metav1.ConditionTrue,
+				Reason: "Succeeded",
+			}},
+		},
+	}
+	p := workerPod(tk.Name, 2, "gn-fast")
+	p.Status.Phase = corev1.PodRunning
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  render.NodeContainerName,
+		Ready: true,
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{
+			StartedAt: metav1.NewTime(fixedNow.Add(-3 * time.Second)),
+		}},
+	}}
+
+	r, c := newReconciler(t, tk, tj, p, gpuNode("gn-fast", 8))
+	reconcileOnce(t, r, tk.Name)
+
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseSucceeded {
+		t.Fatalf("phase = %s, want Succeeded when TrainJob is already Complete while pod shows Running", got.Status.Phase)
+	}
+	if got.Status.MeteredSeconds != 3 {
+		t.Fatalf("meteredSeconds = %d, want 3 anchored to container StartedAt", got.Status.MeteredSeconds)
+	}
+}
+
+// TestBudgetExhaustedTerminalSchedulesAutoGC ensures Failed/Interrupted terminal tasks
+// schedule RequeueAfter when DeleteFinishedTasksAfterSeconds is configured.
+func TestBudgetExhaustedTerminalSchedulesAutoGC(t *testing.T) {
+	tk := task("fail-gc", 1, 0)
+	tk.Spec.FaultTolerance.AutoRestart = false
+	tk.Spec.FaultTolerance.MaxRestarts = 0
+	tk.Status.StartedRound = 2
+
+	tj := &trainerv1alpha1.TrainJob{
+		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
+		Namespace: tk.Namespace,
+		Status: trainerv1alpha1.TrainJobStatus{
+			Conditions: []metav1.Condition{{
+				Type:   trainerv1alpha1.TrainJobFailed,
+				Status: metav1.ConditionTrue,
+				Reason: "Failed",
+			}},
+		},
+	}
+	r, c := newReconciler(t, tk, tj)
+	gcSec := int32(30)
+	r.DeleteFinishedTasksAfterSeconds = &gcSec
+
+	res := reconcileOnce(t, r, tk.Name)
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseFailed || got.Status.Reason != trainingv1alpha1.ReasonRestartsExhausted {
+		t.Fatalf("unexpected terminal state: phase=%s reason=%s", got.Status.Phase, got.Status.Reason)
+	}
+	if res.RequeueAfter != 30*time.Second {
+		t.Fatalf("RequeueAfter = %v, want 30s for DeleteFinishedTasksAfterSeconds GC", res.RequeueAfter)
 	}
 }
 

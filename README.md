@@ -7,7 +7,6 @@
 | CRD | API Group | 作用域 | 说明 |
 | --- | --- | --- | --- |
 | `TrainTask` | `training.scclabs.dev/v1alpha1` | Namespace | 分布式训练任务：单角色/多角色异构拓扑（PyTorch/Ray/MPI/Plain）、成组排队、弹性容错、启动预检、失败保留现场、异步批量硬件空转治理与分层按段计量 |
-| `TrainTaskGroup` | `training.scclabs.dev/v1alpha1` | Namespace | 批量作业编排：显式 `members`（零默认值 `TrainTaskSpecOverride` 覆盖）、`maxParallelism` 并发限流、令牌桶创建限流、`suspend` 与 `failurePolicy` 快停 |
 
 关键特性：
 - **多角色异构与多框架编排**：支持 `spec.roles[]`（如 Ray Head + Worker、RLHF Actor + Rollout、MPI Launcher + Worker）与 `completionPolicy: All|Leader`，自动注入 `ROLE_NAME`、`ROLE_INDEX`、`LEADER_ADDR`、`RAY_HEAD_ADDR`、`MPI_HOSTLIST` 等拓扑变量，按角色独立反亲和打散。
@@ -48,7 +47,7 @@ kubectl -n training-demo get traintasks -w
 | --- | --- |
 | [`docs/quickstart.md`](docs/quickstart.md) | 从安装到第一个多机/多角色任务的实战路径、声明式干预与排障速查 |
 | [`docs/architecture.md`](docs/architecture.md) | 架构原理、核心能力实现机制、状态机、原因码、Conditions 与监控指标 |
-| [`docs/crd.md`](docs/crd.md) | `TrainTask` / `TrainTaskGroup` 字段参考、多角色、预检、保留现场、数据集/模型挂载与示例索引 |
+| [`docs/crd.md`](docs/crd.md) | `TrainTask` 字段参考、多角色、预检、保留现场、数据集/模型挂载与示例索引 |
 | [`docs/deployment.md`](docs/deployment.md) | 前置条件、Helm 安装与参数、安全边界（含 Metrics Auth RBAC）与 `nodehealth` 组件部署 |
 | [`docs/operations.md`](docs/operations.md) | 常用检查命令、声明式生命周期控制（及 `kubectl-training`）与常见故障速查 |
 | [`docs/development.md`](docs/development.md) | 代码结构、测试与契约测试、Lint 及发布流程 |

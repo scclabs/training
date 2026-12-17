@@ -20,14 +20,11 @@ import (
 	"context"
 	"testing"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
@@ -156,40 +153,5 @@ func TestNodeReportsDoNotCollideAcrossNamespaces(t *testing.T) {
 	}
 	if len(reports.Items) != 2 {
 		t.Fatalf("nodereports count = %d, want 2 distinct reports across namespaces", len(reports.Items))
-	}
-}
-
-func TestGroupRejectsReservedEnv(t *testing.T) {
-	s := testScheme(t)
-	grp := &trainingv1alpha1.TrainTaskGroup{
-		Name: "bad-group", Namespace: testNamespace, UID: "u1",
-		Spec: trainingv1alpha1.TrainTaskGroupSpec{
-			Template: trainingv1alpha1.TrainTaskSpec{
-				Image:   testFeatureBusybox,
-				Command: []string{testFeatureEchoCmd},
-			},
-			Members: []trainingv1alpha1.TrainTaskGroupMember{{
-				Name: "m1",
-				Spec: trainingv1alpha1.TrainTaskSpecOverride{
-					Env: []corev1.EnvVar{{Name: "TASK_ID", Value: "override"}},
-				},
-			}},
-		},
-	}
-	c := withControllerIndexes(fake.NewClientBuilder().WithScheme(s).
-		WithStatusSubresource(&trainingv1alpha1.TrainTaskGroup{}).
-		WithObjects(grp)).Build()
-	gr := &TrainTaskGroupReconciler{Client: c, Scheme: s}
-	if _, err := gr.Reconcile(context.Background(), ctrl.Request{
-		Namespace: testNamespace, Name: grp.Name,
-	}); err != nil {
-		t.Fatalf("reconcile group: %v", err)
-	}
-	var gotGrp trainingv1alpha1.TrainTaskGroup
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: grp.Name}, &gotGrp); err != nil {
-		t.Fatal(err)
-	}
-	if gotGrp.Status.Phase != trainingv1alpha1.GroupPhaseFailed {
-		t.Fatalf("group phase = %q, want Failed", gotGrp.Status.Phase)
 	}
 }

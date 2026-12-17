@@ -83,7 +83,6 @@ func buildManagerCacheOptions(watchNamespaces []string, shardSelectorRaw string)
 			return cache.Options{}, fmt.Errorf("parse --shard-label-selector: %w", err)
 		}
 		byObj[&trainingv1alpha1.TrainTask{}] = cache.ByObject{Label: sel}
-		byObj[&trainingv1alpha1.TrainTaskGroup{}] = cache.ByObject{Label: sel}
 	}
 
 	opts := cache.Options{

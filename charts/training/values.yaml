@@ -103,12 +103,10 @@ controller:
   shardID: 0
   # Optional label selector (e.g. "training.scclabs.dev/shard=0") for cache-level sharding.
   shardLabelSelector: ""
-  # Kubernetes API client rate limits and per-controller concurrency.
+  # Kubernetes API client rate limits and controller concurrency.
   kubeAPIQPS: 50
   kubeAPIBurst: 100
   concurrentTrainTaskReconciles: 16
-  concurrentGroupReconciles: 4
-  groupCreateQPS: 20
   extraArgs: []
 
 metrics:
@@ -140,7 +138,7 @@ webhook:
       kind: ClusterIssuer
 
 crds:
-  # Install the Training CRDs (TrainTask, TrainTaskGroup) with the release.
+  # Install the TrainTask CRD with the release.
   install: true
   keep: true
 

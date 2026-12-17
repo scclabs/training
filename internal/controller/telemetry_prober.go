@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -249,4 +250,47 @@ func (r *TrainTaskReconciler) evaluateStall(
 		return out
 	}
 	return out
+}
+
+func runBounded(ctx context.Context, count, workers int, fn func(context.Context, int) error) error {
+	if count <= 0 {
+		return nil
+	}
+	if workers <= 0 || workers > count {
+		workers = count
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ch := make(chan int, count)
+	for i := range count {
+		ch <- i
+	}
+	close(ch)
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				if ctx.Err() != nil {
+					return
+				}
+				if err := fn(ctx, idx); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }

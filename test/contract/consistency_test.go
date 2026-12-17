@@ -61,33 +61,17 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		}
 	}
 
-	// Gate 2: Every field on TrainTaskSpecOverride must be a valid pointer/slice/map (no non-pointer scalar defaults)
-	// and correspond to an existing field on TrainTaskSpec.
-	overrideType := reflect.TypeFor[trainingv1alpha1.TrainTaskSpecOverride]()
-	for i := range overrideType.NumField() {
-		f := overrideType.Field(i)
-		switch f.Type.Kind() {
-		case reflect.Pointer, reflect.Slice, reflect.Map, reflect.String:
-			// Zero-value safe override types.
-		default:
-			t.Errorf("Gate 2: TrainTaskSpecOverride.%s has non-pointer scalar type %s (risk of silent template override)", f.Name, f.Type)
-		}
-		if _, ok := specType.FieldByName(f.Name); !ok {
-			t.Errorf("Gate 2: TrainTaskSpecOverride.%s does not match any TrainTaskSpec field", f.Name)
-		}
-	}
-
-	// Gate 3: Every reserved env name in pkg/naming.ReservedEnvNames() must be enforced in CRD CEL.
+	// Gate 2: Every reserved env name in pkg/naming.ReservedEnvNames() must be enforced in CRD CEL.
 	for _, envName := range naming.ReservedEnvNames() {
 		if !naming.IsReservedEnv(envName) {
-			t.Errorf("Gate 3: pkg/naming.IsReservedEnv(%q) = false, want true", envName)
+			t.Errorf("Gate 2: pkg/naming.IsReservedEnv(%q) = false, want true", envName)
 		}
 		if !strings.Contains(crd, "'"+envName+"'") {
-			t.Errorf("Gate 3: TrainTask CRD CEL rule missing reserved env %q", envName)
+			t.Errorf("Gate 2: TrainTask CRD CEL rule missing reserved env %q", envName)
 		}
 	}
 
-	// Gate 4: Every training_* metric referenced by PrometheusRule and Grafana dashboard
+	// Gate 3: Every training_* metric referenced by PrometheusRule and Grafana dashboard
 	// must exist in internal/metrics/metrics.go.
 	metricsSrc, err := os.ReadFile(filepath.Join("..", "..", "internal", "metrics", "metrics.go"))
 	if err != nil {
@@ -107,12 +91,12 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 			// Histogram _bucket/_sum/_count suffixes map to their base metric name.
 			base := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(metricName, "_bucket"), "_sum"), "_count")
 			if !strings.Contains(metricsText, base) {
-				t.Errorf("Gate 4: %s references metric %q (base %q) not registered in internal/metrics/metrics.go", relPath, metricName, base)
+				t.Errorf("Gate 3: %s references metric %q (base %q) not registered in internal/metrics/metrics.go", relPath, metricName, base)
 			}
 		}
 	}
 
-	// Gate 5: Helm rbac.yaml least-privilege and conditional decoupling check.
+	// Gate 4: Helm rbac.yaml least-privilege and conditional decoupling check.
 	rbacBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "rbac.yaml"))
 	if err != nil {
 		t.Fatalf("read helm rbac.yaml: %v", err)
@@ -120,7 +104,7 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 	rbacText := string(rbacBytes)
 	for _, forbidden := range []string{"- secrets\n", "finalizers", "- configmaps\n"} {
 		if strings.Contains(rbacText, forbidden) {
-			t.Errorf("Gate 5: charts/training/templates/rbac.yaml contains forbidden rule %q", strings.TrimSpace(forbidden))
+			t.Errorf("Gate 4: charts/training/templates/rbac.yaml contains forbidden rule %q", strings.TrimSpace(forbidden))
 		}
 	}
 	for _, condGuard := range []string{
@@ -130,7 +114,7 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		"enableTaskNetworkPolicy",
 	} {
 		if !strings.Contains(rbacText, condGuard) {
-			t.Errorf("Gate 5: charts/training/templates/rbac.yaml missing conditional guard %q", condGuard)
+			t.Errorf("Gate 4: charts/training/templates/rbac.yaml missing conditional guard %q", condGuard)
 		}
 	}
 }

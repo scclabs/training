@@ -42,7 +42,6 @@ func TestManagerSchemeCoversWatchedTypes(t *testing.T) {
 		&corev1.Service{},
 		&networkingv1.NetworkPolicy{},
 		&trainingv1alpha1.TrainTask{},
-		&trainingv1alpha1.TrainTaskGroup{},
 		&trainerv1alpha1.TrainJob{},
 		&trainerv1alpha1.TrainingRuntime{},
 		&jobsetv1alpha2.JobSet{},

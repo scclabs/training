@@ -87,8 +87,13 @@ test-contract: manifests setup-envtest ## Run envtest contract tests against a r
 	KUBEBUILDER_ASSETS="$$("$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" \
 		go test -tags=contract ./test/contract/... -count=1 -v
 
+.PHONY: test-e2e-suite
+test-e2e-suite: manifests setup-envtest ## Run full-stack automated Go E2E suite (envtest + real manager/CLI binaries + webhook + fault injection).
+	KUBEBUILDER_ASSETS="$$("$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" \
+		go test -tags=e2e ./test/e2e/... -count=1 -v
+
 .PHONY: test-e2e
-test-e2e: ## Run the verification scenarios against the cluster in $$KUBECONFIG.
+test-e2e: ## Run the live-cluster verification scenarios against the cluster in $$KUBECONFIG.
 	bash test/e2e/verify.sh
 
 .PHONY: lint

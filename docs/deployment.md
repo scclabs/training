@@ -48,17 +48,16 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `controller.enablePerTaskMetrics` | `false` | 是否暴露高基数任务级计量指标（默认 `false` 保持 O(namespaces) 常数基数） |
 | `controller.watchNamespaces` | `""` | 可选限制 Informer 监听的命名空间白名单（留空为全集群） |
 | `controller.shardCount` / `shardID` / `shardLabelSelector` | `1` / `0` / `""` | 水平分片与服务端 Informer 标签预过滤（含按分片独立选主 Lease） |
-| `controller.groupCreateQPS` | `20` | `TrainTaskGroup` 创建子任务的令牌桶 QPS 上限 |
 | `extraVolumes` / `extraVolumeMounts` / `topologySpreadConstraints` | `[]` | 控制器自定义卷挂载（如 Prometheus CA/Token Secret、YAML `--config`）与拓扑分布约束 |
 | `podDisruptionBudget.enabled` / `minAvailable` | `false` / `1` | 可选高可用 `PodDisruptionBudget` |
 | `metrics.enabled` / `metrics.secure` / `metrics.port` | `true` / `true` / `8443` | Prometheus 指标（自动配置 TokenReview/SAR RBAC；ServiceMonitor 支持自定义 CA 校验） |
-| `webhook.enabled` / `webhook.failurePolicy` | `true` / `Fail` | 准入校验 Webhook（覆盖 `TrainTask` 与 `TrainTaskGroup`，默认排除 `kube-system` 与自身命名空间防死锁） |
-| `crds.install` / `crds.keep` | `true` / `true` | 安装/升级 `TrainTask` 与 `TrainTaskGroup` CRD，`helm uninstall` 默认保留 |
+| `webhook.enabled` / `webhook.failurePolicy` | `true` / `Fail` | 准入校验 Webhook（覆盖 `TrainTask`，默认排除 `kube-system` 与自身命名空间防死锁） |
+| `crds.install` / `crds.keep` | `true` / `true` | 安装/升级 `TrainTask` CRD，`helm uninstall` 默认保留 |
 
 ## 安全与权限边界
 
 - **纯内核最小权限**：Operator **不拥有任何 `secrets` 权限**，无多余 `finalizers` 或 `configmaps` 权限；外部生态 API Group（`workspace.scclabs.dev`、`modelhub.scclabs.dev`、`nodehealth.scclabs.dev`、`networking.k8s.io`）默认完全不出现在渲染后的 ClusterRole 中，仅在显式开启对应开关时注入。
-- **Webhook 强一致与纵深防御**：默认 `webhook.failurePolicy: Fail` 覆盖 `TrainTask` 与 `TrainTaskGroup`；即使集群无 cert-manager 关闭 Webhook，控制器仍复用 `pkg/validation` 在调谐入口执行纵深校验。
+- **Webhook 强一致与纵深防御**：默认 `webhook.failurePolicy: Fail` 覆盖 `TrainTask`；即使集群无 cert-manager 关闭 Webhook，控制器仍复用 `pkg/validation` 在调谐入口执行纵深校验。
 - **节点与跨组件权限**：对 `nodes` 仅只读（`get/list/watch`），开启 `enableNodeReporting` 后对 `nodereports` 仅 `create` 且写入前强制执行 `naming.RedactSecrets` 凭据脱敏；对 `services` 仅管理任务自身暴露端口的 ClusterIP Service 并在终态自动清理。
 - **凭据与网络安全**：`envFrom`、`configMounts` 与 `datasetMounts[].secretRef` 均由 kubelet / CSI 驱动在节点侧消费；内置预检（无 `customCommand`）不注入 `envFrom` 且对路径执行 POSIX 单引号转义；`TaskNetworkPolicy` 限制暴露端口仅同命名空间及白名单命名空间可访问，并阻断 `169.254.0.0/16`、`100.100.100.200/32`、`fd00:ec2::254/128` 与 `fe80::/10`。
 - **Worker 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]`（RDMA 保留 `IPC_LOCK`）与 `seccompProfile: RuntimeDefault`。

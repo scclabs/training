@@ -137,8 +137,3 @@ spec:
 | `runID` | int32 | `1` | `>= 1`，单调不减；递增时解锁全部冻结字段并重新开跑 |
 
 **`status` 关键字段**：`phase`（含 `DebugHolding`）、`startingStep`（含 `PreflightCheck`）、`message`、`reason`、`runID`、`round`、`startedRound`、`currentWorkers`、`resolvedTotalGPUs`、`workerSummary`（`{total, running, ready, failed}`）、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`debugHoldUntil`、`endpoints[]`、`segments[]`（含 `totalGPUs` 与 `capacityType`）、`meteredSeconds`、`meteredGPUSeconds`、`workers[]`（含 `role`，终态自动裁剪释放 etcd 空间）、`instanceType`、`modelMounts[]`、`conditions[]`。
-
-### `TrainTaskGroup` (`training.scclabs.dev/v1alpha1`, Namespaced)
-
-- `spec`：`template`（`TrainTaskSpec`）、`members`（`[]{name, spec: TrainTaskSpecOverride}`，1–256 项，名称唯一、全指针无 CRD 默认值，绝不覆盖 `template`）、`maxParallelism`（`>= 1`）、`suspend`、`failurePolicy`（`{failFast, maxFailedTasks}`）。
-- `status`：`phase`（`Pending` / `Running` / `Suspended` / `Succeeded` / `Failed`）、`totalTasks`、`queuedTasks`、`runningTasks`、`succeededTasks`、`failedTasks`、`conditions[]`。

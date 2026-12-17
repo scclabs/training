@@ -101,23 +101,6 @@ rules:
 - apiGroups:
   - training.scclabs.dev
   resources:
-  - traintaskgroups
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - training.scclabs.dev
-  resources:
-  - traintaskgroups/status
-  - traintasks/status
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - training.scclabs.dev
-  resources:
   - traintasks
   verbs:
   - create
@@ -127,6 +110,14 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - training.scclabs.dev
+  resources:
+  - traintasks/status
+  verbs:
+  - get
+  - patch
+  - update
 - apiGroups:
   - workspace.scclabs.dev
   resources:
