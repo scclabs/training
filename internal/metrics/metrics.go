@@ -26,18 +26,20 @@ import (
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
+const labelReason = "reason"
+
 var (
 	// RoundTerminationsTotal counts ended rounds by end reason.
 	RoundTerminationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "training_round_terminations_total",
 		Help: "Total number of ended training rounds partitioned by end reason.",
-	}, []string{"reason"})
+	}, []string{labelReason})
 
 	// TaskTerminalTotal counts terminal transitions by phase and reason.
 	TaskTerminalTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "training_task_terminal_total",
 		Help: "Total number of TrainTasks entering a terminal phase.",
-	}, []string{"phase", "reason"})
+	}, []string{"phase", labelReason})
 
 	// QueueWaitSeconds observes how long a round waited in the queue before admission.
 	QueueWaitSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -53,6 +55,18 @@ var (
 		Buckets: []float64{5, 15, 30, 60, 120, 180, 300, 600, 900},
 	}, []string{"instance_type"})
 
+	// AdmissionRejectionsTotal counts deterministic JobSet admission rejections by API error reason.
+	AdmissionRejectionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "training_admission_rejections_total",
+		Help: "Total number of TrainTask rounds rejected by Kubernetes admission webhooks.",
+	}, []string{labelReason})
+
+	// NodeReportsTotal counts suspected NodeReport submissions by source and outcome.
+	NodeReportsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "training_node_reports_total",
+		Help: "Total number of suspected NodeReport submissions partitioned by source and result.",
+	}, []string{"source", "result"})
+
 	registerOnce sync.Once
 )
 
@@ -65,6 +79,8 @@ func RegisterWithCollector(collector prometheus.Collector) {
 			TaskTerminalTotal,
 			QueueWaitSeconds,
 			StartupSeconds,
+			AdmissionRejectionsTotal,
+			NodeReportsTotal,
 		)
 		if collector != nil {
 			ctrlmetrics.Registry.MustRegister(collector)

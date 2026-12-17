@@ -1,7 +1,7 @@
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
-# VERSION is the chart appVersion and the default image tag.
-VERSION ?= 0.1.0
+# VERSION is the chart appVersion and the default image tag, derived from Chart.yaml.
+VERSION ?= $(shell sed -n 's/^appVersion: *"\?\([^"]*\)"\?/\1/p' charts/training/Chart.yaml | head -n1)
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -59,7 +59,7 @@ sync-nodehealth-crd: ## Copy the upstream nodehealth NodeReport CRD into test/co
 	cp "$(NODEHEALTH_REPO)/config/crd/bases/nodehealth.scclabs.dev_nodereports.yaml" test/contract/testdata/nodehealth.scclabs.dev_nodereports.yaml
 
 CHART_DIR ?= charts/training
-CHART_VERSION ?= 0.1.0
+CHART_VERSION ?= $(shell sed -n 's/^version: *\([^ ]*\)/\1/p' charts/training/Chart.yaml | head -n1)
 
 .PHONY: helm-lint
 helm-lint: ## Lint and render the Helm chart.

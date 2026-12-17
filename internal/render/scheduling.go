@@ -201,13 +201,13 @@ func gpuLabel(opts Options) string {
 	return opts.GPULabel
 }
 
-func parseQuantity(s, fallback string) resource.Quantity {
+func parseQuantityOrDefault(s string, fallback resource.Quantity) resource.Quantity {
 	if s == "" {
-		s = fallback
+		return fallback.DeepCopy()
 	}
 	q, err := resource.ParseQuantity(s)
 	if err != nil {
-		q = resource.MustParse(fallback)
+		return fallback.DeepCopy()
 	}
 	return q
 }

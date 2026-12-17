@@ -750,10 +750,11 @@ spec:
                   - modelCache
                   type: object
                   x-kubernetes-validations:
-                  - message: mountPath must be non-root, non-/dev/shm without '..'
-                    rule: '!has(self.mountPath) || (self.mountPath != ''/'' && self.mountPath
-                      != ''/dev/shm'' && !self.mountPath.startsWith(''/dev/shm/'')
-                      && !self.mountPath.contains(''..''))'
+                  - message: mountPath must be non-root, without '..', and outside
+                      /dev/shm, /proc, /sys, /dev
+                    rule: '!has(self.mountPath) || (self.mountPath != ''/'' && !self.mountPath.contains(''..'')
+                      && ![''/dev/shm'', ''/proc'', ''/sys'', ''/dev''].exists(p,
+                      self.mountPath == p || self.mountPath.startsWith(p + ''/'')))'
                 maxItems: 32
                 type: array
               nodeSelector:
@@ -2228,6 +2229,9 @@ spec:
                     format: int32
                     type: integer
                   running:
+                    format: int32
+                    type: integer
+                  succeeded:
                     format: int32
                     type: integer
                   total:

@@ -93,6 +93,10 @@ func transformNode(obj any) (any, error) {
 	n.ManagedFields = nil
 	n.Annotations = nil
 	n.Labels = nil
+	for i := range n.Status.Conditions {
+		n.Status.Conditions[i].Message = ""
+		n.Status.Conditions[i].Reason = ""
+	}
 	n.Spec = corev1.NodeSpec{Taints: n.Spec.Taints}
 	n.Status = corev1.NodeStatus{Conditions: n.Status.Conditions}
 	return n, nil
@@ -104,34 +108,47 @@ func transformPod(obj any) (any, error) {
 		return stripReadOnlyMetadata(obj)
 	}
 	p.ManagedFields = nil
-	keepAnns := make(map[string]string, 2)
+	var keepAnns map[string]string
 	if idx, exists := p.Annotations["batch.kubernetes.io/job-completion-index"]; exists {
-		keepAnns["batch.kubernetes.io/job-completion-index"] = idx
+		keepAnns = map[string]string{"batch.kubernetes.io/job-completion-index": idx}
 	}
 	if dh, exists := p.Annotations[render.DebugHoldAnnotation]; exists {
-		keepAnns[render.DebugHoldAnnotation] = dh
+		if keepAnns == nil {
+			keepAnns = map[string]string{render.DebugHoldAnnotation: dh}
+		} else {
+			keepAnns[render.DebugHoldAnnotation] = dh
+		}
 	}
-	if len(keepAnns) > 0 {
-		p.Annotations = keepAnns
-	} else {
-		p.Annotations = nil
-	}
+	p.Annotations = keepAnns
 	p.Spec = corev1.PodSpec{NodeName: p.Spec.NodeName}
-	for i := range p.Status.ContainerStatuses {
-		p.Status.ContainerStatuses[i].LastTerminationState = corev1.ContainerState{}
+	conds := p.Status.Conditions[:0]
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady || c.Type == corev1.PodScheduled {
+			conds = append(conds, c)
+		}
 	}
-	for i := range p.Status.InitContainerStatuses {
-		p.Status.InitContainerStatuses[i].LastTerminationState = corev1.ContainerState{}
-	}
+	trimContainerStatuses(p.Status.ContainerStatuses)
+	trimContainerStatuses(p.Status.InitContainerStatuses)
 	p.Status = corev1.PodStatus{
 		Phase:                 p.Status.Phase,
 		Reason:                p.Status.Reason,
 		StartTime:             p.Status.StartTime,
-		Conditions:            p.Status.Conditions,
+		Conditions:            conds,
 		ContainerStatuses:     p.Status.ContainerStatuses,
 		InitContainerStatuses: p.Status.InitContainerStatuses,
 	}
 	return p, nil
+}
+
+func trimContainerStatuses(statuses []corev1.ContainerStatus) {
+	for i := range statuses {
+		s := &statuses[i]
+		statuses[i] = corev1.ContainerStatus{
+			Name:  s.Name,
+			Ready: s.Ready,
+			State: s.State,
+		}
+	}
 }
 
 func transformService(obj any) (any, error) {

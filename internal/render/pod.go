@@ -29,6 +29,30 @@ import (
 	"github.com/scclabs/training/pkg/naming"
 )
 
+const jobCompletionIndexFieldPath = "metadata.annotations['batch.kubernetes.io/job-completion-index']"
+
+var (
+	defaultWorkerCPU     = resource.MustParse("8")
+	defaultWorkerMemory  = resource.MustParse("32Gi")
+	defaultSidecarCPU    = resource.MustParse("1")
+	defaultSidecarMemory = resource.MustParse("2Gi")
+	sidecarReqCPU        = resource.MustParse("100m")
+	sidecarReqMemory     = resource.MustParse("256Mi")
+	initReqCPU           = resource.MustParse("250m")
+	initReqMemory        = resource.MustParse("512Mi")
+	initLimCPU           = resource.MustParse("2")
+	initLimMemory        = resource.MustParse("4Gi")
+)
+
+func jobCompletionIndexEnvSource() *corev1.EnvVarSource {
+	return &corev1.EnvVarSource{
+		FieldRef: &corev1.ObjectFieldSelector{
+			APIVersion: "v1",
+			FieldPath:  jobCompletionIndexFieldPath,
+		},
+	}
+}
+
 func rolePodSpec(
 	task *trainingv1alpha1.TrainTask,
 	r Round,
@@ -38,8 +62,8 @@ func rolePodSpec(
 	opts Options,
 ) corev1.PodSpec {
 	spec := &task.Spec
-	cpu := parseQuantity(rr.resources.CPU, "8")
-	memory := parseQuantity(rr.resources.Memory, "32Gi")
+	cpu := parseQuantityOrDefault(rr.resources.CPU, defaultWorkerCPU)
+	memory := parseQuantityOrDefault(rr.resources.Memory, defaultWorkerMemory)
 
 	limits := corev1.ResourceList{
 		corev1.ResourceCPU:    cpu.DeepCopy(),
@@ -79,11 +103,13 @@ func rolePodSpec(
 		}
 	}
 
-	volumes := []corev1.Volume{sharedMemoryVolume(memory, opts.SharedMemoryRatio)}
-	mounts := []corev1.VolumeMount{{
+	volumes := make([]corev1.Volume, 1, 1+len(spec.Volumes))
+	volumes[0] = sharedMemoryVolume(memory, opts.SharedMemoryRatio)
+	mounts := make([]corev1.VolumeMount, 1, 1+len(spec.Volumes))
+	mounts[0] = corev1.VolumeMount{
 		Name:      SharedMemoryVolumeName,
 		MountPath: naming.PlatformShmPath,
-	}}
+	}
 	volumes, mounts = appendVolumes(volumes, mounts, spec.Volumes)
 
 	baseEnv := rolePlatformEnv(task, r, rr, allRoles, totalWorkers, opts)
@@ -228,8 +254,8 @@ func renderSidecars(
 		if sc.LeaderOnly && !isLeader {
 			continue
 		}
-		cpuLim := parseQuantity(sc.CPU, "1")
-		memLim := parseQuantity(sc.Memory, "2Gi")
+		cpuLim := parseQuantityOrDefault(sc.CPU, defaultSidecarCPU)
+		memLim := parseQuantityOrDefault(sc.Memory, defaultSidecarMemory)
 		c := corev1.Container{
 			Name:          sc.Name,
 			Image:         sc.Image,
@@ -241,8 +267,8 @@ func renderSidecars(
 			VolumeMounts:  mounts,
 			Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("100m"),
-					corev1.ResourceMemory: resource.MustParse("256Mi"),
+					corev1.ResourceCPU:    sidecarReqCPU.DeepCopy(),
+					corev1.ResourceMemory: sidecarReqMemory.DeepCopy(),
 				},
 				Limits: corev1.ResourceList{
 					corev1.ResourceCPU:    cpuLim,
@@ -269,8 +295,6 @@ func renderInitContainers(
 	if len(spec.InitContainers) == 0 {
 		return nil
 	}
-	initCPU := resource.MustParse("2")
-	initMem := resource.MustParse("4Gi")
 	out := make([]corev1.Container, 0, len(spec.InitContainers))
 	for _, ic := range spec.InitContainers {
 		c := corev1.Container{
@@ -282,12 +306,12 @@ func renderInitContainers(
 			VolumeMounts: mounts,
 			Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("250m"),
-					corev1.ResourceMemory: resource.MustParse("512Mi"),
+					corev1.ResourceCPU:    initReqCPU.DeepCopy(),
+					corev1.ResourceMemory: initReqMemory.DeepCopy(),
 				},
 				Limits: corev1.ResourceList{
-					corev1.ResourceCPU:    initCPU.DeepCopy(),
-					corev1.ResourceMemory: initMem.DeepCopy(),
+					corev1.ResourceCPU:    initLimCPU.DeepCopy(),
+					corev1.ResourceMemory: initLimMemory.DeepCopy(),
 				},
 			},
 			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
@@ -333,13 +357,6 @@ func rolePlatformEnv(
 	leaderAddr := RoleHostAddr(roundName, leaderRole, 0)
 	masterPort := MasterPort(&task.Spec, opts)
 
-	indexField := &corev1.EnvVarSource{
-		FieldRef: &corev1.ObjectFieldSelector{
-			APIVersion: "v1",
-			FieldPath:  "metadata.annotations['batch.kubernetes.io/job-completion-index']",
-		},
-	}
-
 	nproc := rr.resources.GPUsPerWorker
 	if rr.flavor != nil {
 		nproc = rr.flavor.GPUs
@@ -348,26 +365,28 @@ func rolePlatformEnv(
 		nproc = 1
 	}
 
-	env := []corev1.EnvVar{
-		{Name: "TASK_ID", Value: task.Name},
-		{Name: "RUN_ID", Value: strconv.Itoa(int(r.RunID))},
-		{Name: "RESTART_COUNT", Value: strconv.Itoa(int(r.RestartCount))},
-		{Name: "NNODES", Value: strconv.Itoa(int(rr.replicas))},
-		{Name: "MASTER_ADDR", Value: leaderAddr},
-		{Name: "MASTER_PORT", Value: masterPort},
-		{Name: "NODE_RANK", ValueFrom: indexField.DeepCopy()},
-		{Name: "PET_NNODES", Value: strconv.Itoa(int(rr.replicas))},
-		{Name: "PET_NODE_RANK", ValueFrom: indexField.DeepCopy()},
-		{Name: "PET_MASTER_ADDR", Value: leaderAddr},
-		{Name: "PET_MASTER_PORT", Value: masterPort},
-		{Name: "PET_NPROC_PER_NODE", Value: strconv.Itoa(int(nproc))},
-		{Name: "ROLE_NAME", Value: rr.name},
-		{Name: "ROLE_INDEX", ValueFrom: indexField.DeepCopy()},
-		{Name: "ROLE_REPLICAS", Value: strconv.Itoa(int(rr.replicas))},
-		{Name: "TOTAL_WORKERS", Value: strconv.Itoa(int(totalWorkers))},
-		{Name: "LEADER_ADDR", Value: leaderAddr},
-		{Name: "JOBSET_DNS_SUBDOMAIN", Value: roundName},
-	}
+	replicasStr := strconv.Itoa(int(rr.replicas))
+	env := make([]corev1.EnvVar, 0, 22+len(allRoles)*2)
+	env = append(env,
+		corev1.EnvVar{Name: "TASK_ID", Value: task.Name},
+		corev1.EnvVar{Name: "RUN_ID", Value: strconv.Itoa(int(r.RunID))},
+		corev1.EnvVar{Name: "RESTART_COUNT", Value: strconv.Itoa(int(r.RestartCount))},
+		corev1.EnvVar{Name: "NNODES", Value: replicasStr},
+		corev1.EnvVar{Name: "MASTER_ADDR", Value: leaderAddr},
+		corev1.EnvVar{Name: "MASTER_PORT", Value: masterPort},
+		corev1.EnvVar{Name: "NODE_RANK", ValueFrom: jobCompletionIndexEnvSource()},
+		corev1.EnvVar{Name: "PET_NNODES", Value: replicasStr},
+		corev1.EnvVar{Name: "PET_NODE_RANK", ValueFrom: jobCompletionIndexEnvSource()},
+		corev1.EnvVar{Name: "PET_MASTER_ADDR", Value: leaderAddr},
+		corev1.EnvVar{Name: "PET_MASTER_PORT", Value: masterPort},
+		corev1.EnvVar{Name: "PET_NPROC_PER_NODE", Value: strconv.Itoa(int(nproc))},
+		corev1.EnvVar{Name: "ROLE_NAME", Value: rr.name},
+		corev1.EnvVar{Name: "ROLE_INDEX", ValueFrom: jobCompletionIndexEnvSource()},
+		corev1.EnvVar{Name: "ROLE_REPLICAS", Value: replicasStr},
+		corev1.EnvVar{Name: "TOTAL_WORKERS", Value: strconv.Itoa(int(totalWorkers))},
+		corev1.EnvVar{Name: "LEADER_ADDR", Value: leaderAddr},
+		corev1.EnvVar{Name: "JOBSET_DNS_SUBDOMAIN", Value: roundName},
+	)
 
 	switch inferAcceleratorVendor(rr.flavor, opts) {
 	case "ascend":

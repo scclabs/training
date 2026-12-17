@@ -78,7 +78,7 @@ func (r *TrainTaskReconciler) roundPods(
 		return nil, err
 	}
 	wantRun := strconv.Itoa(int(round.RunID))
-	out := make([]corev1.Pod, 0, len(pods.Items))
+	out := pods.Items[:0]
 	for i := range pods.Items {
 		p := &pods.Items[i]
 		if v, ok := p.Labels[render.RunIDLabel]; ok && v != wantRun {
@@ -181,8 +181,10 @@ func (r *TrainTaskReconciler) listActiveTasksInNamespace(ctx context.Context, na
 		return nil
 	}
 	var list trainingv1alpha1.TrainTaskList
-	if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
-		return nil
+	if err := r.List(ctx, &list, indexedListOpts(namespace, ActiveNamespaceIndexField, namespace)...); err != nil {
+		if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+			return nil
+		}
 	}
 	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {

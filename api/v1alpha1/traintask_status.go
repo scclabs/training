@@ -82,11 +82,12 @@ type ResolvedModelMount struct {
 
 // WorkerSummary provides a compact count summary of worker pod states.
 type WorkerSummary struct {
-	Total   int32 `json:"total"`
-	Pending int32 `json:"pending,omitempty"`
-	Running int32 `json:"running,omitempty"`
-	Ready   int32 `json:"ready,omitempty"`
-	Failed  int32 `json:"failed,omitempty"`
+	Total     int32 `json:"total"`
+	Pending   int32 `json:"pending,omitempty"`
+	Running   int32 `json:"running,omitempty"`
+	Ready     int32 `json:"ready,omitempty"`
+	Succeeded int32 `json:"succeeded,omitempty"`
+	Failed    int32 `json:"failed,omitempty"`
 }
 
 // ServiceEndpoint describes an exposed port endpoint created for a TrainTask.

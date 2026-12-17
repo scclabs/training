@@ -11,9 +11,9 @@ internal/adapters/{workspace,modelhub,nodehealth}/  可选外部生态适配器�
 internal/controller/                  模块化调谐器（reconcile / backend / lifecycle / observe / node_health / fault_diagnosis / adapters_bridge / cleanup / metering / indexes / delta / queries）
 internal/render/                      模块化原生 JobSet 渲染引擎（types / runtime / pod / debug / mounts / scheduling / network）
 internal/webhook/v1alpha1/            TrainTask 准入校验（复用 pkg/validation）
-internal/metrics/                     精确 int64 O(1) 锁外发送增量控制面 Prometheus MetricsStore
+internal/metrics/                     精确 int64 O(1) 锁外发送与节点去重计数 Prometheus MetricsStore
 pkg/{naming,validation}/              共享命名截断、凭据脱敏与模块化单源校验引擎
-charts/training/                      Helm Chart（条件最小权限 RBAC、Fail 策略 Webhook、可选 PDB 与 extraVolumes）
+charts/training/                      Helm Chart（条件最小权限 RBAC、Metrics Service、Fail 策略 Webhook、可选 PDB 与 extraVolumes）
 ```
 
 研发红线与自动生成文件规范见 [`AGENTS.md`](../AGENTS.md)。

@@ -269,7 +269,7 @@ type TrainTaskVolume struct {
 
 // ModelMountSpec references an external model cache to mount read-only when the optional
 // model catalog adapter is enabled.
-// +kubebuilder:validation:XValidation:rule="!has(self.mountPath) || (self.mountPath != '/' && self.mountPath != '/dev/shm' && !self.mountPath.startsWith('/dev/shm/') && !self.mountPath.contains('..'))",message="mountPath must be non-root, non-/dev/shm without '..'"
+// +kubebuilder:validation:XValidation:rule="!has(self.mountPath) || (self.mountPath != '/' && !self.mountPath.contains('..') && !['/dev/shm', '/proc', '/sys', '/dev'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/')))",message="mountPath must be non-root, without '..', and outside /dev/shm, /proc, /sys, /dev"
 type ModelMountSpec struct {
 	// ModelCache is the model cache resource name to mount.
 	// +kubebuilder:validation:MinLength=1

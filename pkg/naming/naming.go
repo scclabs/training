@@ -15,8 +15,8 @@ limitations under the License.
 */
 
 // Package naming provides deterministic Kubernetes object name truncation,
-// shell escaping, secret redaction, and container mount-path validation helpers
-// shared across render, batch, controller, CLI, and admission packages.
+// secret redaction, and container mount-path validation helpers shared across
+// render, controller, CLI, validation, and admission packages.
 package naming
 
 import (
@@ -91,10 +91,4 @@ func PathOverlaps(a, b string) bool {
 		return true
 	}
 	return ca == cb || strings.HasPrefix(ca, cb+"/") || strings.HasPrefix(cb, ca+"/")
-}
-
-// ShellSingleQuote safely quotes s as a POSIX single-quoted literal so no
-// shell variable expansion, command substitution, or globbing can occur.
-func ShellSingleQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

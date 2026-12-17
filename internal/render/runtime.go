@@ -138,9 +138,10 @@ func TotalWorkersForRound(task *trainingv1alpha1.TrainTask, r Round) int32 {
 // JobSet renders the native JobSet that executes a TrainTask round.
 func JobSet(task *trainingv1alpha1.TrainTask, r Round, opts Options) *jobsetv1alpha2.JobSet {
 	name := Names(task.Name, r)
-	labels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
+	baseLabels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
+	labels := maps.Clone(baseLabels)
 	annotations := propagatedAnnotations(task)
-	spec := buildJobSetSpec(task, r, opts)
+	spec := buildJobSetSpec(task, r, opts, baseLabels, annotations)
 
 	applyQueueMetadata(task, opts, labels, annotations, func(suspend bool) {
 		spec.Suspend = new(suspend)
@@ -159,6 +160,8 @@ func buildJobSetSpec(
 	task *trainingv1alpha1.TrainTask,
 	r Round,
 	opts Options,
+	baseLabels map[string]string,
+	basePodAnnotations map[string]string,
 ) jobsetv1alpha2.JobSetSpec {
 	roles := resolveRoles(task, r)
 	var totalWorkers int32
@@ -166,7 +169,6 @@ func buildJobSetSpec(
 		totalWorkers += rr.replicas
 	}
 
-	basePodAnnotations := propagatedAnnotations(task)
 	queueEnabled := QueueName(task, opts) != ""
 
 	replicatedJobs := make([]jobsetv1alpha2.ReplicatedJob, 0, len(roles))
@@ -174,7 +176,7 @@ func buildJobSetSpec(
 	debugHoldEnabled := task.Spec.Debug != nil && task.Spec.Debug.RetainOnFailureSeconds > 0
 
 	for _, rr := range roles {
-		podLabels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
+		podLabels := maps.Clone(baseLabels)
 		podLabels[RoleLabel] = rr.name
 		if rr.instanceTypeRef != "" {
 			podLabels[LabelInstanceType] = rr.instanceTypeRef

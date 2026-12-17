@@ -91,15 +91,18 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 	now time.Time,
 	delta *roundMetricDelta,
 ) string {
-	// Inspect main containers, initContainers, and native sidecars for image/config/exit failures.
+	// Inspect main containers, initContainers, native sidecars, and pod-level evictions/shutdowns.
 	for i := range pods {
 		p := &pods[i]
 		if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) {
 			continue
 		}
+		if reason := classifyPodFailureReason(p, task, r, delta); reason != "" {
+			return reason
+		}
 		for _, ics := range p.Status.InitContainerStatuses {
 			if msg := waitingStartupError(ics); msg != "" {
-				task.Status.LastFailureSummary = naming.RedactSecrets(truncateSummary(msg))
+				task.Status.LastFailureSummary = redactAndTruncate(msg)
 				task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
 				return trainingv1alpha1.ReasonStartupCheckFailed
 			}
@@ -109,7 +112,7 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 					if msg == "" {
 						msg = fmt.Sprintf("init container %s exited with code %d on pod %s", ics.Name, term.ExitCode, p.Name)
 					}
-					task.Status.LastFailureSummary = naming.RedactSecrets(truncateSummary(msg))
+					task.Status.LastFailureSummary = redactAndTruncate(msg)
 					task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
 					return trainingv1alpha1.ReasonStartupCheckFailed
 				}
@@ -117,7 +120,7 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 		}
 		for _, cs := range p.Status.ContainerStatuses {
 			if msg := waitingStartupError(cs); msg != "" {
-				task.Status.LastFailureSummary = naming.RedactSecrets(truncateSummary(msg))
+				task.Status.LastFailureSummary = redactAndTruncate(msg)
 				task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
 				return trainingv1alpha1.ReasonStartupCheckFailed
 			}
@@ -178,6 +181,31 @@ func mainContainerSucceeded(p *corev1.Pod) bool {
 	return false
 }
 
+func classifyPodFailureReason(
+	p *corev1.Pod,
+	task *trainingv1alpha1.TrainTask,
+	r *TrainTaskReconciler,
+	delta *roundMetricDelta,
+) string {
+	if p.Status.Phase != corev1.PodFailed {
+		return ""
+	}
+	switch p.Status.Reason {
+	case "Evicted":
+		return trainingv1alpha1.ReasonPreempted
+	case "NodeAffinity", "Shutdown", "NodeShutdown":
+		if p.Spec.NodeName != "" {
+			r.excludeNode(task, p.Spec.NodeName, delta)
+		}
+		return trainingv1alpha1.ReasonNodeFailure
+	}
+	return ""
+}
+
+func redactAndTruncate(msg string) string {
+	return truncateSummary(naming.RedactSecrets(msg))
+}
+
 func (r *TrainTaskReconciler) enrichTerminalFailure(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
@@ -190,17 +218,23 @@ func (r *TrainTaskReconciler) enrichTerminalFailure(
 	if reason != trainingv1alpha1.ReasonExitCode {
 		return reason
 	}
+	// Preserve Evicted/NodeShutdown budget classification even when JobSet transitions to Failed
+	// faster than the Pod watch triggers detectWorkerFailure.
+	for i := range pods {
+		if classified := classifyPodFailureReason(&pods[i], task, r, delta); classified != "" {
+			return classified
+		}
+	}
 	summary, firstNode := extractFirstFailure(pods)
-	redacted := naming.RedactSecrets(summary)
-	if redacted != "" {
-		task.Status.LastFailureSummary = redacted
+	if summary != "" {
+		task.Status.LastFailureSummary = summary
 	}
 	if r.excludeUnhealthyPodNodes(ctx, task, pods, now, delta) {
 		return trainingv1alpha1.ReasonNodeFailure
 	}
-	if firstNode != "" && isSuspectedHardwareOrCommFault(redacted) {
+	if firstNode != "" && isSuspectedHardwareOrCommFault(summary) {
 		r.excludeNode(task, firstNode, delta)
-		r.reportSuspectedNode(ctx, task, round, firstNode, "training", "SuspectedHardwareOrCommFault", redacted)
+		r.reportSuspectedNode(ctx, task, round, firstNode, "training", "SuspectedHardwareOrCommFault", summary)
 	}
 	return reason
 }
@@ -216,16 +250,10 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 	var hasExitFailure bool
 	for i := range pods {
 		p := &pods[i]
+		if classified := classifyPodFailureReason(p, task, r, delta); classified != "" {
+			return classified
+		}
 		if p.Status.Phase == corev1.PodFailed {
-			if p.Status.Reason == "Evicted" {
-				return trainingv1alpha1.ReasonPreempted
-			}
-			if p.Status.Reason == "NodeAffinity" || p.Status.Reason == "Shutdown" || p.Status.Reason == "NodeShutdown" {
-				if p.Spec.NodeName != "" {
-					r.excludeNode(task, p.Spec.NodeName, delta)
-				}
-				return trainingv1alpha1.ReasonNodeFailure
-			}
 			hasExitFailure = true
 		}
 		for _, cs := range p.Status.ContainerStatuses {
@@ -237,9 +265,7 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 
 	var redacted, firstNode string
 	if hasExitFailure {
-		summary, node := extractFirstFailure(pods)
-		firstNode = node
-		redacted = naming.RedactSecrets(summary)
+		redacted, firstNode = extractFirstFailure(pods)
 		if redacted != "" {
 			task.Status.LastFailureSummary = redacted
 		}
@@ -333,13 +359,13 @@ func extractFirstFailure(pods []corev1.Pod) (string, string) {
 			best, bestNode, bestTime, found = msg, pods[i].Spec.NodeName, finished, true
 		}
 	}
-	return truncateSummary(best), bestNode
+	return redactAndTruncate(best), bestNode
 }
 
 // greyFaultPatterns require hardware/collective error context to avoid false
 // positives on ordinary user Python stack traces (e.g. "maxid" or "nccl_utils.py").
 var greyFaultPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\bxid[\s:=#]*\d+\b`),
+	regexp.MustCompile(`(?i)\bxid(?:\s*\([^)]{1,32}\))?[\s:=#]*\d+\b`),
 	regexp.MustCompile(`(?i)\bnccl\b.*(?:error|unhandled|timeout|watchdog|remote|system error|internal error|failure|fault)`),
 	regexp.MustCompile(`(?i)\b(?:watchdog|flight recorder)\b.*(?:timeout|nccl|rccl|hccl|collective)`),
 	regexp.MustCompile(`(?i)\b(?:ecc error|uncorrectable.*ecc|ecc.*uncorrectable|uncorrectable.*error|hbm ecc)\b`),

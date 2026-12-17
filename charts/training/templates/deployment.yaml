@@ -37,6 +37,11 @@ spec:
         - name: manager
           image: {{ include "training.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           args:
             {{- if .Values.controller.configFile }}
             - {{ printf "--config=%s" .Values.controller.configFile | quote }}
@@ -164,10 +169,11 @@ spec:
         - name: webhook-certs
           secret:
             secretName: {{ include "training.webhookCertName" . }}
-            defaultMode: 420
+            defaultMode: 256
         {{- end }}
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 64Mi
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -187,4 +193,4 @@ spec:
       topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      terminationGracePeriodSeconds: 20
+      terminationGracePeriodSeconds: 30

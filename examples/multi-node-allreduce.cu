@@ -57,7 +57,7 @@ __global__ void fill(float *v, float x, size_t n) {
   if (i < n) v[i] = x;
 }
 
-// atoi would turn Trainer's PET_NPROC_PER_NODE=auto into 0, so only a fully
+// atoi would turn PET_NPROC_PER_NODE=auto into 0, so only a fully
 // numeric value is accepted; anything else falls back.
 static void env_int(const char *name, int *out, int fallback) {
   const char *v = getenv(name);
@@ -160,7 +160,7 @@ int main(void) {
   int nodes = 1, node_rank = 0, gpus = 1, port = 29500;
   env_int("NNODES", &nodes, 1);
   env_int("NODE_RANK", &node_rank, 0);
-  // Trainer reports PET_NPROC_PER_NODE=auto when it did not decide a count, so
+  // PET_NPROC_PER_NODE may be "auto" when not pinned numerically, so
   // an unusable value means "use every visible GPU".
   int devices = 0;
   if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) devices = 1;

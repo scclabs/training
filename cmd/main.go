@@ -22,6 +22,7 @@ import (
 	"flag"
 	"os"
 	"strings"
+	"time"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
@@ -75,7 +76,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	var tlsOpts []func(*tls.Config)
+	tlsOpts := []func(*tls.Config){
+		func(c *tls.Config) {
+			c.MinVersion = tls.VersionTLS12
+		},
+	}
 	if !f.EnableHTTP2 {
 		tlsOpts = append(tlsOpts, func(c *tls.Config) {
 			setupLog.Info("Disabling HTTP/2")
@@ -127,6 +132,7 @@ func main() {
 		LeaderElectionID:              "training.scclabs.dev",
 		LeaderElectionNamespace:       strings.TrimSpace(os.Getenv("POD_NAMESPACE")),
 		LeaderElectionReleaseOnCancel: true,
+		GracefulShutdownTimeout:       new(20 * time.Second),
 		Cache:                         cacheOpts,
 	})
 	if err != nil {
@@ -243,6 +249,12 @@ func main() {
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
+	}
+	if webhookServer != nil {
+		if err := mgr.AddReadyzCheck("webhook", webhookServer.StartedChecker()); err != nil {
+			setupLog.Error(err, "Failed to set up webhook ready check")
+			os.Exit(1)
+		}
 	}
 
 	setupLog.Info("Starting manager", "gpuLabel", f.GPULabel, "webhook", f.EnableWebhook)

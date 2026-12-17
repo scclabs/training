@@ -212,14 +212,29 @@ func ValidateTrainTaskSpec(
 	opts Options,
 ) field.ErrorList {
 	var errs field.ErrorList
+	errs = append(errs, validateCoreEnumsAndLimits(p, spec)...)
 	if len(spec.Roles) == 0 {
-		if strings.TrimSpace(spec.Image) == "" {
-			errs = append(errs, field.Required(p.Child("image"), "image is required"))
+		if err := validateImageRef(spec.Image, true); err != nil {
+			errs = append(errs, field.Invalid(p.Child("image"), spec.Image, err.Error()))
 		}
-		if len(spec.Command) == 0 || strings.TrimSpace(strings.Join(spec.Command, "")) == "" {
-			errs = append(errs, field.Required(p.Child("command"), "startup command is required"))
+		if err := validateCommandLines(spec.Command, true); err != nil {
+			errs = append(errs, field.Invalid(p.Child("command"), "", err.Error()))
+		}
+		if spec.Workers < 0 || spec.Workers > 256 {
+			errs = append(errs, field.Invalid(p.Child("workers"), spec.Workers,
+				"workers must be between 1 and 256"))
 		}
 	} else {
+		if spec.Image != "" {
+			if err := validateImageRef(spec.Image, false); err != nil {
+				errs = append(errs, field.Invalid(p.Child("image"), spec.Image, err.Error()))
+			}
+		}
+		if len(spec.Command) > 0 {
+			if err := validateCommandLines(spec.Command, false); err != nil {
+				errs = append(errs, field.Invalid(p.Child("command"), "", err.Error()))
+			}
+		}
 		errs = append(errs, validateRoles(p, spec)...)
 	}
 
@@ -233,6 +248,7 @@ func ValidateTrainTaskSpec(
 	}
 
 	errs = append(errs, validateResources(p.Child("resources"), spec.Resources)...)
+	errs = append(errs, validateFaultTolerance(p.Child("faultTolerance"), spec.FaultTolerance)...)
 	errs = append(errs, validateEnv(p.Child("env"), spec.Env)...)
 	errs = append(errs, validateEnvFrom(p.Child("envFrom"), spec.EnvFrom)...)
 	errs = append(errs, validateImagePullSecrets(p.Child("imagePullSecrets"), spec.ImagePullSecrets)...)

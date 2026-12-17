@@ -24,9 +24,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -36,6 +38,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
@@ -43,7 +46,9 @@ import (
 )
 
 func main() {
-	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
@@ -306,15 +311,18 @@ func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name strin
 }
 
 func cmdExcludeNode(ctx context.Context, c client.Client, namespace, name, nodeName string, out io.Writer) error {
-	var task trainingv1alpha1.TrainTask
-	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
-		return err
-	}
-	orig := task.DeepCopy()
-	if !slices.Contains(task.Spec.ExcludedNodes, nodeName) {
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var task trainingv1alpha1.TrainTask
+		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
+			return err
+		}
+		if slices.Contains(task.Spec.ExcludedNodes, nodeName) {
+			return nil
+		}
+		orig := task.DeepCopy()
 		task.Spec.ExcludedNodes = append(task.Spec.ExcludedNodes, nodeName)
-	}
-	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
+		return c.Patch(ctx, &task, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
+	}); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s excluded node %s\n", name, nodeName)
@@ -328,6 +336,9 @@ func findWorkerPod(
 	role string,
 	rank int,
 ) (*corev1.Pod, error) {
+	if role == "" && len(task.Spec.Roles) > 0 {
+		role = task.Spec.Roles[0].Name
+	}
 	var pods corev1.PodList
 	match := client.MatchingLabels{render.TaskLabel: task.Name}
 	if role != "" {

@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/scclabs/training/internal/core"
+	"github.com/scclabs/training/internal/metrics"
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/pkg/naming"
 )
@@ -59,9 +60,13 @@ func (s *Sink) ReportSuspectedNode(ctx context.Context, ev core.SuspectedNodeEve
 	if err := naming.ValidateResourceName(ev.NodeName); err != nil {
 		return nil
 	}
-	// Always redact credentials before writing any namespaced pod message into a
-	// cluster-scoped NodeReport object.
-	evidence := naming.RedactSecrets(truncateEvidence(ev.Evidence))
+	// Always redact credentials BEFORE truncating so partial secrets at boundaries
+	// can never survive into a cluster-scoped NodeReport object.
+	evidence := truncateEvidence(naming.RedactSecrets(ev.Evidence))
+	source := ev.Source
+	if source == "" {
+		source = "training"
+	}
 	reportName := naming.QualifiedName(
 		fmt.Sprintf("%s-%s-r%d-%d", ev.TaskNamespace, ev.TaskName, ev.RunID, ev.Round),
 		ev.NodeName,
@@ -79,20 +84,27 @@ func (s *Sink) ReportSuspectedNode(ctx context.Context, ev core.SuspectedNodeEve
 		"spec": map[string]any{
 			"nodeName": ev.NodeName,
 			"severity": "Suspected",
-			"source":   ev.Source,
+			"source":   source,
 			"taskRef":  ev.TaskNamespace + "/" + ev.TaskName,
 			"reason":   ev.Reason,
 			"evidence": evidence,
 		},
 	}}
 	if err := s.Client.Create(ctx, report); err != nil {
-		if apierrors.IsAlreadyExists(err) || meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
+		if apierrors.IsAlreadyExists(err) {
+			metrics.NodeReportsTotal.WithLabelValues(source, "exists").Inc()
 			return nil
 		}
+		if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
+			metrics.NodeReportsTotal.WithLabelValues(source, "skipped").Inc()
+			return nil
+		}
+		metrics.NodeReportsTotal.WithLabelValues(source, "error").Inc()
 		log.FromContext(ctx).V(1).Info("Failed to submit NodeReport",
 			"trainTask", ev.TaskName, "node", ev.NodeName, "err", err)
 		return err
 	}
+	metrics.NodeReportsTotal.WithLabelValues(source, "created").Inc()
 	return nil
 }
 

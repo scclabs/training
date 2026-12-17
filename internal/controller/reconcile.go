@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/core"
@@ -108,12 +109,12 @@ type TrainTaskReconciler struct {
 	BackoffJitter func(base time.Duration) time.Duration
 }
 
-// +kubebuilder:rbac:groups=training.scclabs.dev,resources=traintasks,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=training.scclabs.dev,resources=traintasks,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=training.scclabs.dev,resources=traintasks/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -163,7 +164,10 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		logger.V(1).Info("Updated TrainTask status", "trainTask", task.Name, "phase", task.Status.Phase,
 			"run", task.Status.RunID, "round", task.Status.Round)
 	}
-	r.runDeferredDeletes(ctx, &task, delta)
+	delta.applyTransientEvents(r, &task)
+	if err := r.runDeferredDeletes(ctx, &task, delta); err != nil {
+		return ctrl.Result{}, err
+	}
 	return result, nil
 }
 
@@ -203,10 +207,12 @@ func (r *TrainTaskReconciler) beginRun(
 ) error {
 	oldRun := task.Status.RunID
 	if oldRun != 0 {
-		if err := r.roundBackend().DeleteAllOwnedRounds(ctx, task); err != nil {
+		if err := r.deleteAllOwnedJobSets(ctx, task); err != nil {
 			return err
 		}
-		r.cleanupTaskNetworkResources(ctx, task)
+		if err := r.cleanupTaskNetworkResources(ctx, task); err != nil {
+			return err
+		}
 	}
 
 	task.Status.RunID = task.Spec.RunID
@@ -277,17 +283,17 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 		}
 	}
 	if affectedRunning && !task.Status.Phase.IsTerminal() {
-		return true, r.finishRound(task, round, now, trainingv1alpha1.ReasonNodeFailure, "", delta)
+		return true, r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonNodeFailure, "", delta)
 	}
 	return false, ctrl.Result{}
 }
 
 func (r *TrainTaskReconciler) ensureTaskServices(
 	ctx context.Context,
-	task, effective *trainingv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) error {
-	svcs, endpoints := render.TaskServices(effective, round)
+	svcs, endpoints := render.TaskServices(task, round)
 	desiredNames := make(map[string]struct{}, len(svcs))
 	for _, desired := range svcs {
 		desiredNames[desired.Name] = struct{}{}
@@ -351,13 +357,12 @@ func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&trainingv1alpha1.TrainTask{}, builder.WithPredicates(trainTaskEventPredicate())).
+		Owns(&jobsetv1alpha2.JobSet{}, builder.WithPredicates(jobSetEventPredicate())).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToTask),
 			builder.WithPredicates(podEventPredicate())).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapNodeToTasks),
 			builder.WithPredicates(r.nodeHealthTransitionPredicate())).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: workers})
-
-	b = r.roundBackend().RegisterWatches(b)
 
 	if r.FlavorResolver != nil {
 		b = r.FlavorResolver.SetupWatch(mgr, b, r.tasksForFlavor)
@@ -379,20 +384,85 @@ func (r *TrainTaskReconciler) mapPodToTask(_ context.Context, obj client.Object)
 	return nil
 }
 
-// equalStatus compares two TrainTaskStatus values using Semantic.DeepEqual so
-// future status fields are never silently skipped, while ignoring condition
-// LastTransitionTime churn.
+// equalStatus performs a zero-allocation typed equality check across every
+// TrainTaskStatus field while ignoring condition LastTransitionTime churn.
+// Completeness against TrainTaskStatus struct fields is enforced by reflection
+// in TestEqualStatusCoversAllFields.
 func equalStatus(a, b *trainingv1alpha1.TrainTaskStatus) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if !equalConditions(a.Conditions, b.Conditions) {
-		return false
+	return equalStatusStrings(a, b) &&
+		equalStatusCounters(a, b) &&
+		equalStatusTimes(a, b) &&
+		equalStatusComposites(a, b)
+}
+
+func equalStatusStrings(a, b *trainingv1alpha1.TrainTaskStatus) bool {
+	return a.Phase == b.Phase &&
+		a.Message == b.Message &&
+		a.Reason == b.Reason &&
+		a.StartingStep == b.StartingStep &&
+		a.LastFailureSummary == b.LastFailureSummary &&
+		a.ObservedResumeToken == b.ObservedResumeToken &&
+		a.InstanceType == b.InstanceType &&
+		a.GPUType == b.GPUType
+}
+
+func equalStatusCounters(a, b *trainingv1alpha1.TrainTaskStatus) bool {
+	return a.RunID == b.RunID &&
+		a.Round == b.Round &&
+		a.StartedRound == b.StartedRound &&
+		a.CurrentWorkers == b.CurrentWorkers &&
+		a.ResolvedTotalGPUs == b.ResolvedTotalGPUs &&
+		a.RestartCount == b.RestartCount &&
+		a.PreemptionCount == b.PreemptionCount &&
+		a.NodeFailureCount == b.NodeFailureCount &&
+		a.MaxRestarts == b.MaxRestarts &&
+		a.MaxPreemptions == b.MaxPreemptions &&
+		a.MaxNodeFailures == b.MaxNodeFailures &&
+		a.MeteredSeconds == b.MeteredSeconds &&
+		a.ObservedGeneration == b.ObservedGeneration
+}
+
+func equalStatusTimes(a, b *trainingv1alpha1.TrainTaskStatus) bool {
+	return equalTimePtr(a.QueuedSince, b.QueuedSince) &&
+		equalTimePtr(a.StartingSince, b.StartingSince) &&
+		equalTimePtr(a.NextRoundAfter, b.NextRoundAfter) &&
+		equalTimePtr(a.DebugHoldUntil, b.DebugHoldUntil) &&
+		equalTimePtr(a.SegmentStartedAt, b.SegmentStartedAt) &&
+		equalTimePtr(a.StartedAt, b.StartedAt) &&
+		equalTimePtr(a.CompletionTime, b.CompletionTime)
+}
+
+func equalStatusComposites(a, b *trainingv1alpha1.TrainTaskStatus) bool {
+	return equalWorkerSummary(a.WorkerSummary, b.WorkerSummary) &&
+		equalWorkerResources(a.Resources, b.Resources) &&
+		slices.Equal(a.ExcludedNodes, b.ExcludedNodes) &&
+		slices.Equal(a.Endpoints, b.Endpoints) &&
+		slices.Equal(a.ModelMounts, b.ModelMounts) &&
+		equalConditions(a.Conditions, b.Conditions)
+}
+
+func equalTimePtr(a, b *metav1.Time) bool {
+	if a == nil || b == nil {
+		return a == b
 	}
-	ca, cb := *a, *b
-	ca.Conditions = nil
-	cb.Conditions = nil
-	return apiequality.Semantic.DeepEqual(ca, cb)
+	return a.Time.Equal(b.Time)
+}
+
+func equalWorkerSummary(a, b *trainingv1alpha1.WorkerSummary) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func equalWorkerResources(a, b *trainingv1alpha1.WorkerResources) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func (r *TrainTaskReconciler) now() time.Time {

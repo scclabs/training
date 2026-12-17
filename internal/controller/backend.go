@@ -23,7 +23,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
@@ -32,66 +31,53 @@ import (
 	"github.com/scclabs/training/internal/render"
 )
 
-const kindJobSet = "JobSet"
-
-type roundHandle struct {
+type roundJobSet struct {
 	name             string
-	kind             string
 	uid              types.UID
 	controlledByTask bool
 	deleting         bool
 	suspended        bool
 	done             bool
 	outcomeReason    string
-	raw              client.Object
+	obj              *jobsetv1alpha2.JobSet
 }
 
-// roundBackend executes TrainTask rounds via native JobSet.
-type roundBackend struct {
-	r *TrainTaskReconciler
-}
-
-func (r *TrainTaskReconciler) roundBackend() roundBackend {
-	return roundBackend{r: r}
-}
-
-func (b roundBackend) GetRound(
+func (r *TrainTaskReconciler) getRoundJobSet(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
-) (roundHandle, bool, error) {
+) (roundJobSet, bool, error) {
 	var js jobsetv1alpha2.JobSet
-	err := b.r.Get(ctx, types.NamespacedName{Namespace: task.Namespace, Name: render.Names(task.Name, round)}, &js)
+	err := r.Get(ctx, types.NamespacedName{Namespace: task.Namespace, Name: render.Names(task.Name, round)}, &js)
 	if apierrors.IsNotFound(err) {
-		return roundHandle{}, false, nil
+		return roundJobSet{}, false, nil
 	}
 	if err != nil {
-		return roundHandle{}, false, err
+		return roundJobSet{}, false, err
 	}
 	done, reason := jobSetOutcome(&js)
-	return roundHandle{
+	return roundJobSet{
 		name:             js.Name,
-		kind:             kindJobSet,
 		uid:              js.UID,
 		controlledByTask: metav1.IsControlledBy(&js, task),
 		deleting:         !js.DeletionTimestamp.IsZero(),
 		suspended:        jobSetSuspended(&js),
 		done:             done,
 		outcomeReason:    reason,
-		raw:              &js,
+		obj:              &js,
 	}, true, nil
 }
 
-func (b roundBackend) RoundExistsDirect(
+func (r *TrainTaskReconciler) roundJobSetExistsDirect(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) (bool, error) {
-	if b.r.APIReader == nil {
+	if r.APIReader == nil {
 		return false, nil
 	}
 	var js jobsetv1alpha2.JobSet
-	err := b.r.APIReader.Get(ctx, types.NamespacedName{
+	err := r.APIReader.Get(ctx, types.NamespacedName{
 		Namespace: task.Namespace,
 		Name:      render.Names(task.Name, round),
 	}, &js)
@@ -104,67 +90,66 @@ func (b roundBackend) RoundExistsDirect(
 	return metav1.IsControlledBy(&js, task), nil
 }
 
-func (b roundBackend) DeleteForeign(ctx context.Context, h roundHandle) error {
-	return b.r.Delete(ctx, h.raw)
-}
-
-func (b roundBackend) RoundNameAvailable(
+func (r *TrainTaskReconciler) roundNameAvailable(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) (bool, error) {
 	name := render.Names(task.Name, round)
-	jobs, err := b.r.listJobSetJobs(ctx, task.Namespace, name)
+	jobs, err := r.listJobSetJobs(ctx, task.Namespace, name)
 	if err != nil {
 		return false, err
 	}
 	return len(jobs) == 0, nil
 }
 
-func (b roundBackend) CreateRound(
+func (r *TrainTaskReconciler) createRoundJobSet(
 	ctx context.Context,
 	task, effective *trainingv1alpha1.TrainTask,
 	round render.Round,
 	opts render.Options,
-) (roundHandle, error) {
+) (roundJobSet, error) {
 	js := render.JobSet(effective, round, opts)
-	if err := controllerutil.SetControllerReference(task, js, b.r.Scheme); err != nil {
-		return roundHandle{}, err
+	if err := controllerutil.SetControllerReference(task, js, r.Scheme); err != nil {
+		return roundJobSet{}, err
 	}
-	if err := b.r.Create(ctx, js); err != nil {
+	if err := r.Create(ctx, js); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
-			return roundHandle{}, fmt.Errorf("create jobset: %w", err)
+			return roundJobSet{}, fmt.Errorf("create jobset: %w", err)
 		}
 		var existing jobsetv1alpha2.JobSet
-		if getErr := b.r.Get(ctx, client.ObjectKeyFromObject(js), &existing); getErr != nil {
-			return roundHandle{}, fmt.Errorf("get existing jobset: %w", getErr)
+		if getErr := r.Get(ctx, client.ObjectKeyFromObject(js), &existing); getErr != nil {
+			return roundJobSet{}, fmt.Errorf("get existing jobset: %w", getErr)
 		}
 		if !metav1.IsControlledBy(&existing, task) {
-			return roundHandle{}, fmt.Errorf("jobset %s already exists and is not owned by TrainTask %s",
+			return roundJobSet{}, fmt.Errorf("jobset %s already exists and is not owned by TrainTask %s",
 				js.Name, task.Name)
 		}
 		js = &existing
 	}
 	done, reason := jobSetOutcome(js)
-	return roundHandle{
+	return roundJobSet{
 		name:             js.Name,
-		kind:             kindJobSet,
 		uid:              js.UID,
 		controlledByTask: true,
 		suspended:        jobSetSuspended(js),
 		done:             done,
 		outcomeReason:    reason,
-		raw:              js,
+		obj:              js,
 	}, nil
 }
 
-func (b roundBackend) DeleteRound(ctx context.Context, task *trainingv1alpha1.TrainTask, round render.Round) {
+func (r *TrainTaskReconciler) deleteRoundJobSet(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	round render.Round,
+) error {
 	name := render.Names(task.Name, round)
-	_ = b.r.Delete(ctx, &jobsetv1alpha2.JobSet{Name: name, Namespace: task.Namespace})
+	return client.IgnoreNotFound(r.Delete(ctx, &jobsetv1alpha2.JobSet{Name: name, Namespace: task.Namespace}))
 }
 
-func (b roundBackend) DeleteAllOwnedRounds(ctx context.Context, task *trainingv1alpha1.TrainTask) error {
-	jss, err := b.r.listTaskJobSets(ctx, task)
+func (r *TrainTaskReconciler) deleteAllOwnedJobSets(ctx context.Context, task *trainingv1alpha1.TrainTask) error {
+	jss, err := r.listTaskJobSets(ctx, task)
 	if err != nil {
 		return err
 	}
@@ -172,29 +157,31 @@ func (b roundBackend) DeleteAllOwnedRounds(ctx context.Context, task *trainingv1
 		if ref := metav1.GetControllerOf(&jss[i]); ref == nil || ref.UID != task.UID {
 			continue
 		}
-		if err := b.r.Delete(ctx, &jss[i]); client.IgnoreNotFound(err) != nil {
+		if err := r.Delete(ctx, &jss[i]); client.IgnoreNotFound(err) != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (b roundBackend) ResolveJobSetUID(
-	_ context.Context,
-	_ *trainingv1alpha1.TrainTask,
-	h roundHandle,
-	_ render.Round,
-) (types.UID, error) {
-	return h.uid, nil
-}
-
-func (b roundBackend) RegisterWatches(bld *builder.Builder) *builder.Builder {
-	return bld.Owns(&jobsetv1alpha2.JobSet{}, builder.WithPredicates(jobSetEventPredicate()))
-}
-
 func isAdmissionRejection(err error) bool {
 	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) ||
 		apierrors.IsBadRequest(err) || apierrors.IsUnauthorized(err)
+}
+
+func admissionErrorReason(err error) string {
+	switch {
+	case apierrors.IsForbidden(err):
+		return "Forbidden"
+	case apierrors.IsInvalid(err):
+		return "Invalid"
+	case apierrors.IsBadRequest(err):
+		return "BadRequest"
+	case apierrors.IsUnauthorized(err):
+		return "Unauthorized"
+	default:
+		return "Other"
+	}
 }
 
 func jobSetSuspended(js *jobsetv1alpha2.JobSet) bool {
