@@ -27,7 +27,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | --- | --- | --- |
 | `replicaCount` / `leaderElection` | `2` / `true` | 控制器副本与选主 |
 | `controller.gpuNodeLabel` / `gpuResourceName` / `gpuTolerationKeys` | `nvidia.com/gpu.product` / `nvidia.com/gpu` / `nvidia.com/gpu` | GPU 型号标签、扩展资源名与容忍污点 |
-| `controller.spotTolerationKeys` / `spotPriorityClass` / `guaranteedPriorityClass` | `""` | Spot 算力额外容忍污点及 Kueue `WorkloadPriorityClass`（写入标准 `kueue.x-k8s.io/priority-class`；在开启 `enableWorkspaceIntegration` 的 Workspace 队列托管命名空间自动让位给 Workspace 按队列分配） |
+| `controller.spotTolerationKeys` / `spotPriorityClass` / `guaranteedPriorityClass` | `""` | Spot 算力额外容忍污点及 Kueue `WorkloadPriorityClass`（写入标准 `kueue.x-k8s.io/priority-class`；在开启 `enableWorkspaceIntegration` 的 Workspace 队列托管命名空间中，因 Workspace Webhook 严格校验队列与优先级的一一对应关系，控制器不写入默认优先级标签，仅保留 `training.scclabs.dev/capacity-type=Spot` 与 Spot 污点容忍，Spot 优先级需提交至 Workspace 的 Spot 队列） |
 | `controller.sharedMemoryRatio` | `0.5` | `/dev/shm` 占内存上限比例 |
 | `controller.workerServiceAccount` / `allowCustomServiceAccount` | `""` / `false` | worker Pod ServiceAccount 与任务级自定义开关 |
 | `controller.defaultQueueName` / `enforceDefaultQueue` | `""` / `false` | 全局默认 LocalQueue 及是否禁止 `queue-name=none` 跳过 |
@@ -48,11 +48,11 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 
 ## 安全与权限边界
 
-- **极简最小权限面**：Operator **不拥有任何 `secrets`、`configmaps`、`pods/log`、`networking.k8s.io`、`trainer.kubeflow.org` 或 `finalizers` 权限**；对 `traintasks` 仅拥有 `get;list;watch;delete`（写状态通过 `traintasks/status`），对 `jobsets` 仅 `get;list;watch;create;delete`（每轮新建、永不原地改写），对 `services` 仅 `get;list;watch;create;patch;delete`；外部生态 API Group（`workspace.scclabs.dev`、`modelhub.scclabs.dev`、`nodehealth.scclabs.dev`）默认完全不出现在渲染后的 ClusterRole 中，仅在显式开启对应开关时注入。
+- **极简最小权限面**：Operator **不拥有任何 `secrets`、`configmaps`、`pods/log`、`networking.k8s.io`、`trainer.kubeflow.org` 或 `finalizers` 权限**；对 `traintasks` 仅拥有 `get;list;watch;delete`（写状态通过 `traintasks/status`），对 `jobsets` 仅 `get;list;watch;create;delete`（每轮新建、永不原地改写），对 `services` 仅 `get;list;watch;create;patch;delete`，对核心 `events` 仅按需经非缓存 `APIReader` 查询启动期下游 `JobCreationFailed`/`FailedCreate` 告警（不建立集群级 Event Informer 缓存）；外部生态 API Group（`workspace.scclabs.dev`、`modelhub.scclabs.dev`、`nodehealth.scclabs.dev`）默认完全不出现在渲染后的 ClusterRole 中，仅在显式开启对应开关时注入。
 - **Webhook 强一致与纵深防御**：默认 `webhook.failurePolicy: Fail` 覆盖 `TrainTask`（`/readyz` 探针校验 Webhook 证书与监听就绪，挂载证书只读 `defaultMode: 0444`，TLS 最低版本 `1.2`）；即使集群无 cert-manager 关闭 Webhook，控制器仍复用 `pkg/validation` 在调谐入口执行纵深校验。
 - **节点与跨组件权限**：对 `nodes` 仅只读（`get/list/watch`），开启 `enableNodeReporting` 后对 `nodereports` 仅 `create` 且写入前强制执行 `naming.RedactSecrets` 凭据脱敏；对 `services` 仅管理任务自身暴露端口的 ClusterIP Service 并在终态自动清理。
 - **凭据隔离**：`envFrom` 与 `spec.volumes[].secret`（自动 0400 只读）均由 kubelet 在节点侧直接消费，控制器永不读取 Secret 明文。
-- **Worker 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]`（RDMA 按 `allowRDMAIPCLock` 决定是否保留 `IPC_LOCK`，PSA `baseline` 集群可设 `false`）与 `seccompProfile: RuntimeDefault`。
+- **Worker 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]`（RDMA 按 `allowRDMAIPCLock` 决定是否保留 `IPC_LOCK`）与 `seccompProfile: RuntimeDefault`。在强制 PSA `baseline` 的集群（如对接 `workspace`）中，安装时请设置 `--set controller.allowRDMAIPCLock=false --set controller.allowHostNetwork=false`（RDMA 内存锁定由节点 `RLIMIT_MEMLOCK` 提供）。
 
 ## 可选联动独立组件 `scclabs/nodehealth`
 

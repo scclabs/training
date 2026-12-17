@@ -574,6 +574,138 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 	assertNoTaskServices(t, nsB, jsTaskName)
 }
 
+// TestE2E_DownstreamJobCreationFailedSurfacing verifies against a real kube-apiserver
+// and compiled manager binary that:
+//   - Deterministic JobSet JobCreationFailed warning events (e.g. ValidatingAdmissionPolicy)
+//     fast-fail within seconds into StartupCheckFailed/RestartsExhausted with zero orphan
+//     JobSets/Services and without blacklisting nodes.
+//   - Transient quota JobCreationFailed warning events surface in status.message without
+//     killing the task, allowing smooth recovery once worker Pods appear.
+func TestE2E_DownstreamJobCreationFailedSurfacing(t *testing.T) {
+	ns := newTestNamespace(t, "jobcreate")
+	startManager(t, managerOpts{
+		watchNamespaces:  []string{ns},
+		enableWebhook:    true,
+		webhookNamespace: ns,
+	})
+
+	// A. Deterministic ValidatingAdmissionPolicy rejection -> fast-fail + cleanup.
+	vapTask := &trainingv1alpha1.TrainTask{
+		Name:      "vap-jobcreate-fail",
+		Namespace: ns,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:          e2eTestImage,
+			Command:        []string{e2eTestCmd},
+			Workers:        1,
+			Ports:          []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0},
+		},
+	}
+	if err := e2eClient.Create(testCtx(t), vapTask); err != nil {
+		t.Fatalf("create vapTask: %v", err)
+	}
+	vapR1 := render.Names(vapTask.Name, render.Round{RunID: 1, Round: 1})
+	vapJS := waitJobSet(t, ns, vapR1)
+
+	vapEv := &corev1.Event{
+		Name:      "vap-job-creation-failed",
+		Namespace: ns,
+		Type:      corev1.EventTypeWarning,
+		Reason:    "JobCreationFailed",
+		Message: fmt.Sprintf(
+			`job "%s-node-0" creation failed with error: jobs.batch "%s-node-0" is forbidden: `+
+				`ValidatingAdmissionPolicy 'workspace-workload-image-policy' denied request`,
+			vapR1, vapR1,
+		),
+		InvolvedObject: corev1.ObjectReference{
+			APIVersion: jobsetv1alpha2.SchemeGroupVersion.String(),
+			Kind:       "JobSet",
+			Namespace:  ns,
+			Name:       vapJS.Name,
+			UID:        vapJS.UID,
+		},
+		LastTimestamp: metav1.Now(),
+	}
+	if err := e2eClient.Create(testCtx(t), vapEv); err != nil {
+		t.Fatalf("create JobCreationFailed event: %v", err)
+	}
+
+	vapDone := waitTaskPhase(t, ns, vapTask.Name, trainingv1alpha1.PhaseFailed)
+	if vapDone.Status.Reason != trainingv1alpha1.ReasonRestartsExhausted {
+		t.Fatalf("reason = %s, want RestartsExhausted", vapDone.Status.Reason)
+	}
+	if !strings.Contains(vapDone.Status.LastFailureSummary, "ValidatingAdmissionPolicy") {
+		t.Fatalf("LastFailureSummary = %q, want ValidatingAdmissionPolicy detail", vapDone.Status.LastFailureSummary)
+	}
+	if len(vapDone.Status.ExcludedNodes) != 0 || vapDone.Status.NodeFailureCount != 0 {
+		t.Fatalf("policy rejection must not blacklist nodes: excluded=%v nf=%d",
+			vapDone.Status.ExcludedNodes, vapDone.Status.NodeFailureCount)
+	}
+	assertNoTaskJobSets(t, ns, vapTask.Name)
+	assertNoTaskServices(t, ns, vapTask.Name)
+
+	// B. Transient quota rejection -> surfaced in Starting, recovers once Pod runs.
+	quotaTask := &trainingv1alpha1.TrainTask{
+		Name:      "quota-jobcreate-wait",
+		Namespace: ns,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:          e2eTestImage,
+			Command:        []string{e2eTestCmd},
+			Workers:        1,
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0},
+		},
+	}
+	if err := e2eClient.Create(testCtx(t), quotaTask); err != nil {
+		t.Fatalf("create quotaTask: %v", err)
+	}
+	qR1 := render.Names(quotaTask.Name, render.Round{RunID: 1, Round: 1})
+	qJS := waitJobSet(t, ns, qR1)
+
+	quotaEv := &corev1.Event{
+		Name:      "quota-job-creation-failed",
+		Namespace: ns,
+		Type:      corev1.EventTypeWarning,
+		Reason:    "JobCreationFailed",
+		Message: fmt.Sprintf(
+			`job "%s-node-0" creation failed with error: jobs.batch "%s-node-0" is forbidden: `+
+				`exceeded quota: namespace-quota`,
+			qR1, qR1,
+		),
+		InvolvedObject: corev1.ObjectReference{
+			APIVersion: jobsetv1alpha2.SchemeGroupVersion.String(),
+			Kind:       "JobSet",
+			Namespace:  ns,
+			Name:       qJS.Name,
+			UID:        qJS.UID,
+		},
+		LastTimestamp: metav1.Now(),
+	}
+	if err := e2eClient.Create(testCtx(t), quotaEv); err != nil {
+		t.Fatalf("create quota event: %v", err)
+	}
+
+	waitFor(t, "quota JobCreationFailed surfaced in Starting", func() (bool, error) {
+		cur := getTask(t, ns, quotaTask.Name)
+		if cur.Status.Phase != trainingv1alpha1.PhaseStarting {
+			return false, fmt.Errorf("phase=%s msg=%q", cur.Status.Phase, cur.Status.Message)
+		}
+		if !strings.Contains(cur.Status.Message, "exceeded quota") {
+			return false, fmt.Errorf("waiting for quota message, got %q", cur.Status.Message)
+		}
+		return true, nil
+	})
+
+	// Once quota frees up and worker Pod starts, task transitions smoothly to Running -> Succeeded.
+	upsertWorkerPod(t, podSpecInput{
+		ns: ns, taskName: quotaTask.Name, roundName: qR1, runID: 1, round: 1,
+		index: 0, nodeName: e2eNode0, jobSetUID: qJS.UID,
+		status: runningReadyPodStatus(time.Now().Add(-2 * time.Second)),
+	})
+	waitTaskPhase(t, ns, quotaTask.Name, trainingv1alpha1.PhaseRunning)
+	completeJobSet(t, ns, qR1, true)
+	waitTaskPhase(t, ns, quotaTask.Name, trainingv1alpha1.PhaseSucceeded)
+}
+
 func assertNodeExcludedInAffinity(t *testing.T, js *jobsetv1alpha2.JobSet, nodeName string) {
 	t.Helper()
 	aff := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Affinity

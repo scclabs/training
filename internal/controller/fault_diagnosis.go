@@ -20,18 +20,26 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/pkg/naming"
 )
 
-const maxFailureSummaryLen = 1024
+const (
+	maxFailureSummaryLen    = 1024
+	reasonJobCreationFailed = "JobCreationFailed"
+	reasonFailedCreate      = "FailedCreate"
+)
 
 func (r *TrainTaskReconciler) updateStartingStep(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) {
 	step := trainingv1alpha1.StepAllocatingResources
@@ -86,8 +94,10 @@ func laterStep(cur, next string) string {
 func (r *TrainTaskReconciler) detectStartupFailure(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
+	h roundJobSet,
 	round render.Round,
 	pods []corev1.Pod,
+	wantWorkers int,
 	now time.Time,
 	delta *roundMetricDelta,
 ) string {
@@ -127,6 +137,16 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 		}
 	}
 
+	// When fewer than wantWorkers Pods exist after admission (including single-role 0 Pods
+	// or partial multi-role creation), inspect downstream JobSet/Job warning events lazily
+	// via APIReader (zero Event informer cache) so policy/PSA/quota rejections surface
+	// within seconds instead of waiting for the 15m startup timeout.
+	if len(pods) < wantWorkers {
+		if reason := r.detectJobCreationFailure(ctx, task, h, delta); reason != "" {
+			return reason
+		}
+	}
+
 	timedOut := task.Status.StartingSince != nil && now.Sub(task.Status.StartingSince.Time) > startupTimeout
 	if !timedOut {
 		for i := range pods {
@@ -147,6 +167,163 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 		return trainingv1alpha1.ReasonStartupCheckFailed
 	}
 	return ""
+}
+
+func (r *TrainTaskReconciler) detectJobCreationFailure(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	h roundJobSet,
+	delta *roundMetricDelta,
+) string {
+	if r.APIReader == nil || h.name == "" {
+		return ""
+	}
+	jobs, err := r.listJobSetJobs(ctx, task.Namespace, h.name)
+	if err != nil {
+		log.FromContext(ctx).V(1).Info("Failed to list JobSet child Jobs during startup diagnosis",
+			"trainTask", task.Name, "jobSet", h.name, "error", err)
+		return ""
+	}
+
+	expectedJobs := max(len(task.Spec.Roles), 1)
+	var bestMsg string
+	var bestTime time.Time
+	if len(jobs) < expectedJobs {
+		bestMsg, bestTime = r.latestWarningEvent(
+			ctx, task.Namespace, "JobSet", h.name, h.uid,
+			reasonJobCreationFailed, reasonFailedCreate,
+		)
+	}
+	if bestMsg == "" {
+		for i := range jobs {
+			msg, ts := r.latestWarningEvent(
+				ctx, task.Namespace, "Job", jobs[i].Name, jobs[i].UID,
+				reasonFailedCreate,
+			)
+			if msg != "" && (bestMsg == "" || ts.After(bestTime)) {
+				bestMsg, bestTime = msg, ts
+			}
+		}
+	}
+	if bestMsg == "" {
+		return ""
+	}
+
+	redacted := redactAndTruncate(bestMsg)
+	if isDeterministicCreationRejection(bestMsg) {
+		task.Status.LastFailureSummary = redacted
+		task.Status.Message = "Startup failed: " + redacted
+		delta.deferEvent(corev1.EventTypeWarning, reasonJobCreationFailed, redacted)
+		return trainingv1alpha1.ReasonStartupCheckFailed
+	}
+
+	prev := task.Status.LastFailureSummary
+	task.Status.LastFailureSummary = redacted
+	task.Status.Message = "Starting: waiting for job creation: " + redacted
+	if prev != redacted {
+		delta.deferEvent(corev1.EventTypeWarning, reasonJobCreationFailed, redacted)
+	}
+	return ""
+}
+
+func (r *TrainTaskReconciler) latestWarningEvent(
+	ctx context.Context,
+	namespace, kind, name string,
+	uid types.UID,
+	reasons ...string,
+) (string, time.Time) {
+	var list corev1.EventList
+	if err := r.APIReader.List(ctx, &list,
+		client.InNamespace(namespace),
+		client.MatchingFields{
+			"involvedObject.name": name,
+			"involvedObject.kind": kind,
+		},
+	); err != nil {
+		// Degrade silently on RBAC/API errors so startup observation never blocks.
+		log.FromContext(ctx).V(1).Info("Skipped downstream creation event lookup",
+			"kind", kind, "name", name, "error", err)
+		return "", time.Time{}
+	}
+	var bestMsg string
+	var bestTime time.Time
+	for i := range list.Items {
+		ev := &list.Items[i]
+		if ev.Type != corev1.EventTypeWarning {
+			continue
+		}
+		if uid != "" && ev.InvolvedObject.UID != "" && ev.InvolvedObject.UID != uid {
+			continue
+		}
+		if !slices.Contains(reasons, ev.Reason) {
+			continue
+		}
+		msg := strings.TrimSpace(ev.Message)
+		if msg == "" {
+			continue
+		}
+		ts := eventTimestamp(ev)
+		if bestMsg == "" || ts.After(bestTime) {
+			bestMsg, bestTime = msg, ts
+		}
+	}
+	return bestMsg, bestTime
+}
+
+func eventTimestamp(ev *corev1.Event) time.Time {
+	if ev.Series != nil && !ev.Series.LastObservedTime.IsZero() {
+		return ev.Series.LastObservedTime.Time
+	}
+	if !ev.LastTimestamp.IsZero() {
+		return ev.LastTimestamp.Time
+	}
+	if !ev.EventTime.IsZero() {
+		return ev.EventTime.Time
+	}
+	return ev.CreationTimestamp.Time
+}
+
+var (
+	transientCreationErrorTokens = []string{
+		"exceeded quota",
+		"quota",
+		"too many requests",
+		"rate limit",
+		"timeout",
+		"timed out",
+		"deadline exceeded",
+		"connection refused",
+		"server is currently unable",
+		"etcd",
+		"try again",
+		"conflict",
+	}
+	deterministicCreationErrorTokens = []string{
+		"is forbidden",
+		"denied the request",
+		"validatingadmissionpolicy",
+		"admission webhook",
+		"violates podsecurity",
+		"is invalid",
+		"unauthorized",
+	}
+)
+
+// isDeterministicCreationRejection distinguishes permanent admission/policy/PSA
+// rejections from transient quota or API errors that may clear on retry.
+func isDeterministicCreationRejection(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, tok := range transientCreationErrorTokens {
+		if strings.Contains(lower, tok) {
+			return false
+		}
+	}
+	for _, tok := range deterministicCreationErrorTokens {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
 }
 
 func waitingStartupError(cs corev1.ContainerStatus) string {

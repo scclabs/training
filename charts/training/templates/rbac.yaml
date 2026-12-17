@@ -9,6 +9,15 @@ rules:
   - apiGroups:
     - ""
     resources:
+    - events
+    verbs:
+    - create
+    - get
+    - list
+    - patch
+  - apiGroups:
+    - ""
+    resources:
     - nodes
     - pods
     verbs:
@@ -27,14 +36,6 @@ rules:
     - patch
     - watch
   - apiGroups:
-    - ""
-    - events.k8s.io
-    resources:
-    - events
-    verbs:
-    - create
-    - patch
-  - apiGroups:
     - batch
     resources:
     - jobs
@@ -42,6 +43,13 @@ rules:
     - get
     - list
     - watch
+  - apiGroups:
+    - events.k8s.io
+    resources:
+    - events
+    verbs:
+    - create
+    - patch
   - apiGroups:
     - jobset.x-k8s.io
     resources:
