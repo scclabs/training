@@ -57,6 +57,8 @@ type managerFlags struct {
 	DefaultQueueName                string  `json:"defaultQueueName,omitempty"`
 	EnforceDefaultQueue             bool    `json:"enforceDefaultQueue,omitempty"`
 	AllowHostNetwork                bool    `json:"allowHostNetwork,omitempty"`
+	AllowRDMAIPCLock                bool    `json:"allowRDMAIPCLock,omitempty"`
+	AllowPreflightInitDevices       bool    `json:"allowPreflightInitDevices,omitempty"`
 	StrictWorkerSecurity            bool    `json:"strictWorkerSecurity,omitempty"`
 	EnableTaskNetworkPolicy         bool    `json:"enableTaskNetworkPolicy,omitempty"`
 	ExposedPortIngressNamespaces    string  `json:"exposedPortIngressNamespaces,omitempty"`
@@ -107,6 +109,8 @@ func defaultManagerFlags() *managerFlags {
 		GPUTolerationKeys:               "nvidia.com/gpu",
 		SharedMemoryRatio:               0.5,
 		AllowHostNetwork:                true,
+		AllowRDMAIPCLock:                true,
+		AllowPreflightInitDevices:       true,
 		StrictWorkerSecurity:            true,
 		RDMAResourceName:                string(render.RDMAKey),
 		RDMAPerWorker:                   1,
@@ -171,8 +175,13 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Reject kueue.x-k8s.io/queue-name=none opt-out when --default-queue-name is set.")
 	fs.BoolVar(&f.AllowHostNetwork, "allow-host-network", f.AllowHostNetwork,
 		"Allow hostNetwork when RDMA mode is HostNetwork.")
+	fs.BoolVar(&f.AllowRDMAIPCLock, "allow-rdma-ipc-lock", f.AllowRDMAIPCLock,
+		"Add IPC_LOCK capability to RDMA worker containers (disable when PSA baseline enforces node RLIMIT_MEMLOCK).")
+	fs.BoolVar(&f.AllowPreflightInitDevices, "allow-preflight-init-devices", f.AllowPreflightInitDevices,
+		"Allow preflight initContainer to request GPU/RDMA devices "+
+			"(disable to run hardware preflight inside the main container).")
 	fs.BoolVar(&f.StrictWorkerSecurity, "strict-worker-security", f.StrictWorkerSecurity,
-		"Drop all capabilities (keeping IPC_LOCK for RDMA) and disallow privilege escalation.")
+		"Drop all capabilities (keeping IPC_LOCK for RDMA when allowed) and disallow privilege escalation.")
 	fs.BoolVar(&f.EnableTaskNetworkPolicy, "enable-task-network-policy", f.EnableTaskNetworkPolicy,
 		"Create per-TrainTask NetworkPolicy isolating ingress and blocking metadata egress.")
 	fs.StringVar(&f.ExposedPortIngressNamespaces, "exposed-port-ingress-namespaces", f.ExposedPortIngressNamespaces,

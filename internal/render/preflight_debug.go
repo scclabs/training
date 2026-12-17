@@ -28,10 +28,10 @@ import (
 	"github.com/scclabs/training/pkg/naming"
 )
 
-func debugRetainCommand(script string, retainSec int64) []string {
-	wrapper := fmt.Sprintf(
+func debugRetainBody(retainSec int64, scriptVar string) string {
+	return fmt.Sprintf(
 		`rm -f %s %s; `+
-			`if command -v bash >/dev/null 2>&1; then bash -lc "$0" & else sh -c "$0" & fi; `+
+			`if command -v bash >/dev/null 2>&1; then bash -lc %s & else sh -c %s & fi; `+
 			`pid=$!; sig=""; `+
 			`trap 'sig=TERM; kill -TERM "$pid" 2>/dev/null || true' TERM; `+
 			`trap 'sig=INT; kill -INT "$pid" 2>/dev/null || true' INT; `+
@@ -47,22 +47,32 @@ func debugRetainCommand(script string, retainSec int64) []string {
 			`fi; `+
 			`exit "$rc"`,
 		DebugHoldFlagPath, DebugReleaseFlagPath,
+		scriptVar, scriptVar,
 		DebugHoldFlagPath,
 		retainSec, DebugReleaseFlagPath,
 		retainSec, DebugReleaseFlagPath,
 	)
-	return []string{posixShell, "-c", wrapper, script}
 }
 
-func renderPreflightContainer(
+func debugRetainCommand(script string, retainSec int64) []string {
+	return []string{posixShell, "-c", debugRetainBody(retainSec, `"$0"`), script}
+}
+
+type preflightPlan struct {
+	checkGPU       bool
+	checkRDMA      bool
+	hasCustom      bool
+	rawScript      string
+	timeoutSec     int32
+	inMainWorkload bool
+}
+
+func buildPreflightPlan(
 	spec *trainingv1alpha1.TrainTaskSpec,
 	rr resolvedRole,
-	workerLimits corev1.ResourceList,
 	rdmaOn bool,
-	mounts []corev1.VolumeMount,
-	env []corev1.EnvVar,
 	opts Options,
-) *corev1.Container {
+) *preflightPlan {
 	pf := spec.PreflightCheck
 	if pf == nil || !pf.Enabled {
 		return nil
@@ -134,8 +144,59 @@ func renderPreflightContainer(
 	if timeoutSec <= 0 {
 		timeoutSec = DefaultPreflightTimeoutSeconds
 	}
-	rawScript := strings.Join(lines, "\n")
-	wrapped := fmt.Sprintf(`if command -v timeout >/dev/null 2>&1; then exec timeout %d /bin/sh -c "$0"; else exec /bin/sh -c "$0"; fi`, timeoutSec)
+	// When an external flavor catalog manages extended devices on the primary container
+	// (or the operator disables extended resources on initContainers), run GPU/RDMA
+	// preflight as a pre-exec gate inside the main worker container so initContainers
+	// never request GPU/RDMA devices while still verifying the real allocated devices.
+	inMain := (checkGPU || checkRDMA) && (rr.flavor != nil || opts.DisallowPreflightInitDevices)
+
+	return &preflightPlan{
+		checkGPU:       checkGPU,
+		checkRDMA:      checkRDMA,
+		hasCustom:      hasCustom,
+		rawScript:      strings.Join(lines, "\n"),
+		timeoutSec:     timeoutSec,
+		inMainWorkload: inMain,
+	}
+}
+
+func mainPreflightCommand(plan *preflightPlan, userScript string, retainSec int64) []string {
+	var runMain string
+	if retainSec > 0 {
+		runMain = debugRetainBody(retainSec, `"$1"`)
+	} else {
+		runMain = `if command -v bash >/dev/null 2>&1; then exec bash -lc "$1"; fi; exec sh -c "$1"`
+	}
+	wrapper := fmt.Sprintf(
+		`if ! (if command -v timeout >/dev/null 2>&1; then timeout %d /bin/sh -c "$0"; else /bin/sh -c "$0"; fi) >/tmp/.training-pf.out 2>&1; then `+
+			`msg=$(tail -c 512 /tmp/.training-pf.out 2>/dev/null || true); `+
+			`rm -f /tmp/.training-pf.out; `+
+			`printf '%%s%%s\n' %s "${msg:-preflight check failed}" >&2; `+
+			`exit 1; `+
+			`fi; `+
+			`cat /tmp/.training-pf.out 2>/dev/null || true; `+
+			`rm -f /tmp/.training-pf.out; `+
+			`%s`,
+		plan.timeoutSec,
+		naming.ShellSingleQuote(PreflightFailureMarker),
+		runMain,
+	)
+	return []string{posixShell, "-c", wrapper, plan.rawScript, userScript}
+}
+
+func renderPreflightContainer(
+	spec *trainingv1alpha1.TrainTaskSpec,
+	rr resolvedRole,
+	plan *preflightPlan,
+	workerLimits corev1.ResourceList,
+	mounts []corev1.VolumeMount,
+	env []corev1.EnvVar,
+	opts Options,
+) *corev1.Container {
+	if plan == nil || plan.inMainWorkload {
+		return nil
+	}
+	wrapped := fmt.Sprintf(`if command -v timeout >/dev/null 2>&1; then exec timeout %d /bin/sh -c "$0"; else exec /bin/sh -c "$0"; fi`, plan.timeoutSec)
 
 	pfLimits := corev1.ResourceList{
 		corev1.ResourceCPU:    resource.MustParse("2"),
@@ -146,13 +207,13 @@ func renderPreflightContainer(
 		corev1.ResourceMemory: resource.MustParse("512Mi"),
 	}
 	gpuKey := effectiveGPUResourceName(rr.flavor, opts)
-	if checkGPU {
+	if plan.checkGPU {
 		if qty, ok := workerLimits[gpuKey]; ok {
 			pfLimits[gpuKey] = qty.DeepCopy()
 			pfRequests[gpuKey] = qty.DeepCopy()
 		}
 	}
-	if checkRDMA {
+	if plan.checkRDMA {
 		for k, qty := range workerLimits {
 			if k == corev1.ResourceCPU || k == corev1.ResourceMemory ||
 				k == corev1.ResourceEphemeralStorage || k == gpuKey {
@@ -165,19 +226,19 @@ func renderPreflightContainer(
 
 	// Only expose business Secrets via EnvFrom to preflight when a custom user probe requires them.
 	var envFrom []corev1.EnvFromSource
-	if hasCustom {
+	if plan.hasCustom {
 		envFrom = spec.EnvFrom
 	}
 
 	return &corev1.Container{
 		Name:                     PreflightContainerName,
 		Image:                    rr.image,
-		Command:                  []string{posixShell, "-c", wrapped, rawScript},
+		Command:                  []string{posixShell, "-c", wrapped, plan.rawScript},
 		Env:                      env,
 		EnvFrom:                  envFrom,
 		VolumeMounts:             mounts,
 		Resources:                corev1.ResourceRequirements{Requests: pfRequests, Limits: pfLimits},
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-		SecurityContext:          workerSecurityContext(opts, checkRDMA),
+		SecurityContext:          workerSecurityContext(opts, plan.checkRDMA),
 	}
 }

@@ -18,8 +18,9 @@ package controller
 
 // Fixture literals shared by controller unit tests and benchmarks.
 const (
-	testTrainTaskKind  = "TrainTask"
-	testTrainCommand   = "python train.py"
-	testHoldFinalizer  = "test/hold"
-	testUserPinnedNode = "user-pinned-1"
+	testTrainTaskKind      = "TrainTask"
+	testTrainCommand       = "python train.py"
+	testHoldFinalizer      = "test/hold"
+	testUserPinnedNode     = "user-pinned-1"
+	testStallActionRestart = "Restart"
 )

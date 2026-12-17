@@ -145,7 +145,7 @@ func TestGPUIdleGovernanceAndPrometheusReader(t *testing.T) {
 					LogInactivitySeconds:     3600,
 					MinGPUUtilizationPercent: new(int32(10)),
 					GPUIdleDurationSeconds:   120,
-					Action:                   "Restart",
+					Action:                   testStallActionRestart,
 				},
 			},
 		},

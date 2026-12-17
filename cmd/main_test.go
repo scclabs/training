@@ -145,6 +145,13 @@ func TestManagerCacheServiceAndNetworkPolicyTransforms(t *testing.T) {
 			if err != nil || len(out.(*networkingv1.NetworkPolicy).Annotations) != 0 {
 				t.Fatalf("NetworkPolicy transform failed: %+v %v", out, err)
 			}
+		case *jobsetv1alpha2.JobSet:
+			if v.Label != nil {
+				t.Fatalf("JobSet cache must not filter by managed-by label (Trainer v2 JobSets may be unlabeled): %v", v.Label)
+			}
+			if v.Transform == nil {
+				t.Fatal("JobSet cache must still apply transformJobSet")
+			}
 		}
 	}
 	if !foundSvc || !foundNP {

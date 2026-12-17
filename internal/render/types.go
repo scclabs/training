@@ -51,6 +51,12 @@ const (
 	// PreflightContainerName is the init container executing pre-start environment checks.
 	PreflightContainerName = validation.ReservedContainerPreflight
 
+	// PreflightFailureMarker prefixes stderr diagnostics when hardware preflight runs
+	// inside the main worker container (e.g. flavor-managed workloads where extended
+	// resources belong exclusively to the primary container), allowing the controller
+	// to attribute the failure to ReasonPreflightFailed (maxNodeFailures).
+	PreflightFailureMarker = "[training-preflight-failed] "
+
 	// DefaultRoleName is the single-role ReplicatedJob name.
 	DefaultRoleName = "node"
 
@@ -170,6 +176,8 @@ type Options struct {
 	DefaultMasterPort             int32
 	DefaultCheckpointGraceSeconds int64
 	DisallowHostNetwork           bool
+	DisallowRDMAIPCLock           bool
+	DisallowPreflightInitDevices  bool
 	RelaxedWorkerSecurity         bool
 	PassthroughLabelPrefixes      []string
 	ExposedPortIngressNamespaces  []string

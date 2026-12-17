@@ -179,3 +179,65 @@ func TestNoPrivateDefaultDatasetCSIDriver(t *testing.T) {
 		t.Fatal("expected configured CSI driver s3.csi.aws.com on volume")
 	}
 }
+
+func TestPreflightHardwareRunsInMainContainerForFlavorOrDisallowedInitDevices(t *testing.T) {
+	tk := task(1, 1)
+	tk.Spec.InstanceTypeRef = "gpu-5090-1x"
+	tk.Spec.PreflightCheck = &trainingv1alpha1.PreflightCheckSpec{Enabled: true, TimeoutSeconds: 60}
+	tk.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
+
+	flavor := &FlavorShape{CPU: "15", Memory: "123Gi", GPUs: 1, GPUModel: "NVIDIA-GeForce-RTX-5090"}
+	pod := WorkerPodSpec(tk, Round{RunID: 1, Round: 1, Flavor: flavor}, Options{})
+	if len(pod.InitContainers) != 0 {
+		t.Fatalf("flavor-backed GPU preflight must not add initContainer requesting extended devices, got %+v", pod.InitContainers)
+	}
+	mainCmd := pod.Containers[0].Command
+	if len(mainCmd) != 5 || !strings.Contains(mainCmd[2], PreflightFailureMarker) || !strings.Contains(mainCmd[3], "nvidia-smi") {
+		t.Fatalf("expected main-container preflight gate + debug wrapper, got %q", mainCmd)
+	}
+
+	// Same behavior for standalone GPU task when DisallowPreflightInitDevices=true.
+	tkStandalone := task(1, 1)
+	tkStandalone.Spec.PreflightCheck = &trainingv1alpha1.PreflightCheckSpec{Enabled: true}
+	podNoInitDev := WorkerPodSpec(tkStandalone, Round{RunID: 1, Round: 1}, Options{DisallowPreflightInitDevices: true})
+	if len(podNoInitDev.InitContainers) != 0 {
+		t.Fatalf("DisallowPreflightInitDevices must move GPU preflight into main container, got %+v", podNoInitDev.InitContainers)
+	}
+
+	// Non-device preflight (checkGPU=false) on a flavor-backed task still uses the lightweight initContainer without GPUs.
+	tkStorageOnly := task(1, 1)
+	tkStorageOnly.Spec.PreflightCheck = &trainingv1alpha1.PreflightCheckSpec{Enabled: true, CheckGPU: new(false)}
+	podInitOnly := WorkerPodSpec(tkStorageOnly, Round{RunID: 1, Round: 1, Flavor: flavor}, Options{})
+	if len(podInitOnly.InitContainers) != 1 || podInitOnly.InitContainers[0].Name != PreflightContainerName {
+		t.Fatalf("checkGPU=false should still use lightweight preflight initContainer, got %+v", podInitOnly.InitContainers)
+	}
+	if _, hasGPU := podInitOnly.InitContainers[0].Resources.Limits[GPUKey]; hasGPU {
+		t.Fatalf("lightweight preflight initContainer must not request GPU: %+v", podInitOnly.InitContainers[0].Resources)
+	}
+}
+
+func TestQueuedPodAntiAffinityCompatWithKueueTAS(t *testing.T) {
+	// Queued sub-node GPU workload (non-hostNetwork) uses soft Preferred anti-affinity so
+	// Kueue TAS hostname topology assignments never deadlock against hard anti-affinity.
+	tkSub := task(2, 1)
+	tkSub.Labels = map[string]string{QueueNameLabel: "ondemand"}
+	podSub := WorkerPodSpec(tkSub, Round{RunID: 1, Round: 1}, Options{})
+	if podSub.Affinity == nil || podSub.Affinity.PodAntiAffinity == nil {
+		t.Fatal("expected PodAntiAffinity for queued multi-worker task")
+	}
+	if len(podSub.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution) != 1 ||
+		len(podSub.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0 {
+		t.Fatalf("queued non-hostNetwork task must use soft Preferred anti-affinity, got %+v", podSub.Affinity.PodAntiAffinity)
+	}
+
+	// Queued HostNetwork RDMA workload must retain hard Required anti-affinity to avoid host port conflicts.
+	tkHostNet := task(2, 8)
+	tkHostNet.Labels = map[string]string{QueueNameLabel: "ondemand"}
+	podHostNet := WorkerPodSpec(tkHostNet, Round{RunID: 1, Round: 1}, Options{DisallowHostNetwork: false})
+	if !podHostNet.HostNetwork {
+		t.Fatal("expected HostNetwork=true for 2x8 standalone RDMA task")
+	}
+	if len(podHostNet.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 1 {
+		t.Fatalf("hostNetwork RDMA task must retain hard Required anti-affinity, got %+v", podHostNet.Affinity.PodAntiAffinity)
+	}
+}

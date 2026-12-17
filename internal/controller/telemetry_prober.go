@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 const (
@@ -49,9 +49,7 @@ type TelemetryProber struct {
 	TickInterval time.Duration
 	Now          func() time.Time
 
-	tracker      stallTracker
-	batchSnap    atomic.Pointer[map[string]float64]
-	batchChecked atomic.Int64
+	tracker stallTracker
 }
 
 // Start implements manager.Runnable so controller-runtime manages graceful shutdown.
@@ -111,36 +109,59 @@ func (p *TelemetryProber) sweepOnce(ctx context.Context) {
 		return
 	}
 
+	var batchSnap *map[string]float64
 	if needGPU {
 		if batchReader, ok := p.GPUReader.(BatchGPUUtilizationReader); ok && !p.tracker.isNodeOpen(promCircuitKey, now) {
 			snap, err := batchReader.BatchPodGPUUtilization(ctx)
 			if err != nil {
 				p.tracker.tripNode(promCircuitKey, now)
 			} else if snap != nil {
-				p.batchSnap.Store(&snap)
-				p.batchChecked.Store(now.UnixNano())
+				batchSnap = &snap
 			}
 		}
 	}
 
 	_ = runBounded(ctx, len(candidates), proberWorkerCount, func(ctx context.Context, idx int) error {
 		tk := candidates[idx]
-		p.probeTask(ctx, tk, now)
+		p.probeTask(ctx, tk, now, batchSnap)
 		return nil
 	})
 }
 
-func (p *TelemetryProber) probeTask(ctx context.Context, tk *trainingv1alpha1.TrainTask, now time.Time) {
+func (p *TelemetryProber) probeTask(
+	ctx context.Context,
+	tk *trainingv1alpha1.TrainTask,
+	now time.Time,
+	batchSnap *map[string]float64,
+) {
 	taskKey := tk.Namespace + "/" + tk.Name
 	roundKey := fmt.Sprintf("%d-%d", tk.Spec.RunID, tk.Status.Round)
 	prev, hadPrev := p.tracker.get(taskKey, roundKey)
 
-	var pods corev1.PodList
+	var podList corev1.PodList
 	roundStr := strconv.Itoa(int(tk.Status.Round))
-	if err := p.Client.List(ctx, &pods, client.InNamespace(tk.Namespace), client.MatchingLabels{
+	if err := p.Client.List(ctx, &podList, client.InNamespace(tk.Namespace), client.MatchingLabels{
 		taskLabel:  tk.Name,
 		roundLabel: roundStr,
-	}); err != nil || len(pods.Items) == 0 {
+	}); err != nil || len(podList.Items) == 0 {
+		return
+	}
+
+	wantRun := strconv.Itoa(int(tk.Spec.RunID))
+	pods := make([]corev1.Pod, 0, len(podList.Items))
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		if v, ok := pod.Labels[render.RunIDLabel]; ok && v != wantRun {
+			continue
+		}
+		if pod.Labels[render.TrainerNodeLabel] == render.TrainerNodeValue || pod.Labels[render.RoleLabel] != "" {
+			pods = append(pods, *pod)
+		}
+	}
+	if len(pods) == 0 {
 		return
 	}
 
@@ -153,8 +174,8 @@ func (p *TelemetryProber) probeTask(ctx context.Context, tk *trainingv1alpha1.Tr
 		entry = stallProbeEntry{roundKey: roundKey, lastActive: base}
 	}
 
-	probeLogStallInto(ctx, &p.tracker, p.LogReader, tk, pods.Items, now, &entry)
-	probeGPUIdleInto(ctx, &p.tracker, p.GPUReader, p.batchSnap.Load(), tk, pods.Items, now, &entry)
+	probeLogStallInto(ctx, &p.tracker, p.LogReader, tk, pods, now, &entry)
+	probeGPUIdleInto(ctx, &p.tracker, p.GPUReader, batchSnap, tk, pods, now, &entry)
 	p.tracker.set(taskKey, entry)
 
 	shouldWake := (entry.logStalled && !prev.logStalled) ||

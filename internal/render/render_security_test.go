@@ -84,6 +84,21 @@ func TestWorkerPodSecurityHardening(t *testing.T) {
 	}
 }
 
+func TestWorkerPodDisallowRDMAIPCLock(t *testing.T) {
+	// DisallowRDMAIPCLock omits IPC_LOCK for PSA baseline clusters relying on node RLIMIT_MEMLOCK.
+	tkRDMA := task(2, 8)
+	noIPCLockPod := WorkerPodSpec(tkRDMA, Round{RunID: 1, Round: 1}, Options{
+		DisallowHostNetwork: true,
+		DisallowRDMAIPCLock: true,
+	})
+	noIPCLockSC := noIPCLockPod.Containers[0].SecurityContext
+	if noIPCLockSC == nil || noIPCLockSC.Capabilities == nil ||
+		!slices.Contains(noIPCLockSC.Capabilities.Drop, corev1.Capability("ALL")) ||
+		len(noIPCLockSC.Capabilities.Add) != 0 {
+		t.Fatalf("DisallowRDMAIPCLock Capabilities = %+v, want Drop ALL with no Add", noIPCLockSC)
+	}
+}
+
 func TestKueueAndWorkspaceMetadataSpoofingBlocked(t *testing.T) {
 	tk := task(1, 1)
 	tk.Labels = map[string]string{

@@ -92,22 +92,8 @@ func rolePodSpec(
 	baseEnv := rolePlatformEnv(task, r, rr, allRoles, totalWorkers, opts)
 	env := mergeEnv(baseEnv, rr.env)
 
-	script := strings.Join(rr.command, "\n")
-	var command []string
-	var readinessProbe *corev1.Probe
-	if spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 {
-		command = debugRetainCommand(script, spec.Debug.RetainOnFailureSeconds)
-		readinessProbe = &corev1.Probe{
-			Exec: &corev1.ExecAction{
-				Command: []string{posixShell, "-c", "test ! -f " + DebugHoldFlagPath},
-			},
-			InitialDelaySeconds: 1,
-			PeriodSeconds:       2,
-			FailureThreshold:    1,
-		}
-	} else {
-		command = containerCommand(script)
-	}
+	pfPlan := buildPreflightPlan(spec, rr, rdmaOn, opts)
+	command, readinessProbe := buildMainContainerCommand(spec, rr.command, pfPlan)
 
 	grace := int64(30)
 	if spec.Checkpoint != nil {
@@ -149,11 +135,13 @@ func rolePodSpec(
 	}
 
 	var initContainers []corev1.Container
-	if pf := renderPreflightContainer(spec, rr, limits, rdmaOn, mounts, env, opts); pf != nil {
+	if pf := renderPreflightContainer(spec, rr, pfPlan, limits, mounts, env, opts); pf != nil {
 		initContainers = append(initContainers, *pf)
 	}
 	initContainers = append(initContainers, renderInitContainers(spec, mounts, baseEnv, opts)...)
 	initContainers = append(initContainers, renderSidecars(spec, rr.isLeader, mounts, baseEnv, opts)...)
+
+	useHostNetwork := shouldUseHostNetwork(rdmaOn, rr.flavor, opts)
 
 	podSpec := corev1.PodSpec{
 		RestartPolicy:                 corev1.RestartPolicyNever,
@@ -167,7 +155,7 @@ func rolePodSpec(
 		InitContainers: initContainers,
 		Containers:     []corev1.Container{container},
 		Volumes:        volumes,
-		Affinity:       affinity(task, r, rr, totalWorkers, QueueName(task, opts) != ""),
+		Affinity:       affinity(task, r, rr, totalWorkers, QueueName(task, opts) != "", useHostNetwork),
 		NodeSelector:   roleNodeSelector(rr.gpuType, rr.nodeSelector, opts),
 		Tolerations:    roleTolerations(spec.EffectiveCapacityType(), rr.tolerations, opts),
 	}
@@ -184,17 +172,51 @@ func rolePodSpec(
 	} else {
 		podSpec.AutomountServiceAccountToken = new(false)
 	}
-	if rdmaOn {
-		mode := RDMAModeHostNetwork
-		if rr.flavor != nil && rr.flavor.RDMA != nil && rr.flavor.RDMA.Mode != "" {
-			mode = rr.flavor.RDMA.Mode
-		}
-		if mode == RDMAModeHostNetwork && !opts.DisallowHostNetwork {
-			podSpec.HostNetwork = true
-			podSpec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
-		}
+	if useHostNetwork {
+		podSpec.HostNetwork = true
+		podSpec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
 	}
 	return podSpec
+}
+
+func buildMainContainerCommand(
+	spec *trainingv1alpha1.TrainTaskSpec,
+	cmdLines []string,
+	pfPlan *preflightPlan,
+) ([]string, *corev1.Probe) {
+	script := strings.Join(cmdLines, "\n")
+	var retainSec int64
+	var readinessProbe *corev1.Probe
+	if spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 {
+		retainSec = spec.Debug.RetainOnFailureSeconds
+		readinessProbe = &corev1.Probe{
+			Exec: &corev1.ExecAction{
+				Command: []string{posixShell, "-c", "test ! -f " + DebugHoldFlagPath},
+			},
+			InitialDelaySeconds: 1,
+			PeriodSeconds:       2,
+			FailureThreshold:    1,
+		}
+	}
+	switch {
+	case pfPlan != nil && pfPlan.inMainWorkload:
+		return mainPreflightCommand(pfPlan, script, retainSec), readinessProbe
+	case retainSec > 0:
+		return debugRetainCommand(script, retainSec), readinessProbe
+	default:
+		return containerCommand(script), readinessProbe
+	}
+}
+
+func shouldUseHostNetwork(rdmaOn bool, flavor *FlavorShape, opts Options) bool {
+	if !rdmaOn || opts.DisallowHostNetwork {
+		return false
+	}
+	mode := RDMAModeHostNetwork
+	if flavor != nil && flavor.RDMA != nil && flavor.RDMA.Mode != "" {
+		mode = flavor.RDMA.Mode
+	}
+	return mode == RDMAModeHostNetwork
 }
 
 func containerCommand(script string) []string {
@@ -446,7 +468,7 @@ func workerSecurityContext(opts Options, rdmaOn bool) *corev1.SecurityContext {
 	if !opts.RelaxedWorkerSecurity {
 		secCtx.AllowPrivilegeEscalation = new(false)
 		caps := &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}
-		if rdmaOn {
+		if rdmaOn && !opts.DisallowRDMAIPCLock {
 			caps.Add = []corev1.Capability{"IPC_LOCK"}
 		}
 		secCtx.Capabilities = caps

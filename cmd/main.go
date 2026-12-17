@@ -282,6 +282,8 @@ func main() {
 		DefaultMasterPort:               int32(f.DefaultMasterPort),
 		DefaultCheckpointGraceSeconds:   f.DefaultCheckpointGraceSeconds,
 		DisallowHostNetwork:             !f.AllowHostNetwork,
+		DisallowRDMAIPCLock:             !f.AllowRDMAIPCLock,
+		DisallowPreflightInitDevices:    !f.AllowPreflightInitDevices,
 		RelaxedWorkerSecurity:           !f.StrictWorkerSecurity,
 		PassthroughLabelPrefixes:        passthroughPrefixes,
 		ExposedPortIngressNamespaces:    splitList(f.ExposedPortIngressNamespaces),

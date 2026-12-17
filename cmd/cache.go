@@ -64,7 +64,9 @@ func buildManagerCacheOptions(watchNamespaces []string, shardSelectorRaw string)
 			Transform: transformJob,
 		},
 		&jobsetv1alpha2.JobSet{}: {
-			Label:     managedSel,
+			// Do not restrict JobSet cache by managed-by label: Kubeflow Trainer v2 may create
+			// backing JobSets without copying runtime labels (and rolling upgrades have existing
+			// unlabeled JobSets), which would hide them from ResolveJobSetUID and RoundNameAvailable.
 			Transform: transformJobSet,
 		},
 		&trainerv1alpha1.TrainingRuntime{}: {
