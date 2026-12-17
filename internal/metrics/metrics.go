@@ -133,17 +133,17 @@ func taskActiveGPUs(t *trainingv1alpha1.TrainTask) int64 {
 		var total int64
 		for i := range t.Spec.Roles {
 			r := &t.Spec.Roles[i]
-			g := t.Spec.Resources.GPUsPerWorker
-			if r.Resources != nil {
-				g = r.Resources.GPUsPerWorker
+			g := t.Spec.Resources.EffectiveGPUsPerWorker()
+			if r.Resources != nil && r.Resources.GPUsPerWorker != nil {
+				g = *r.Resources.GPUsPerWorker
 			}
 			total += int64(max(r.Replicas, 1)) * int64(g)
 		}
 		return total
 	}
-	gpusPerWorker := t.Spec.Resources.GPUsPerWorker
+	gpusPerWorker := t.Spec.Resources.EffectiveGPUsPerWorker()
 	if t.Status.Resources != nil {
-		gpusPerWorker = t.Status.Resources.GPUsPerWorker
+		gpusPerWorker = t.Status.Resources.EffectiveGPUsPerWorker()
 	}
 	workers := t.Status.CurrentWorkers
 	if workers <= 0 {

@@ -113,6 +113,11 @@ var (
 	e2eNSSeq      atomic.Int64
 )
 
+func e2eQty(s string) *resource.Quantity {
+	q := resource.MustParse(s)
+	return &q
+}
+
 func TestMain(m *testing.M) {
 	code, err := runE2EMain(m)
 	if err != nil {

@@ -166,7 +166,7 @@ func makeScaleTasks(n int) ([]client.Object, []client.Object) {
 			Spec: trainingv1alpha1.TrainTaskSpec{
 				Image:           "example/train:v1",
 				Command:         []string{testTrainCommand},
-				Workers:         2,
+				Workers:         new(int32(2)),
 				InstanceTypeRef: flavorName,
 				ModelMounts: []trainingv1alpha1.ModelMountSpec{{
 					ModelCache: cacheName,
@@ -397,7 +397,7 @@ func BenchmarkEqualStatus(b *testing.B) {
 			Round:        1,
 			StartedRound: 1,
 			Conditions: []metav1.Condition{
-				{Type: ConditionQueued, Status: metav1.ConditionTrue, Reason: ConditionReasonAdmitted, LastTransitionTime: now},
+				{Type: ConditionAdmitted, Status: metav1.ConditionTrue, Reason: ConditionReasonAdmitted, LastTransitionTime: now},
 				{Type: ConditionWorkersReady, Status: metav1.ConditionTrue, Reason: "AllRunning", LastTransitionTime: now},
 			},
 			WorkerSummary: &trainingv1alpha1.WorkerSummary{Total: 2, Running: 2, Ready: 2},

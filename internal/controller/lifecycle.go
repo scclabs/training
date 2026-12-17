@@ -47,7 +47,7 @@ func (r *TrainTaskReconciler) reconcile(
 			task.Status.Phase = trainingv1alpha1.PhaseStopped
 			task.Status.Reason = trainingv1alpha1.ReasonUserStopped
 			task.Status.Message = "Stopped: user suspended execution and workers were released"
-			task.Status.CompletionTime = timePtr(now)
+			task.Status.CompletionTime = nil
 			r.setCondition(task, ConditionStopped, metav1.ConditionTrue, "UserStopped", "stopped by the user")
 			r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, "Stopped", "task stopped by user")
 			meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
@@ -88,7 +88,7 @@ func (r *TrainTaskReconciler) reconcile(
 	// Enforce MaxRuntimeSeconds before touching external SPI adapters so a transient
 	// InstanceType/ModelCache outage can never bypass runtime ceilings on active tasks.
 	liveSec := task.Status.LiveMeteredSeconds(now)
-	if limit := task.Spec.FaultTolerance.MaxRuntimeSeconds; limit > 0 && liveSec >= limit {
+	if limit := task.Spec.EffectiveMaxRuntimeSeconds(); limit > 0 && liveSec >= limit {
 		r.endRun(task, now, trainingv1alpha1.ReasonMaxRuntimeExceeded, delta)
 		return r.maybeCleanupTTL(ctx, task, now, delta), nil
 	}
@@ -177,6 +177,7 @@ func (r *TrainTaskReconciler) prepareAndStartRound(
 	task.Status.Round = round.Round
 	task.Status.RunID = task.Spec.RunID
 	task.Status.ResolvedTotalGPUs = render.TotalGPUsForRound(effective, round)
+	task.Status.Roles = render.RoleResourceSummaries(effective, round)
 
 	if free, freeErr := r.roundNameAvailable(ctx, task, round); freeErr != nil {
 		return ctrl.Result{}, freeErr
@@ -198,7 +199,9 @@ func (r *TrainTaskReconciler) ensureObservedResources(
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) {
-	if task.Status.Resources != nil && task.Status.ResolvedTotalGPUs > 0 {
+	isMultiRole := len(task.Spec.Roles) > 0
+	if (!isMultiRole && task.Status.Resources != nil && task.Status.ResolvedTotalGPUs > 0) ||
+		(isMultiRole && len(task.Status.Roles) == len(task.Spec.Roles) && task.Status.ResolvedTotalGPUs > 0) {
 		return
 	}
 	hasExplicitFlavor := task.Spec.InstanceTypeRef != "" || anyRoleHasFlavor(task.Spec.Roles)
@@ -207,14 +210,18 @@ func (r *TrainTaskReconciler) ensureObservedResources(
 			round.Flavor = flavorRes.topFlavor
 			round.RoleFlavors = flavorRes.roleFlavors
 			task.Status.ResolvedTotalGPUs = render.TotalGPUsForRound(flavorRes.effective, round)
+			task.Status.Roles = render.RoleResourceSummaries(flavorRes.effective, round)
 			return
 		}
 	}
-	if task.Status.Resources == nil {
-		task.Status.Resources = task.Spec.Resources.DeepCopy()
+	if !isMultiRole && task.Status.Resources == nil {
+		task.Status.Resources = render.EffectiveWorkerResources(task.Spec.Resources, nil)
 		if task.Status.GPUType == "" {
 			task.Status.GPUType = task.Spec.GPUType
 		}
+	}
+	if isMultiRole && len(task.Status.Roles) == 0 {
+		task.Status.Roles = render.RoleResourceSummaries(task, round)
 	}
 	if task.Status.ResolvedTotalGPUs == 0 {
 		task.Status.ResolvedTotalGPUs = render.TotalGPUsForRound(task, round)
@@ -251,7 +258,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 		task.Status.QueuedSince = nil
 		task.Status.StartingSince = timePtr(now)
 		task.Status.Message = "Starting: waiting for worker scheduling"
-		r.setCondition(task, ConditionQueued, metav1.ConditionTrue, ConditionReasonAdmitted, "queueing disabled")
+		r.setAdmittedCondition(task, metav1.ConditionTrue, ConditionReasonAdmitted, "queueing disabled")
 		requeue := startupTimeout
 		if r.APIReader != nil && jobCreationCheckInterval < requeue {
 			requeue = jobCreationCheckInterval
@@ -261,7 +268,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 
 	task.Status.Phase = trainingv1alpha1.PhaseQueued
 	task.Status.Message = "Queued: waiting for Kueue admission"
-	r.setCondition(task, ConditionQueued, metav1.ConditionFalse, ConditionReasonNotAdmitted, "waiting for Kueue admission")
+	r.setAdmittedCondition(task, metav1.ConditionFalse, ConditionReasonNotAdmitted, "waiting for Kueue admission")
 	delta.deferEvent(corev1.EventTypeNormal, "Queued",
 		"JobSet created suspended, waiting for Kueue admission")
 	return queueRequeueResult(task, now), nil
@@ -276,13 +283,13 @@ func (r *TrainTaskReconciler) recordAdmissionRejection(
 	delta *roundMetricDelta,
 ) ctrl.Result {
 	msg := truncateAdmissionMessage(naming.RedactSecrets(err.Error()))
-	prev := meta.FindStatusCondition(task.Status.Conditions, ConditionQueued)
+	prev := meta.FindStatusCondition(task.Status.Conditions, ConditionAdmitted)
 	changed := prev == nil || prev.Status != metav1.ConditionFalse ||
 		prev.Reason != ConditionReasonAdmissionRejected || prev.Message != msg
 
 	task.Status.Phase = trainingv1alpha1.PhaseQueued
 	task.Status.Message = "Admission rejected: " + msg
-	r.setCondition(task, ConditionQueued, metav1.ConditionFalse, ConditionReasonAdmissionRejected, msg)
+	r.setAdmittedCondition(task, metav1.ConditionFalse, ConditionReasonAdmissionRejected, msg)
 	if changed {
 		delta.admissionRejection(admissionErrorReason(err))
 		delta.deferEvent(corev1.EventTypeWarning, ConditionReasonAdmissionRejected, msg)
@@ -326,15 +333,18 @@ func (r *TrainTaskReconciler) startRound(
 }
 
 func taskHasExposedPorts(task *trainingv1alpha1.TrainTask) bool {
-	for _, p := range task.Spec.Ports {
-		if p.Expose {
-			return true
-		}
-	}
-	for i := range task.Spec.Roles {
-		for _, p := range task.Spec.Roles[i].Ports {
+	if len(task.Spec.Roles) == 0 {
+		for _, p := range task.Spec.Ports {
 			if p.Expose {
 				return true
+			}
+		}
+	} else {
+		for i := range task.Spec.Roles {
+			for _, p := range task.Spec.Roles[i].Ports {
+				if p.Expose {
+					return true
+				}
 			}
 		}
 	}
@@ -409,7 +419,7 @@ func (r *TrainTaskReconciler) observeQueuedRound(
 		}
 		task.Status.Phase = trainingv1alpha1.PhaseQueued
 		task.Status.Message = "Queued: waiting for Kueue admission"
-		r.setCondition(task, ConditionQueued, metav1.ConditionFalse, ConditionReasonNotAdmitted, "waiting for Kueue admission")
+		r.setAdmittedCondition(task, metav1.ConditionFalse, ConditionReasonNotAdmitted, "waiting for Kueue admission")
 		return queueRequeueResult(task, now), true
 	}
 	if task.Status.QueuedSince != nil {
@@ -424,13 +434,13 @@ func (r *TrainTaskReconciler) observeQueuedRound(
 	if task.Status.StartingSince == nil {
 		task.Status.StartingSince = timePtr(now)
 	}
-	r.setCondition(task, ConditionQueued, metav1.ConditionTrue, ConditionReasonAdmitted, "admitted by Kueue")
+	r.setAdmittedCondition(task, metav1.ConditionTrue, ConditionReasonAdmitted, "admitted by Kueue")
 	delta.deferEvent(corev1.EventTypeNormal, "Admitted", "Kueue admitted the JobSet")
 	return ctrl.Result{}, false
 }
 
 func queueRequeueResult(task *trainingv1alpha1.TrainTask, now time.Time) ctrl.Result {
-	timeout := time.Duration(task.Spec.FaultTolerance.QueueTimeoutSeconds) * time.Second
+	timeout := time.Duration(task.Spec.EffectiveQueueTimeoutSeconds()) * time.Second
 	if timeout <= 0 || task.Status.QueuedSince == nil {
 		return ctrl.Result{}
 	}
@@ -511,7 +521,7 @@ func startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, 
 }
 
 func (r *TrainTaskReconciler) runningRequeueResult(task *trainingv1alpha1.TrainTask, now time.Time) ctrl.Result {
-	if limit := task.Spec.FaultTolerance.MaxRuntimeSeconds; limit > 0 {
+	if limit := task.Spec.EffectiveMaxRuntimeSeconds(); limit > 0 {
 		liveSec := task.Status.LiveMeteredSeconds(now)
 		rem := max(limit-liveSec, 1)
 		return ctrl.Result{RequeueAfter: time.Duration(rem) * time.Second}

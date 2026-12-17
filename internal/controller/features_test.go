@@ -89,7 +89,7 @@ func TestEndpointServicesCreatedAndReported(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{testFeatureEchoCmd},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 		},

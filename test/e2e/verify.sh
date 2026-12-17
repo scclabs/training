@@ -189,9 +189,10 @@ s08_debug_hold() {
     local pod
     pod=$(k get pods -l "training.scclabs.dev/task=verify-debug-hold" -o jsonpath='{.items[0].metadata.name}')
     check "kubectl exec reads exit code 42" bash -c "test \"\$(kubectl -n '$NS' exec '$pod' -c node -- cat /tmp/.training-debug-holding)\" = 42"
-    k patch traintask verify-debug-hold --type=merge -p '{"spec":{"debug":{"release":true}}}' >/dev/null
+    k patch traintask verify-debug-hold --type=merge -p '{"spec":{"debug":{"releaseToken":"rel-1"}}}' >/dev/null
     if expect verify-debug-hold "Failed after release" 180 has_phase verify-debug-hold Failed; then
       check "reason = RestartsExhausted" test "$(field verify-debug-hold '{.status.reason}')" = RestartsExhausted
+      check "observedDebugReleaseToken = rel-1" test "$(field verify-debug-hold '{.status.observedDebugReleaseToken}')" = rel-1
     fi
   fi
   delete_tasks verify-debug-hold
@@ -241,7 +242,28 @@ spec:
   volumes: [{name: bad, mountPath: /dev/shm/x, persistentVolumeClaim: {claimName: p}}]
 EOF"
 
-  # 2. Live suspend -> zero orphan workloads -> resume -> Succeeded -> continue -> rerun -> delete cleanup.
+  check "reject roles + spec.ports collision" bash -c "! kubectl -n '$NS' apply -f - >/dev/null 2>&1 <<'EOF'
+apiVersion: training.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: verify-invalid-role-ports
+spec:
+  image: busybox:1.36
+  ports: [{name: ui, containerPort: 8080, expose: true}]
+  roles: [{name: head, replicas: 1, script: 'echo hi'}]
+EOF"
+  check "reject roles + spec.workers collision" bash -c "! kubectl -n '$NS' apply -f - >/dev/null 2>&1 <<'EOF'
+apiVersion: training.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: verify-invalid-role-workers
+spec:
+  image: busybox:1.36
+  workers: 2
+  roles: [{name: head, replicas: 1, script: 'echo hi'}]
+EOF"
+
+  # 2. Live suspend -> zero orphan workloads (and empty CompletionTime) -> resume -> Succeeded -> rerun -> delete cleanup.
   kubectl -n "$NS" apply -f - >/dev/null <<'EOF'
 apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
@@ -249,17 +271,27 @@ metadata:
   name: verify-lifecycle
 spec:
   image: busybox:1.36
-  command: ["if [ \"${RESTART_COUNT}\" = \"0\" ] && [ \"${RUN_ID}\" = \"1\" ]; then echo running-r1; sleep 180; fi; echo done-run-${RUN_ID}; sleep 2"]
+  script: |
+    if [ "${RESTART_COUNT}" = "0" ] && [ "${RUN_ID}" = "1" ]; then
+      echo running-r1
+      sleep 180
+    fi
+    echo done-run-${RUN_ID}
+    sleep 2
   workers: 1
   resources: {gpusPerWorker: 0, cpu: "250m", memory: 256Mi}
-  ports: [{name: metrics, containerPort: 9090, expose: true}]
-  volumes: [{name: scratch, mountPath: /tmp/work, emptyDir: {}}]
+  ports: [{name: metrics, containerPort: 9090, appProtocol: http, expose: true}]
+  volumes:
+    - {name: scratch, mountPath: /tmp/work, emptyDir: {}}
+    - {name: nested, mountPath: /tmp/work/sub, emptyDir: {}}
   faultTolerance: {autoRestart: true, maxRestarts: 2, maxRuntimeSeconds: 300}
 EOF
   if expect verify-lifecycle "Running round 1" 300 has_phase verify-lifecycle Running; then
+    check "Admitted condition is True" bash -c "test \"\$(kubectl -n '$NS' get tt verify-lifecycle -o jsonpath='{.status.conditions[?(@.type==\"Admitted\")].status}')\" = True"
     k patch traintask verify-lifecycle --type=merge -p '{"spec":{"suspend":true}}' >/dev/null
     if expect verify-lifecycle "Stopped after suspend" 180 has_phase verify-lifecycle Stopped; then
       check "zero orphan resources while Stopped" assert_zero_orphans verify-lifecycle
+      check "CompletionTime empty while Stopped" test -z "$(field verify-lifecycle '{.status.completionTime}')"
     fi
     # Frozen field update rejected within same runID.
     check "reject frozen image change in same runID" bash -c "! kubectl -n '$NS' patch traintask verify-lifecycle --type=merge -p '{\"spec\":{\"image\":\"busybox:1.37\"}}' >/dev/null 2>&1"

@@ -22,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
@@ -57,11 +58,11 @@ func TestJobSetExecutionBackendLifecycle(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{testEchoOKCmd},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 			FaultTolerance: trainingv1alpha1.FaultTolerance{
-				AutoRestart: true,
-				MaxRestarts: 2,
+				AutoRestart: new(true),
+				MaxRestarts: new(int32(2)),
 			},
 		},
 	}
@@ -130,7 +131,7 @@ func TestDeleteFinishedTasksAfterSeconds(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{"echo done"},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
@@ -195,7 +196,7 @@ func TestStartedRoundCacheLagAvoidsPhantomPreemption(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{"echo hi"},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
@@ -248,5 +249,188 @@ func TestRoundPodsIgnoresStaleTerminatingPodsBeforeNewJobSet(t *testing.T) {
 	}
 	if len(pods) != 0 {
 		t.Fatalf("stale pod carrying old jobset-uid must be ignored when currentJobSet is empty, got %d pods", len(pods))
+	}
+}
+
+func TestSuspendedTaskNeverDeletedByFinishedTaskGC(t *testing.T) {
+	tk := &trainingv1alpha1.TrainTask{
+		Name:      "paused-task",
+		Namespace: testNamespace,
+		UID:       types.UID("uid-paused-task"),
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:   testFeatureBusybox,
+			Command: []string{testEchoOKCmd},
+			Workers: new(int32(1)),
+			RunID:   1,
+			Suspend: true,
+		},
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase: trainingv1alpha1.PhaseRunning,
+			RunID: 1,
+			Round: 1,
+		},
+	}
+
+	r, c := newReconciler(t, tk)
+	gcSec := int32(60)
+	r.DeleteFinishedTasksAfterSeconds = &gcSec
+
+	reconcileOnce(t, r, tk.Name)
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseStopped {
+		t.Fatalf("phase = %s, want Stopped", got.Status.Phase)
+	}
+	if got.Status.CompletionTime != nil {
+		t.Fatalf("suspended task must not stamp CompletionTime, got %v", got.Status.CompletionTime)
+	}
+
+	// Even hours later with DeleteFinishedTasksAfterSeconds=60s, the suspended task must remain intact.
+	r.Now = func() time.Time { return fixedNow.Add(24 * time.Hour) }
+	reconcileOnce(t, r, tk.Name)
+	_ = getTask(t, c, tk.Name)
+}
+
+func TestDebugReleaseTokenEdgeTriggeredAcrossRounds(t *testing.T) {
+	tk := &trainingv1alpha1.TrainTask{
+		Name:      "dbg-tok",
+		Namespace: testNamespace,
+		UID:       types.UID("uid-dbg-tok"),
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:   testFeatureBusybox,
+			Command: []string{"exit 1"},
+			Workers: new(int32(1)),
+			RunID:   1,
+			Debug:   &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 600},
+		},
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase:          trainingv1alpha1.PhaseDebugHolding,
+			RunID:          1,
+			Round:          1,
+			StartedRound:   1,
+			DebugHoldUntil: timePtr(fixedNow.Add(10 * time.Minute)),
+		},
+	}
+	js1 := render.JobSet(tk, render.Round{RunID: 1, Round: 1}, render.Options{})
+	r, c := newReconciler(t, tk, js1, gpuNode("gn-1", 1))
+
+	// Release round 1 via releaseToken="tok-1" -> moves to Recovering round 2 and records observedDebugReleaseToken.
+	cur := getTask(t, c, tk.Name)
+	cur.Spec.Debug.ReleaseToken = "tok-1"
+	if err := c.Update(t.Context(), cur); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, tk.Name)
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.Round != 2 ||
+		got.Status.ObservedDebugReleaseToken != "tok-1" {
+		t.Fatalf("after tok-1 release: phase=%s round=%d observed=%q",
+			got.Status.Phase, got.Status.Round, got.Status.ObservedDebugReleaseToken)
+	}
+
+	// Simulate round 2 running and entering DebugHolding again: stale tok-1 must NOT auto-release round 2!
+	got.Status.Phase = trainingv1alpha1.PhaseRunning
+	got.Status.StartedRound = 2
+	got.Status.NextRoundAfter = nil
+	if err := c.Status().Update(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+	js2 := render.JobSet(got, render.Round{RunID: 1, Round: 2}, render.Options{})
+	js2.UID = types.UID("js-uid-r2")
+	js2.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: trainingv1alpha1.GroupVersion.String(),
+		Kind:       testTrainTaskKind,
+		Name:       got.Name,
+		UID:        got.UID,
+		Controller: new(true),
+	}}
+	if err := c.Create(t.Context(), js2); err != nil {
+		t.Fatal(err)
+	}
+	pod2 := workerPod(got.Name, 2, "gn-1")
+	pod2.Labels[render.RunIDLabel] = "1"
+	pod2.Labels[render.RoleLabel] = render.DefaultRoleName
+	pod2.Labels[jobsetv1alpha2.JobSetUIDKey] = string(js2.UID)
+	pod2.Annotations = map[string]string{render.DebugHoldAnnotation: "true"}
+	pod2.Status.Phase = corev1.PodRunning
+	pod2.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  render.NodeContainerName,
+		Ready: false,
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(fixedNow.Add(-10 * time.Second))}},
+	}}
+	if err := c.Create(t.Context(), pod2); err != nil {
+		t.Fatal(err)
+	}
+
+	reconcileOnce(t, r, tk.Name)
+	got = getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseDebugHolding {
+		t.Fatalf("round 2 must enter DebugHolding despite previous tok-1, got phase=%s", got.Status.Phase)
+	}
+	// Reconciling again while releaseToken is still "tok-1" stays in DebugHolding.
+	reconcileOnce(t, r, tk.Name)
+	got = getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseDebugHolding {
+		t.Fatalf("stale tok-1 must not release round 2, got phase=%s", got.Status.Phase)
+	}
+
+	// Setting a new token "tok-2" releases round 2 cleanly.
+	got.Spec.Debug.ReleaseToken = "tok-2"
+	if err := c.Update(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, tk.Name)
+	got = getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.ObservedDebugReleaseToken != "tok-2" {
+		t.Fatalf("tok-2 failed to release round 2: phase=%s observed=%q", got.Status.Phase, got.Status.ObservedDebugReleaseToken)
+	}
+}
+
+func TestAdmittedConditionPolarityAndMultiRoleStatusRoles(t *testing.T) {
+	tk := &trainingv1alpha1.TrainTask{
+		Name:      "multi-status",
+		Namespace: testNamespace,
+		UID:       types.UID("uid-multi-status"),
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: testFeatureBusybox,
+			Roles: []trainingv1alpha1.RoleSpec{
+				{
+					Name:      testRoleHead,
+					Replicas:  1,
+					Script:    "echo head",
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: qtyPtr("2"), Memory: qtyPtr("4Gi")},
+				},
+				{
+					Name:      testRoleWorker,
+					Replicas:  2,
+					Script:    "echo worker",
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(4)), CPU: qtyPtr("16"), Memory: qtyPtr("64Gi")},
+				},
+			},
+			RunID: 1,
+		},
+	}
+
+	r, c := newReconciler(t, tk)
+	r.DefaultQueueName = "gpu-q"
+	reconcileOnce(t, r, tk.Name)
+	got := getTask(t, c, tk.Name)
+
+	// Queued -> Admitted=False (NotAdmitted), and no legacy "Queued" condition.
+	if cond := meta.FindStatusCondition(got.Status.Conditions, ConditionAdmitted); cond == nil ||
+		cond.Status != metav1.ConditionFalse || cond.Reason != ConditionReasonNotAdmitted {
+		t.Fatalf("Admitted condition while queued = %+v, want False/NotAdmitted", cond)
+	}
+	if legacy := meta.FindStatusCondition(got.Status.Conditions, "Queued"); legacy != nil {
+		t.Fatalf("unexpected legacy Queued condition: %+v", legacy)
+	}
+	// Multi-role heterogeneous task populates bounded status.roles[] and leaves top-level status.resources nil.
+	if got.Status.Resources != nil {
+		t.Fatalf("heterogeneous multi-role task should not populate misleading top-level status.resources: %+v", got.Status.Resources)
+	}
+	if len(got.Status.Roles) != 2 || got.Status.Roles[0].Name != testRoleHead ||
+		got.Status.Roles[0].Resources.EffectiveGPUsPerWorker() != 0 ||
+		got.Status.Roles[1].Name != testRoleWorker ||
+		got.Status.Roles[1].Resources.EffectiveGPUsPerWorker() != 4 {
+		t.Fatalf("unexpected status.roles = %+v", got.Status.Roles)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -122,8 +123,13 @@ func (r *TrainTaskReconciler) resolveFlavor(
 	hasRoleRef := anyRoleHasFlavor(task.Spec.Roles)
 	if ref == "" && !hasRoleRef {
 		task.Status.InstanceType = ""
-		task.Status.Resources = task.Spec.Resources.DeepCopy()
-		task.Status.GPUType = task.Spec.GPUType
+		if len(task.Spec.Roles) == 0 {
+			task.Status.Resources = render.EffectiveWorkerResources(task.Spec.Resources, nil)
+			task.Status.GPUType = task.Spec.GPUType
+		} else {
+			task.Status.Resources = nil
+			task.Status.GPUType = ""
+		}
 		meta.RemoveStatusCondition(&task.Status.Conditions, ConditionInstanceTypeReady)
 		eff := task
 		if len(task.Spec.ModelMounts) > 0 {
@@ -156,13 +162,13 @@ func (r *TrainTaskReconciler) resolveFlavor(
 		res.effective = effective
 		res.topFlavor = &shape
 		task.Status.InstanceType = ref
-		task.Status.Resources = effective.Spec.Resources.DeepCopy()
+		task.Status.Resources = render.EffectiveWorkerResources(effective.Spec.Resources, &shape)
 		task.Status.GPUType = effective.Spec.GPUType
 	} else {
 		res.effective = task.DeepCopy()
 		task.Status.InstanceType = ""
-		task.Status.Resources = task.Spec.Resources.DeepCopy()
-		task.Status.GPUType = task.Spec.GPUType
+		task.Status.Resources = nil
+		task.Status.GPUType = ""
 	}
 
 	roleFlavors, err := r.resolveRoleFlavors(ctx, task, res.effective, ref, res.topFlavor, usedDefault)
@@ -267,14 +273,16 @@ func (r *TrainTaskReconciler) resolveModelMounts(
 				fmt.Sprintf("mountPath %q of ModelCache %s: %v", mountPath, mount.ModelCache, err))
 		}
 		cleaned := path.Clean(mountPath)
-		if naming.PathOverlaps(cleaned, naming.PlatformShmPath) {
-			return r.markModelMountsPending(task, "InvalidMountPath",
-				fmt.Sprintf("mountPath %s of ModelCache %s overlaps the platform mount %s",
-					cleaned, mount.ModelCache, naming.PlatformShmPath))
+		for _, forbidden := range validation.ForbiddenMountPaths {
+			if naming.PathOverlaps(cleaned, forbidden) {
+				return r.markModelMountsPending(task, "InvalidMountPath",
+					fmt.Sprintf("mountPath %s of ModelCache %s overlaps reserved path %s",
+						cleaned, mount.ModelCache, forbidden))
+			}
 		}
-		if other, clash := firstOverlap(cleaned, taken); clash {
+		if slices.Contains(taken, cleaned) {
 			return r.markModelMountsPending(task, "MountPathConflict",
-				fmt.Sprintf("mountPath %s of ModelCache %s overlaps %s", cleaned, mount.ModelCache, other))
+				fmt.Sprintf("mountPath %s of ModelCache %s duplicates an existing mount", cleaned, mount.ModelCache))
 		}
 		taken = append(taken, cleaned)
 
@@ -310,15 +318,6 @@ func (r *TrainTaskReconciler) markModelMountsPending(task *trainingv1alpha1.Trai
 	task.Status.Message = "Model cache unavailable: " + message
 	r.setCondition(task, ConditionModelMountsReady, metav1.ConditionFalse, reason, message)
 	return false
-}
-
-func firstOverlap(p string, taken []string) (string, bool) {
-	for _, t := range taken {
-		if naming.PathOverlaps(p, t) {
-			return t, true
-		}
-	}
-	return "", false
 }
 
 func uniqueModelVolumeName(used map[string]bool, idx int, cacheName string) string {

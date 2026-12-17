@@ -75,7 +75,7 @@ func TestEqualStatusCoversAllFields(t *testing.T) {
 			case reflect.TypeFor[*trainingv1alpha1.WorkerSummary]():
 				fv.Set(reflect.ValueOf(&trainingv1alpha1.WorkerSummary{Total: 1, Succeeded: 1}))
 			case reflect.TypeFor[*trainingv1alpha1.WorkerResources]():
-				fv.Set(reflect.ValueOf(&trainingv1alpha1.WorkerResources{CPU: "4"}))
+				fv.Set(reflect.ValueOf(&trainingv1alpha1.WorkerResources{CPU: qtyPtr("4")}))
 			default:
 				t.Fatalf("unhandled pointer field %s (%s) in TrainTaskStatus", f.Name, fv.Type())
 			}
@@ -85,10 +85,12 @@ func TestEqualStatusCoversAllFields(t *testing.T) {
 				fv.Set(reflect.ValueOf([]string{"node-a"}))
 			case reflect.TypeFor[[]trainingv1alpha1.ServiceEndpoint]():
 				fv.Set(reflect.ValueOf([]trainingv1alpha1.ServiceEndpoint{{Name: "ui", Port: 6006}}))
+			case reflect.TypeFor[[]trainingv1alpha1.RoleResourceSummary]():
+				fv.Set(reflect.ValueOf([]trainingv1alpha1.RoleResourceSummary{{Name: testRoleHead, Replicas: 1}}))
 			case reflect.TypeFor[[]trainingv1alpha1.ResolvedModelMount]():
 				fv.Set(reflect.ValueOf([]trainingv1alpha1.ResolvedModelMount{{ModelCache: "llama"}}))
 			case reflect.TypeFor[[]metav1.Condition]():
-				fv.Set(reflect.ValueOf([]metav1.Condition{{Type: ConditionQueued, Status: metav1.ConditionTrue}}))
+				fv.Set(reflect.ValueOf([]metav1.Condition{{Type: ConditionAdmitted, Status: metav1.ConditionTrue}}))
 			default:
 				t.Fatalf("unhandled slice field %s (%s) in TrainTaskStatus", f.Name, fv.Type())
 			}
@@ -123,7 +125,7 @@ func TestRunningRoundImmuneToExternalSPIOutage(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:           testFeatureBusybox,
 			Command:         []string{"train.sh"},
-			Workers:         1,
+			Workers:         new(int32(1)),
 			RunID:           1,
 			InstanceTypeRef: "gpu-1x",
 			ModelMounts:     []trainingv1alpha1.ModelMountSpec{{ModelCache: "qwen-7b"}},
@@ -197,7 +199,7 @@ func TestStartedRoundSelfHealsAfterCreateConflict(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{testEchoOKCmd},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
@@ -225,7 +227,7 @@ func TestAdmissionRejectionCreatesZeroOrphanServices(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{testEchoOKCmd},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}},
 		},
@@ -349,9 +351,9 @@ func TestDebugHoldingCappedByMaxRuntime(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          testFeatureBusybox,
 			Command:        []string{"exit 1"},
-			Workers:        1,
+			Workers:        new(int32(1)),
 			RunID:          1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{MaxRuntimeSeconds: 120},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{MaxRuntimeSeconds: new(int64(120))},
 			Debug:          &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 600},
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
@@ -390,7 +392,7 @@ func TestTerminalOrphanSelfHealingOnTransientDeleteError(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
 			Command: []string{testEchoOKCmd},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}},
 		},
@@ -524,7 +526,7 @@ func withEventFieldIndexes(b *fake.ClientBuilder) *fake.ClientBuilder {
 func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T) {
 	t.Run("deterministic JobSet ValidatingAdmissionPolicy fast-fails and redacts secrets", func(t *testing.T) {
 		tk := task("vap-reject", 1, 0)
-		tk.Spec.FaultTolerance = trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0}
+		tk.Spec.FaultTolerance = trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))}
 		tk.Status.Round = 1
 		tk.Status.StartedRound = 1
 		tk.Status.Phase = trainingv1alpha1.PhaseStarting
@@ -586,7 +588,7 @@ func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T)
 
 	t.Run("deterministic child Job PodSecurity FailedCreate fast-fails", func(t *testing.T) {
 		tk := task("psa-reject", 1, 0)
-		tk.Spec.FaultTolerance = trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0}
+		tk.Spec.FaultTolerance = trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))}
 		tk.Status.Round = 1
 		tk.Status.StartedRound = 1
 		tk.Status.Phase = trainingv1alpha1.PhaseStarting
@@ -642,7 +644,7 @@ func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T)
 
 	t.Run("transient quota error surfaces in Starting without fast-failing", func(t *testing.T) {
 		tk := task("quota-wait", 1, 0)
-		tk.Spec.FaultTolerance = trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0}
+		tk.Spec.FaultTolerance = trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))}
 		tk.Status.Round = 1
 		tk.Status.StartedRound = 1
 		tk.Status.Phase = trainingv1alpha1.PhaseStarting

@@ -36,6 +36,7 @@ var reservedEnvNames = map[string]bool{
 	"ROLE_NAME":            true,
 	"ROLE_INDEX":           true,
 	"ROLE_REPLICAS":        true,
+	"ROLE_LEADER_ADDR":     true,
 	"TOTAL_WORKERS":        true,
 	"LEADER_ADDR":          true,
 	"JOBSET_DNS_SUBDOMAIN": true,
@@ -50,6 +51,13 @@ func ReservedEnvNames() []string {
 // and must not be overridden by user env specs.
 func IsReservedEnv(name string) bool {
 	return reservedEnvNames[name] || strings.HasPrefix(name, "PET_")
+}
+
+// IsReservedRoleName reports whether a multi-role name would synthesize
+// <ROLE>_HOST or <ROLE>_REPLICAS env vars colliding with reserved platform env vars.
+func IsReservedRoleName(name string) bool {
+	prefix := strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+	return IsReservedEnv(prefix+"_HOST") || IsReservedEnv(prefix+"_REPLICAS")
 }
 
 // ValidateEnvName checks that name is a valid, non-reserved environment variable identifier.

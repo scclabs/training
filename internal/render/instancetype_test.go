@@ -49,10 +49,12 @@ func TestApplyFlavorShapeDoesNotMutateInputAndOverridesCPUZeroGPU(t *testing.T) 
 		NodeSelector: map[string]string{testPoolKey: testFlavorPool, "tier": testCPUKey},
 		Tolerations:  []corev1.Toleration{{Key: "dedicated", Operator: corev1.TolerationOpExists}},
 	})
-	if tk.Spec.Resources.GPUsPerWorker != 1 || tk.Spec.GPUType != "old-gpu" {
+	if tk.Spec.Resources.EffectiveGPUsPerWorker() != 1 || tk.Spec.GPUType != "old-gpu" {
 		t.Fatalf("input task was mutated: %+v", tk.Spec)
 	}
-	if cpuOut.Spec.Resources.CPU != "16" || cpuOut.Spec.Resources.Memory != testMem61Gi || cpuOut.Spec.Resources.GPUsPerWorker != 0 {
+	if cpuOut.Spec.Resources.CPU == nil || cpuOut.Spec.Resources.CPU.String() != "16" ||
+		cpuOut.Spec.Resources.Memory == nil || cpuOut.Spec.Resources.Memory.String() != testMem61Gi ||
+		cpuOut.Spec.Resources.EffectiveGPUsPerWorker() != 0 {
 		t.Fatalf("cpuOut resources = %+v", cpuOut.Spec.Resources)
 	}
 	if cpuOut.Spec.GPUType != "" {

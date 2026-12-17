@@ -34,7 +34,7 @@ func baseValidTask() *trainingv1alpha1.TrainTask {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "busybox:1.36",
 			Command: []string{"echo hi"},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 		},
 	}
@@ -70,14 +70,19 @@ func TestWebhookNewFeatureValidations(t *testing.T) {
 		t.Fatalf("expected valid writable checkpoint.dir, got %v", err)
 	}
 
-	// 3. Cross-source mount overlap rejected (configMap vs emptyDir).
+	// 3. Duplicate cross-source mount rejected (configMap vs emptyDir on same path),
+	// while nested sub-mounts are allowed.
 	t3 := baseValidTask()
 	t3.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
 		{Name: "cfg", MountPath: "/opt/cfg", ConfigMap: &corev1.ConfigMapVolumeSource{Name: "cm"}},
-		{Name: "scratch", MountPath: "/opt/cfg/sub", EmptyDir: &corev1.EmptyDirVolumeSource{}},
+		{Name: "scratch", MountPath: "/opt/cfg", EmptyDir: &corev1.EmptyDirVolumeSource{}},
 	}
 	if _, err := w.ValidateCreate(ctx, t3); err == nil {
-		t.Fatalf("expected overlap rejection between configMap and emptyDir volumes")
+		t.Fatalf("expected duplicate mountPath rejection between configMap and emptyDir volumes")
+	}
+	t3.Spec.Volumes[1].MountPath = "/opt/cfg/sub"
+	if _, err := w.ValidateCreate(ctx, t3); err != nil {
+		t.Fatalf("expected nested sub-mount to succeed, got %v", err)
 	}
 
 	// 4. Custom serviceAccountName blocked unless enabled.

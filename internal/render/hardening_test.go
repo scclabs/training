@@ -28,12 +28,13 @@ func TestMultiRolePodAntiAffinityB04(t *testing.T) {
 		gpuWorkerRole = "gpu-worker"
 	)
 	tk := task(1, 0)
+	tk.Spec.Workers = nil
 	tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{Name: "head", Replicas: 1, Command: []string{"ray start --head"}},
 		{Name: cpuWorkerRole, Replicas: 4, Command: []string{"ray start"},
-			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "2", Memory: "4Gi"}},
+			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: qtyPtr("2"), Memory: qtyPtr("4Gi")}},
 		{Name: gpuWorkerRole, Replicas: 2, Command: []string{"ray start"},
-			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 8, CPU: "16", Memory: "64Gi"}},
+			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(8)), CPU: qtyPtr("16"), Memory: qtyPtr("64Gi")}},
 	}
 	js := JobSet(tk, Round{RunID: 1, Round: 1}, Options{})
 	if len(js.Spec.ReplicatedJobs) != 3 {

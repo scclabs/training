@@ -27,6 +27,7 @@ import (
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/pkg/naming"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 const jobCompletionIndexFieldPath = "metadata.annotations['batch.kubernetes.io/job-completion-index']"
@@ -62,8 +63,8 @@ func rolePodSpec(
 	opts Options,
 ) corev1.PodSpec {
 	spec := &task.Spec
-	cpu := parseQuantityOrDefault(rr.resources.CPU, defaultWorkerCPU)
-	memory := parseQuantityOrDefault(rr.resources.Memory, defaultWorkerMemory)
+	cpu := quantityOrDefault(rr.resources.CPU, defaultWorkerCPU)
+	memory := quantityOrDefault(rr.resources.Memory, defaultWorkerMemory)
 
 	limits := corev1.ResourceList{
 		corev1.ResourceCPU:    cpu.DeepCopy(),
@@ -74,22 +75,26 @@ func rolePodSpec(
 		corev1.ResourceMemory: memory.DeepCopy(),
 	}
 	gpuKey := effectiveGPUResourceName(rr.flavor, opts)
-	if g := rr.resources.GPUsPerWorker; g > 0 {
-		gpu := *resource.NewQuantity(int64(g), resource.DecimalSI)
+	gpus := rr.resources.EffectiveGPUsPerWorker()
+	if rr.flavor != nil {
+		gpus = rr.flavor.GPUs
+	}
+	if gpus > 0 {
+		gpu := *resource.NewQuantity(int64(gpus), resource.DecimalSI)
 		limits[gpuKey] = gpu
 		requests[gpuKey] = gpu.DeepCopy()
 	}
-	ephRaw := rr.resources.EphemeralStorage
-	if ephRaw == "" && rr.flavor != nil {
-		ephRaw = rr.flavor.EphemeralStorage
-	}
-	if ephRaw != "" {
-		if qty, err := resource.ParseQuantity(ephRaw); err == nil && qty.Sign() > 0 {
+	if rr.resources.EphemeralStorage != nil && rr.resources.EphemeralStorage.Sign() > 0 {
+		qty := rr.resources.EphemeralStorage.DeepCopy()
+		limits[corev1.ResourceEphemeralStorage] = qty
+		requests[corev1.ResourceEphemeralStorage] = qty.DeepCopy()
+	} else if rr.flavor != nil && rr.flavor.EphemeralStorage != "" {
+		if qty, err := resource.ParseQuantity(rr.flavor.EphemeralStorage); err == nil && qty.Sign() > 0 {
 			limits[corev1.ResourceEphemeralStorage] = qty
 			requests[corev1.ResourceEphemeralStorage] = qty.DeepCopy()
 		}
 	}
-	rdmaOn := rdmaEnabledFor(rr.rdma, rr.flavor, totalWorkers, rr.resources.GPUsPerWorker)
+	rdmaOn := rdmaEnabledFor(rr.rdma, rr.flavor, totalWorkers, gpus)
 	if rdmaOn {
 		if rr.flavor != nil && rr.flavor.RDMA != nil {
 			for k, qty := range rr.flavor.RDMA.Resources {
@@ -115,7 +120,7 @@ func rolePodSpec(
 	baseEnv := rolePlatformEnv(task, r, rr, allRoles, totalWorkers, opts)
 	env := mergeEnv(baseEnv, rr.env)
 
-	command, readinessProbe := buildMainContainerCommand(spec, rr.command)
+	command, readinessProbe := buildMainContainerCommand(spec, rr.command, rr.script)
 
 	grace := int64(30)
 	if spec.Checkpoint != nil {
@@ -135,7 +140,7 @@ func rolePodSpec(
 		ImagePullPolicy:          spec.ImagePullPolicy,
 		Command:                  command,
 		Env:                      env,
-		EnvFrom:                  spec.EnvFrom,
+		EnvFrom:                  rr.envFrom,
 		Ports:                    renderContainerPorts(rr.ports),
 		Resources:                corev1.ResourceRequirements{Limits: limits, Requests: requests},
 		VolumeMounts:             mounts,
@@ -143,8 +148,8 @@ func rolePodSpec(
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		SecurityContext:          workerSecurityContext(opts, rdmaOn),
 	}
-	if spec.WorkingDir != "" {
-		container.WorkingDir = spec.WorkingDir
+	if rr.workingDir != "" {
+		container.WorkingDir = rr.workingDir
 	}
 	if spec.Checkpoint != nil && strings.TrimSpace(spec.Checkpoint.PreStopCommand) != "" {
 		container.Lifecycle = &corev1.Lifecycle{
@@ -157,8 +162,8 @@ func rolePodSpec(
 	}
 
 	initContainers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Sidecars))
-	initContainers = append(initContainers, renderInitContainers(spec, mounts, baseEnv, opts)...)
-	initContainers = append(initContainers, renderSidecars(spec, rr.isLeader, mounts, baseEnv, opts)...)
+	initContainers = append(initContainers, renderInitContainers(spec, rr.workingDir, mounts, baseEnv, opts)...)
+	initContainers = append(initContainers, renderSidecars(spec, rr.name, rr.isLeader, rr.workingDir, mounts, baseEnv, opts)...)
 
 	useHostNetwork := shouldUseHostNetwork(rdmaOn, rr.flavor, opts)
 
@@ -201,9 +206,13 @@ func rolePodSpec(
 func buildMainContainerCommand(
 	spec *trainingv1alpha1.TrainTaskSpec,
 	cmdLines []string,
+	roleScript string,
 ) ([]string, *corev1.Probe) {
-	script := strings.Join(cmdLines, "\n")
-	if spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 {
+	script := roleScript
+	if script == "" {
+		script = strings.Join(cmdLines, "\n")
+	}
+	if spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 && !spec.Debug.Release {
 		retainSec := spec.Debug.RetainOnFailureSeconds
 		readinessProbe := &corev1.Probe{
 			Exec: &corev1.ExecAction{
@@ -240,7 +249,9 @@ func containerCommand(script string) []string {
 
 func renderSidecars(
 	spec *trainingv1alpha1.TrainTaskSpec,
+	roleName string,
 	isLeader bool,
+	workingDir string,
 	mounts []corev1.VolumeMount,
 	baseEnv []corev1.EnvVar,
 	opts Options,
@@ -251,11 +262,13 @@ func renderSidecars(
 	always := corev1.ContainerRestartPolicyAlways
 	out := make([]corev1.Container, 0, len(spec.Sidecars))
 	for _, sc := range spec.Sidecars {
-		if sc.LeaderOnly && !isLeader {
+		if !validation.SidecarAppliesToRole(sc, roleName, isLeader) {
 			continue
 		}
-		cpuLim := parseQuantityOrDefault(sc.CPU, defaultSidecarCPU)
-		memLim := parseQuantityOrDefault(sc.Memory, defaultSidecarMemory)
+		cpuLim := quantityOrDefault(sc.CPU, defaultSidecarCPU)
+		memLim := quantityOrDefault(sc.Memory, defaultSidecarMemory)
+		cpuReq := minQuantity(sidecarReqCPU, cpuLim)
+		memReq := minQuantity(sidecarReqMemory, memLim)
 		c := corev1.Container{
 			Name:          sc.Name,
 			Image:         sc.Image,
@@ -267,8 +280,8 @@ func renderSidecars(
 			VolumeMounts:  mounts,
 			Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    sidecarReqCPU.DeepCopy(),
-					corev1.ResourceMemory: sidecarReqMemory.DeepCopy(),
+					corev1.ResourceCPU:    cpuReq,
+					corev1.ResourceMemory: memReq,
 				},
 				Limits: corev1.ResourceList{
 					corev1.ResourceCPU:    cpuLim,
@@ -278,8 +291,8 @@ func renderSidecars(
 			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 			SecurityContext:          workerSecurityContext(opts, false),
 		}
-		if spec.WorkingDir != "" {
-			c.WorkingDir = spec.WorkingDir
+		if workingDir != "" {
+			c.WorkingDir = workingDir
 		}
 		out = append(out, c)
 	}
@@ -288,6 +301,7 @@ func renderSidecars(
 
 func renderInitContainers(
 	spec *trainingv1alpha1.TrainTaskSpec,
+	workingDir string,
 	mounts []corev1.VolumeMount,
 	baseEnv []corev1.EnvVar,
 	opts Options,
@@ -317,8 +331,8 @@ func renderInitContainers(
 			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 			SecurityContext:          workerSecurityContext(opts, false),
 		}
-		if spec.WorkingDir != "" {
-			c.WorkingDir = spec.WorkingDir
+		if workingDir != "" {
+			c.WorkingDir = workingDir
 		}
 		out = append(out, c)
 	}
@@ -357,7 +371,7 @@ func rolePlatformEnv(
 	leaderAddr := RoleHostAddr(roundName, leaderRole, 0)
 	masterPort := MasterPort(&task.Spec, opts)
 
-	nproc := rr.resources.GPUsPerWorker
+	nproc := rr.resources.EffectiveGPUsPerWorker()
 	if rr.flavor != nil {
 		nproc = rr.flavor.GPUs
 	}
@@ -366,7 +380,8 @@ func rolePlatformEnv(
 	}
 
 	replicasStr := strconv.Itoa(int(rr.replicas))
-	env := make([]corev1.EnvVar, 0, 22+len(allRoles)*2)
+	roleLeaderAddr := RoleHostAddr(roundName, rr.name, 0)
+	env := make([]corev1.EnvVar, 0, 23+len(allRoles)*2)
 	env = append(env,
 		corev1.EnvVar{Name: "TASK_ID", Value: task.Name},
 		corev1.EnvVar{Name: "RUN_ID", Value: strconv.Itoa(int(r.RunID))},
@@ -383,6 +398,7 @@ func rolePlatformEnv(
 		corev1.EnvVar{Name: "ROLE_NAME", Value: rr.name},
 		corev1.EnvVar{Name: "ROLE_INDEX", ValueFrom: jobCompletionIndexEnvSource()},
 		corev1.EnvVar{Name: "ROLE_REPLICAS", Value: replicasStr},
+		corev1.EnvVar{Name: "ROLE_LEADER_ADDR", Value: roleLeaderAddr},
 		corev1.EnvVar{Name: "TOTAL_WORKERS", Value: strconv.Itoa(int(totalWorkers))},
 		corev1.EnvVar{Name: "LEADER_ADDR", Value: leaderAddr},
 		corev1.EnvVar{Name: "JOBSET_DNS_SUBDOMAIN", Value: roundName},
@@ -482,4 +498,11 @@ func mergeEnv(base, user []corev1.EnvVar) []corev1.EnvVar {
 		out = append(out, e)
 	}
 	return out
+}
+
+func minQuantity(a, b resource.Quantity) resource.Quantity {
+	if a.Cmp(b) <= 0 {
+		return a.DeepCopy()
+	}
+	return b.DeepCopy()
 }

@@ -39,11 +39,11 @@ func task(workers, gpus int32) *trainingv1alpha1.TrainTask {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "example/nccl:latest",
 			Command: []string{"echo hello"},
-			Workers: workers,
+			Workers: new(workers),
 			Resources: trainingv1alpha1.WorkerResources{
-				GPUsPerWorker: gpus,
-				CPU:           "16",
-				Memory:        "64Gi",
+				GPUsPerWorker: new(gpus),
+				CPU:           qtyPtr("16"),
+				Memory:        qtyPtr("64Gi"),
 			},
 			GPUType: "NVIDIA-A100-SXM4-80GB",
 		},

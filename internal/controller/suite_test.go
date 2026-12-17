@@ -161,6 +161,11 @@ func getTask(t *testing.T, c client.Client, name string) *trainingv1alpha1.Train
 	return &task
 }
 
+func qtyPtr(s string) *resource.Quantity {
+	q := resource.MustParse(s)
+	return &q
+}
+
 // task builds a TrainTask with a run already in progress at round 2.
 func task(name string, workers, gpus int32) *trainingv1alpha1.TrainTask {
 	return &trainingv1alpha1.TrainTask{
@@ -171,9 +176,9 @@ func task(name string, workers, gpus int32) *trainingv1alpha1.TrainTask {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          "busybox:latest",
 			Command:        []string{"echo hello"},
-			Workers:        workers,
-			Resources:      trainingv1alpha1.WorkerResources{GPUsPerWorker: gpus, CPU: "4", Memory: "8Gi"},
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 3},
+			Workers:        new(workers),
+			Resources:      trainingv1alpha1.WorkerResources{GPUsPerWorker: new(gpus), CPU: qtyPtr("4"), Memory: qtyPtr("8Gi")},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(3))},
 			RunID:          1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{

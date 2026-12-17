@@ -448,7 +448,7 @@ func TestMaxRuntimeConflictKeepsRoundUntilPersisted(t *testing.T) {
 	tk := task("conflict-maxrt", 1, 0)
 	tk.Spec.RunID = 1
 	tk.Status.RunID = 1
-	tk.Spec.FaultTolerance.MaxRuntimeSeconds = 60
+	tk.Spec.FaultTolerance.MaxRuntimeSeconds = new(int64(60))
 	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1

@@ -34,6 +34,8 @@ const (
 	testCkptName     = "ckpt"
 	testCkptMount    = "/ckpt"
 	testCkptRunDir   = "/ckpt/run1"
+	testEchoCmd      = "echo"
+	testQwenCache    = "qwen"
 )
 
 func baseTask() *trainingv1alpha1.TrainTask {
@@ -43,7 +45,7 @@ func baseTask() *trainingv1alpha1.TrainTask {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "pytorch/pytorch:2.4",
 			Command: []string{"torchrun train.py"},
-			Workers: 1,
+			Workers: new(int32(1)),
 			RunID:   1,
 		},
 	}
@@ -71,6 +73,7 @@ func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 	}
 
 	tk3 := baseTask()
+	tk3.Spec.Workers = nil
 	tk3.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{Name: "head", Replicas: 1, Command: []string{"ray start --head"},
 			Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}}},
@@ -220,6 +223,11 @@ func TestDebugRetainValidationAndCheckpointRequiresWritablePVC(t *testing.T) {
 	if errs := ValidateTrainTaskUpdate(oldT, newT2, Options{}); len(errs) != 0 {
 		t.Fatalf("mutating debug.release within same runID rejected: %v", errs)
 	}
+	newT3 := oldT.DeepCopy()
+	newT3.Spec.Debug.ReleaseToken = "rel-1"
+	if errs := ValidateTrainTaskUpdate(oldT, newT3, Options{}); len(errs) != 0 {
+		t.Fatalf("mutating debug.releaseToken within same runID rejected: %v", errs)
+	}
 
 	// Checkpoint under emptyDir or read-only PVC must be rejected.
 	tkRO := baseTask()
@@ -272,7 +280,7 @@ func TestValidationBoundsEnumsAndImageCommandHardening(t *testing.T) {
 		},
 		{
 			name:   "workers exceeds 256",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Workers = 257 },
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Workers = new(int32(257)) },
 		},
 		{
 			name:   "runID negative",
@@ -280,7 +288,7 @@ func TestValidationBoundsEnumsAndImageCommandHardening(t *testing.T) {
 		},
 		{
 			name:   "gpusPerWorker negative",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Resources.GPUsPerWorker = -1 },
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Resources.GPUsPerWorker = new(int32(-1)) },
 		},
 		{
 			name:   "invalid capacityType enum",
@@ -293,16 +301,31 @@ func TestValidationBoundsEnumsAndImageCommandHardening(t *testing.T) {
 		{
 			name: "invalid role DNS-1123 name",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.Roles = []trainingv1alpha1.RoleSpec{{Name: "Bad_Role", Replicas: 1, Command: []string{"echo"}}}
+				tk.Spec.Workers = nil
+				tk.Spec.Roles = []trainingv1alpha1.RoleSpec{{Name: "Bad_Role", Replicas: 1, Command: []string{testEchoCmd}}}
+			},
+		},
+		{
+			name: "reserved role name collides with ROLE_REPLICAS",
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.Workers = nil
+				tk.Spec.Roles = []trainingv1alpha1.RoleSpec{{Name: "role", Replicas: 1, Command: []string{testEchoCmd}}}
+			},
+		},
+		{
+			name: "reserved role name collides with PET_*",
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.Workers = nil
+				tk.Spec.Roles = []trainingv1alpha1.RoleSpec{{Name: "pet-worker", Replicas: 1, Command: []string{testEchoCmd}}}
 			},
 		},
 		{
 			name:   "maxRuntimeSeconds below 60",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.FaultTolerance.MaxRuntimeSeconds = 30 },
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.FaultTolerance.MaxRuntimeSeconds = new(int64(30)) },
 		},
 		{
 			name:   "queueTimeoutSeconds below 60",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.FaultTolerance.QueueTimeoutSeconds = 10 },
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.FaultTolerance.QueueTimeoutSeconds = new(int64(10)) },
 		},
 		{
 			name: "secret item invalid mode > 0777",
@@ -332,5 +355,77 @@ func TestValidationBoundsEnumsAndImageCommandHardening(t *testing.T) {
 				t.Fatalf("case %q must be rejected", tc.name)
 			}
 		})
+	}
+}
+
+func TestAPIImprovementsValidationAndWarnings(t *testing.T) {
+	// Unlimited timeouts (0) are valid.
+	unlim := baseTask()
+	unlim.Spec.FaultTolerance.QueueTimeoutSeconds = new(int64(0))
+	unlim.Spec.FaultTolerance.MaxRuntimeSeconds = new(int64(0))
+	if errs := ValidateTrainTaskCreate(unlim, Options{}); len(errs) != 0 {
+		t.Fatalf("unlimited 0 timeouts rejected: %v", errs)
+	}
+
+	// Nested sub-mounts (/workspace + /workspace/ds_config.json + /workspace/models/qwen) are valid;
+	// exact duplicates are rejected.
+	nested := baseTask()
+	nested.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{
+			Name:                  "ws",
+			MountPath:             "/workspace",
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ws"},
+		},
+		{
+			Name:      "cfg",
+			MountPath: "/workspace/ds_config.json",
+			SubPath:   "ds_config.json",
+			ConfigMap: &corev1.ConfigMapVolumeSource{Name: "ds"},
+		},
+	}
+	nested.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{
+		{ModelCache: testQwenCache, MountPath: "/workspace/models/qwen"},
+	}
+	if errs := ValidateTrainTaskCreate(nested, Options{}); len(errs) != 0 {
+		t.Fatalf("nested sub-mounts rejected: %v", errs)
+	}
+	dupMount := nested.DeepCopy()
+	dupMount.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testQwenCache, MountPath: "/workspace"}}
+	if errs := ValidateTrainTaskCreate(dupMount, Options{}); len(errs) == 0 {
+		t.Fatal("exact duplicate mountPath across volumes and modelMounts must be rejected")
+	}
+
+	// Semantic quantity equality allows "1000m" == "1" within same runID.
+	oldQ := baseTask()
+	oldQ.Spec.Resources.CPU = qty("4")
+	oldQ.Spec.Resources.Memory = qty("16Gi")
+	newQ := oldQ.DeepCopy()
+	newQ.Spec.Resources.CPU = qty("4000m")
+	newQ.Spec.Resources.Memory = qty("16384Mi")
+	if errs := ValidateTrainTaskUpdate(oldQ, newQ, Options{}); len(errs) != 0 {
+		t.Fatalf("semantically equal resources rejected: %v", errs)
+	}
+
+	// Disabled SPI integrations fail fast when Options disallow them.
+	withFlavor := baseTask()
+	withFlavor.Spec.InstanceTypeRef = "gpu-8x"
+	if errs := ValidateTrainTaskCreate(withFlavor, Options{DisallowInstanceTypeRef: true}); len(errs) == 0 {
+		t.Fatal("expected instanceTypeRef rejection when workspace integration is disabled")
+	}
+	withModel := baseTask()
+	withModel.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testQwenCache}}
+	if errs := ValidateTrainTaskCreate(withModel, Options{DisallowModelMounts: true}); len(errs) == 0 {
+		t.Fatal("expected modelMounts rejection when modelhub integration is disabled")
+	}
+
+	// Warnings cover deprecated debug.release, argv-style command, and flavor-overridden resources.
+	warnTask := baseTask()
+	warnTask.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300, Release: true}
+	warnTask.Spec.Command = []string{"python", "train.py", "--lr", "1e-4"}
+	warnTask.Spec.InstanceTypeRef = "gpu-8x"
+	warnTask.Spec.Resources.CPU = qty("8")
+	warnings := CollectWarnings(warnTask)
+	if len(warnings) != 3 {
+		t.Fatalf("expected 3 warnings, got %d: %v", len(warnings), warnings)
 	}
 }

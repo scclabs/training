@@ -113,7 +113,7 @@ func TestE2EActiveRoundImmunityDuringExternalCRDOutage(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:           e2eTestImage,
 			Command:         []string{e2eTestCmd},
-			Workers:         1,
+			Workers:         new(int32(1)),
 			InstanceTypeRef: flavorName,
 			ModelMounts:     []trainingv1alpha1.ModelMountSpec{{ModelCache: "llama-immune"}},
 			Ports:           []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
@@ -197,8 +197,8 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 2},
+			Workers:        new(int32(1)),
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), evictTask); err != nil {
@@ -233,8 +233,8 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 2},
+			Workers:        new(int32(1)),
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), sdTask); err != nil {
@@ -273,8 +273,8 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 2},
+			Workers:        new(int32(1)),
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
 	cleanupNodeReportsForTask(t, secTask.Name)
@@ -353,8 +353,8 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true},
+			Workers:        new(int32(1)),
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true)},
 		},
 	}
 	taskB := &trainingv1alpha1.TrainTask{
@@ -366,7 +366,7 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 				{Name: e2eRoleHead, Replicas: 1, Command: []string{e2eTestCmd}},
 				{Name: e2eRoleWorker, Replicas: 1, Command: []string{e2eTestCmd}},
 			},
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true)},
 		},
 	}
 	cleanupNodeReportsForTask(t, taskA.Name)
@@ -480,7 +480,7 @@ func TestE2EWebhookHardeningPayloads(t *testing.T) {
 			spec: trainingv1alpha1.TrainTaskSpec{
 				Image:   "busybox:1.36\nmalicious",
 				Command: []string{e2eTestCmd},
-				Workers: 1,
+				Workers: new(int32(1)),
 			},
 		},
 		{
@@ -488,7 +488,7 @@ func TestE2EWebhookHardeningPayloads(t *testing.T) {
 			spec: trainingv1alpha1.TrainTaskSpec{
 				Image:   e2eTestImage,
 				Command: []string{"echo\x00bad"},
-				Workers: 1,
+				Workers: new(int32(1)),
 			},
 		},
 		{
@@ -496,7 +496,7 @@ func TestE2EWebhookHardeningPayloads(t *testing.T) {
 			spec: trainingv1alpha1.TrainTaskSpec{
 				Image:       e2eTestImage,
 				Command:     []string{e2eTestCmd},
-				Workers:     1,
+				Workers:     new(int32(1)),
 				ModelMounts: []trainingv1alpha1.ModelMountSpec{{ModelCache: "m1", MountPath: "/proc/models"}},
 			},
 		},
@@ -505,7 +505,7 @@ func TestE2EWebhookHardeningPayloads(t *testing.T) {
 			spec: trainingv1alpha1.TrainTaskSpec{
 				Image:   e2eTestImage,
 				Command: []string{e2eTestCmd},
-				Workers: 1,
+				Workers: new(int32(1)),
 				Volumes: []trainingv1alpha1.TrainTaskVolume{{
 					Name:      "creds",
 					MountPath: "/etc/creds",
@@ -539,7 +539,7 @@ func TestE2EWebhookHardeningPayloads(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   e2eTestImage,
 			Command: []string{e2eTestCmd},
-			Workers: 1,
+			Workers: new(int32(1)),
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), good); err != nil {

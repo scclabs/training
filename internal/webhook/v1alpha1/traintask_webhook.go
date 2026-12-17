@@ -34,6 +34,8 @@ import (
 type TrainTaskWebhook struct {
 	EnforceDefaultQueue       bool
 	AllowCustomServiceAccount bool
+	DisallowInstanceTypeRef   bool
+	DisallowModelMounts       bool
 }
 
 var _ admission.Validator[*trainingv1alpha1.TrainTask] = &TrainTaskWebhook{}
@@ -54,6 +56,8 @@ func (w *TrainTaskWebhook) options() validation.Options {
 	return validation.Options{
 		EnforceDefaultQueue:       w.EnforceDefaultQueue,
 		AllowCustomServiceAccount: w.AllowCustomServiceAccount,
+		DisallowInstanceTypeRef:   w.DisallowInstanceTypeRef,
+		DisallowModelMounts:       w.DisallowModelMounts,
 	}
 }
 
@@ -69,7 +73,7 @@ func (w *TrainTaskWebhook) ValidateCreate(
 			Kind:  "TrainTask",
 		}, task.Name, errs)
 	}
-	return nil, nil
+	return validation.CollectWarnings(task), nil
 }
 
 // ValidateUpdate implements admission.Validator.
@@ -83,7 +87,7 @@ func (w *TrainTaskWebhook) ValidateUpdate(
 			Kind:  "TrainTask",
 		}, newTask.Name, errs)
 	}
-	return nil, nil
+	return validation.CollectWarnings(newTask), nil
 }
 
 // ValidateDelete implements admission.Validator.

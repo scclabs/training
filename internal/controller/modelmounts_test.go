@@ -219,9 +219,9 @@ func TestModelMountsRejectOverlappingPaths(t *testing.T) {
 		reason    string
 	}{
 		{
-			name:      "nested under PVC volume with another claim",
+			name:      "nested under PVC volume with another claim is allowed",
 			volumes:   []trainingv1alpha1.TrainTaskVolume{pvcVol("ds", testDatasetsClaim, "/models")},
-			mountPath: "/models/qwen2-cache", claim: testClaimName, reason: reasonMountPathConflict,
+			mountPath: "/models/qwen2-cache", claim: testClaimName, reason: "",
 		},
 		{
 			name:      "equal path with the same claim",
@@ -229,13 +229,22 @@ func TestModelMountsRejectOverlappingPaths(t *testing.T) {
 			mountPath: testCachePath, claim: testClaimName, reason: reasonMountPathConflict,
 		},
 		{
-			name:      "nested under PVC data dir",
+			name:      "equal path with another claim",
+			volumes:   []trainingv1alpha1.TrainTaskVolume{pvcVol("pub", "public", "/data/models")},
+			mountPath: "/data/models", claim: testClaimName, reason: reasonMountPathConflict,
+		},
+		{
+			name:      "nested under PVC data dir is allowed",
 			volumes:   []trainingv1alpha1.TrainTaskVolume{pvcVol("pub", "public", "/data")},
-			mountPath: "/data/models/qwen2-cache", claim: testClaimName, reason: reasonMountPathConflict,
+			mountPath: "/data/models/qwen2-cache", claim: testClaimName, reason: "",
 		},
 		{
 			name:      "platform shared memory",
 			mountPath: "/dev/shm", claim: testClaimName, reason: "InvalidMountPath",
+		},
+		{
+			name:      "kernel pseudo-filesystem /proc",
+			mountPath: "/proc/models", claim: testClaimName, reason: "InvalidMountPath",
 		},
 		{
 			name:      "sibling path sharing a name prefix is allowed",

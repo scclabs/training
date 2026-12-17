@@ -29,20 +29,24 @@ import (
 )
 
 type resolvedRole struct {
-	name            string
-	replicas        int32
-	image           string
-	command         []string
-	resources       trainingv1alpha1.WorkerResources
-	gpuType         string
-	instanceTypeRef string
-	rdma            *bool
-	ports           []trainingv1alpha1.ContainerPortSpec
-	env             []corev1.EnvVar
-	nodeSelector    map[string]string
-	tolerations     []corev1.Toleration
-	flavor          *FlavorShape
-	isLeader        bool
+	name               string
+	replicas           int32
+	completionRequired *bool
+	image              string
+	command            []string
+	script             string
+	workingDir         string
+	resources          trainingv1alpha1.WorkerResources
+	gpuType            string
+	instanceTypeRef    string
+	rdma               *bool
+	ports              []trainingv1alpha1.ContainerPortSpec
+	env                []corev1.EnvVar
+	envFrom            []corev1.EnvFromSource
+	nodeSelector       map[string]string
+	tolerations        []corev1.Toleration
+	flavor             *FlavorShape
+	isLeader           bool
 }
 
 func resolveRoles(task *trainingv1alpha1.TrainTask, r Round) []resolvedRole {
@@ -53,12 +57,15 @@ func resolveRoles(task *trainingv1alpha1.TrainTask, r Round) []resolvedRole {
 			replicas:        effWorkers,
 			image:           task.Spec.Image,
 			command:         task.Spec.Command,
+			script:          task.Spec.Script,
+			workingDir:      task.Spec.WorkingDir,
 			resources:       task.Spec.Resources,
 			gpuType:         task.Spec.GPUType,
 			instanceTypeRef: task.Spec.InstanceTypeRef,
 			rdma:            task.Spec.RDMA,
 			ports:           task.Spec.Ports,
 			env:             task.Spec.Env,
+			envFrom:         task.Spec.EnvFrom,
 			nodeSelector:    task.Spec.NodeSelector,
 			tolerations:     task.Spec.Tolerations,
 			flavor:          r.Flavor,
@@ -70,29 +77,34 @@ func resolveRoles(task *trainingv1alpha1.TrainTask, r Round) []resolvedRole {
 	for i := range task.Spec.Roles {
 		src := &task.Spec.Roles[i]
 		rr := resolvedRole{
-			name:            src.Name,
-			replicas:        max(src.Replicas, 1),
-			image:           src.Image,
-			command:         src.Command,
-			resources:       task.Spec.Resources,
-			gpuType:         src.GPUType,
-			instanceTypeRef: src.InstanceTypeRef,
-			rdma:            src.RDMA,
-			ports:           src.Ports,
-			env:             mergeEnv(task.Spec.Env, src.Env),
-			nodeSelector:    mergeNodeSelectors(task.Spec.NodeSelector, src.NodeSelector),
-			tolerations:     mergeTolerations(task.Spec.Tolerations, src.Tolerations),
-			flavor:          r.Flavor,
-			isLeader:        i == 0,
+			name:               src.Name,
+			replicas:           max(src.Replicas, 1),
+			completionRequired: src.CompletionRequired,
+			image:              src.Image,
+			command:            src.Command,
+			script:             src.Script,
+			workingDir:         src.WorkingDir,
+			resources:          MergeWorkerResources(task.Spec.Resources, src.Resources),
+			gpuType:            src.GPUType,
+			instanceTypeRef:    src.InstanceTypeRef,
+			rdma:               src.RDMA,
+			ports:              src.Ports,
+			env:                mergeEnv(task.Spec.Env, src.Env),
+			envFrom:            mergeEnvFrom(task.Spec.EnvFrom, src.EnvFrom),
+			nodeSelector:       mergeNodeSelectors(task.Spec.NodeSelector, src.NodeSelector),
+			tolerations:        mergeTolerations(task.Spec.Tolerations, src.Tolerations),
+			flavor:             r.Flavor,
+			isLeader:           i == 0,
 		}
 		if rr.image == "" {
 			rr.image = task.Spec.Image
 		}
-		if len(rr.command) == 0 {
+		if len(rr.command) == 0 && rr.script == "" {
 			rr.command = task.Spec.Command
+			rr.script = task.Spec.Script
 		}
-		if src.Resources != nil {
-			rr.resources = *src.Resources
+		if rr.workingDir == "" {
+			rr.workingDir = task.Spec.WorkingDir
 		}
 		if rr.gpuType == "" {
 			rr.gpuType = task.Spec.GPUType
@@ -113,11 +125,43 @@ func resolveRoles(task *trainingv1alpha1.TrainTask, r Round) []resolvedRole {
 	return out
 }
 
+func mergeEnvFrom(base, extra []corev1.EnvFromSource) []corev1.EnvFromSource {
+	if len(extra) == 0 {
+		return base
+	}
+	if len(base) == 0 {
+		return extra
+	}
+	out := make([]corev1.EnvFromSource, 0, len(base)+len(extra))
+	out = append(out, base...)
+	out = append(out, extra...)
+	return out
+}
+
+// RoleResourceSummaries returns the bounded per-role effective compute shapes for multi-role tasks.
+func RoleResourceSummaries(task *trainingv1alpha1.TrainTask, r Round) []trainingv1alpha1.RoleResourceSummary {
+	if len(task.Spec.Roles) == 0 {
+		return nil
+	}
+	roles := resolveRoles(task, r)
+	out := make([]trainingv1alpha1.RoleResourceSummary, 0, len(roles))
+	for _, rr := range roles {
+		out = append(out, trainingv1alpha1.RoleResourceSummary{
+			Name:         rr.name,
+			Replicas:     rr.replicas,
+			InstanceType: rr.instanceTypeRef,
+			GPUType:      rr.gpuType,
+			Resources:    EffectiveWorkerResources(rr.resources, rr.flavor),
+		})
+	}
+	return out
+}
+
 // TotalGPUsForRound sums exact GPUs across all roles for metering.
 func TotalGPUsForRound(task *trainingv1alpha1.TrainTask, r Round) int32 {
 	var total int32
 	for _, rr := range resolveRoles(task, r) {
-		gpus := rr.resources.GPUsPerWorker
+		gpus := rr.resources.EffectiveGPUsPerWorker()
 		if rr.flavor != nil {
 			gpus = rr.flavor.GPUs
 		}
@@ -173,7 +217,14 @@ func buildJobSetSpec(
 
 	replicatedJobs := make([]jobsetv1alpha2.ReplicatedJob, 0, len(roles))
 	targetSuccessJobs := make([]string, 0, len(roles))
-	debugHoldEnabled := task.Spec.Debug != nil && task.Spec.Debug.RetainOnFailureSeconds > 0
+	debugHoldEnabled := task.Spec.Debug != nil && task.Spec.Debug.RetainOnFailureSeconds > 0 && !task.Spec.Debug.Release
+	hasExplicitCompletionRoles := false
+	for _, rr := range roles {
+		if rr.completionRequired != nil {
+			hasExplicitCompletionRoles = true
+			break
+		}
+	}
 
 	for _, rr := range roles {
 		podLabels := maps.Clone(baseLabels)
@@ -209,11 +260,16 @@ func buildJobSetSpec(
 				Spec:       jobSpec,
 			},
 		})
-		if task.Spec.CompletionPolicy == trainingv1alpha1.CompletionPolicyLeader {
+		switch {
+		case hasExplicitCompletionRoles:
+			if rr.completionRequired != nil && *rr.completionRequired {
+				targetSuccessJobs = append(targetSuccessJobs, rr.name)
+			}
+		case task.Spec.CompletionPolicy == trainingv1alpha1.CompletionPolicyLeader:
 			if rr.isLeader {
 				targetSuccessJobs = append(targetSuccessJobs, rr.name)
 			}
-		} else {
+		default:
 			targetSuccessJobs = append(targetSuccessJobs, rr.name)
 		}
 	}
@@ -258,7 +314,7 @@ func rolePodAnnotations(
 		ensureMap()
 		podAnnotations[DebugHoldAnnotation] = "true"
 	}
-	rdmaOn := rdmaEnabledFor(rr.rdma, rr.flavor, totalWorkers, rr.resources.GPUsPerWorker)
+	rdmaOn := rdmaEnabledFor(rr.rdma, rr.flavor, totalWorkers, rr.resources.EffectiveGPUsPerWorker())
 	if rdmaOn && rr.flavor != nil && rr.flavor.RDMA != nil &&
 		rr.flavor.RDMA.Mode == RDMAModeMultus && len(rr.flavor.RDMA.Annotations) > 0 {
 		ensureMap()

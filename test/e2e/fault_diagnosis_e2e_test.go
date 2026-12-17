@@ -63,8 +63,8 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 3},
+			Workers:        new(int32(1)),
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(3))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), greyTask); err != nil {
@@ -148,8 +148,8 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 2},
+			Workers:        new(int32(1)),
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), nodeTask); err != nil {
@@ -227,8 +227,8 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          "registry.local/missing:nope",
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0},
+			Workers:        new(int32(1)),
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), imgTask); err != nil {
@@ -267,9 +267,9 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
+			Workers:        new(int32(1)),
 			Ports:          []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 5, MaxRuntimeSeconds: 120},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(5)), MaxRuntimeSeconds: new(int64(120))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), rtTask); err != nil {
@@ -300,8 +300,8 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 0},
+			Workers:        new(int32(1)),
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), evictTask); err != nil {
@@ -365,8 +365,8 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{QueueTimeoutSeconds: 60},
+			Workers:        new(int32(1)),
+			FaultTolerance: trainingv1alpha1.FaultTolerance{QueueTimeoutSeconds: new(int64(60))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), qTask); err != nil {
@@ -415,7 +415,7 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 			Spec: trainingv1alpha1.TrainTaskSpec{
 				Image:   e2eTestImage,
 				Command: []string{e2eTestCmd},
-				Workers: 1,
+				Workers: new(int32(1)),
 			},
 		}
 	}
@@ -527,9 +527,9 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
+			Workers:        new(int32(1)),
 			Ports:          []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 2},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), jsTask); err != nil {
@@ -596,9 +596,9 @@ func TestE2E_DownstreamJobCreationFailedSurfacing(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
+			Workers:        new(int32(1)),
 			Ports:          []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), vapTask); err != nil {
@@ -651,8 +651,8 @@ func TestE2E_DownstreamJobCreationFailedSurfacing(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{e2eTestCmd},
-			Workers:        1,
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0},
+			Workers:        new(int32(1)),
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), quotaTask); err != nil {

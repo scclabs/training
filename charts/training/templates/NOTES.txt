@@ -20,5 +20,5 @@ Declarative lifecycle control (or use kubectl-training CLI):
   # Rerun from scratch (increment runID)
   kubectl -n <ns> patch traintask <name> --type=merge -p '{"spec":{"runID":2}}'
 
-  # Release debug hold early
-  kubectl -n <ns> patch traintask <name> --type=merge -p '{"spec":{"debug":{"release":true}}}'
+  # Release debug hold early (edge-triggered token)
+  kubectl -n <ns> patch traintask <name> --type=merge -p '{"spec":{"debug":{"releaseToken":"rel-1"}}}'

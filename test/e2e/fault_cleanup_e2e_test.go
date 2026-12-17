@@ -62,7 +62,7 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 			Spec: trainingv1alpha1.TrainTaskSpec{
 				Image:   e2eTestImage,
 				Command: []string{e2eTestCmd},
-				Workers: 1,
+				Workers: new(int32(1)),
 			},
 		}
 	}
@@ -253,7 +253,7 @@ func TestE2E_ConcurrentConflicts_And_BurstScale(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:                   e2eTestImage,
 			Command:                 []string{e2eTestCmd},
-			Workers:                 1,
+			Workers:                 new(int32(1)),
 			TTLSecondsAfterFinished: &zeroTTL,
 		},
 	}
@@ -332,7 +332,7 @@ func TestE2E_ConcurrentConflicts_And_BurstScale(t *testing.T) {
 				Spec: trainingv1alpha1.TrainTaskSpec{
 					Image:   e2eTestImage,
 					Command: []string{e2eTestCmd},
-					Workers: 1,
+					Workers: new(int32(1)),
 				},
 			}
 			if err := e2eClient.Create(testCtx(t), item); err != nil {
@@ -420,10 +420,10 @@ func TestE2E_DependencyOutage_And_Recovery(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:           e2eTestImage,
 			Command:         []string{e2eTestCmd},
-			Workers:         1,
+			Workers:         new(int32(1)),
 			InstanceTypeRef: itName,
 			ModelMounts:     []trainingv1alpha1.ModelMountSpec{{ModelCache: mcName, MountPath: "/models/m"}},
-			FaultTolerance:  trainingv1alpha1.FaultTolerance{AutoRestart: true, MaxRestarts: 2},
+			FaultTolerance:  trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), depTask); err != nil {
@@ -502,7 +502,7 @@ func TestE2E_DependencyOutage_And_Recovery(t *testing.T) {
 			Command: []string{e2eTestCmd},
 			Volumes: []trainingv1alpha1.TrainTaskVolume{{
 				Name:                  "models",
-				MountPath:             "/models",
+				MountPath:             "/models/clash",
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-pvc"},
 			}},
 			ModelMounts: []trainingv1alpha1.ModelMountSpec{{
@@ -554,7 +554,7 @@ func TestE2E_ProcessRestartRecovery_HardKill(t *testing.T) {
 			Spec: trainingv1alpha1.TrainTaskSpec{
 				Image:   e2eTestImage,
 				Command: []string{e2eTestCmd},
-				Workers: 1,
+				Workers: new(int32(1)),
 			},
 		}
 		if exposed {
@@ -677,7 +677,7 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   e2eTestImage,
 			Command: []string{e2eTestCmd},
-			Workers: 1,
+			Workers: new(int32(1)),
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), tkForeign); err != nil {
@@ -708,9 +708,9 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
 			Command:        []string{"exit 1"},
-			Workers:        1,
+			Workers:        new(int32(1)),
 			Ports:          []trainingv1alpha1.ContainerPortSpec{{Name: "web", ContainerPort: 8080, Expose: true}},
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), failTask); err != nil {
@@ -735,7 +735,7 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   e2eTestImage,
 			Command: []string{e2eTestCmd},
-			Workers: 1,
+			Workers: new(int32(1)),
 			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
 		},
 	}
@@ -784,7 +784,7 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   e2eTestImage,
 			Command: []string{"exit 1"},
-			Workers: 1,
+			Workers: new(int32(1)),
 			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
 			Debug:   &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
 		},

@@ -34,11 +34,11 @@ func BenchmarkJobSet(b *testing.B) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "example/train:v1",
 			Command: []string{"python train.py"},
-			Workers: 8,
+			Workers: new(int32(8)),
 			Resources: trainingv1alpha1.WorkerResources{
-				GPUsPerWorker: 8,
-				CPU:           "64",
-				Memory:        "512Gi",
+				GPUsPerWorker: new(int32(8)),
+				CPU:           qtyPtr("64"),
+				Memory:        qtyPtr("512Gi"),
 			},
 			Env: env,
 			Volumes: []trainingv1alpha1.TrainTaskVolume{

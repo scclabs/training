@@ -38,6 +38,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -123,6 +124,11 @@ func ctx(t *testing.T) context.Context {
 	return c
 }
 
+func mustQty(s string) *resource.Quantity {
+	q := resource.MustParse(s)
+	return &q
+}
+
 // renderedTask returns a TrainTask as the unit tests build them, with the
 // options a given case wants.
 func renderedTask(
@@ -133,11 +139,11 @@ func renderedTask(
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "example/nccl:latest",
 			Command: []string{"echo hello"},
-			Workers: workers,
+			Workers: new(workers),
 			Resources: trainingv1alpha1.WorkerResources{
-				GPUsPerWorker: gpus,
-				CPU:           "16",
-				Memory:        "64Gi",
+				GPUsPerWorker: new(gpus),
+				CPU:           mustQty("16"),
+				Memory:        mustQty("64Gi"),
 			},
 			GPUType: "NVIDIA-A100-SXM4-80GB",
 		},
@@ -235,14 +241,16 @@ func TestTrainTaskDefaults(t *testing.T) {
 		field     string
 		got, want any
 	}{
-		{"workers", s.Workers, int32(1)},
+		{"effectiveWorkers", s.EffectiveWorkers(), int32(1)},
+		{"workers-nil", s.Workers == nil, true},
 		{"runID", s.RunID, int32(1)},
 		{"suspend", s.Suspend, false},
-		{"resources.gpusPerWorker", s.Resources.GPUsPerWorker, int32(1)},
-		{"resources.cpu", s.Resources.CPU, "8"},
-		{"resources.memory", s.Resources.Memory, "32Gi"},
-		{"faultTolerance.autoRestart", s.FaultTolerance.AutoRestart, true},
-		{"faultTolerance.maxRestarts", s.FaultTolerance.MaxRestarts, int32(10)},
+		{"resources-empty", s.Resources.IsEmpty(), true},
+		{"resources.effectiveGPUs", s.Resources.EffectiveGPUsPerWorker(), int32(1)},
+		{"faultTolerance.autoRestart", s.EffectiveAutoRestart(), true},
+		{"faultTolerance.maxRestarts", s.EffectiveMaxRestarts(), int32(10)},
+		{"faultTolerance.queueTimeoutSeconds", s.EffectiveQueueTimeoutSeconds(), int64(86400)},
+		{"faultTolerance.maxRuntimeSeconds", s.EffectiveMaxRuntimeSeconds(), int64(604800)},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -251,20 +259,22 @@ func TestTrainTaskDefaults(t *testing.T) {
 	}
 
 	// Typed Go client creating a TrainTask with explicit zero FaultTolerance values
-	// must preserve false/0 without apiserver re-defaulting them back to true/10.
+	// (including 0 = unlimited timeouts) must preserve false/0 without apiserver re-defaulting.
 	explicit := &trainingv1alpha1.TrainTask{
 		Name:      "explicit-no-restart",
 		Namespace: testNamespace,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "example/train:latest",
 			Command: []string{"echo hello"},
-			Workers: 1,
+			Workers: new(int32(1)),
 			Resources: trainingv1alpha1.WorkerResources{
-				GPUsPerWorker: 0,
+				GPUsPerWorker: new(int32(0)),
 			},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{
-				AutoRestart: false,
-				MaxRestarts: 0,
+				AutoRestart:         new(false),
+				MaxRestarts:         new(int32(0)),
+				QueueTimeoutSeconds: new(int64(0)),
+				MaxRuntimeSeconds:   new(int64(0)),
 			},
 		},
 	}
@@ -275,9 +285,32 @@ func TestTrainTaskDefaults(t *testing.T) {
 	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(explicit), &gotExplicit); err != nil {
 		t.Fatalf("reading typed TrainTask back: %v", err)
 	}
-	if gotExplicit.Spec.FaultTolerance.AutoRestart || gotExplicit.Spec.FaultTolerance.MaxRestarts != 0 {
-		t.Fatalf("explicit zero FaultTolerance overwritten by apiserver defaults: autoRestart=%v maxRestarts=%d",
-			gotExplicit.Spec.FaultTolerance.AutoRestart, gotExplicit.Spec.FaultTolerance.MaxRestarts)
+	if gotExplicit.Spec.EffectiveAutoRestart() ||
+		gotExplicit.Spec.FaultTolerance.MaxRestarts == nil || *gotExplicit.Spec.FaultTolerance.MaxRestarts != 0 ||
+		gotExplicit.Spec.EffectiveQueueTimeoutSeconds() != 0 ||
+		gotExplicit.Spec.EffectiveMaxRuntimeSeconds() != 0 ||
+		gotExplicit.Spec.Resources.EffectiveGPUsPerWorker() != 0 {
+		t.Fatalf("explicit zero fields overwritten by apiserver defaults: %+v", gotExplicit.Spec)
+	}
+
+	// Typed Go client omitting FaultTolerance pointer fields receives apiserver defaults (true / 10).
+	omitted := &trainingv1alpha1.TrainTask{
+		Name:      "typed-default-ft",
+		Namespace: testNamespace,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:  "example/train:latest",
+			Script: "echo hello from script",
+		},
+	}
+	if err := k8sClient.Create(ctx(t), omitted); err != nil {
+		t.Fatalf("creating typed TrainTask with omitted defaults: %v", err)
+	}
+	var gotOmitted trainingv1alpha1.TrainTask
+	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(omitted), &gotOmitted); err != nil {
+		t.Fatalf("reading typed default TrainTask back: %v", err)
+	}
+	if !gotOmitted.Spec.EffectiveAutoRestart() || gotOmitted.Spec.EffectiveMaxRestarts() != 10 {
+		t.Fatalf("omitted FaultTolerance did not default to true/10: %+v", gotOmitted.Spec.FaultTolerance)
 	}
 }
 
@@ -547,6 +580,53 @@ func TestTrainTaskCELValidation(t *testing.T) {
 				"env":      []any{map[string]any{"name": "TASK_ID", "value": "bad"}},
 			}}
 		}},
+		{"reserved ROLE_LEADER_ADDR env", func(s map[string]any) {
+			s["env"] = []any{map[string]any{"name": "ROLE_LEADER_ADDR", "value": "spoof"}}
+		}},
+		{"command and script mutually exclusive", func(s map[string]any) {
+			s["script"] = "echo also"
+		}},
+		{"roles with spec.workers forbidden", func(s map[string]any) {
+			s["workers"] = int64(2)
+			s["roles"] = []any{map[string]any{"name": "head", "replicas": int64(1), "command": []any{"echo hi"}}}
+		}},
+		{"roles with spec.ports forbidden", func(s map[string]any) {
+			s["ports"] = []any{map[string]any{"name": "ui", "containerPort": int64(8080), "expose": true}}
+			s["roles"] = []any{map[string]any{"name": "head", "replicas": int64(1), "command": []any{"echo hi"}}}
+		}},
+		{"reserved role name pet-worker", func(s map[string]any) {
+			s["roles"] = []any{map[string]any{"name": "pet-worker", "replicas": int64(1), "command": []any{"echo hi"}}}
+		}},
+		{"reserved role name role", func(s map[string]any) {
+			s["roles"] = []any{map[string]any{"name": "role", "replicas": int64(1), "command": []any{"echo hi"}}}
+		}},
+		{"completionRequired with Leader policy", func(s map[string]any) {
+			s["completionPolicy"] = "Leader"
+			s["roles"] = []any{map[string]any{"name": "actor", "replicas": int64(1), "completionRequired": true, "command": []any{"echo hi"}}}
+		}},
+		{"sidecar roles unknown role", func(s map[string]any) {
+			s["roles"] = []any{map[string]any{"name": "actor", "replicas": int64(1), "command": []any{"echo hi"}}}
+			s["sidecars"] = []any{map[string]any{"name": "tb", "image": "busybox:1.36", "command": []any{"sleep 1"}, "roles": []any{"ghost"}}}
+		}},
+		{"sidecar leaderOnly and roles mutually exclusive", func(s map[string]any) {
+			s["roles"] = []any{map[string]any{"name": "actor", "replicas": int64(1), "command": []any{"echo hi"}}}
+			s["sidecars"] = []any{map[string]any{"name": "tb", "image": "busybox:1.36", "command": []any{"sleep 1"}, "leaderOnly": true, "roles": []any{"actor"}}}
+		}},
+		{"exposeTarget without expose=true", func(s map[string]any) {
+			s["ports"] = []any{map[string]any{"name": "rpc", "containerPort": int64(9000), "exposeTarget": "All"}}
+		}},
+		{"queueTimeoutSeconds between 1 and 59", func(s map[string]any) {
+			s["faultTolerance"] = map[string]any{"queueTimeoutSeconds": int64(30)}
+		}},
+		{"maxRuntimeSeconds between 1 and 59", func(s map[string]any) {
+			s["faultTolerance"] = map[string]any{"maxRuntimeSeconds": int64(30)}
+		}},
+		{"negative resources.cpu rejected by CRD CEL", func(s map[string]any) {
+			s["resources"] = map[string]any{"cpu": "-1"}
+		}},
+		{"sidecar cpu over 8 rejected by CRD CEL", func(s map[string]any) {
+			s["sidecars"] = []any{map[string]any{"name": "tb", "image": "busybox:1.36", "command": []any{"sleep 1"}, "cpu": "9"}}
+		}},
 	}
 	for i, tc := range createRejects {
 		t.Run(tc.name, func(t *testing.T) {
@@ -581,7 +661,9 @@ func TestTrainTaskCELValidation(t *testing.T) {
 	}{
 		{"image", func(x *trainingv1alpha1.TrainTask) { x.Spec.Image = "example/other:v2" }},
 		{"command", func(x *trainingv1alpha1.TrainTask) { x.Spec.Command = []string{"echo changed"} }},
-		{"workers", func(x *trainingv1alpha1.TrainTask) { x.Spec.Workers = 4 }},
+		{"script", func(x *trainingv1alpha1.TrainTask) { x.Spec.Command = nil; x.Spec.Script = "echo changed" }},
+		{"workers", func(x *trainingv1alpha1.TrainTask) { x.Spec.Workers = new(int32(4)) }},
+		{"resources.cpu", func(x *trainingv1alpha1.TrainTask) { x.Spec.Resources.CPU = mustQty("32") }},
 		{"instanceTypeRef", func(x *trainingv1alpha1.TrainTask) { x.Spec.InstanceTypeRef = "gpu-5090-8x" }},
 		{"workingDir", func(x *trainingv1alpha1.TrainTask) { x.Spec.WorkingDir = "/other" }},
 		{"masterPort", func(x *trainingv1alpha1.TrainTask) { x.Spec.MasterPort = new(int32(29501)) }},
@@ -629,25 +711,28 @@ func TestTrainTaskCELValidation(t *testing.T) {
 		})
 	}
 
-	// Updating lifecycle/mutable fields at the same runID must be allowed (debug.release stays mutable).
+	// Updating lifecycle/mutable fields (and equivalent quantity formats like 16000m == 16)
+	// at the same runID must be allowed (debug.releaseToken / debug.release stay mutable).
 	cur := &trainingv1alpha1.TrainTask{}
 	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(tk), cur); err != nil {
 		t.Fatalf("get: %v", err)
 	}
 	cur.Spec.Suspend = true
 	cur.Spec.Description = "paused for inspection"
-	cur.Spec.FaultTolerance.MaxRestarts = 5
+	cur.Spec.Resources.CPU = mustQty("16000m")
+	cur.Spec.Resources.Memory = mustQty("65536Mi")
+	cur.Spec.FaultTolerance.MaxRestarts = new(int32(5))
 	cur.Spec.ResumeToken = "resume-1"
 	cur.Spec.ExcludedNodes = []string{"gn-bad-01"}
-	cur.Spec.Debug = &trainingv1alpha1.DebugSpec{Release: true}
+	cur.Spec.Debug = &trainingv1alpha1.DebugSpec{ReleaseToken: "rel-1"}
 	if err := k8sClient.Update(ctx(t), cur); err != nil {
-		t.Fatalf("mutable field update rejected: %v", err)
+		t.Fatalf("mutable / semantically equivalent quantity update rejected: %v", err)
 	}
 
 	// Incrementing runID must unlock frozen fields.
 	cur.Spec.RunID = 3
 	cur.Spec.Image = "example/nccl:v2"
-	cur.Spec.Workers = 4
+	cur.Spec.Workers = new(int32(4))
 	if err := k8sClient.Update(ctx(t), cur); err != nil {
 		t.Fatalf("rerun with incremented runID rejected: %v", err)
 	}
@@ -665,23 +750,24 @@ func TestMultiRoleAndNewFeaturesContract(t *testing.T) {
 				{
 					Name:      "head",
 					Replicas:  1,
-					Command:   []string{"ray start --head"},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "2", Memory: "4Gi"},
-					Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}},
+					Script:    "ray start --head",
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: mustQty("2"), Memory: mustQty("4Gi")},
+					Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, AppProtocol: "http", Expose: true}},
 				},
 				{
 					Name:      "worker",
 					Replicas:  2,
 					Command:   []string{"ray start --address=${PET_MASTER_ADDR}:6379"},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "4", Memory: "8Gi"},
+					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: mustQty("4"), Memory: mustQty("8Gi")},
+					Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: "grpc", ContainerPort: 9000, AppProtocol: "grpc", Expose: true, ExposeTarget: trainingv1alpha1.PortExposeTargetAll}},
 				},
 			},
 			Sidecars: []trainingv1alpha1.SidecarSpec{{
-				Name:       "tb",
-				Image:      "busybox:1.36",
-				Command:    []string{"sleep 3600"},
-				Ports:      []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
-				LeaderOnly: true,
+				Name:    "tb",
+				Image:   "busybox:1.36",
+				Command: []string{"sleep 3600"},
+				Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+				Roles:   []string{"head"},
 			}},
 			Debug: &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
 			Volumes: []trainingv1alpha1.TrainTaskVolume{{
