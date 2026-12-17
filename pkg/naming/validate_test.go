@@ -51,14 +51,6 @@ func TestPathOverlapsRootAndNested(t *testing.T) {
 	}
 }
 
-func TestShellSingleQuote(t *testing.T) {
-	got := ShellSingleQuote("/data/a'b/$(id)")
-	want := `'/data/a'\''b/$(id)'`
-	if got != want {
-		t.Fatalf("ShellSingleQuote = %q, want %q", got, want)
-	}
-}
-
 func TestValidateRelativeKeyPath(t *testing.T) {
 	if err := ValidateRelativeKeyPath("config.yaml"); err != nil {
 		t.Fatalf("unexpected error: %v", err)

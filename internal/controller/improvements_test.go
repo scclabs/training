@@ -56,7 +56,7 @@ func TestJobSetExecutionBackendLifecycle(t *testing.T) {
 		UID:       types.UID("uid-native-js"),
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
-			Command: []string{"echo ok"},
+			Command: []string{testEchoOKCmd},
 			Workers: 1,
 			RunID:   1,
 			FaultTolerance: trainingv1alpha1.FaultTolerance{

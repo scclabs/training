@@ -109,6 +109,7 @@ func ownRoundJobs(objs []client.Object) {
 func withControllerIndexes(b *fake.ClientBuilder) *fake.ClientBuilder {
 	return b.
 		WithIndex(&trainingv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef).
+		WithIndex(&trainingv1alpha1.TrainTask{}, ActiveNamespaceIndexField, ExtractActiveNamespace).
 		WithIndex(&trainingv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs).
 		WithIndex(&corev1.Pod{}, PodTaskRoundIndexField, ExtractPodTaskRound).
 		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, ExtractPodNodeName).

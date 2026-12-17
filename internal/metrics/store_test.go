@@ -60,6 +60,39 @@ func TestIncrementalMetricsStore(t *testing.T) {
 	}
 }
 
+func TestStoreExcludedNodesDeduplicatesAcrossTasks(t *testing.T) {
+	const badNode = "gn-bad"
+	st := NewStore()
+	makeTask := func(name string, excluded []string) *trainingv1alpha1.TrainTask {
+		return &trainingv1alpha1.TrainTask{
+			Name:      name,
+			Namespace: "ml",
+			Spec:      trainingv1alpha1.TrainTaskSpec{Workers: 1, RunID: 1},
+			Status:    trainingv1alpha1.TrainTaskStatus{Phase: trainingv1alpha1.PhaseRunning, ExcludedNodes: excluded},
+		}
+	}
+
+	st.Upsert(makeTask("t1", []string{badNode, badNode, "gn-2"}))
+	if st.excludedNodes != 2 {
+		t.Fatalf("excludedNodes = %d, want 2", st.excludedNodes)
+	}
+	// Second task excluding the same bad node must NOT double-count.
+	st.Upsert(makeTask("t2", []string{badNode}))
+	if st.excludedNodes != 2 {
+		t.Fatalf("excludedNodes after shared bad node = %d, want 2", st.excludedNodes)
+	}
+	// Deleting t1 releases gn-2 while gn-bad remains excluded by t2.
+	st.Delete("ml", "t1")
+	if st.excludedNodes != 1 {
+		t.Fatalf("excludedNodes after deleting t1 = %d, want 1", st.excludedNodes)
+	}
+	// Deleting t2 drops excludedNodes to 0.
+	st.Delete("ml", "t2")
+	if st.excludedNodes != 0 {
+		t.Fatalf("excludedNodes after deleting t2 = %d, want 0", st.excludedNodes)
+	}
+}
+
 func BenchmarkMetricsStore10000Tasks(b *testing.B) {
 	st := NewStore()
 	for i := range 10000 {

@@ -26,8 +26,13 @@ func TestRedactSecrets(t *testing.T) {
 		"Basic dXNlcjpwYXNz " +
 		"jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U " +
 		"url=https://admin:supersecret@db.internal/app?sig=abcdef123456 " +
+		"amqp=amqps://mq:brokerpass@mq.internal/vhost " +
 		"aws=AKIAIOSFODNN7EXAMPLE aliyun=LTAI5tAbCdEfGhIjKlMnOpQr " +
+		"gcp=AIzaSyA1234567890abcdefghijklmnopqrstuvw " +
+		"slack=xoxb-1234567890-abcdef123456 " +
 		"hf=hf_abcdefghijklmnopqrstuvwxyz1234 " +
+		"HF_TOKEN=myhftoken99 AWS_SECRET_ACCESS_KEY=awssec999 WANDB_API_KEY=wandbsec88 DB_PASSWORD=dbpass77 " +
+		"X-Auth-Token: hdrtok66 " +
 		"token=ghp_1234567890abcdefghij123456 password=mysecretpass " +
 		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
 	out := RedactSecrets(in)
@@ -36,10 +41,18 @@ func TestRedactSecrets(t *testing.T) {
 		"dXNlcjpwYXNz",
 		"dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
 		"supersecret",
+		"brokerpass",
 		"abcdef123456",
 		"AKIAIOSFODNN7EXAMPLE",
 		"LTAI5tAbCdEfGhIjKlMnOpQr",
+		"AIzaSyA1234567890abcdefghijklmnopqrstuvw",
+		"xoxb-1234567890-abcdef123456",
 		"hf_abcdefghijklmnopqrstuvwxyz1234",
+		"myhftoken99",
+		"awssec999",
+		"wandbsec88",
+		"dbpass77",
+		"hdrtok66",
 		"ghp_1234567890abcdefghij123456",
 		"mysecretpass",
 		"MIIEowIBAAKCAQEA",
@@ -65,7 +78,6 @@ func FuzzValidateMountPath(f *testing.F) {
 		_ = ValidateMountPath(p)
 		_ = ValidateSubPath(p)
 		_ = PathOverlaps(p, "/dev/shm")
-		_ = ShellSingleQuote(p)
 		_ = RedactSecrets(p)
 	})
 }

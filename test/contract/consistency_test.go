@@ -123,4 +123,32 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 			t.Errorf("Gate 4: charts/training/templates/rbac.yaml missing conditional guard %q", condGuard)
 		}
 	}
+
+	// Gate 5: Metrics Service matches ServiceMonitor selector/port, and Kustomize leader election omits configmaps.
+	svcBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "services.yaml"))
+	if err != nil {
+		t.Fatalf("read helm services.yaml: %v", err)
+	}
+	smBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "servicemonitor.yaml"))
+	if err != nil {
+		t.Fatalf("read helm servicemonitor.yaml: %v", err)
+	}
+	svcText, smText := string(svcBytes), string(smBytes)
+	for _, token := range []string{"app.kubernetes.io/component: metrics", "port: metrics"} {
+		if !strings.Contains(smText, token) {
+			t.Errorf("Gate 5: servicemonitor.yaml missing expected token %q", token)
+		}
+	}
+	for _, token := range []string{"app.kubernetes.io/component: metrics", "name: metrics"} {
+		if !strings.Contains(svcText, token) {
+			t.Errorf("Gate 5: services.yaml missing Metrics Service token %q matching ServiceMonitor", token)
+		}
+	}
+	leBytes, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "leader_election_role.yaml"))
+	if err != nil {
+		t.Fatalf("read leader_election_role.yaml: %v", err)
+	}
+	if strings.Contains(string(leBytes), "configmaps") {
+		t.Errorf("Gate 5: config/rbac/leader_election_role.yaml must not grant configmaps permission")
+	}
 }
