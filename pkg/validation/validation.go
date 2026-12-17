@@ -32,8 +32,6 @@ import (
 const (
 	// ReservedContainerNode is the main training container name.
 	ReservedContainerNode = "node"
-	// ReservedContainerPreflight is the pre-start preflight init container name.
-	ReservedContainerPreflight = "training-preflight"
 
 	// QueueNameLabel is the Kueue LocalQueue label key.
 	QueueNameLabel = "kueue.x-k8s.io/queue-name"
@@ -74,9 +72,6 @@ func IsAllowedKueueAnnotation(k string) bool { return allowedKueueAnnotations[k]
 type Options struct {
 	EnforceDefaultQueue       bool
 	AllowCustomServiceAccount bool
-	AllowedDatasetSchemes     []string
-	RequireDatasetCSIDriver   bool
-	DatasetCSIDriver          string
 	SkipModelMountPaths       bool
 }
 
@@ -90,7 +85,7 @@ var FrozenSpecFields = map[string]bool{
 	"gpuType":                       true,
 	"instanceTypeRef":               true,
 	"modelMounts":                   true,
-	"datasetMounts":                 true,
+	"volumes":                       true,
 	"workingDir":                    true,
 	"imagePullSecrets":              true,
 	"imagePullPolicy":               true,
@@ -99,24 +94,18 @@ var FrozenSpecFields = map[string]bool{
 	"tolerations":                   true,
 	"env":                           true,
 	"envFrom":                       true,
-	"sharedStorage":                 true,
 	"rdma":                          true,
 	"masterPort":                    true,
-	"configMounts":                  true,
-	"scratchMounts":                 true,
 	"initContainers":                true,
 	"sidecars":                      true,
 	"topology":                      true,
 	"checkpoint":                    true,
 	"serviceAccountName":            true,
 	"runtimeClassName":              true,
-	"framework":                     true,
 	"completionPolicy":              true,
 	"capacityType":                  true,
-	"elastic":                       true,
 	"roles":                         true,
 	"ports":                         true,
-	"preflightCheck":                true,
 	"terminationGracePeriodSeconds": true,
 }
 
@@ -167,7 +156,7 @@ func ValidateRunIDImmutability(oldSpec, newSpec *trainingv1alpha1.TrainTaskSpec)
 		{"gpuType", oldSpec.GPUType != newSpec.GPUType},
 		{"instanceTypeRef", oldSpec.InstanceTypeRef != newSpec.InstanceTypeRef},
 		{"modelMounts", !reflect.DeepEqual(oldSpec.ModelMounts, newSpec.ModelMounts)},
-		{"datasetMounts", !reflect.DeepEqual(oldSpec.DatasetMounts, newSpec.DatasetMounts)},
+		{"volumes", !reflect.DeepEqual(oldSpec.Volumes, newSpec.Volumes)},
 		{"workingDir", oldSpec.WorkingDir != newSpec.WorkingDir},
 		{"imagePullSecrets", !reflect.DeepEqual(oldSpec.ImagePullSecrets, newSpec.ImagePullSecrets)},
 		{"imagePullPolicy", oldSpec.ImagePullPolicy != newSpec.ImagePullPolicy},
@@ -176,24 +165,18 @@ func ValidateRunIDImmutability(oldSpec, newSpec *trainingv1alpha1.TrainTaskSpec)
 		{"tolerations", !reflect.DeepEqual(oldSpec.Tolerations, newSpec.Tolerations)},
 		{"env", !reflect.DeepEqual(oldSpec.Env, newSpec.Env)},
 		{"envFrom", !reflect.DeepEqual(oldSpec.EnvFrom, newSpec.EnvFrom)},
-		{"sharedStorage", !reflect.DeepEqual(oldSpec.SharedStorage, newSpec.SharedStorage)},
 		{"rdma", !reflect.DeepEqual(oldSpec.RDMA, newSpec.RDMA)},
 		{"masterPort", !reflect.DeepEqual(oldSpec.MasterPort, newSpec.MasterPort)},
-		{"configMounts", !reflect.DeepEqual(oldSpec.ConfigMounts, newSpec.ConfigMounts)},
-		{"scratchMounts", !reflect.DeepEqual(oldSpec.ScratchMounts, newSpec.ScratchMounts)},
 		{"initContainers", !reflect.DeepEqual(oldSpec.InitContainers, newSpec.InitContainers)},
 		{"sidecars", !reflect.DeepEqual(oldSpec.Sidecars, newSpec.Sidecars)},
 		{"topology", !reflect.DeepEqual(oldSpec.Topology, newSpec.Topology)},
 		{"checkpoint", !reflect.DeepEqual(oldSpec.Checkpoint, newSpec.Checkpoint)},
 		{"serviceAccountName", oldSpec.ServiceAccountName != newSpec.ServiceAccountName},
 		{"runtimeClassName", oldSpec.RuntimeClassName != newSpec.RuntimeClassName},
-		{"framework", oldSpec.Framework != newSpec.Framework},
 		{"completionPolicy", oldSpec.CompletionPolicy != newSpec.CompletionPolicy},
 		{"capacityType", oldSpec.CapacityType != newSpec.CapacityType},
-		{"elastic", !reflect.DeepEqual(oldSpec.Elastic, newSpec.Elastic)},
 		{"roles", !reflect.DeepEqual(oldSpec.Roles, newSpec.Roles)},
 		{"ports", !reflect.DeepEqual(oldSpec.Ports, newSpec.Ports)},
-		{"preflightCheck", !reflect.DeepEqual(oldSpec.PreflightCheck, newSpec.PreflightCheck)},
 		{
 			"terminationGracePeriodSeconds",
 			!reflect.DeepEqual(oldSpec.TerminationGracePeriodSeconds, newSpec.TerminationGracePeriodSeconds),
@@ -237,22 +220,7 @@ func ValidateTrainTaskSpec(
 			errs = append(errs, field.Required(p.Child("command"), "startup command is required"))
 		}
 	} else {
-		if spec.Elastic != nil {
-			errs = append(errs, field.Invalid(p.Child("elastic"), spec.Elastic,
-				"spec.roles and spec.elastic are mutually exclusive"))
-		}
 		errs = append(errs, validateRoles(p, spec)...)
-	}
-
-	if spec.Elastic != nil {
-		if spec.Elastic.MinWorkers < 1 {
-			errs = append(errs, field.Invalid(p.Child("elastic", "minWorkers"),
-				spec.Elastic.MinWorkers, "minWorkers must be >= 1"))
-		}
-		if spec.Elastic.MaxWorkers < spec.Elastic.MinWorkers {
-			errs = append(errs, field.Invalid(p.Child("elastic", "maxWorkers"),
-				spec.Elastic.MaxWorkers, "maxWorkers must be >= minWorkers"))
-		}
 	}
 
 	if err := naming.ValidateWorkingDir(spec.WorkingDir); err != nil {
@@ -273,11 +241,10 @@ func ValidateTrainTaskSpec(
 	errs = append(errs, ValidateAllMounts(p, spec, opts)...)
 	errs = append(errs, validatePorts(p.Child("ports"), spec.Ports)...)
 	errs = append(errs, validateTopology(p.Child("topology"), spec.Topology)...)
-	errs = append(errs, validateCheckpoint(p.Child("checkpoint"), spec.Checkpoint, spec.SharedStorage)...)
+	errs = append(errs, validateCheckpoint(p.Child("checkpoint"), spec.Checkpoint, spec.Volumes)...)
 	errs = append(errs, validateInitContainers(p.Child("initContainers"), spec.InitContainers)...)
 	errs = append(errs, validateSidecars(p.Child("sidecars"), spec.Sidecars, spec.InitContainers)...)
 	errs = append(errs, validateCrossContainerExposedPorts(p, spec)...)
-	errs = append(errs, validatePreflight(p.Child("preflightCheck"), spec.PreflightCheck)...)
 	errs = append(errs, validateDebug(p.Child("debug"), spec.Debug)...)
 	errs = append(errs, validateExcludedNodes(p.Child("excludedNodes"), spec.ExcludedNodes)...)
 	errs = append(errs, validateServiceAccount(p.Child("serviceAccountName"), spec.ServiceAccountName, opts)...)

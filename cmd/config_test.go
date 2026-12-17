@@ -28,13 +28,10 @@ import (
 func TestApplyConfigFileAndCLIOverride(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "manager-config.yaml")
 	yamlBody := `
-gpuUtilMetric: rocm_gpu_busy_percent
-executionBackend: jobset
-shardCount: 4
-shardID: 2
 deleteFinishedTasksAfterSeconds: 3600
 allowRDMAIPCLock: false
-allowPreflightInitDevices: false
+defaultQueueName: team-a
+concurrentTrainTaskReconciles: 32
 `
 	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
 		t.Fatalf("write config file: %v", err)
@@ -42,32 +39,23 @@ allowPreflightInitDevices: false
 
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	f := bindFlags(fs)
-	if err := fs.Parse([]string{"--config=" + cfgPath, "--shard-id=1"}); err != nil {
+	if err := fs.Parse([]string{"--config=" + cfgPath, "--default-queue-name=team-b"}); err != nil {
 		t.Fatalf("parse flags: %v", err)
 	}
 	if err := applyConfigFile(fs, f); err != nil {
 		t.Fatalf("applyConfigFile: %v", err)
 	}
-	if f.GPUUtilMetric != "rocm_gpu_busy_percent" {
-		t.Fatalf("GPUUtilMetric = %q, want rocm_gpu_busy_percent", f.GPUUtilMetric)
+	if f.DefaultQueueName != "team-b" {
+		t.Fatalf("explicit CLI --default-queue-name=team-b must override config team-a, got %q", f.DefaultQueueName)
 	}
-	if f.ExecutionBackend != "jobset" {
-		t.Fatalf("ExecutionBackend = %q, want jobset", f.ExecutionBackend)
-	}
-	if f.ShardCount != 4 {
-		t.Fatalf("ShardCount = %d, want 4", f.ShardCount)
-	}
-	if f.ShardID != 1 {
-		t.Fatalf("explicit CLI --shard-id=1 must override config shardID=2, got %d", f.ShardID)
+	if f.ConcurrentTrainTaskReconciles != 32 {
+		t.Fatalf("ConcurrentTrainTaskReconciles = %d, want 32", f.ConcurrentTrainTaskReconciles)
 	}
 	if f.DeleteFinishedTasksAfterSeconds != 3600 {
 		t.Fatalf("DeleteFinishedTasksAfterSeconds = %d, want 3600", f.DeleteFinishedTasksAfterSeconds)
 	}
 	if f.AllowRDMAIPCLock {
 		t.Fatal("AllowRDMAIPCLock = true, want false from config")
-	}
-	if f.AllowPreflightInitDevices {
-		t.Fatal("AllowPreflightInitDevices = true, want false from config")
 	}
 
 	// Unknown keys in strict YAML must fail fast.
@@ -90,28 +78,27 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 	}
 	chartDir := filepath.Join("..", "charts", "training")
 
-	// JobSet execution backend swaps trainer.kubeflow.org RBAC for jobsets write verbs.
+	// Standalone RBAC grants full CRUD on native jobsets and omits trainer.kubeflow.org, pods/log, and networking.k8s.io.
 	jsOut, err := exec.Command(helmBin, "template", "tj", chartDir,
 		"-s", "templates/rbac.yaml",
-		"--set", "controller.executionBackend=jobset",
 	).CombinedOutput()
 	if err != nil {
-		t.Fatalf("helm template jobset rbac failed: %v\n%s", err, jsOut)
+		t.Fatalf("helm template rbac failed: %v\n%s", err, jsOut)
 	}
 	jsText := string(jsOut)
-	if strings.Contains(jsText, "trainer.kubeflow.org") {
-		t.Fatalf("jobset backend RBAC should omit trainer.kubeflow.org:\n%s", jsText)
+	for _, absent := range []string{testTrainerAPIGroup, testPodsLogResource, testNetworkingAPIGroup} {
+		if strings.Contains(jsText, absent) {
+			t.Fatalf("RBAC should omit %q:\n%s", absent, jsText)
+		}
 	}
-	if !strings.Contains(jsText, "- create") {
-		t.Fatalf("jobset backend RBAC must grant write verbs on jobsets:\n%s", jsText)
+	if !strings.Contains(jsText, "jobset.x-k8s.io") || !strings.Contains(jsText, "- create") {
+		t.Fatalf("RBAC must grant write verbs on jobsets:\n%s", jsText)
 	}
 
-	// PDB + extraVolumes/extraVolumeMounts + gpuUtilMetric render cleanly.
+	// PDB + extraVolumes/extraVolumeMounts render cleanly.
 	out, err := exec.Command(helmBin, "template", "tj", chartDir,
 		"--set", "podDisruptionBudget.enabled=true",
-		"--set", "controller.gpuUtilMetric=rocm_gpu_busy_percent",
 		"--set", "controller.allowRDMAIPCLock=false",
-		"--set", "controller.allowPreflightInitDevices=false",
 		"--set", "controller.configFile=/etc/training/config.yaml",
 		"--set", "extraVolumes[0].name=cfg",
 		"--set", "extraVolumes[0].configMap.name=training-cfg",
@@ -124,9 +111,7 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 	rendered := string(out)
 	for _, want := range []string{
 		"kind: PodDisruptionBudget",
-		"--gpu-util-metric=rocm_gpu_busy_percent",
 		"--allow-rdma-ipc-lock=false",
-		"--allow-preflight-init-devices=false",
 		"--config=/etc/training/config.yaml",
 		"mountPath: /etc/training",
 	} {

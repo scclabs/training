@@ -68,12 +68,7 @@ spec:
             - --enforce-default-queue={{ .Values.controller.enforceDefaultQueue | default false }}
             - --allow-host-network={{ if hasKey .Values.controller "allowHostNetwork" }}{{ .Values.controller.allowHostNetwork }}{{ else }}true{{ end }}
             - --allow-rdma-ipc-lock={{ if hasKey .Values.controller "allowRDMAIPCLock" }}{{ .Values.controller.allowRDMAIPCLock }}{{ else }}true{{ end }}
-            - --allow-preflight-init-devices={{ if hasKey .Values.controller "allowPreflightInitDevices" }}{{ .Values.controller.allowPreflightInitDevices }}{{ else }}true{{ end }}
             - --strict-worker-security={{ if hasKey .Values.controller "strictWorkerSecurity" }}{{ .Values.controller.strictWorkerSecurity }}{{ else }}true{{ end }}
-            - --enable-task-network-policy={{ .Values.controller.enableTaskNetworkPolicy | default false }}
-            {{- if .Values.controller.exposedPortIngressNamespaces }}
-            - {{ printf "--exposed-port-ingress-namespaces=%s" .Values.controller.exposedPortIngressNamespaces | quote }}
-            {{- end }}
             {{- if .Values.controller.passthroughLabelPrefixes }}
             - {{ printf "--passthrough-label-prefixes=%s" .Values.controller.passthroughLabelPrefixes | quote }}
             {{- end }}
@@ -82,12 +77,6 @@ spec:
             {{- end }}
             - --rdma-resource-name={{ .Values.controller.rdmaResourceName }}
             - --rdma-per-worker={{ .Values.controller.rdmaPerWorker }}
-            {{- if .Values.controller.datasetCSIDriver }}
-            - {{ printf "--dataset-csi-driver=%s" .Values.controller.datasetCSIDriver | quote }}
-            {{- end }}
-            {{- if .Values.controller.allowedDatasetURISchemes }}
-            - {{ printf "--allowed-dataset-uri-schemes=%s" .Values.controller.allowedDatasetURISchemes | quote }}
-            {{- end }}
             - --default-master-port={{ .Values.controller.defaultMasterPort }}
             - --default-checkpoint-grace-seconds={{ .Values.controller.defaultCheckpointGraceSeconds | default 120 }}
             {{- if ge (int .Values.controller.defaultTTLSecondsAfterFinished) 0 }}
@@ -96,8 +85,6 @@ spec:
             {{- if ge (int (.Values.controller.deleteFinishedTasksAfterSeconds | default -1)) 0 }}
             - --delete-finished-tasks-after-seconds={{ .Values.controller.deleteFinishedTasksAfterSeconds }}
             {{- end }}
-            - --compact-worker-status={{ .Values.controller.compactWorkerStatus | default false }}
-            - --execution-backend={{ .Values.controller.executionBackend | default "trainer" }}
             {{- if .Values.controller.unhealthyNodeConditions }}
             - {{ printf "--unhealthy-node-conditions=%s" .Values.controller.unhealthyNodeConditions | quote }}
             {{- end }}
@@ -107,26 +94,8 @@ spec:
             - --enable-node-reporting={{ .Values.controller.enableNodeReporting | default false }}
             - --enable-workspace-integration={{ .Values.controller.enableWorkspaceIntegration | default false }}
             - --enable-modelhub-integration={{ .Values.controller.enableModelHubIntegration | default false }}
-            {{- if .Values.controller.prometheusURL }}
-            - {{ printf "--prometheus-url=%s" .Values.controller.prometheusURL | quote }}
-            {{- end }}
-            {{- if .Values.controller.gpuUtilMetric }}
-            - {{ printf "--gpu-util-metric=%s" .Values.controller.gpuUtilMetric | quote }}
-            {{- end }}
-            {{- if .Values.controller.prometheusCAFile }}
-            - {{ printf "--prometheus-ca-file=%s" .Values.controller.prometheusCAFile | quote }}
-            {{- end }}
-            {{- if .Values.controller.prometheusBearerTokenFile }}
-            - {{ printf "--prometheus-bearer-token-file=%s" .Values.controller.prometheusBearerTokenFile | quote }}
-            {{- end }}
-            - --enable-per-task-metrics={{ .Values.controller.enablePerTaskMetrics | default false }}
             {{- if .Values.controller.watchNamespaces }}
             - {{ printf "--watch-namespaces=%s" .Values.controller.watchNamespaces | quote }}
-            {{- end }}
-            - --shard-count={{ .Values.controller.shardCount | default 1 }}
-            - --shard-id={{ .Values.controller.shardID | default 0 }}
-            {{- if .Values.controller.shardLabelSelector }}
-            - {{ printf "--shard-label-selector=%s" .Values.controller.shardLabelSelector | quote }}
             {{- end }}
             - --kube-api-qps={{ .Values.controller.kubeAPIQPS | default 50 }}
             - --kube-api-burst={{ .Values.controller.kubeAPIBurst | default 100 }}

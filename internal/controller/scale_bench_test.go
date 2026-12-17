@@ -37,8 +37,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
-
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/adapters/modelhub"
 	"github.com/scclabs/training/internal/adapters/workspace"
@@ -54,7 +52,6 @@ func benchScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
-	utilruntime.Must(trainerv1alpha1.AddToScheme(s))
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
 	s.AddKnownTypeWithName(workspace.InstanceTypeGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(
@@ -160,12 +157,14 @@ func wrapWithIndex(fn client.IndexerFunc) toolscache.IndexFunc {
 	}
 }
 
-func makeScaleTasks(n int) []client.Object {
-	objs := make([]client.Object, 0, n)
+func makeScaleTasks(n int) ([]client.Object, []client.Object) {
+	tasks := make([]client.Object, 0, n)
+	pods := make([]client.Object, 0, n*2)
 	for i := range n {
 		nodeName := fmt.Sprintf("gpu-node-%03d", i%500)
 		cacheName := fmt.Sprintf("model-%03d", i%200)
 		flavorName := fmt.Sprintf("flavor-%02d", i%50)
+		taskName := fmt.Sprintf("task-%05d", i)
 		tk := &trainingv1alpha1.TrainTask{
 			Spec: trainingv1alpha1.TrainTaskSpec{
 				Image:           "example/train:v1",
@@ -181,28 +180,43 @@ func makeScaleTasks(n int) []client.Object {
 				Phase: trainingv1alpha1.PhaseRunning,
 				RunID: 1,
 				Round: 1,
-				Workers: []trainingv1alpha1.WorkerPod{
-					{Name: fmt.Sprintf("task-%05d-node-0-0", i), WorkerIndex: 0, Node: nodeName, Phase: testRunningPhase, Ready: true},
-					{Name: fmt.Sprintf("task-%05d-node-0-1", i), WorkerIndex: 1, Node: fmt.Sprintf("gpu-node-%03d", (i+1)%500), Phase: testRunningPhase, Ready: true},
-				},
 			},
 		}
-		tk.Name = fmt.Sprintf("task-%05d", i)
+		tk.Name = taskName
 		tk.Namespace = testBenchNS
 		tk.UID = types.UID(fmt.Sprintf("uid-%05d", i))
-		objs = append(objs, tk)
+		tasks = append(tasks, tk)
+
+		for idx, host := range []string{nodeName, fmt.Sprintf("gpu-node-%03d", (i+1)%500)} {
+			p := &corev1.Pod{
+				Name:      fmt.Sprintf("%s-node-0-%d", taskName, idx),
+				Namespace: testBenchNS,
+				Labels: map[string]string{
+					render.TaskLabel:  taskName,
+					render.RunIDLabel: "1",
+					render.RoundLabel: "1",
+					render.RoleLabel:  render.DefaultRoleName,
+				},
+				Spec:   corev1.PodSpec{NodeName: host},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+			pods = append(pods, p)
+		}
 	}
-	return objs
+	return tasks, pods
 }
 
-func buildBenchTaskClient(s *runtime.Scheme, objs []client.Object) *indexedCacheClient {
+func buildBenchTaskClient(s *runtime.Scheme, tasks, pods []client.Object) *indexedCacheClient {
 	base := fake.NewClientBuilder().WithScheme(s).Build()
 	ic := newIndexedCacheClient(base)
 	ic.addIndexer(&trainingv1alpha1.TrainTask{}, toolscache.Indexers{
 		InstanceTypeIndexField: wrapWithIndex(ExtractInstanceTypeRef),
 		ModelCacheIndexField:   wrapWithIndex(ExtractModelCacheRefs),
-		WorkerNodeIndexField:   wrapWithIndex(ExtractActiveWorkerNodes),
-	}, objs)
+	}, tasks)
+	ic.addIndexer(&corev1.Pod{}, toolscache.Indexers{
+		PodNodeNameIndexField:  wrapWithIndex(ExtractPodNodeName),
+		PodTaskRoundIndexField: wrapWithIndex(ExtractPodTaskRound),
+	}, pods)
 	return ic
 }
 
@@ -210,8 +224,8 @@ func BenchmarkMapNodeToTasks(b *testing.B) {
 	for _, n := range []int{100, 10000} {
 		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
 			s := benchScheme()
-			objs := makeScaleTasks(n)
-			cl := buildBenchTaskClient(s, objs)
+			tasks, pods := makeScaleTasks(n)
+			cl := buildBenchTaskClient(s, tasks, pods)
 			r := &TrainTaskReconciler{Client: cl, Scheme: s}
 			node := &corev1.Node{}
 			node.Name = "gpu-node-007"
@@ -233,8 +247,8 @@ func BenchmarkTasksForModelCache(b *testing.B) {
 	for _, n := range []int{100, 10000} {
 		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
 			s := benchScheme()
-			objs := makeScaleTasks(n)
-			cl := buildBenchTaskClient(s, objs)
+			tasks, pods := makeScaleTasks(n)
+			cl := buildBenchTaskClient(s, tasks, pods)
 			r := &TrainTaskReconciler{Client: cl, Scheme: s}
 			cache := &unstructured.Unstructured{}
 			cache.SetGroupVersionKind(modelhub.ModelCacheGVK)
@@ -258,8 +272,8 @@ func BenchmarkTasksForInstanceType(b *testing.B) {
 	for _, n := range []int{100, 10000} {
 		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
 			s := benchScheme()
-			objs := makeScaleTasks(n)
-			cl := buildBenchTaskClient(s, objs)
+			tasks, pods := makeScaleTasks(n)
+			cl := buildBenchTaskClient(s, tasks, pods)
 			r := &TrainTaskReconciler{Client: cl, Scheme: s}
 			flavor := &unstructured.Unstructured{}
 			flavor.SetGroupVersionKind(workspace.InstanceTypeGVK)
@@ -289,10 +303,10 @@ func BenchmarkRoundPods(b *testing.B) {
 				pod.Name = fmt.Sprintf("pod-%05d", i)
 				pod.Namespace = testBenchNS
 				pod.Labels = map[string]string{
-					render.TaskLabel:        taskName,
-					render.RoundLabel:       "1",
-					render.RunIDLabel:       "1",
-					render.TrainerNodeLabel: render.TrainerNodeValue,
+					render.TaskLabel:  taskName,
+					render.RoundLabel: "1",
+					render.RunIDLabel: "1",
+					render.RoleLabel:  render.DefaultRoleName,
 				}
 				objs = append(objs, pod)
 			}
@@ -305,8 +319,6 @@ func BenchmarkRoundPods(b *testing.B) {
 			tk := &trainingv1alpha1.TrainTask{}
 			tk.Name = "task-00005"
 			tk.Namespace = testBenchNS
-			tj := &trainerv1alpha1.TrainJob{}
-			tj.UID = "uid-tj"
 			round := render.Round{RunID: 1, Round: 1}
 			ctx := context.Background()
 
@@ -334,10 +346,7 @@ func BenchmarkEqualStatus(b *testing.B) {
 				{Type: ConditionQueued, Status: metav1.ConditionTrue, Reason: ConditionReasonAdmitted, LastTransitionTime: now},
 				{Type: ConditionWorkersReady, Status: metav1.ConditionTrue, Reason: "AllRunning", LastTransitionTime: now},
 			},
-			Workers: []trainingv1alpha1.WorkerPod{
-				{Name: "p0", WorkerIndex: 0, Node: "n0", Phase: testRunningPhase, Ready: true},
-				{Name: "p1", WorkerIndex: 1, Node: "n1", Phase: testRunningPhase, Ready: true},
-			},
+			WorkerSummary: &trainingv1alpha1.WorkerSummary{Total: 2, Running: 2, Ready: 2},
 		}
 	}
 	s1, s2 := mk(), mk()

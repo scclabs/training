@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end acceptance for examples/verification/*.yaml against a live cluster.
 #
-# Needs a cluster with the operator, Kubeflow Trainer, JobSet and (for 05/06) Kueue.
+# Needs a cluster with the operator, JobSet and (for 05/06) Kueue.
 # KUBECONFIG has no default on purpose: the script must never run against an
 # unintended cluster. Not wired into CI; run it through `make test-e2e`.
 #
@@ -66,9 +66,9 @@ reset_namespace() {
   k delete traintask --all --wait=true --timeout=180s >/dev/null 2>&1 || true
   local left
   for _ in $(seq 1 60); do
-    left=$(k get trainjob,trainingruntime,jobset,job,pod,svc,networkpolicy,workloads.kueue.x-k8s.io -l training.scclabs.dev/managed-by=training-controller --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    left=$(k get jobset,job,pod,svc,workloads.kueue.x-k8s.io -l training.scclabs.dev/managed-by=training-controller --no-headers 2>/dev/null | wc -l | tr -d ' ')
     local pods
-    pods=$(k get trainjob,jobset,job,pod,workloads.kueue.x-k8s.io --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    pods=$(k get jobset,job,pod,workloads.kueue.x-k8s.io --no-headers 2>/dev/null | wc -l | tr -d ' ')
     [[ "$left" == 0 && "$pods" == 0 ]] && return 0
     sleep 5
   done
@@ -78,7 +78,7 @@ reset_namespace() {
 assert_zero_orphans() {
   local task=$1
   wait_for 120 bash -c "
-    left=\$(kubectl -n '$NS' get trainjob,trainingruntime,jobset,pod,svc,networkpolicy -l 'training.scclabs.dev/task=$task' --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    left=\$(kubectl -n '$NS' get jobset,pod,svc -l 'training.scclabs.dev/task=$task' --no-headers 2>/dev/null | wc -l | tr -d ' ')
     [[ \"\$left\" == 0 ]]
   "
 }
@@ -90,7 +90,7 @@ ensure_namespace() {
 }
 
 s01_basic() {
-  echo "== 01 basic: 2 workers exit cleanly"
+  echo "== 01 basic: 2 workers exit cleanly (JobSet + PET_*)"
   k apply -f "$V/01-basic.yaml" >/dev/null
   if expect verify-basic "Succeeded" 300 has_phase verify-basic Succeeded; then
     check "meteredSeconds > 0" test "$(field verify-basic '{.status.meteredSeconds}')" -gt 0
@@ -169,7 +169,7 @@ s05_queue() { queue_scenario 05-queue examples/kueue/queues-gpu-small.yaml verif
 s06_queue_cpu() { queue_scenario 06-queue-cpu examples/kueue/queues-cpu.yaml verify-queue-cpu-1 verify-queue-cpu-2 verify-queue-cpu-3; }
 
 s07_multirole() {
-  echo "== 07 multi-role Ray + Leader completion + endpoints + native sidecar"
+  echo "== 07 multi-role + Leader completion + endpoints + native sidecar"
   k apply -f "$V/07-multirole-sidecar-endpoints.yaml" >/dev/null
   if expect verify-multirole "Running" 300 has_phase verify-multirole Running; then
     local eps
@@ -187,49 +187,30 @@ s08_debug_hold() {
   k apply -f "$V/08-debug-hold.yaml" >/dev/null
   if expect verify-debug-hold "DebugHolding" 300 has_phase verify-debug-hold DebugHolding; then
     local pod
-    pod=$(field verify-debug-hold '{.status.workers[0].name}')
+    pod=$(k get pods -l "training.scclabs.dev/task=verify-debug-hold" -o jsonpath='{.items[0].metadata.name}')
     check "kubectl exec reads exit code 42" bash -c "test \"\$(kubectl -n '$NS' exec '$pod' -c node -- cat /tmp/.training-debug-holding)\" = 42"
     k patch traintask verify-debug-hold --type=merge -p '{"spec":{"debug":{"release":true}}}' >/dev/null
     if expect verify-debug-hold "Failed after release" 180 has_phase verify-debug-hold Failed; then
       check "reason = RestartsExhausted" test "$(field verify-debug-hold '{.status.reason}')" = RestartsExhausted
-      check "segment endReason = ExitCode" test "$(field verify-debug-hold '{.status.segments[0].endReason}')" = ExitCode
     fi
   fi
   delete_tasks verify-debug-hold
 }
 
-s09_preflight() {
-  echo "== 09 preflight check pass & fail budget isolation"
-  k apply -f "$V/09-preflight.yaml" >/dev/null
-  expect verify-preflight-pass "Succeeded" 300 has_phase verify-preflight-pass Succeeded || true
-  if expect verify-preflight-fail "Interrupted (NodeFailuresExhausted)" 300 has_phase verify-preflight-fail Interrupted; then
-    local rc excluded
-    rc=$(field verify-preflight-fail '{.status.restartCount}')
-    excluded=$(field verify-preflight-fail '{.status.excludedNodes[0]}')
-    check "reason = NodeFailuresExhausted" test "$(field verify-preflight-fail '{.status.reason}')" = NodeFailuresExhausted
-    check "nodeFailureCount = 1" test "$(field verify-preflight-fail '{.status.nodeFailureCount}')" = 1
-    check "restartCount = 0" test "${rc:-0}" = 0
-    check "failed node excluded" test -n "$excluded"
-  fi
-  delete_tasks verify-preflight-pass verify-preflight-fail
-  kubectl delete nodereports.nodehealth.scclabs.dev -l "training.scclabs.dev/task=verify-preflight-fail" --ignore-not-found >/dev/null 2>&1 || true
-}
-
-s10_elastic_spot() {
-  echo "== 10 elastic scale-down (2 -> 1) + Spot capacity tier"
+s10_spot_and_exclude() {
+  echo "== 10 Spot capacity tier + declarative excludedNodes recovery"
   k apply -f "$V/10-elastic-spot.yaml" >/dev/null
-  if expect verify-elastic-spot "Running round 1 with 2 workers" 300 has_phase verify-elastic-spot Running; then
-    check "currentWorkers = 2" test "$(field verify-elastic-spot '{.status.currentWorkers}')" = 2
+  if expect verify-spot-exclude "Running round 1" 300 has_phase verify-spot-exclude Running; then
     local bad_node
-    bad_node=$(field verify-elastic-spot '{.status.workers[1].node}')
-    k patch traintask verify-elastic-spot --type=merge -p "{\"spec\":{\"excludedNodes\":[\"$bad_node\"]}}" >/dev/null
-    if expect verify-elastic-spot "Succeeded after ElasticScaleDown" 300 has_phase verify-elastic-spot Succeeded; then
-      check "currentWorkers shrunk to 1" test "$(field verify-elastic-spot '{.status.currentWorkers}')" = 1
-      check "segment capacityType = Spot" test "$(field verify-elastic-spot '{.status.segments[0].capacityType}')" = Spot
+    bad_node=$(k get pods -l "training.scclabs.dev/task=verify-spot-exclude" -o jsonpath='{.items[0].spec.nodeName}')
+    k patch traintask verify-spot-exclude --type=merge -p "{\"spec\":{\"excludedNodes\":[\"$bad_node\"]}}" >/dev/null
+    if expect verify-spot-exclude "Succeeded after node exclusion" 300 has_phase verify-spot-exclude Succeeded; then
+      check "nodeFailureCount = 1" test "$(field verify-spot-exclude '{.status.nodeFailureCount}')" = 1
+      check "bad node excluded" bash -c "test \"\$(kubectl -n '$NS' get traintask verify-spot-exclude -o jsonpath='{.status.excludedNodes[0]}')\" = '$bad_node'"
     fi
   fi
-  delete_tasks verify-elastic-spot
-  kubectl delete nodereports.nodehealth.scclabs.dev -l "training.scclabs.dev/task=verify-elastic-spot" --ignore-not-found >/dev/null 2>&1 || true
+  delete_tasks verify-spot-exclude
+  kubectl delete nodereports.nodehealth.scclabs.dev -l "training.scclabs.dev/task=verify-spot-exclude" --ignore-not-found >/dev/null 2>&1 || true
 }
 
 s11_lifecycle_and_negative() {
@@ -257,7 +238,7 @@ spec:
   command: ['echo hi']
   workers: 1
   resources: {gpusPerWorker: 0, cpu: '250m', memory: 256Mi}
-  sharedStorage: [{claimName: p, mountPath: /dev/shm/x}]
+  volumes: [{name: bad, mountPath: /dev/shm/x, persistentVolumeClaim: {claimName: p}}]
 EOF"
 
   # 2. Live suspend -> zero orphan workloads -> resume -> Succeeded -> continue -> rerun -> delete cleanup.
@@ -272,6 +253,7 @@ spec:
   workers: 1
   resources: {gpusPerWorker: 0, cpu: "250m", memory: 256Mi}
   ports: [{name: metrics, containerPort: 9090, expose: true}]
+  volumes: [{name: scratch, mountPath: /tmp/work, emptyDir: {}}]
   faultTolerance: {autoRestart: true, maxRestarts: 2, maxRuntimeSeconds: 300}
 EOF
   if expect verify-lifecycle "Running round 1" 300 has_phase verify-lifecycle Running; then
@@ -285,8 +267,8 @@ EOF
     k patch traintask verify-lifecycle --type=merge -p '{"spec":{"runID":2,"suspend":false}}' >/dev/null
     if expect verify-lifecycle "Succeeded on runID=2" 300 has_phase verify-lifecycle Succeeded; then
       check "runID = 2" test "$(field verify-lifecycle '{.status.runID}')" = 2
-      check "Service/NetworkPolicy cleaned on Succeeded" wait_for 120 bash -c "
-        left=\$(kubectl -n '$NS' get svc,networkpolicy -l 'training.scclabs.dev/task=verify-lifecycle' --no-headers 2>/dev/null | wc -l | tr -d ' ')
+      check "Service cleaned on Succeeded" wait_for 120 bash -c "
+        left=\$(kubectl -n '$NS' get svc -l 'training.scclabs.dev/task=verify-lifecycle' --no-headers 2>/dev/null | wc -l | tr -d ' ')
         [[ \"\$left\" == 0 ]]
       "
     fi
@@ -305,8 +287,7 @@ main() {
   selected 06 && { reset_namespace; s06_queue_cpu; }
   selected 07 && { reset_namespace; s07_multirole; }
   selected 08 && { reset_namespace; s08_debug_hold; }
-  selected 09 && { reset_namespace; s09_preflight; }
-  selected 10 && { reset_namespace; s10_elastic_spot; }
+  selected 10 && { reset_namespace; s10_spot_and_exclude; }
   selected 11 && { reset_namespace; s11_lifecycle_and_negative; }
   echo
   if ((FAILS > 0)); then

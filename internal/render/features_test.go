@@ -34,6 +34,7 @@ const (
 	testEchoOK         = "echo ok"
 	testRoleHead       = "head"
 	testRoleWorker     = "worker"
+	testSSHKeyName     = "ssh-key"
 )
 
 func TestTopologyKueueAndFallback(t *testing.T) {
@@ -51,9 +52,9 @@ func TestTopologyKueueAndFallback(t *testing.T) {
 	}
 
 	// With Kueue enabled, TAS annotation is injected and PodAffinity is omitted.
-	rtKueue := TrainingRuntime(task, Round{RunID: 1, Round: 1}, Options{DefaultQueueName: testQueueGPU})
-	podMeta := rtKueue.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
-	podSpec := rtKueue.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	jsKueue := JobSet(task, Round{RunID: 1, Round: 1}, Options{DefaultQueueName: testQueueGPU})
+	podMeta := jsKueue.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
+	podSpec := jsKueue.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
 	if got := podMeta.Annotations[KueueRequiredTopologyAnnotation]; got != testTopologyRack {
 		t.Fatalf("expected required topology annotation, got %q", got)
 	}
@@ -62,8 +63,8 @@ func TestTopologyKueueAndFallback(t *testing.T) {
 	}
 
 	// Without Kueue, falls back to required PodAffinity.
-	rtNoKueue := TrainingRuntime(task, Round{RunID: 1, Round: 1}, Options{})
-	podSpecNoQ := rtNoKueue.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	jsNoKueue := JobSet(task, Round{RunID: 1, Round: 1}, Options{})
+	podSpecNoQ := jsNoKueue.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
 	if podSpecNoQ.Affinity == nil || podSpecNoQ.Affinity.PodAffinity == nil ||
 		len(podSpecNoQ.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 1 ||
 		podSpecNoQ.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].TopologyKey != testTopologyRack {
@@ -79,8 +80,8 @@ func TestCheckpointEnvPreStopAndGrace(t *testing.T) {
 			Image:   testFeatureImage,
 			Command: []string{"train.py"},
 			Workers: 1,
-			SharedStorage: []trainingv1alpha1.StorageMount{
-				{ClaimName: "data", MountPath: testCheckpointRoot},
+			Volumes: []trainingv1alpha1.TrainTaskVolume{
+				{Name: testDataClaim, MountPath: testCheckpointRoot, PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testDataClaim}},
 			},
 			Checkpoint: &trainingv1alpha1.CheckpointSpec{
 				Dir:            testCheckpointRoot + "/ckpt",
@@ -116,12 +117,10 @@ func TestConfigScratchInitAndServiceAccount(t *testing.T) {
 			Image:   testFeatureImage,
 			Command: []string{"train.py"},
 			Workers: 1,
-			ConfigMounts: []trainingv1alpha1.ConfigMount{
-				{ConfigMapName: "train-cfg", MountPath: "/etc/train"},
-				{SecretName: "ssh-key", MountPath: "/etc/ssh-key"},
-			},
-			ScratchMounts: []trainingv1alpha1.ScratchMount{
-				{MountPath: "/scratch", SizeLimit: &limit},
+			Volumes: []trainingv1alpha1.TrainTaskVolume{
+				{Name: "train-cfg", MountPath: "/etc/train", ConfigMap: &corev1.ConfigMapVolumeSource{Name: "train-cfg"}},
+				{Name: testSSHKeyName, MountPath: "/etc/ssh-key", Secret: &corev1.SecretVolumeSource{SecretName: testSSHKeyName}},
+				{Name: "scratch", MountPath: "/scratch", EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &limit}},
 			},
 			InitContainers: []trainingv1alpha1.InitContainerSpec{
 				{Name: "fetch-code", Image: "alpine/git:latest", Command: []string{"git clone ..."}},
@@ -161,7 +160,7 @@ func TestConfigScratchInitAndServiceAccount(t *testing.T) {
 	// Verify Secret defaultMode=0400 and readOnly mount.
 	var foundSecretVol bool
 	for _, v := range spec.Volumes {
-		if v.Secret != nil && v.Secret.SecretName == "ssh-key" {
+		if v.Secret != nil && v.Secret.SecretName == testSSHKeyName {
 			foundSecretVol = true
 			if v.Secret.DefaultMode == nil || *v.Secret.DefaultMode != 0o400 {
 				t.Fatalf("expected secret defaultMode 0400, got %v", v.Secret.DefaultMode)
@@ -178,18 +177,11 @@ func TestConfigScratchInitAndServiceAccount(t *testing.T) {
 	if _, ok := specGPU.Containers[0].Resources.Limits[corev1.ResourceName("amd.com/gpu")]; !ok {
 		t.Fatalf("expected amd.com/gpu limit, got %+v", specGPU.Containers[0].Resources.Limits)
 	}
-
-	// Verify TaskNetworkPolicy.
-	np := TaskNetworkPolicy(task)
-	if np.Namespace != "ml" || np.Spec.PodSelector.MatchLabels[TaskLabel] != "ext-job" {
-		t.Fatalf("unexpected network policy: %+v", np)
-	}
 }
 
-func TestMultiRoleRayLeaderAndEndpointsRendering(t *testing.T) {
+func TestMultiRoleLeaderAndEndpointsRendering(t *testing.T) {
 	tk := &trainingv1alpha1.TrainTask{
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Framework:        trainingv1alpha1.FrameworkRay,
 			CompletionPolicy: trainingv1alpha1.CompletionPolicyLeader,
 			Image:            "rayproject/ray:2.40.0",
 			Roles: []trainingv1alpha1.RoleSpec{
@@ -203,7 +195,7 @@ func TestMultiRoleRayLeaderAndEndpointsRendering(t *testing.T) {
 				{
 					Name:      testRoleWorker,
 					Replicas:  2,
-					Command:   []string{"ray start --address=${RAY_HEAD_ADDR}"},
+					Command:   []string{"ray start --address=${PET_MASTER_ADDR}:6379"},
 					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 4, CPU: "32", Memory: "128Gi"},
 				},
 			},
@@ -222,18 +214,15 @@ func TestMultiRoleRayLeaderAndEndpointsRendering(t *testing.T) {
 	tk.Namespace = "ml"
 
 	round := Round{RunID: 1, Round: 1}
-	rt := TrainingRuntime(tk, round, Options{})
-	if rt.Spec.MLPolicy != nil {
-		t.Fatalf("multi-role runtime must not set Torch MLPolicy, got %+v", rt.Spec.MLPolicy)
-	}
-	rjs := rt.Spec.Template.Spec.ReplicatedJobs
+	js := JobSet(tk, round, Options{})
+	rjs := js.Spec.ReplicatedJobs
 	if len(rjs) != 2 || rjs[0].Name != testRoleHead || rjs[1].Name != testRoleWorker {
 		t.Fatalf("unexpected ReplicatedJobs: %+v", rjs)
 	}
 	if *rjs[0].Template.Spec.Parallelism != 1 || *rjs[1].Template.Spec.Parallelism != 2 {
 		t.Fatalf("unexpected role parallelism: %d / %d", *rjs[0].Template.Spec.Parallelism, *rjs[1].Template.Spec.Parallelism)
 	}
-	sp := rt.Spec.Template.Spec.SuccessPolicy
+	sp := js.Spec.SuccessPolicy
 	if sp == nil || len(sp.TargetReplicatedJobs) != 1 || sp.TargetReplicatedJobs[0] != testRoleHead {
 		t.Fatalf("Leader completion policy should target [head], got %+v", sp)
 	}
@@ -249,12 +238,13 @@ func TestMultiRoleRayLeaderAndEndpointsRendering(t *testing.T) {
 		t.Fatalf("worker pod must not receive LeaderOnly sidecar: %+v", workerPod.InitContainers)
 	}
 
-	// Verify RAY_HEAD_ADDR and per-role discovery env vars.
+	// Verify per-role discovery env vars and JobSet DNS subdomain.
 	envMap := map[string]string{}
 	for _, e := range workerPod.Containers[0].Env {
 		envMap[e.Name] = e.Value
 	}
-	if envMap["ROLE_NAME"] != testRoleWorker || envMap["TOTAL_WORKERS"] != "3" || envMap["RAY_ROLE"] != testRoleWorker ||
+	if envMap["ROLE_NAME"] != testRoleWorker || envMap["TOTAL_WORKERS"] != "3" ||
+		envMap["JOBSET_DNS_SUBDOMAIN"] != "rlhf-ray-r1-1" ||
 		envMap["HEAD_REPLICAS"] != "1" || envMap["WORKER_REPLICAS"] != "2" {
 		t.Fatalf("unexpected role topology env: %+v", envMap)
 	}
@@ -264,57 +254,52 @@ func TestMultiRoleRayLeaderAndEndpointsRendering(t *testing.T) {
 		t.Fatalf("TotalGPUsForRound = %d, want 8", gpus)
 	}
 
-	// Services & endpoints expose both head:8265 and tensorboard:6006, and NetworkPolicy allows those ports.
+	// Services & endpoints expose both head:8265 and tensorboard:6006.
 	svcs, endpoints := TaskServices(tk, round)
 	if len(svcs) != 1 || len(endpoints) != 2 {
 		t.Fatalf("svcs=%d endpoints=%+v, want 1 svc / 2 endpoints", len(svcs), endpoints)
 	}
-	np := TaskNetworkPolicy(tk)
-	if len(np.Spec.Ingress) != 2 || len(np.Spec.Ingress[1].Ports) != 2 {
-		t.Fatalf("NetworkPolicy must allow exposed ports on ingress: %+v", np.Spec.Ingress)
-	}
 }
 
-func TestPreflightDebugElasticSpotAndDatasetMounts(t *testing.T) {
+func TestDebugSpotAndVolumes(t *testing.T) {
 	tk := &trainingv1alpha1.TrainTask{
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:        testFeatureImage,
 			Command:      []string{"torchrun train.py"},
+			Workers:      3,
 			CapacityType: trainingv1alpha1.CapacitySpot,
-			Elastic:      &trainingv1alpha1.ElasticSpec{MinWorkers: 2, MaxWorkers: 4},
 			Resources:    trainingv1alpha1.WorkerResources{GPUsPerWorker: 2, CPU: "8", Memory: "32Gi"},
-			PreflightCheck: &trainingv1alpha1.PreflightCheckSpec{
-				Enabled:        true,
-				TimeoutSeconds: 90,
-			},
 			Debug: &trainingv1alpha1.DebugSpec{
 				RetainOnFailureSeconds: 600,
 			},
-			DatasetMounts: []trainingv1alpha1.DatasetMountSpec{
-				{Name: "imagenet", URI: "s3://ml-bucket/imagenet/v2", SecretRef: "s3-creds"},
-				{Name: "local-ds", ClaimName: "ds-pvc", MountPath: "/data/local"},
+			Volumes: []trainingv1alpha1.TrainTaskVolume{
+				{
+					Name:                  "local-ds",
+					MountPath:             "/data/local",
+					ReadOnly:              true,
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ds-pvc"},
+				},
 			},
 		},
 	}
-	tk.Name = "elastic-spot"
+	tk.Name = "spot-job"
 	tk.Namespace = "ml"
 
 	opts := Options{
 		DefaultQueueName:   testQueueGPU,
 		SpotPriorityClass:  "spot-low",
 		SpotTolerationKeys: []string{"scclabs.dev/spot"},
-		DatasetCSIDriver:   "csi.s3.example.com",
 	}
-	round := Round{RunID: 1, Round: 2, EffectiveWorkers: 3}
+	round := Round{RunID: 1, Round: 2}
 	pod := WorkerPodSpec(tk, round, opts)
-	tj := TrainJob(tk, round, opts)
+	js := JobSet(tk, round, opts)
 
-	// Spot priority class & toleration + elastic shrunk workers=3.
-	if tj.Labels[KueueWorkloadPriorityClassLabel] != "spot-low" || tj.Labels[LabelCapacityType] != "Spot" {
-		t.Fatalf("TrainJob spot labels = %+v", tj.Labels)
+	// Spot priority class & toleration + workers=3.
+	if js.Labels[KueueWorkloadPriorityClassLabel] != "spot-low" || js.Labels[LabelCapacityType] != "Spot" {
+		t.Fatalf("JobSet spot labels = %+v", js.Labels)
 	}
-	if tj.Spec.Trainer == nil || *tj.Spec.Trainer.NumNodes != 3 {
-		t.Fatalf("TrainJob elastic NumNodes = %+v, want 3", tj.Spec.Trainer)
+	if got := *js.Spec.ReplicatedJobs[0].Template.Spec.Parallelism; got != 3 {
+		t.Fatalf("JobSet parallelism = %d, want 3", got)
 	}
 	var hasSpotTol bool
 	for _, tol := range pod.Tolerations {
@@ -326,34 +311,20 @@ func TestPreflightDebugElasticSpotAndDatasetMounts(t *testing.T) {
 		t.Fatalf("expected spot toleration in %+v", pod.Tolerations)
 	}
 
-	// Preflight initContainer created with GPU request.
-	if len(pod.InitContainers) != 1 || pod.InitContainers[0].Name != PreflightContainerName {
-		t.Fatalf("expected preflight initContainer, got %+v", pod.InitContainers)
-	}
-	if q := pod.InitContainers[0].Resources.Limits[GPUKey]; q.Value() != 2 {
-		t.Fatalf("preflight GPU limit = %v, want 2", q)
-	}
-
 	// Debug hold-on-failure readinessProbe & wrapper.
 	if pod.Containers[0].ReadinessProbe == nil {
 		t.Fatal("expected readinessProbe when debug.retainOnFailureSeconds > 0")
 	}
 
-	// DatasetMounts: one CSI volume with s3 bucket/prefix + nodePublishSecretRef, one PVC volume.
-	var foundCSI, foundPVC bool
+	// PVC volume mounted read-only.
+	var foundPVC bool
 	for _, v := range pod.Volumes {
-		if v.CSI != nil && v.CSI.Driver == "csi.s3.example.com" &&
-			v.CSI.VolumeAttributes["bucket"] == "ml-bucket" &&
-			v.CSI.VolumeAttributes["prefix"] == "imagenet/v2" &&
-			v.CSI.NodePublishSecretRef != nil && v.CSI.NodePublishSecretRef.Name == "s3-creds" {
-			foundCSI = true
-		}
-		if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == "ds-pvc" {
+		if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == "ds-pvc" && v.PersistentVolumeClaim.ReadOnly {
 			foundPVC = true
 		}
 	}
-	if !foundCSI || !foundPVC {
-		t.Fatalf("dataset volumes missing: foundCSI=%v foundPVC=%v volumes=%+v", foundCSI, foundPVC, pod.Volumes)
+	if !foundPVC {
+		t.Fatalf("PVC volume missing or not readOnly: volumes=%+v", pod.Volumes)
 	}
 }
 
@@ -385,20 +356,14 @@ func TestKueuePriorityClassStandardLabelAndSkipDefault(t *testing.T) {
 	}
 
 	// Standalone Kueue gets the standard kueue.x-k8s.io/priority-class label.
-	tjGuar := TrainJob(baseTask(trainingv1alpha1.CapacityGuaranteed, nil), Round{RunID: 1, Round: 1}, opts)
-	if tjGuar.Labels[KueueWorkloadPriorityClassLabel] != "ws-ondemand" {
-		t.Fatalf("guaranteed priority label = %+v, want ws-ondemand", tjGuar.Labels)
+	jsGuar := JobSet(baseTask(trainingv1alpha1.CapacityGuaranteed, nil), Round{RunID: 1, Round: 1}, opts)
+	if jsGuar.Labels[KueueWorkloadPriorityClassLabel] != "ws-ondemand" {
+		t.Fatalf("guaranteed priority label = %+v, want ws-ondemand", jsGuar.Labels)
 	}
 
 	// Managed-queue namespace skips default priority injection to avoid conflicting with per-queue policies.
 	managedOpts := opts
 	managedOpts.SkipDefaultPriorityClass = true
-	tjManaged := TrainJob(baseTask(trainingv1alpha1.CapacityGuaranteed, map[string]string{
-		QueueNameLabel: testQueueReserved,
-	}), Round{RunID: 1, Round: 1}, managedOpts)
-	if _, exists := tjManaged.Labels[KueueWorkloadPriorityClassLabel]; exists {
-		t.Fatalf("SkipDefaultPriorityClass must omit default priority label: %+v", tjManaged.Labels)
-	}
 	jsManaged := JobSet(baseTask(trainingv1alpha1.CapacityGuaranteed, map[string]string{
 		QueueNameLabel: testQueueReserved,
 	}), Round{RunID: 1, Round: 1}, managedOpts)
@@ -407,19 +372,19 @@ func TestKueuePriorityClassStandardLabelAndSkipDefault(t *testing.T) {
 	}
 
 	// Explicit user-supplied priority-class label is always preserved even when SkipDefaultPriorityClass is set.
-	tjExplicit := TrainJob(baseTask(trainingv1alpha1.CapacityGuaranteed, map[string]string{
+	jsExplicit := JobSet(baseTask(trainingv1alpha1.CapacityGuaranteed, map[string]string{
 		QueueNameLabel:                  testQueueReserved,
 		KueueWorkloadPriorityClassLabel: "ws-reserved",
 	}), Round{RunID: 1, Round: 1}, managedOpts)
-	if tjExplicit.Labels[KueueWorkloadPriorityClassLabel] != "ws-reserved" {
-		t.Fatalf("explicit priority label lost: %+v", tjExplicit.Labels)
+	if jsExplicit.Labels[KueueWorkloadPriorityClassLabel] != "ws-reserved" {
+		t.Fatalf("explicit priority label lost: %+v", jsExplicit.Labels)
 	}
 
 	// Legacy label on user TrainTask suppresses duplicate default injection.
-	tjLegacy := TrainJob(baseTask(trainingv1alpha1.CapacityGuaranteed, map[string]string{
+	jsLegacy := JobSet(baseTask(trainingv1alpha1.CapacityGuaranteed, map[string]string{
 		LegacyKueueWorkloadPriorityClassLabel: "legacy-prio",
 	}), Round{RunID: 1, Round: 1}, opts)
-	if _, exists := tjLegacy.Labels[KueueWorkloadPriorityClassLabel]; exists {
-		t.Fatalf("legacy priority label should suppress default injection: %+v", tjLegacy.Labels)
+	if _, exists := jsLegacy.Labels[KueueWorkloadPriorityClassLabel]; exists {
+		t.Fatalf("legacy priority label should suppress default injection: %+v", jsLegacy.Labels)
 	}
 }

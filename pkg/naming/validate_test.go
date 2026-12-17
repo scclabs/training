@@ -59,22 +59,6 @@ func TestShellSingleQuote(t *testing.T) {
 	}
 }
 
-func TestValidateDatasetURI(t *testing.T) {
-	for _, good := range []string{"s3://bucket/prefix", "tos://ml-bucket/v1", "oss://b/p", "gs://b/p", "cos://b/p"} {
-		if err := ValidateDatasetURI(good, nil); err != nil {
-			t.Errorf("ValidateDatasetURI(%q) unexpected error: %v", good, err)
-		}
-	}
-	for _, bad := range []string{
-		"", "not-a-uri", "http://169.254.169.254/latest", "file:///etc/passwd",
-		"s3://user:pass@bucket/prefix", "s3://bucket/path with space",
-	} {
-		if err := ValidateDatasetURI(bad, nil); err == nil {
-			t.Errorf("ValidateDatasetURI(%q) succeeded, want rejection", bad)
-		}
-	}
-}
-
 func TestValidateRelativeKeyPath(t *testing.T) {
 	if err := ValidateRelativeKeyPath("config.yaml"); err != nil {
 		t.Fatalf("unexpected error: %v", err)

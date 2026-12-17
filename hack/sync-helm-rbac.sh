@@ -31,8 +31,6 @@ CONDITIONS = {
     "workspace.scclabs.dev": ".Values.controller.enableWorkspaceIntegration",
     "modelhub.scclabs.dev": ".Values.controller.enableModelHubIntegration",
     "nodehealth.scclabs.dev": ".Values.controller.enableNodeReporting",
-    "networking.k8s.io": ".Values.controller.enableTaskNetworkPolicy",
-    "trainer.kubeflow.org": 'ne (.Values.controller.executionBackend | default "trainer") "jobset"',
 }
 
 def indent(block: str) -> str:
@@ -45,13 +43,6 @@ for blk in blocks:
         if f"- {group}\n" in blk:
             cond = expr
             break
-    if "- jobset.x-k8s.io\n" in blk:
-        blk = blk.replace(
-            "  verbs:\n",
-            '  verbs:\n  {{- if eq (.Values.controller.executionBackend | default "trainer") "jobset" }}\n'
-            "  - create\n  - delete\n  - patch\n  - update\n  {{- end }}\n",
-            1,
-        )
     ind = indent(blk)
     if cond:
         rendered.append(f"  {{{{- if {cond} }}}}\n{ind}  {{{{- end }}}}\n")

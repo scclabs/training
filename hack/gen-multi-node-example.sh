@@ -39,8 +39,7 @@ cat "$tmp" >>"$out"
 cat >>"$out" <<'YAML'
       CU
       nvcc -O2 -Xcompiler -pthread -o /tmp/allreduce /tmp/allreduce.cu -lnccl
-      # No numeric fallback here: Trainer sets PET_NPROC_PER_NODE=auto, and the
-      # program itself clamps to the GPUs actually visible in the container.
+      # PET_NPROC_PER_NODE is injected by the Training controller with the exact GPU count.
       NODE_RANK="${NODE_RANK:-0}" GPUS_PER_NODE="${PET_NPROC_PER_NODE}" /tmp/allreduce
   workers: 2
   gpuType: NVIDIA-A100-SXM4-80GB

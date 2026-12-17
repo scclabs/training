@@ -34,8 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/reconcile"
-
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/adapters/workspace"
@@ -117,14 +116,14 @@ func TestInstanceTypeRefSeedsWorkerShape(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 
-	var rt trainerv1alpha1.TrainingRuntime
+	var js jobsetv1alpha2.JobSet
 	err := c.Get(context.Background(), types.NamespacedName{
 		Namespace: testNamespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
-	}, &rt)
+	}, &js)
 	if err != nil {
-		t.Fatalf("get training runtime: %v", err)
+		t.Fatalf("get jobset: %v", err)
 	}
-	pod := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	pod := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
 	container := pod.Containers[0]
 	if got := container.Resources.Requests.Cpu().String(); got != "64" {
 		t.Fatalf("cpu request = %q, want the flavor's 64", got)
@@ -144,7 +143,7 @@ func TestInstanceTypeRefSeedsWorkerShape(t *testing.T) {
 	if len(pod.Tolerations) == 0 || pod.Tolerations[0].Key != testGPUKey {
 		t.Fatalf("tolerations = %+v", pod.Tolerations)
 	}
-	podMeta := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
+	podMeta := js.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
 	if podMeta.Labels[render.LabelInstanceType] != testFlavorName {
 		t.Fatalf("labels = %v", podMeta.Labels)
 	}
@@ -175,13 +174,13 @@ func TestInstanceTypeRefCPUOnlyOverridesDefaultGPU(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 
-	var rt trainerv1alpha1.TrainingRuntime
+	var js jobsetv1alpha2.JobSet
 	if err := c.Get(context.Background(), types.NamespacedName{
 		Namespace: testNamespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
-	}, &rt); err != nil {
-		t.Fatalf("get training runtime: %v", err)
+	}, &js); err != nil {
+		t.Fatalf("get jobset: %v", err)
 	}
-	container := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0]
+	container := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0]
 	if _, hasGPU := container.Resources.Requests[corev1.ResourceName(testGPUKey)]; hasGPU {
 		t.Fatalf("CPU-only flavor unexpectedly requested GPU: %+v", container.Resources.Requests)
 	}
@@ -211,12 +210,12 @@ func TestInstanceTypeRefMissingHoldsTask(t *testing.T) {
 	if cond == nil || cond.Reason != "InstanceTypeUnavailable" {
 		t.Fatalf("condition = %+v", cond)
 	}
-	var rt trainerv1alpha1.TrainingRuntime
+	var js jobsetv1alpha2.JobSet
 	err := c.Get(context.Background(), types.NamespacedName{
 		Namespace: testNamespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
-	}, &rt)
+	}, &js)
 	if !apierrors.IsNotFound(err) {
-		t.Fatalf("training runtime exists (%v), want none", err)
+		t.Fatalf("jobset exists (%v), want none", err)
 	}
 
 	if err := c.Create(context.Background(), flavor(testFlavorName)); err != nil {
@@ -226,8 +225,8 @@ func TestInstanceTypeRefMissingHoldsTask(t *testing.T) {
 
 	if err := c.Get(context.Background(), types.NamespacedName{
 		Namespace: testNamespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
-	}, &rt); err != nil {
-		t.Fatalf("training runtime not created after the flavor appeared: %v", err)
+	}, &js); err != nil {
+		t.Fatalf("jobset not created after the flavor appeared: %v", err)
 	}
 	got = getTask(t, c, tk.Name)
 	if got.Status.InstanceType != testFlavorName || got.Status.StartedRound != 1 {
@@ -283,17 +282,16 @@ func pinnedCPUFlavor(name, host string) *unstructured.Unstructured {
 	})
 }
 
-// A Plain-framework TrainTask omitting spec.instanceTypeRef in a Workspace with
-// defaultInstanceType must expand the flavor into TrainingRuntime upfront (including
+// A TrainTask omitting spec.instanceTypeRef in a Workspace with
+// defaultInstanceType must expand the flavor into JobSet upfront (including
 // hostname nodeSelector and resources) and skip conflicting default priority-class
 // injection on Workspace-managed queues.
-func TestWorkspaceDefaultInstanceTypePlainFrameworkAndQueuePriority(t *testing.T) {
+func TestWorkspaceDefaultInstanceTypeAndQueuePriority(t *testing.T) {
 	const defaultIT = "cpu-2c4g"
 	const pinnedHost = "gn-10-243-145-103"
 
-	tk := freshTask("plain-default-it", 1, 0)
+	tk := freshTask("default-it", 1, 0)
 	tk.Labels = map[string]string{render.QueueNameLabel: "reserved"}
-	tk.Spec.Framework = trainingv1alpha1.FrameworkPlain
 	tk.Spec.Resources = trainingv1alpha1.WorkerResources{GPUsPerWorker: 0, CPU: "1", Memory: testMem1Gi}
 
 	r, c := newReconciler(t, tk, testWorkspace(defaultIT), pinnedCPUFlavor(defaultIT, pinnedHost))
@@ -303,37 +301,32 @@ func TestWorkspaceDefaultInstanceTypePlainFrameworkAndQueuePriority(t *testing.T
 	reconcileOnce(t, r, tk.Name)
 
 	roundName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
-	var rt trainerv1alpha1.TrainingRuntime
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &rt); err != nil {
-		t.Fatalf("get training runtime: %v", err)
+	var js jobsetv1alpha2.JobSet
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &js); err != nil {
+		t.Fatalf("get jobset: %v", err)
 	}
-	podMeta := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
-	podSpec := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	podMeta := js.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
+	podSpec := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
 	if podSpec.NodeSelector[render.HostnameLabel] != pinnedHost {
-		t.Fatalf("TrainingRuntime nodeSelector = %v, want pinned host %s", podSpec.NodeSelector, pinnedHost)
+		t.Fatalf("JobSet nodeSelector = %v, want pinned host %s", podSpec.NodeSelector, pinnedHost)
 	}
 	if got := podSpec.Containers[0].Resources.Requests.Cpu().String(); got != "2" {
-		t.Fatalf("TrainingRuntime cpu = %q, want default flavor 2", got)
+		t.Fatalf("JobSet cpu = %q, want default flavor 2", got)
 	}
 	if got := podSpec.Containers[0].Resources.Requests.Memory().String(); got != "4Gi" {
-		t.Fatalf("TrainingRuntime memory = %q, want default flavor 4Gi", got)
+		t.Fatalf("JobSet memory = %q, want default flavor 4Gi", got)
 	}
 	if got := podSpec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]; got.String() != "20Gi" {
-		t.Fatalf("TrainingRuntime ephemeralStorage = %q, want 20Gi", got.String())
+		t.Fatalf("JobSet ephemeralStorage = %q, want 20Gi", got.String())
 	}
 	if podMeta.Labels[render.LabelInstanceType] != defaultIT {
-		t.Fatalf("TrainingRuntime pod labels = %v, want %s=%s", podMeta.Labels, render.LabelInstanceType, defaultIT)
+		t.Fatalf("JobSet pod labels = %v, want %s=%s", podMeta.Labels, render.LabelInstanceType, defaultIT)
 	}
-
-	var tj trainerv1alpha1.TrainJob
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &tj); err != nil {
-		t.Fatalf("get train job: %v", err)
+	if js.Labels[render.LabelInstanceType] != defaultIT {
+		t.Fatalf("JobSet labels = %v, want instance-type %s", js.Labels, defaultIT)
 	}
-	if tj.Labels[render.LabelInstanceType] != defaultIT {
-		t.Fatalf("TrainJob labels = %v, want instance-type %s", tj.Labels, defaultIT)
-	}
-	if _, hasPC := tj.Labels[render.KueueWorkloadPriorityClassLabel]; hasPC {
-		t.Fatalf("Workspace-managed queue must not stamp conflicting priority-class label: %v", tj.Labels)
+	if _, hasPC := js.Labels[render.KueueWorkloadPriorityClassLabel]; hasPC {
+		t.Fatalf("Workspace-managed queue must not stamp conflicting priority-class label: %v", js.Labels)
 	}
 
 	got := getTask(t, c, tk.Name)
@@ -354,7 +347,6 @@ func TestWorkspaceDefaultInstanceTypeMultiRoleFallback(t *testing.T) {
 	const pinnedHost = "gn-10-243-145-103"
 
 	tk := freshTask("multirole-default-it", 1, 0)
-	tk.Spec.Framework = trainingv1alpha1.FrameworkRay
 	tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{
 			Name:      testRoleLeader,
@@ -374,12 +366,12 @@ func TestWorkspaceDefaultInstanceTypeMultiRoleFallback(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	roundName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
-	var rt trainerv1alpha1.TrainingRuntime
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &rt); err != nil {
-		t.Fatalf("get training runtime: %v", err)
+	var js jobsetv1alpha2.JobSet
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &js); err != nil {
+		t.Fatalf("get jobset: %v", err)
 	}
-	leaderPod := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
-	computePod := rt.Spec.Template.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec
+	leaderPod := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	computePod := js.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec
 	if leaderPod.NodeSelector[render.HostnameLabel] != pinnedHost || leaderPod.Containers[0].Resources.Requests.Cpu().String() != "2" {
 		t.Fatalf("leader pod did not receive default flavor: selector=%v req=%v", leaderPod.NodeSelector, leaderPod.Containers[0].Resources.Requests)
 	}
@@ -397,16 +389,16 @@ func TestNonWorkspaceNamespaceInjectsStandardKueuePriorityClass(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	roundName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
-	var tj trainerv1alpha1.TrainJob
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &tj); err != nil {
-		t.Fatalf("get train job: %v", err)
+	var js jobsetv1alpha2.JobSet
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &js); err != nil {
+		t.Fatalf("get jobset: %v", err)
 	}
-	if got := tj.Labels[render.KueueWorkloadPriorityClassLabel]; got != testPriorityOnDemand {
-		t.Fatalf("priority-class label = %q (all=%v), want %s", got, tj.Labels, testPriorityOnDemand)
+	if got := js.Labels[render.KueueWorkloadPriorityClassLabel]; got != testPriorityOnDemand {
+		t.Fatalf("priority-class label = %q (all=%v), want %s", got, js.Labels, testPriorityOnDemand)
 	}
 }
 
-func TestAdmissionRejectionSurfacedInStatusAndReplacesStaleRuntime(t *testing.T) {
+func TestAdmissionRejectionSurfacedInStatusAndRecovers(t *testing.T) {
 	const defaultIT = "cpu-2c4g"
 	const pinnedHost = "gn-10-243-145-103"
 
@@ -415,11 +407,10 @@ func TestAdmissionRejectionSurfacedInStatusAndReplacesStaleRuntime(t *testing.T)
 		Namespace: testNamespace,
 		UID:       "uid-admission-denied",
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Framework: trainingv1alpha1.FrameworkPlain,
-			Image:     "example/train:latest",
-			Command:   []string{"echo hi"},
-			Workers:   1,
-			RunID:     1,
+			Image:   "example/train:latest",
+			Command: []string{"echo hi"},
+			Workers: 1,
+			RunID:   1,
 			Resources: trainingv1alpha1.WorkerResources{
 				GPUsPerWorker: 0, CPU: "1", Memory: testMem1Gi,
 			},
@@ -430,7 +421,6 @@ func TestAdmissionRejectionSurfacedInStatusAndReplacesStaleRuntime(t *testing.T)
 	}
 
 	rejectCreate := true
-	rtDeletes := 0
 	ws := testWorkspace("")
 	s := testScheme(t)
 	c := withControllerIndexes(fake.NewClientBuilder().
@@ -439,20 +429,14 @@ func TestAdmissionRejectionSurfacedInStatusAndReplacesStaleRuntime(t *testing.T)
 		WithObjects(tk, ws, pinnedCPUFlavor(defaultIT, pinnedHost)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-				if _, isTJ := obj.(*trainerv1alpha1.TrainJob); isTJ && rejectCreate {
+				if _, isJS := obj.(*jobsetv1alpha2.JobSet); isJS && rejectCreate {
 					return apierrors.NewForbidden(
-						schema.GroupResource{Group: "trainer.kubeflow.org", Resource: "trainjobs"},
+						schema.GroupResource{Group: "jobset.x-k8s.io", Resource: "jobsets"},
 						obj.GetName(),
-						apierrors.NewBadRequest(`admission webhook "00-mworkload.workspace.scclabs.dev" denied the request: TrainJob must specify workspace.scclabs.dev/instance-type in labels`),
+						apierrors.NewBadRequest(`admission webhook "00-mworkload.workspace.scclabs.dev" denied the request: JobSet must specify workspace.scclabs.dev/instance-type in labels`),
 					)
 				}
 				return cl.Create(ctx, obj, opts...)
-			},
-			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if _, isRT := obj.(*trainerv1alpha1.TrainingRuntime); isRT {
-					rtDeletes++
-				}
-				return cl.Delete(ctx, obj, opts...)
 			},
 		})).Build()
 
@@ -488,18 +472,7 @@ func TestAdmissionRejectionSurfacedInStatusAndReplacesStaleRuntime(t *testing.T)
 		t.Fatalf("Queued condition = %+v, want False/%s", cond, ConditionReasonAdmissionRejected)
 	}
 
-	// TrainingRuntime is retained with its spec hash so retries do not trigger a Delete watch hot-loop.
-	roundName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
-	var rt trainerv1alpha1.TrainingRuntime
-	if getErr := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &rt); getErr != nil {
-		t.Fatalf("expected owned TrainingRuntime to remain intact, got err=%v", getErr)
-	}
-	initialHash := rt.Annotations[runtimeSpecHashAnnotation]
-	if initialHash == "" {
-		t.Fatal("expected TrainingRuntime to carry runtimeSpecHashAnnotation")
-	}
-
-	// One Warning event emitted; repeat reconcile with unchanged spec must not delete runtime or duplicate events.
+	// One Warning event emitted; repeat reconcile suppresses duplicate events.
 	if len(rec.Events) != 1 {
 		t.Fatalf("events count = %d, want 1", len(rec.Events))
 	}
@@ -510,15 +483,12 @@ func TestAdmissionRejectionSurfacedInStatusAndReplacesStaleRuntime(t *testing.T)
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("repeat reconcile: %v", err)
 	}
-	if rtDeletes != 0 {
-		t.Fatalf("unchanged retry unexpectedly deleted TrainingRuntime %d time(s)", rtDeletes)
-	}
 	if len(rec.Events) != 0 {
 		t.Fatalf("expected duplicate rejection event to be suppressed, got %d", len(rec.Events))
 	}
 
-	// Once the Workspace gains defaultInstanceType and admission succeeds, the stale TrainingRuntime
-	// must be replaced with the new flavor shape before TrainJob creation.
+	// Once the Workspace gains defaultInstanceType and admission succeeds, the JobSet
+	// is created with the resolved flavor shape.
 	updatedWS := testWorkspace(defaultIT)
 	updatedWS.SetResourceVersion(ws.GetResourceVersion())
 	if err := c.Update(context.Background(), updatedWS); err != nil {
@@ -528,18 +498,14 @@ func TestAdmissionRejectionSurfacedInStatusAndReplacesStaleRuntime(t *testing.T)
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("recovery reconcile: %v", err)
 	}
-	if rtDeletes != 1 {
-		t.Fatalf("stale TrainingRuntime deletes = %d, want 1 replacement", rtDeletes)
+	roundName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+	var js jobsetv1alpha2.JobSet
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &js); err != nil {
+		t.Fatalf("get created JobSet: %v", err)
 	}
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &rt); err != nil {
-		t.Fatalf("get replaced TrainingRuntime: %v", err)
-	}
-	if rt.Annotations[runtimeSpecHashAnnotation] == initialHash {
-		t.Fatalf("replaced TrainingRuntime hash did not change: %q", initialHash)
-	}
-	podSpec := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	podSpec := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
 	if podSpec.NodeSelector[render.HostnameLabel] != pinnedHost || podSpec.Containers[0].Resources.Requests.Cpu().String() != "2" {
-		t.Fatalf("replaced TrainingRuntime missing defaultInstanceType shape: sel=%v req=%v",
+		t.Fatalf("created JobSet missing defaultInstanceType shape: sel=%v req=%v",
 			podSpec.NodeSelector, podSpec.Containers[0].Resources.Requests)
 	}
 	got = getTask(t, c, tk.Name)

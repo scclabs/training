@@ -25,7 +25,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
@@ -33,35 +32,28 @@ import (
 	"github.com/scclabs/training/internal/render"
 )
 
-// foreignTrainJob returns the round's TrainJob controlled by some other
+// foreignJobSet returns the round's JobSet controlled by some other
 // TrainTask with the same name, e.g. one left behind by a deleted predecessor.
-func foreignTrainJob(tk *trainingv1alpha1.TrainTask) *trainerv1alpha1.TrainJob {
-	// Keyed on purpose: govet's composites check wants field names for foreign
-	// types, while embedlit would drop the keys of the embedded TypeMeta/ObjectMeta.
-	return &trainerv1alpha1.TrainJob{ //nolint:modernize // see above
-		TypeMeta: metav1.TypeMeta{},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      render.Names(tk.Name, render.Round{RunID: tk.Status.RunID, Round: tk.Status.Round}),
-			Namespace: tk.Namespace,
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: trainingv1alpha1.GroupVersion.String(),
-				Kind:       testTrainTaskKind,
-				Name:       tk.Name,
-				UID:        types.UID("uid-old-" + tk.Name),
-				Controller: new(true),
-			}},
-		},
-		Spec:   trainerv1alpha1.TrainJobSpec{},
-		Status: trainerv1alpha1.TrainJobStatus{},
+func foreignJobSet(tk *trainingv1alpha1.TrainTask) *jobsetv1alpha2.JobSet {
+	return &jobsetv1alpha2.JobSet{
+		Name:      render.Names(tk.Name, render.Round{RunID: tk.Status.RunID, Round: tk.Status.Round}),
+		Namespace: tk.Namespace,
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: trainingv1alpha1.GroupVersion.String(),
+			Kind:       testTrainTaskKind,
+			Name:       tk.Name,
+			UID:        types.UID("uid-old-" + tk.Name),
+			Controller: new(true),
+		}},
 	}
 }
 
-// A same-named TrainJob owned by a deleted predecessor is not this round's
+// A same-named JobSet owned by a deleted predecessor is not this round's
 // object: it must not be observed, and its later removal is not a preemption.
-func TestForeignTrainJobIsNotPreemption(t *testing.T) {
+func TestForeignJobSetIsNotPreemption(t *testing.T) {
 	tk := task("reuse", 1, 0)
 	tk.Status.StartedRound = 2
-	stale := foreignTrainJob(tk)
+	stale := foreignJobSet(tk)
 	r, c := newReconciler(t, tk, stale)
 
 	reconcileOnce(t, r, tk.Name)
@@ -74,19 +66,19 @@ func TestForeignTrainJobIsNotPreemption(t *testing.T) {
 		t.Fatalf("phase = %q, want the task not to recover from a foreign object", got.Status.Phase)
 	}
 	// The stale object is dropped so the next reconcile can create our own.
-	var tj trainerv1alpha1.TrainJob
-	err := c.Get(t.Context(), client.ObjectKeyFromObject(stale), &tj)
+	var js jobsetv1alpha2.JobSet
+	err := c.Get(t.Context(), client.ObjectKeyFromObject(stale), &js)
 	if err == nil {
-		t.Fatalf("foreign TrainJob %s still exists, want it deleted", stale.Name)
+		t.Fatalf("foreign JobSet %s still exists, want it deleted", stale.Name)
 	}
 }
 
 // A foreign object that is still terminating is left alone; the reconcile
 // waits instead of deleting or adopting it.
-func TestTerminatingForeignTrainJobIsWaitedFor(t *testing.T) {
+func TestTerminatingForeignJobSetIsWaitedFor(t *testing.T) {
 	tk := task("waiting", 1, 0)
 	tk.Status.StartedRound = 2
-	stale := foreignTrainJob(tk)
+	stale := foreignJobSet(tk)
 	stale.Finalizers = []string{"test/block"}
 	now := metav1.NewTime(time.Now())
 	stale.DeletionTimestamp = &now
@@ -101,88 +93,9 @@ func TestTerminatingForeignTrainJobIsWaitedFor(t *testing.T) {
 	if res.RequeueAfter <= 0 {
 		t.Fatalf("RequeueAfter = %v, want a positive wait for the object to go", res.RequeueAfter)
 	}
-	var tj trainerv1alpha1.TrainJob
-	if err := c.Get(t.Context(), client.ObjectKeyFromObject(stale), &tj); err != nil {
-		t.Fatalf("terminating TrainJob was removed early: %v", err)
-	}
-}
-
-// foreignJobSet returns the round's JobSet whose controller owner is a TrainJob
-// with the given name and UID.
-func foreignJobSet(tk *trainingv1alpha1.TrainTask, ownerName string, ownerUID types.UID) *jobsetv1alpha2.JobSet {
-	// Keyed for the same reason as foreignTrainJob.
-	return &jobsetv1alpha2.JobSet{ //nolint:modernize // embedded fields keep their keys
-		TypeMeta: metav1.TypeMeta{},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      render.Names(tk.Name, render.Round{RunID: tk.Status.RunID, Round: tk.Status.Round}),
-			Namespace: tk.Namespace,
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: trainerv1alpha1.GroupVersion.String(),
-				Kind:       "TrainJob",
-				Name:       ownerName,
-				UID:        ownerUID,
-				Controller: new(true),
-			}},
-		},
-		Spec:   jobsetv1alpha2.JobSetSpec{},
-		Status: jobsetv1alpha2.JobSetStatus{},
-	}
-}
-
-// A leftover JobSet under the round's name, whose TrainJob is gone, blocks the
-// start: Trainer would not be able to create its own and would later drop the
-// round.
-func TestOrphanJobSetBlocksStart(t *testing.T) {
-	tk := task("orphan-js", 1, 0)
-	tk.Status.Round = 1
-	tk.Status.StartedRound = 0
-	roundName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
-	stale := foreignJobSet(tk, roundName, types.UID("uid-dead"))
-	r, c := newReconciler(t, tk, stale)
-
-	res := reconcileOnce(t, r, tk.Name)
-
-	got := getTask(t, c, tk.Name)
-	if got.Status.StartedRound != 0 || got.Status.PreemptionCount != 0 {
-		t.Fatalf("startedRound=%d preemptionCount=%d, want 0/0", got.Status.StartedRound, got.Status.PreemptionCount)
-	}
-	if res.RequeueAfter <= 0 {
-		t.Fatalf("RequeueAfter = %v, want a positive wait for the leftover", res.RequeueAfter)
-	}
-	var tjs trainerv1alpha1.TrainJobList
-	if err := c.List(t.Context(), &tjs); err != nil {
-		t.Fatalf("list trainjobs: %v", err)
-	}
-	for _, tj := range tjs.Items {
-		if tj.Name == roundName && metav1.IsControlledBy(&tj, got) {
-			t.Fatalf("TrainJob %s was created while its JobSet was a leftover", tj.Name)
-		}
-	}
-}
-
-// A leftover TrainingRuntime under the round's name blocks the start as well;
-// startRound would otherwise return an error on every retry.
-func TestOrphanRuntimeBlocksStart(t *testing.T) {
-	tk := task("orphan-rt", 1, 0)
-	tk.Status.Round = 1
-	tk.Status.StartedRound = 0
-	stale := &trainerv1alpha1.TrainingRuntime{}
-	stale.Name = render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
-	stale.Namespace = tk.Namespace
-	stale.OwnerReferences = []metav1.OwnerReference{{
-		APIVersion: trainingv1alpha1.GroupVersion.String(), Kind: testTrainTaskKind,
-		Name: tk.Name, UID: types.UID("uid-dead"), Controller: new(true),
-	}}
-	r, c := newReconciler(t, tk, stale)
-
-	res := reconcileOnce(t, r, tk.Name)
-
-	got := getTask(t, c, tk.Name)
-	if got.Status.StartedRound != 0 || got.Status.PreemptionCount != 0 {
-		t.Fatalf("startedRound=%d preemptionCount=%d, want 0/0", got.Status.StartedRound, got.Status.PreemptionCount)
-	}
-	if res.RequeueAfter <= 0 {
-		t.Fatalf("RequeueAfter = %v, want a positive wait for the leftover", res.RequeueAfter)
+	var js jobsetv1alpha2.JobSet
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(stale), &js); err != nil {
+		t.Fatalf("terminating JobSet was removed early: %v", err)
 	}
 }
 
@@ -217,12 +130,9 @@ func TestLeftoverPodDoesNotPreempt(t *testing.T) {
 	tk := task("stale-pod", 1, 0)
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
-	own := foreignTrainJob(tk)
+	own := foreignJobSet(tk)
 	own.OwnerReferences[0].UID = tk.UID
-	own.UID = types.UID("uid-job-current")
-
-	js := foreignJobSet(tk, own.Name, own.UID)
-	js.UID = types.UID("js-current")
+	own.UID = types.UID("js-current")
 
 	pod := workerPod(tk.Name, 1, "gn-a")
 	pod.Labels["jobset.sigs.k8s.io/jobset-uid"] = "js-current"
@@ -237,21 +147,15 @@ func TestLeftoverPodDoesNotPreempt(t *testing.T) {
 	stale.Finalizers = []string{testHoldFinalizer}
 	stale.Status.Phase = corev1.PodSucceeded
 
-	r, c := newReconciler(t, tk, own, js, gpuNode("gn-a", 0), pod, stale)
-	gotTJ := &trainerv1alpha1.TrainJob{}
-	if err := c.Get(t.Context(), client.ObjectKeyFromObject(own), gotTJ); err != nil {
-		t.Fatal(err)
-	}
+	r, c := newReconciler(t, tk, own, gpuNode("gn-a", 0), pod, stale)
 	round := render.Round{RunID: 1, Round: 1}
-	jsUID, err := r.roundBackend().ResolveJobSetUID(t.Context(), tk, roundHandle{uid: gotTJ.UID}, round)
+	pods, err := r.roundPods(t.Context(), tk, own.UID, round)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pods, err := r.roundPods(t.Context(), tk, jsUID, round)
-	if err != nil {
-		t.Fatal(err)
+	if len(pods) != 1 {
+		t.Fatalf("roundPods = %d, want 1", len(pods))
 	}
-	t.Logf("uid=%q jobsetOwner=%q pods=%d", gotTJ.UID, js.OwnerReferences[0].UID, len(pods))
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -263,14 +167,13 @@ func TestLeftoverPodDoesNotPreempt(t *testing.T) {
 		t.Fatalf("round = %d, want 1 (phase=%s reason=%s restart=%d)", got.Status.Round,
 			got.Status.Phase, got.Status.Reason, got.Status.RestartCount)
 	}
-
 }
 
-// The round's own TrainJob (matching UID) is observed as before.
-func TestOwnedTrainJobIsObserved(t *testing.T) {
+// The round's own JobSet (matching UID) is observed as before.
+func TestOwnedJobSetIsObserved(t *testing.T) {
 	tk := task("owned", 1, 0)
 	tk.Status.StartedRound = 2
-	own := foreignTrainJob(tk)
+	own := foreignJobSet(tk)
 	own.OwnerReferences[0].UID = tk.UID
 	r, c := newReconciler(t, tk, own)
 
@@ -283,8 +186,8 @@ func TestOwnedTrainJobIsObserved(t *testing.T) {
 	if got.Status.Round != 2 {
 		t.Fatalf("round = %d, want 2: an owned round must not be restarted", got.Status.Round)
 	}
-	var tj trainerv1alpha1.TrainJob
-	if err := c.Get(t.Context(), client.ObjectKeyFromObject(own), &tj); err != nil {
-		t.Fatalf("owned TrainJob was removed: %v", err)
+	var js jobsetv1alpha2.JobSet
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(own), &js); err != nil {
+		t.Fatalf("owned JobSet was removed: %v", err)
 	}
 }

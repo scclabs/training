@@ -43,53 +43,36 @@ func TestValidateNewFieldsAndImmutability(t *testing.T) {
 			PodAnnotations: map[string]string{
 				"prometheus.io/scrape": "true",
 			},
-			DatasetMounts: []trainingv1alpha1.DatasetMountSpec{{
-				Name:             "ds1",
-				URI:              "s3://bucket/path",
-				VolumeAttributes: map[string]string{"bucketName": "bucket"},
+			Volumes: []trainingv1alpha1.TrainTaskVolume{{
+				Name:                  "data",
+				MountPath:             testDataMount,
+				ReadOnly:              true,
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "team-data"},
 			}},
 		},
 	}
-	opts := Options{
-		AllowedDatasetSchemes:   []string{"s3"},
-		RequireDatasetCSIDriver: true,
-		DatasetCSIDriver:        "s3.csi.aws.com",
-	}
+	opts := Options{}
 
 	if errs := ValidateTrainTaskCreate(base, opts); len(errs) != 0 {
 		t.Fatalf("expected valid spec, got %v", errs)
 	}
 
-	// Bad ephemeralStorage.
 	badEph := base.DeepCopy()
 	badEph.Spec.Resources.EphemeralStorage = "-5Gi"
 	if errs := ValidateTrainTaskSpec(&badEph.Spec, field.NewPath("spec"), opts); len(errs) == 0 {
 		t.Fatal("expected error for negative ephemeralStorage")
 	}
 
-	// Bad imagePullPolicy.
 	badPull := base.DeepCopy()
 	badPull.Spec.ImagePullPolicy = corev1.PullPolicy("Invalid")
 	if errs := ValidateTrainTaskSpec(&badPull.Spec, field.NewPath("spec"), opts); len(errs) == 0 {
 		t.Fatal("expected error for invalid imagePullPolicy")
 	}
 
-	// Reserved podAnnotations prefix rejected.
 	badAnn := base.DeepCopy()
 	badAnn.Spec.PodAnnotations = map[string]string{"kueue.x-k8s.io/foo": "bar"}
 	if errs := ValidateTrainTaskSpec(&badAnn.Spec, field.NewPath("spec"), opts); len(errs) == 0 {
 		t.Fatal("expected error for reserved kueue.x-k8s.io/ podAnnotation")
-	}
-
-	// VolumeAttributes rejected on PVC datasetMount.
-	badDS := base.DeepCopy()
-	badDS.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{{
-		Name:             "pvc-ds",
-		ClaimName:        "my-pvc",
-		VolumeAttributes: map[string]string{"a": "b"},
-	}}
-	if errs := ValidateTrainTaskSpec(&badDS.Spec, field.NewPath("spec"), opts); len(errs) == 0 {
-		t.Fatal("expected error for volumeAttributes on claimName datasetMount")
 	}
 
 	// Frozen within same runID.
@@ -102,5 +85,10 @@ func TestValidateNewFieldsAndImmutability(t *testing.T) {
 	mutAnn.Spec.PodAnnotations = map[string]string{"prometheus.io/scrape": "false"}
 	if errs := ValidateTrainTaskUpdate(base, mutAnn, opts); len(errs) == 0 {
 		t.Fatal("expected immutability error changing podAnnotations in same runID")
+	}
+	mutVol := base.DeepCopy()
+	mutVol.Spec.Volumes[0].MountPath = "/data2"
+	if errs := ValidateTrainTaskUpdate(base, mutVol, opts); len(errs) == 0 {
+		t.Fatal("expected immutability error changing volumes in same runID")
 	}
 }

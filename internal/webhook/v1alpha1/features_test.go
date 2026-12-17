@@ -51,30 +51,33 @@ func TestWebhookNewFeatureValidations(t *testing.T) {
 		t.Fatalf("expected error when both topology.required and preferred are set")
 	}
 
-	// 2. Checkpoint dir must sit under a writable sharedStorage mount.
+	// 2. Checkpoint dir must sit under a writable PVC volume mount.
 	t2 := baseValidTask()
-	t2.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
-		{ClaimName: "ro-data", MountPath: testMount, ReadOnly: true},
+	t2.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{
+			Name:                  testVolData,
+			MountPath:             testMount,
+			ReadOnly:              true,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ro-data"},
+		},
 	}
 	t2.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: testMount + "/ckpt"}
 	if _, err := w.ValidateCreate(ctx, t2); err == nil {
 		t.Fatalf("expected error when checkpoint.dir is under readOnly storage")
 	}
-	t2.Spec.SharedStorage[0].ReadOnly = false
+	t2.Spec.Volumes[0].ReadOnly = false
 	if _, err := w.ValidateCreate(ctx, t2); err != nil {
 		t.Fatalf("expected valid writable checkpoint.dir, got %v", err)
 	}
 
-	// 3. Cross-type mount overlap rejected (configMounts vs scratchMounts).
+	// 3. Cross-source mount overlap rejected (configMap vs emptyDir).
 	t3 := baseValidTask()
-	t3.Spec.ConfigMounts = []trainingv1alpha1.ConfigMount{
-		{ConfigMapName: "cm", MountPath: "/opt/cfg"},
-	}
-	t3.Spec.ScratchMounts = []trainingv1alpha1.ScratchMount{
-		{MountPath: "/opt/cfg/sub"},
+	t3.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{Name: "cfg", MountPath: "/opt/cfg", ConfigMap: &corev1.ConfigMapVolumeSource{Name: "cm"}},
+		{Name: "scratch", MountPath: "/opt/cfg/sub", EmptyDir: &corev1.EmptyDirVolumeSource{}},
 	}
 	if _, err := w.ValidateCreate(ctx, t3); err == nil {
-		t.Fatalf("expected overlap rejection between configMounts and scratchMounts")
+		t.Fatalf("expected overlap rejection between configMap and emptyDir volumes")
 	}
 
 	// 4. Custom serviceAccountName blocked unless enabled.

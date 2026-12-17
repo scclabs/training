@@ -19,13 +19,20 @@ package validation
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/pkg/naming"
+)
+
+var (
+	reservedVolumeNames = []string{"dshm", "shm"}
+	forbiddenMountPaths = []string{naming.PlatformShmPath, "/proc", "/sys", "/dev"}
 )
 
 type mountPathTracker struct {
@@ -33,17 +40,27 @@ type mountPathTracker struct {
 	errs  field.ErrorList
 }
 
-func (m *mountPathTracker) check(idx *field.Path, rawPath string) {
+func (m *mountPathTracker) check(idx *field.Path, rawPath string, requireNormalized bool) {
 	if err := naming.ValidateMountPath(rawPath); err != nil {
 		m.errs = append(m.errs, field.Invalid(idx, rawPath, err.Error()))
 		return
 	}
-	if naming.PathOverlaps(rawPath, naming.PlatformShmPath) {
-		m.errs = append(m.errs, field.Invalid(idx, rawPath,
-			"cannot mount over platform shared memory /dev/shm"))
-		return
+	if requireNormalized {
+		if strings.HasSuffix(rawPath, "/") || strings.Contains(rawPath, "//") ||
+			slices.Contains(strings.Split(rawPath, "/"), ".") {
+			m.errs = append(m.errs, field.Invalid(idx, rawPath,
+				"mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"))
+			return
+		}
 	}
 	cleaned := path.Clean(rawPath)
+	for _, forbidden := range forbiddenMountPaths {
+		if naming.PathOverlaps(cleaned, forbidden) {
+			m.errs = append(m.errs, field.Invalid(idx, rawPath,
+				fmt.Sprintf("cannot mount over reserved path %s", forbidden)))
+			return
+		}
+	}
 	for _, prev := range m.taken {
 		if naming.PathOverlaps(cleaned, prev) {
 			m.errs = append(m.errs, field.Invalid(idx, rawPath, fmt.Sprintf("overlaps with %s", prev)))
@@ -52,130 +69,137 @@ func (m *mountPathTracker) check(idx *field.Path, rawPath string) {
 	m.taken = append(m.taken, cleaned)
 }
 
-// ValidateAllMounts validates every mount kind on spec and checks cross-type path overlaps.
+// ValidateAllMounts validates spec.volumes and spec.modelMounts and checks cross-type path overlaps.
 func ValidateAllMounts(
 	root *field.Path,
 	spec *trainingv1alpha1.TrainTaskSpec,
 	opts Options,
 ) field.ErrorList {
-	total := len(spec.SharedStorage) + len(spec.DatasetMounts) + len(spec.ModelMounts) +
-		len(spec.ConfigMounts) + len(spec.ScratchMounts)
-	tracker := &mountPathTracker{taken: make([]string, 0, total)}
-	validateSharedStorageMounts(root.Child("sharedStorage"), spec.SharedStorage, tracker)
-	validateDatasetMounts(root.Child("datasetMounts"), spec.DatasetMounts, tracker, opts)
+	tracker := &mountPathTracker{taken: make([]string, 0, len(spec.Volumes)+len(spec.ModelMounts))}
+	validateVolumes(root.Child("volumes"), spec.Volumes, tracker)
 	if !opts.SkipModelMountPaths {
 		validateModelMounts(root.Child("modelMounts"), spec.ModelMounts, tracker)
 	}
-	validateConfigMounts(root.Child("configMounts"), spec.ConfigMounts, tracker)
-	validateScratchMounts(root.Child("scratchMounts"), spec.ScratchMounts, tracker)
 	return tracker.errs
 }
 
-// CollectNonModelMountPaths returns cleaned mount paths for all mount types except modelMounts.
+// CollectNonModelMountPaths returns cleaned mount paths for all volumes except modelMounts.
 func CollectNonModelMountPaths(spec *trainingv1alpha1.TrainTaskSpec) []string {
-	total := len(spec.SharedStorage) + len(spec.DatasetMounts) + len(spec.ConfigMounts) + len(spec.ScratchMounts)
-	paths := make([]string, 0, total)
-	for _, m := range spec.SharedStorage {
-		paths = append(paths, path.Clean(m.MountPath))
-	}
-	for _, m := range spec.DatasetMounts {
-		mp := strings.TrimSpace(m.MountPath)
-		if mp == "" {
-			mp = "/datasets/" + m.Name
-		}
-		paths = append(paths, path.Clean(mp))
-	}
-	for _, m := range spec.ConfigMounts {
-		paths = append(paths, path.Clean(m.MountPath))
-	}
-	for _, m := range spec.ScratchMounts {
-		paths = append(paths, path.Clean(m.MountPath))
+	paths := make([]string, 0, len(spec.Volumes))
+	for _, v := range spec.Volumes {
+		paths = append(paths, path.Clean(v.MountPath))
 	}
 	return paths
 }
 
-func validateSharedStorageMounts(
-	storagePath *field.Path,
-	storage []trainingv1alpha1.StorageMount,
+func validateVolumes(
+	volPath *field.Path,
+	volumes []trainingv1alpha1.TrainTaskVolume,
 	t *mountPathTracker,
 ) {
-	for i, m := range storage {
-		if strings.TrimSpace(m.ClaimName) == "" {
-			t.errs = append(t.errs, field.Required(storagePath.Index(i).Child("claimName"),
-				"claimName is required"))
+	seenName := make(map[string]bool, len(volumes))
+	for i := range volumes {
+		v := &volumes[i]
+		vp := volPath.Index(i)
+
+		if errs := k8svalidation.IsDNS1123Label(v.Name); len(errs) > 0 {
+			t.errs = append(t.errs, field.Invalid(vp.Child("name"), v.Name, strings.Join(errs, "; ")))
+		} else if slices.Contains(reservedVolumeNames, v.Name) {
+			t.errs = append(t.errs, field.Forbidden(vp.Child("name"),
+				"volumes[].name uses a reserved operator volume name"))
+		} else if seenName[v.Name] {
+			t.errs = append(t.errs, field.Duplicate(vp.Child("name"), v.Name))
 		}
-		if err := naming.ValidateSubPath(m.SubPath); err != nil {
-			t.errs = append(t.errs, field.Invalid(storagePath.Index(i).Child("subPath"), m.SubPath, err.Error()))
+		seenName[v.Name] = true
+
+		if err := validateVolumeSubPath(v.SubPath); err != nil {
+			t.errs = append(t.errs, field.Invalid(vp.Child("subPath"), v.SubPath, err.Error()))
 		}
-		t.check(storagePath.Index(i).Child("mountPath"), m.MountPath)
+		t.check(vp.Child("mountPath"), v.MountPath, true)
+
+		sources := 0
+		if v.PersistentVolumeClaim != nil {
+			sources++
+		}
+		if v.Secret != nil {
+			sources++
+		}
+		if v.ConfigMap != nil {
+			sources++
+		}
+		if v.EmptyDir != nil {
+			sources++
+		}
+		if sources != 1 {
+			t.errs = append(t.errs, field.Invalid(vp, "",
+				"must specify exactly one of persistentVolumeClaim, secret, configMap, or emptyDir"))
+			continue
+		}
+
+		switch {
+		case v.PersistentVolumeClaim != nil:
+			if err := naming.ValidateResourceName(v.PersistentVolumeClaim.ClaimName); err != nil {
+				t.errs = append(t.errs, field.Invalid(vp.Child("persistentVolumeClaim", "claimName"),
+					v.PersistentVolumeClaim.ClaimName, err.Error()))
+			}
+		case v.Secret != nil:
+			if err := naming.ValidateResourceName(v.Secret.SecretName); err != nil {
+				t.errs = append(t.errs, field.Invalid(vp.Child("secret", "secretName"),
+					v.Secret.SecretName, err.Error()))
+			}
+			validateModeAndItems(vp.Child("secret"), v.Secret.DefaultMode, v.Secret.Items, t)
+		case v.ConfigMap != nil:
+			if err := naming.ValidateResourceName(v.ConfigMap.Name); err != nil {
+				t.errs = append(t.errs, field.Invalid(vp.Child("configMap", "name"),
+					v.ConfigMap.Name, err.Error()))
+			}
+			validateModeAndItems(vp.Child("configMap"), v.ConfigMap.DefaultMode, v.ConfigMap.Items, t)
+		case v.EmptyDir != nil:
+			ed := v.EmptyDir
+			if ed.Medium != "" && ed.Medium != corev1.StorageMediumMemory {
+				t.errs = append(t.errs, field.Invalid(vp.Child("emptyDir", "medium"), ed.Medium,
+					"medium must be empty or Memory (HugePages is forbidden)"))
+			}
+			if ed.Medium == corev1.StorageMediumMemory && (ed.SizeLimit == nil || ed.SizeLimit.Sign() <= 0) {
+				t.errs = append(t.errs, field.Required(vp.Child("emptyDir", "sizeLimit"),
+					"sizeLimit is required when medium is Memory"))
+			} else if ed.SizeLimit != nil && ed.SizeLimit.Sign() <= 0 {
+				t.errs = append(t.errs, field.Invalid(vp.Child("emptyDir", "sizeLimit"),
+					ed.SizeLimit.String(), "sizeLimit must be greater than zero"))
+			}
+		}
 	}
 }
 
-func validateDatasetMounts(
-	datasetPath *field.Path,
-	datasets []trainingv1alpha1.DatasetMountSpec,
+func validateVolumeSubPath(subPath string) error {
+	if subPath == "" {
+		return nil
+	}
+	if err := naming.ValidateSubPath(subPath); err != nil {
+		return err
+	}
+	if strings.HasSuffix(subPath, "/") || strings.Contains(subPath, "//") ||
+		slices.Contains(strings.Split(subPath, "/"), ".") {
+		return fmt.Errorf("subPath %q must be a clean relative path without trailing '/', '//', '.' or '..'", subPath)
+	}
+	return nil
+}
+
+func validateModeAndItems(
+	p *field.Path,
+	defaultMode *int32,
+	items []corev1.KeyToPath,
 	t *mountPathTracker,
-	opts Options,
 ) {
-	seenDataset := make(map[string]bool, len(datasets))
-	for i, ds := range datasets {
-		dp := datasetPath.Index(i)
-		if err := naming.ValidateResourceName(ds.Name); err != nil {
-			t.errs = append(t.errs, field.Invalid(dp.Child("name"), ds.Name, err.Error()))
-		} else if seenDataset[ds.Name] {
-			t.errs = append(t.errs, field.Duplicate(dp.Child("name"), ds.Name))
+	if defaultMode != nil && (*defaultMode < 0 || *defaultMode > 0o777) {
+		t.errs = append(t.errs, field.Invalid(p.Child("defaultMode"), *defaultMode,
+			"defaultMode must be between 0 and 0777"))
+	}
+	for ji, item := range items {
+		if err := naming.ValidateRelativeKeyPath(item.Path); err != nil {
+			t.errs = append(t.errs, field.Invalid(p.Child("items").Index(ji).Child("path"),
+				item.Path, err.Error()))
 		}
-		seenDataset[ds.Name] = true
-		hasURI := strings.TrimSpace(ds.URI) != ""
-		hasClaim := strings.TrimSpace(ds.ClaimName) != ""
-		switch {
-		case !hasURI && !hasClaim:
-			t.errs = append(t.errs, field.Required(dp, "must set either uri or claimName"))
-		case hasURI && hasClaim:
-			t.errs = append(t.errs, field.Invalid(dp, "", "cannot set both uri and claimName"))
-		case hasURI:
-			if opts.RequireDatasetCSIDriver && strings.TrimSpace(opts.DatasetCSIDriver) == "" {
-				t.errs = append(t.errs, field.Forbidden(dp.Child("uri"),
-					"CSI dataset URI mounts require operator --dataset-csi-driver configuration"))
-			}
-			if err := naming.ValidateDatasetURI(ds.URI, opts.AllowedDatasetSchemes); err != nil {
-				t.errs = append(t.errs, field.Invalid(dp.Child("uri"), ds.URI, err.Error()))
-			}
-		case hasClaim:
-			if err := naming.ValidateResourceName(ds.ClaimName); err != nil {
-				t.errs = append(t.errs, field.Invalid(dp.Child("claimName"), ds.ClaimName, err.Error()))
-			}
-			if len(ds.VolumeAttributes) > 0 {
-				t.errs = append(t.errs, field.Invalid(dp.Child("volumeAttributes"), "",
-					"volumeAttributes can only be set with uri CSI mounts"))
-			}
-		}
-		if len(ds.VolumeAttributes) > 16 {
-			t.errs = append(t.errs, field.TooMany(dp.Child("volumeAttributes"), len(ds.VolumeAttributes), 16))
-		}
-		for k, v := range ds.VolumeAttributes {
-			if strings.TrimSpace(k) == "" || strings.ContainsRune(k, '\x00') {
-				t.errs = append(t.errs, field.Invalid(dp.Child("volumeAttributes").Key(k), k,
-					"attribute key must be non-empty without NUL bytes"))
-			}
-			if strings.ContainsRune(v, '\x00') {
-				t.errs = append(t.errs, field.Invalid(dp.Child("volumeAttributes").Key(k), "",
-					"attribute value must not contain NUL bytes"))
-			}
-		}
-		if ds.SecretRef != "" {
-			if err := naming.ValidateResourceName(ds.SecretRef); err != nil {
-				t.errs = append(t.errs, field.Invalid(dp.Child("secretRef"), ds.SecretRef, err.Error()))
-			}
-		}
-		if err := naming.ValidateSubPath(ds.SubPath); err != nil {
-			t.errs = append(t.errs, field.Invalid(dp.Child("subPath"), ds.SubPath, err.Error()))
-		}
-		mp := strings.TrimSpace(ds.MountPath)
-		if mp == "" {
-			mp = "/datasets/" + ds.Name
-		}
-		t.check(dp.Child("mountPath"), mp)
 	}
 }
 
@@ -200,69 +224,14 @@ func validateModelMounts(
 		if mp == "" {
 			mp = "/models/" + m.ModelCache
 		}
-		t.check(modelPath.Index(i).Child("mountPath"), mp)
-	}
-}
-
-func validateConfigMounts(
-	configPath *field.Path,
-	configs []trainingv1alpha1.ConfigMount,
-	t *mountPathTracker,
-) {
-	for i, m := range configs {
-		cp := configPath.Index(i)
-		hasCM := strings.TrimSpace(m.ConfigMapName) != ""
-		hasSec := strings.TrimSpace(m.SecretName) != ""
-		switch {
-		case !hasCM && !hasSec:
-			t.errs = append(t.errs, field.Required(cp, "must set either configMapName or secretName"))
-		case hasCM && hasSec:
-			t.errs = append(t.errs, field.Invalid(cp, "", "cannot set both configMapName and secretName"))
-		case hasCM:
-			if err := naming.ValidateResourceName(m.ConfigMapName); err != nil {
-				t.errs = append(t.errs, field.Invalid(cp.Child("configMapName"), m.ConfigMapName, err.Error()))
-			}
-		case hasSec:
-			if err := naming.ValidateResourceName(m.SecretName); err != nil {
-				t.errs = append(t.errs, field.Invalid(cp.Child("secretName"), m.SecretName, err.Error()))
-			}
-		}
-		if m.DefaultMode != nil && (*m.DefaultMode < 0 || *m.DefaultMode > 0o777) {
-			t.errs = append(t.errs, field.Invalid(cp.Child("defaultMode"), *m.DefaultMode,
-				"defaultMode must be between 0 and 0777"))
-		}
-		for ji, item := range m.Items {
-			if err := naming.ValidateRelativeKeyPath(item.Path); err != nil {
-				t.errs = append(t.errs, field.Invalid(cp.Child("items").Index(ji).Child("path"),
-					item.Path, err.Error()))
-			}
-		}
-		t.check(cp.Child("mountPath"), m.MountPath)
-	}
-}
-
-func validateScratchMounts(
-	scratchPath *field.Path,
-	scratches []trainingv1alpha1.ScratchMount,
-	t *mountPathTracker,
-) {
-	for i, m := range scratches {
-		if m.Medium != "" && m.Medium != corev1.StorageMediumMemory {
-			t.errs = append(t.errs, field.Invalid(scratchPath.Index(i).Child("medium"), m.Medium,
-				"medium must be empty or Memory"))
-		}
-		if m.SizeLimit != nil && m.SizeLimit.Sign() <= 0 {
-			t.errs = append(t.errs, field.Invalid(scratchPath.Index(i).Child("sizeLimit"), m.SizeLimit.String(),
-				"sizeLimit must be greater than zero"))
-		}
-		t.check(scratchPath.Index(i).Child("mountPath"), m.MountPath)
+		t.check(modelPath.Index(i).Child("mountPath"), mp, false)
 	}
 }
 
 func validateCheckpoint(
 	p *field.Path,
 	ckpt *trainingv1alpha1.CheckpointSpec,
-	storage []trainingv1alpha1.StorageMount,
+	volumes []trainingv1alpha1.TrainTaskVolume,
 ) field.ErrorList {
 	if ckpt == nil {
 		return nil
@@ -279,18 +248,19 @@ func validateCheckpoint(
 		errs = append(errs, field.Invalid(p.Child("preStopCommand"), "", "must not contain NUL bytes"))
 	}
 	covered := false
-	for _, s := range storage {
-		if s.ReadOnly {
+	for i := range volumes {
+		v := &volumes[i]
+		if v.PersistentVolumeClaim == nil || v.ReadOnly || v.PersistentVolumeClaim.ReadOnly {
 			continue
 		}
-		if naming.ValidateMountPath(s.MountPath) == nil && naming.IsSubPath(s.MountPath, ckpt.Dir) {
+		if naming.ValidateMountPath(v.MountPath) == nil && naming.IsSubPath(v.MountPath, ckpt.Dir) {
 			covered = true
 			break
 		}
 	}
 	if !covered {
 		errs = append(errs, field.Invalid(dp, ckpt.Dir,
-			"checkpoint.dir must reside under a writable spec.sharedStorage mountPath"))
+			"checkpoint.dir must reside under a writable persistentVolumeClaim in spec.volumes"))
 	}
 	return errs
 }

@@ -35,8 +35,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime/pkg/reconcile"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
-
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/adapters/modelhub"
 	"github.com/scclabs/training/internal/adapters/nodehealth"
@@ -50,7 +48,6 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
-	utilruntime.Must(trainerv1alpha1.AddToScheme(s))
 	// External adapter CRDs are registered as unstructured for unit tests.
 	s.AddKnownTypeWithName(workspace.InstanceTypeGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(
@@ -74,7 +71,7 @@ const trainTaskResource = "traintasks"
 
 var fixedNow = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 
-// ownRoundJobs stamps a controller reference on every TrainJob that a test did
+// ownRoundJobs stamps a controller reference on every JobSet that a test did
 // not give one, so it reads as the current task's own round object. A test that
 // wants a leftover object from another TrainTask sets OwnerReferences itself.
 func ownRoundJobs(objs []client.Object) {
@@ -89,20 +86,20 @@ func ownRoundJobs(objs []client.Object) {
 		return
 	}
 	for _, o := range objs {
-		tj, ok := o.(*trainerv1alpha1.TrainJob)
-		if !ok || len(tj.OwnerReferences) > 0 {
+		js, ok := o.(*jobsetv1alpha2.JobSet)
+		if !ok || len(js.OwnerReferences) > 0 {
 			continue
 		}
-		if tj.Name == "" {
-			tj.Name = render.Names(owner.Name, render.Round{RunID: owner.Status.RunID, Round: owner.Status.Round})
+		if js.Name == "" {
+			js.Name = render.Names(owner.Name, render.Round{RunID: owner.Status.RunID, Round: owner.Status.Round})
 		}
-		if tj.Namespace == "" {
-			tj.Namespace = owner.Namespace
+		if js.Namespace == "" {
+			js.Namespace = owner.Namespace
 		}
-		if tj.UID == "" {
-			tj.UID = types.UID("uid-job-" + tj.Name)
+		if js.UID == "" {
+			js.UID = types.UID("uid-job-" + js.Name)
 		}
-		tj.OwnerReferences = []metav1.OwnerReference{{
+		js.OwnerReferences = []metav1.OwnerReference{{
 			APIVersion: trainingv1alpha1.GroupVersion.String(), Kind: testTrainTaskKind,
 			Name: owner.Name, UID: owner.UID, Controller: new(true),
 		}}
@@ -111,13 +108,11 @@ func ownRoundJobs(objs []client.Object) {
 
 func withControllerIndexes(b *fake.ClientBuilder) *fake.ClientBuilder {
 	return b.
-		WithIndex(&trainingv1alpha1.TrainTask{}, WorkerNodeIndexField, ExtractActiveWorkerNodes).
 		WithIndex(&trainingv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef).
 		WithIndex(&trainingv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs).
 		WithIndex(&corev1.Pod{}, PodTaskRoundIndexField, ExtractPodTaskRound).
+		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, ExtractPodNodeName).
 		WithIndex(&corev1.Service{}, TaskLabelIndexField, ExtractTaskLabel).
-		WithIndex(&trainerv1alpha1.TrainJob{}, TaskLabelIndexField, ExtractTaskLabel).
-		WithIndex(&trainerv1alpha1.TrainingRuntime{}, TaskLabelIndexField, ExtractTaskLabel).
 		WithIndex(&jobsetv1alpha2.JobSet{}, TaskLabelIndexField, ExtractTaskLabel).
 		WithIndex(&batchv1.Job{}, JobSetNameIndexField, ExtractJobSetName)
 }
@@ -181,10 +176,9 @@ func task(name string, workers, gpus int32) *trainingv1alpha1.TrainTask {
 			RunID:          1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
-			RunID:   1,
-			Round:   2,
-			Phase:   trainingv1alpha1.PhaseRunning,
-			Workers: []trainingv1alpha1.WorkerPod{{Name: name + "-node-0-0", Node: "gn-a"}},
+			RunID: 1,
+			Round: 2,
+			Phase: trainingv1alpha1.PhaseRunning,
 		},
 	}
 }

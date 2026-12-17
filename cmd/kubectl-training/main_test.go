@@ -25,17 +25,17 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 const testCLITaskName = "hello"
 
-func TestCLIDeclarativeLifecycleAndFromPod(t *testing.T) {
+func TestCLIDeclarativeLifecycle(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = trainingv1alpha1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
@@ -52,47 +52,37 @@ func TestCLIDeclarativeLifecycleAndFromPod(t *testing.T) {
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:             trainingv1alpha1.PhaseRunning,
+			RunID:             1,
 			Round:             1,
 			CurrentWorkers:    2,
 			ResolvedTotalGPUs: 12,
 			MeteredSeconds:    30,
-			Workers: []trainingv1alpha1.WorkerPod{
-				{Name: "hello-head-0-0", Role: "head", WorkerIndex: 0, Node: "gn-01"},
-				{Name: "hello-worker-0-0", Role: "worker", WorkerIndex: 0, Node: "gn-02"},
-				{Name: "hello-worker-0-1", Role: "worker", WorkerIndex: 1, Node: "gn-03"},
+		},
+	}
+
+	makePod := func(name, role, idx, node string) *corev1.Pod {
+		return &corev1.Pod{
+			Name:      name,
+			Namespace: "ml",
+			Labels: map[string]string{
+				render.TaskLabel:  testCLITaskName,
+				render.RunIDLabel: "1",
+				render.RoundLabel: "1",
+				render.RoleLabel:  role,
 			},
-		},
+			Annotations: map[string]string{
+				"batch.kubernetes.io/job-completion-index": idx,
+			},
+			Spec: corev1.PodSpec{NodeName: node},
+		}
 	}
 
-	srcPod := &corev1.Pod{
-		Name:      "gpu-jupyter-notebook",
-		Namespace: "ml",
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{
-				Name:       "main",
-				Image:      "nvcr.io/nvidia/pytorch:25.08-py3",
-				WorkingDir: "/workspace",
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:                    resource.MustParse("8"),
-						corev1.ResourceMemory:                 resource.MustParse("32Gi"),
-						corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("2"),
-					},
-				},
-				VolumeMounts: []corev1.VolumeMount{{
-					Name:      "team-vol",
-					MountPath: "/workspace/shared",
-					ReadOnly:  true,
-				}},
-			}},
-			Volumes: []corev1.Volume{{
-				Name:                  "team-vol",
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "team-pvc"},
-			}},
-		},
-	}
-
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(task, srcPod).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		task,
+		makePod("hello-head-0-0", "head", "0", "gn-01"),
+		makePod("hello-worker-0-0", "worker", "0", "gn-02"),
+		makePod("hello-worker-0-1", "worker", "1", "gn-03"),
+	).Build()
 
 	var out bytes.Buffer
 	if err := cmdList(context.Background(), c, "ml", &out, time.Now()); err != nil {
@@ -118,7 +108,7 @@ func TestCLIDeclarativeLifecycleAndFromPod(t *testing.T) {
 		t.Fatalf("expected spec.suspend=true after stop")
 	}
 
-	// Declarative report-worker with role disambiguation -> spec.excludedNodes (fixes B16)
+	// Declarative report-worker with role disambiguation via Pod lookup -> spec.excludedNodes
 	out.Reset()
 	if err := cmdReportWorker(context.Background(), c, "ml", testCLITaskName, "worker", 0, &out); err != nil {
 		t.Fatalf("cmdReportWorker failed: %v", err)
@@ -153,52 +143,5 @@ func TestCLIDeclarativeLifecycleAndFromPod(t *testing.T) {
 	if updated.Spec.RunID != 2 || updated.Spec.Suspend || updated.Spec.Debug.Release {
 		t.Fatalf("unexpected task after rerun: runID=%d suspend=%v debug=%+v",
 			updated.Spec.RunID, updated.Spec.Suspend, updated.Spec.Debug)
-	}
-
-	// from-pod inherits image, resources, workingDir, and PVC mounts cleanly without external CRDs.
-	out.Reset()
-	if err := cmdFromPod(
-		context.Background(), c, "ml", "gpu-jupyter-notebook", "", "torchrun train.py", 2, &out,
-	); err != nil {
-		t.Fatalf("cmdFromPod failed: %v", err)
-	}
-	podYAML := out.String()
-	for _, want := range []string{
-		"kind: TrainTask",
-		"name: gpu-jupyter-notebook-train",
-		"image: nvcr.io/nvidia/pytorch:25.08-py3",
-		"workingDir: /workspace",
-		"claimName: team-pvc",
-		"mountPath: /workspace/shared",
-		"readOnly: true",
-		"gpusPerWorker: 2",
-		"torchrun train.py",
-	} {
-		if !strings.Contains(podYAML, want) {
-			t.Fatalf("from-pod YAML missing %q:\n%s", want, podYAML)
-		}
-	}
-
-	// Generated task names longer than 63 chars are truncated to valid DNS-1123 labels.
-	out.Reset()
-	longName := strings.Repeat("a", 62)
-	srcPodLong := srcPod.DeepCopy()
-	srcPodLong.Name = longName
-	srcPodLong.ResourceVersion = ""
-	if err := c.Create(context.Background(), srcPodLong); err != nil {
-		t.Fatalf("create long pod: %v", err)
-	}
-	if err := cmdFromPod(
-		context.Background(), c, "ml", longName, "", "echo ok", 1, &out,
-	); err != nil {
-		t.Fatalf("cmdFromPod long name failed: %v", err)
-	}
-	for line := range strings.SplitSeq(out.String(), "\n") {
-		if trimmed, ok := strings.CutPrefix(strings.TrimSpace(line), "name: "); ok {
-			if len(trimmed) > 63 {
-				t.Fatalf("generated task name %q exceeds 63 chars (%d)", trimmed, len(trimmed))
-			}
-			break
-		}
 	}
 }

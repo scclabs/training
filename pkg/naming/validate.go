@@ -19,30 +19,26 @@ package naming
 import (
 	"fmt"
 	"maps"
-	"net/url"
 	"path"
 	"slices"
 	"strings"
 )
 
-// DefaultAllowedDatasetSchemes lists the default object-storage URI schemes
-// permitted in spec.datasetMounts[].uri.
-var DefaultAllowedDatasetSchemes = []string{"s3", "tos", "oss", "gs", "cos"}
-
 var reservedEnvNames = map[string]bool{
-	"TASK_ID":        true,
-	"RUN_ID":         true,
-	"RESTART_COUNT":  true,
-	"NNODES":         true,
-	"NODE_RANK":      true,
-	"MASTER_ADDR":    true,
-	"MASTER_PORT":    true,
-	"CHECKPOINT_DIR": true,
-	"ROLE_NAME":      true,
-	"ROLE_INDEX":     true,
-	"ROLE_REPLICAS":  true,
-	"TOTAL_WORKERS":  true,
-	"LEADER_ADDR":    true,
+	"TASK_ID":              true,
+	"RUN_ID":               true,
+	"RESTART_COUNT":        true,
+	"NNODES":               true,
+	"NODE_RANK":            true,
+	"MASTER_ADDR":          true,
+	"MASTER_PORT":          true,
+	"CHECKPOINT_DIR":       true,
+	"ROLE_NAME":            true,
+	"ROLE_INDEX":           true,
+	"ROLE_REPLICAS":        true,
+	"TOTAL_WORKERS":        true,
+	"LEADER_ADDR":          true,
+	"JOBSET_DNS_SUBDOMAIN": true,
 }
 
 // ReservedEnvNames returns the sorted list of exact reserved environment variable names.
@@ -152,40 +148,6 @@ func ValidateRelativeKeyPath(p string) error {
 	}
 	if HasParentSegment(p) {
 		return fmt.Errorf("item path %q must not contain '..'", p)
-	}
-	return nil
-}
-
-// ValidateDatasetURI checks that raw is a valid object-storage URI whose scheme
-// is in allowedSchemes (defaults to DefaultAllowedDatasetSchemes when empty).
-func ValidateDatasetURI(raw string, allowedSchemes []string) error {
-	if raw == "" {
-		return fmt.Errorf("uri is required")
-	}
-	if hasControlOrNUL(raw) || strings.ContainsAny(raw, " \t\n\r") {
-		return fmt.Errorf("uri must not contain whitespace or control characters")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return fmt.Errorf("must be a valid URI like s3://bucket/prefix or tos://bucket/prefix")
-	}
-	if u.User != nil {
-		return fmt.Errorf("uri must not embed plaintext credentials; use secretRef")
-	}
-	schemes := allowedSchemes
-	if len(schemes) == 0 {
-		schemes = DefaultAllowedDatasetSchemes
-	}
-	scheme := strings.ToLower(u.Scheme)
-	allowed := false
-	for _, s := range schemes {
-		if strings.ToLower(strings.TrimSpace(s)) == scheme {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
-		return fmt.Errorf("uri scheme %q is not in allowed schemes (%s)", u.Scheme, strings.Join(schemes, ","))
 	}
 	return nil
 }

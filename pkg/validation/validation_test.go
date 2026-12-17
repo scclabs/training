@@ -20,13 +20,20 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 const (
-	testBusyboxImg = "busybox:1.36"
-	testSleepCmd   = "sleep 10"
+	testBusyboxImg   = "busybox:1.36"
+	testSleepCmd     = "sleep 10"
+	testDataMount    = "/data"
+	testScratchMount = "/scratch"
+	testCfgName      = "cfg"
+	testCkptName     = "ckpt"
+	testCkptMount    = "/ckpt"
+	testCkptRunDir   = "/ckpt/run1"
 )
 
 func baseTask() *trainingv1alpha1.TrainTask {
@@ -43,7 +50,6 @@ func baseTask() *trainingv1alpha1.TrainTask {
 }
 
 func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
-	// Main port + Sidecar exposed port sharing same port number must be rejected.
 	tk := baseTask()
 	tk.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}}
 	tk.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
@@ -54,7 +60,6 @@ func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 		t.Fatal("B05: exposed port number collision between main and sidecar must be rejected")
 	}
 
-	// Same exposed port name across main and sidecar must be rejected.
 	tk2 := baseTask()
 	tk2.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9090, Expose: true}}
 	tk2.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
@@ -65,7 +70,6 @@ func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 		t.Fatal("B05: exposed port name collision between main and sidecar must be rejected")
 	}
 
-	// Distinct exposed ports across multi-role and sidecar succeed.
 	tk3 := baseTask()
 	tk3.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{Name: "head", Replicas: 1, Command: []string{"ray start --head"},
@@ -81,44 +85,119 @@ func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 	}
 }
 
-func TestDatasetURISchemeAllowlistAndCSIDriverCheck(t *testing.T) {
-	badURIs := []string{
-		"http://169.254.169.254/latest/meta-data",
-		"file:///etc/passwd",
-		"s3://ak:sk@bucket/path",
-		"s3://bucket/path;rm -rf /",
+func TestDevBoxAlignedVolumesValidation(t *testing.T) {
+	// Valid mix of PVC, Secret, ConfigMap, EmptyDir (disk + Memory with sizeLimit).
+	memLim := resource.MustParse("2Gi")
+	okTask := baseTask()
+	okTask.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{
+			Name:                  "data",
+			MountPath:             testDataMount,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "team-data"},
+		},
+		{
+			Name:      "creds",
+			MountPath: "/etc/creds",
+			Secret:    &corev1.SecretVolumeSource{SecretName: "hf-token"},
+		},
+		{
+			Name:      testCfgName,
+			MountPath: "/etc/cfg",
+			ConfigMap: &corev1.ConfigMapVolumeSource{Name: "app-cfg"},
+		},
+		{
+			Name:      "tmp-mem",
+			MountPath: testScratchMount,
+			EmptyDir:  &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory, SizeLimit: &memLim},
+		},
 	}
-	for _, u := range badURIs {
-		tk := baseTask()
-		tk.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{{Name: "ds", URI: u}}
-		if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
-			t.Fatalf("unsafe dataset URI %q must be rejected", u)
-		}
+	if errs := ValidateTrainTaskCreate(okTask, Options{}); len(errs) != 0 {
+		t.Fatalf("valid DevBox-aligned volumes rejected: %v", errs)
 	}
 
-	// Valid s3:// URI rejected when RequireDatasetCSIDriver=true and DatasetCSIDriver=="".
-	tk := baseTask()
-	tk.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{{Name: "ds", URI: "s3://bucket/prefix"}}
-	if errs := ValidateTrainTaskCreate(tk, Options{RequireDatasetCSIDriver: true, DatasetCSIDriver: ""}); len(errs) == 0 {
-		t.Fatal("CSI URI mount without configured DatasetCSIDriver must be rejected when required")
+	cases := []struct {
+		name string
+		vols []trainingv1alpha1.TrainTaskVolume
+	}{
+		{
+			name: "reserved volume name dshm",
+			vols: []trainingv1alpha1.TrainTaskVolume{{
+				Name: "dshm", MountPath: testScratchMount, EmptyDir: &corev1.EmptyDirVolumeSource{},
+			}},
+		},
+		{
+			name: "multiple sources set",
+			vols: []trainingv1alpha1.TrainTaskVolume{{
+				Name:                  "both",
+				MountPath:             testDataMount,
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "p1"},
+				EmptyDir:              &corev1.EmptyDirVolumeSource{},
+			}},
+		},
+		{
+			name: "no source set",
+			vols: []trainingv1alpha1.TrainTaskVolume{{
+				Name: "empty", MountPath: testDataMount,
+			}},
+		},
+		{
+			name: "emptyDir Memory without sizeLimit",
+			vols: []trainingv1alpha1.TrainTaskVolume{{
+				Name:      "mem",
+				MountPath: testScratchMount,
+				EmptyDir:  &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
+			}},
+		},
+		{
+			name: "emptyDir HugePages forbidden",
+			vols: []trainingv1alpha1.TrainTaskVolume{{
+				Name:      "hp",
+				MountPath: testScratchMount,
+				EmptyDir:  &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumHugePages},
+			}},
+		},
+		{
+			name: "unnormalized trailing slash mountPath",
+			vols: []trainingv1alpha1.TrainTaskVolume{{
+				Name: "v1", MountPath: "/data/", EmptyDir: &corev1.EmptyDirVolumeSource{},
+			}},
+		},
+		{
+			name: "kernel pseudo-filesystem /proc",
+			vols: []trainingv1alpha1.TrainTaskVolume{{
+				Name: "v1", MountPath: "/proc/custom", EmptyDir: &corev1.EmptyDirVolumeSource{},
+			}},
+		},
+		{
+			name: "root mountPath",
+			vols: []trainingv1alpha1.TrainTaskVolume{{
+				Name: "v1", MountPath: "/", EmptyDir: &corev1.EmptyDirVolumeSource{},
+			}},
+		},
+		{
+			name: "configMap items path traversal",
+			vols: []trainingv1alpha1.TrainTaskVolume{{
+				Name:      testCfgName,
+				MountPath: "/etc/cfg",
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					Name:  testCfgName,
+					Items: []corev1.KeyToPath{{Key: "a", Path: "../escape"}},
+				},
+			}},
+		},
 	}
-	csiOpts := Options{RequireDatasetCSIDriver: true, DatasetCSIDriver: "s3.csi.aws.com"}
-	if errs := ValidateTrainTaskCreate(tk, csiOpts); len(errs) != 0 {
-		t.Fatalf("valid CSI URI mount rejected: %v", errs)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := baseTask()
+			tk.Spec.Volumes = tc.vols
+			if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
+				t.Fatalf("%s must be rejected", tc.name)
+			}
+		})
 	}
 }
 
-func TestConfigMountItemPathAndDebugRetainValidation(t *testing.T) {
-	tk := baseTask()
-	tk.Spec.ConfigMounts = []trainingv1alpha1.ConfigMount{{
-		ConfigMapName: "cfg",
-		MountPath:     "/etc/cfg",
-		Items:         []corev1.KeyToPath{{Key: "a", Path: "../escape"}},
-	}}
-	if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
-		t.Fatal("configMount items[].path traversal must be rejected")
-	}
-
+func TestDebugRetainValidationAndCheckpointRequiresWritablePVC(t *testing.T) {
 	tkDbg := baseTask()
 	tkDbg.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 30}
 	if errs := ValidateTrainTaskCreate(tkDbg, Options{}); len(errs) == 0 {
@@ -129,7 +208,6 @@ func TestConfigMountItemPathAndDebugRetainValidation(t *testing.T) {
 		t.Fatal("debug.retainOnFailureSeconds > 14400 must be rejected")
 	}
 
-	// Update immutability: retainOnFailureSeconds frozen, release mutable.
 	oldT := baseTask()
 	oldT.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
 	newT := oldT.DeepCopy()
@@ -142,24 +220,37 @@ func TestConfigMountItemPathAndDebugRetainValidation(t *testing.T) {
 	if errs := ValidateTrainTaskUpdate(oldT, newT2, Options{}); len(errs) != 0 {
 		t.Fatalf("mutating debug.release within same runID rejected: %v", errs)
 	}
-}
 
-func TestMountRootPathOverlapAndPreflightNUL(t *testing.T) {
-	tk := baseTask()
-	tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
-		{ClaimName: "p1", MountPath: "/"},
-		{ClaimName: "p2", MountPath: "/data"},
-	}
-	if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
-		t.Fatal("root mount / must be rejected")
+	// Checkpoint under emptyDir or read-only PVC must be rejected.
+	tkRO := baseTask()
+	tkRO.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+		Name:                  testCkptName,
+		MountPath:             testCkptMount,
+		ReadOnly:              true,
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "p1"},
+	}}
+	tkRO.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: testCkptRunDir}
+	if errs := ValidateTrainTaskCreate(tkRO, Options{}); len(errs) == 0 {
+		t.Fatal("checkpoint under read-only PVC must be rejected")
 	}
 
-	tk2 := baseTask()
-	tk2.Spec.PreflightCheck = &trainingv1alpha1.PreflightCheckSpec{
-		Enabled:       true,
-		CustomCommand: "echo hi\x00evil",
+	tkED := baseTask()
+	tkED.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+		Name: testCkptName, MountPath: testCkptMount, EmptyDir: &corev1.EmptyDirVolumeSource{},
+	}}
+	tkED.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: testCkptRunDir}
+	if errs := ValidateTrainTaskCreate(tkED, Options{}); len(errs) == 0 {
+		t.Fatal("checkpoint under emptyDir must be rejected")
 	}
-	if errs := ValidateTrainTaskCreate(tk2, Options{}); len(errs) == 0 {
-		t.Fatal("preflight customCommand with NUL byte must be rejected")
+
+	tkOK := baseTask()
+	tkOK.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+		Name:                  testCkptName,
+		MountPath:             testCkptMount,
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "p1"},
+	}}
+	tkOK.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: testCkptRunDir}
+	if errs := ValidateTrainTaskCreate(tkOK, Options{}); len(errs) != 0 {
+		t.Fatalf("checkpoint under writable PVC rejected: %v", errs)
 	}
 }

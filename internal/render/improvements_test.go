@@ -49,8 +49,8 @@ func TestRenderEphemeralStorageImagePullPolicyPodAnnotations(t *testing.T) {
 		},
 	}
 
-	rt := TrainingRuntime(task, Round{RunID: 1, Round: 1, Flavor: &FlavorShape{EphemeralStorage: "20Gi"}}, Options{})
-	podTmpl := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template
+	js := JobSet(task, Round{RunID: 1, Round: 1, Flavor: &FlavorShape{EphemeralStorage: "20Gi"}}, Options{})
+	podTmpl := js.Spec.ReplicatedJobs[0].Template.Spec.Template
 	c := podTmpl.Spec.Containers[0]
 
 	if c.ImagePullPolicy != corev1.PullAlways {
@@ -68,43 +68,6 @@ func TestRenderEphemeralStorageImagePullPolicyPodAnnotations(t *testing.T) {
 	}
 	if _, exists := podTmpl.Annotations["training.scclabs.dev/spoofed"]; exists {
 		t.Fatal("reserved training.scclabs.dev/ annotation must be stripped")
-	}
-}
-
-func TestRenderDatasetMountVolumeAttributes(t *testing.T) {
-	task := &trainingv1alpha1.TrainTask{
-		Name:      "ds-attrs",
-		Namespace: "ml",
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   "busybox:1.36",
-			Command: []string{"ls /datasets/corpus"},
-			Workers: 1,
-			DatasetMounts: []trainingv1alpha1.DatasetMountSpec{{
-				Name: "corpus",
-				URI:  "s3://attrs-bucket/v1",
-				VolumeAttributes: map[string]string{
-					"bucketName": "attrs-bucket",
-					"region":     "us-west-2",
-				},
-			}},
-		},
-	}
-
-	pod := WorkerPodSpec(task, Round{RunID: 1, Round: 1}, Options{DatasetCSIDriver: "csi.custom.example"})
-	var found bool
-	for _, v := range pod.Volumes {
-		if v.CSI != nil && v.CSI.Driver == "csi.custom.example" {
-			found = true
-			if v.CSI.VolumeAttributes["bucketName"] != "attrs-bucket" || v.CSI.VolumeAttributes["region"] != "us-west-2" {
-				t.Fatalf("custom volumeAttributes missing: %+v", v.CSI.VolumeAttributes)
-			}
-			if v.CSI.VolumeAttributes["uri"] != "s3://attrs-bucket/v1" {
-				t.Fatalf("default uri attribute missing: %+v", v.CSI.VolumeAttributes)
-			}
-		}
-	}
-	if !found {
-		t.Fatal("expected CSI volume with driver csi.custom.example")
 	}
 }
 

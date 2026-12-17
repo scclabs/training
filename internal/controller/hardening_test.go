@@ -18,22 +18,17 @@ package controller
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
@@ -51,7 +46,7 @@ func TestB01LeaderCompletionFollowerDeletionNotPreempted(t *testing.T) {
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	round := render.Round{RunID: 1, Round: 1}
-	tj := &trainerv1alpha1.TrainJob{Name: render.Names(tk.Name, round), Namespace: tk.Namespace}
+	js := &jobsetv1alpha2.JobSet{Name: render.Names(tk.Name, round), Namespace: tk.Namespace}
 
 	headPod := workerPod(tk.Name, 1, "gn-1")
 	headPod.Name = tk.Name + "-head-0-0"
@@ -66,7 +61,7 @@ func TestB01LeaderCompletionFollowerDeletionNotPreempted(t *testing.T) {
 	followerPod.Finalizers = []string{testHoldFinalizer}
 	followerPod.Status.Phase = corev1.PodRunning
 
-	r, c := newReconciler(t, tk, tj, headPod, followerPod, gpuNode("gn-1", 8), gpuNode("gn-2", 8))
+	r, c := newReconciler(t, tk, js, headPod, followerPod, gpuNode("gn-1", 8), gpuNode("gn-2", 8))
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
@@ -74,32 +69,27 @@ func TestB01LeaderCompletionFollowerDeletionNotPreempted(t *testing.T) {
 		t.Fatalf("B01: follower deletion under CompletionPolicy=Leader wrongly charged preemptionCount=%d", got.Status.PreemptionCount)
 	}
 	if got.Status.Phase == trainingv1alpha1.PhaseRecovering {
-		t.Fatalf("B01: task wrongly entered Recovering instead of waiting for TrainJobComplete")
+		t.Fatalf("B01: task wrongly entered Recovering instead of waiting for JobSetCompleted")
 	}
 }
 
-// B02: Task Service and NetworkPolicy must be cleaned up when task enters Stopped/Terminal or advances runID.
-func TestB02ServiceAndNetworkPolicyCleanupOnStopAndRerun(t *testing.T) {
+// B02: Task Service must be cleaned up when task enters Stopped/Terminal.
+func TestB02ServiceCleanupOnStop(t *testing.T) {
 	tk := freshTask("net-cleanup", 1, 0)
 	tk.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}}
 	r, c := newReconciler(t, tk)
-	r.EnableTaskNetworkPolicy = true
 
-	// Initial reconcile creates Service + NetworkPolicy.
+	// Initial reconcile creates Service.
 	reconcileOnce(t, r, tk.Name)
 	var svcs corev1.ServiceList
-	var nps networkingv1.NetworkPolicyList
 	if err := c.List(context.Background(), &svcs, client.InNamespace(testNamespace)); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.List(context.Background(), &nps, client.InNamespace(testNamespace)); err != nil {
-		t.Fatal(err)
-	}
-	if len(svcs.Items) != 1 || len(nps.Items) != 1 {
-		t.Fatalf("expected 1 Service and 1 NetworkPolicy, got svc=%d np=%d", len(svcs.Items), len(nps.Items))
+	if len(svcs.Items) != 1 {
+		t.Fatalf("expected 1 Service, got %d", len(svcs.Items))
 	}
 
-	// Stopping the task cleans up Service + NetworkPolicy.
+	// Stopping the task cleans up Service.
 	cur := getTask(t, c, tk.Name)
 	cur.Spec.Suspend = true
 	if err := c.Update(context.Background(), cur); err != nil {
@@ -109,15 +99,12 @@ func TestB02ServiceAndNetworkPolicyCleanupOnStopAndRerun(t *testing.T) {
 	if err := c.List(context.Background(), &svcs, client.InNamespace(testNamespace)); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.List(context.Background(), &nps, client.InNamespace(testNamespace)); err != nil {
-		t.Fatal(err)
-	}
-	if len(svcs.Items) != 0 || len(nps.Items) != 0 {
-		t.Fatalf("B02: expected Service and NetworkPolicy cleaned up on Stopped, got svc=%d np=%d", len(svcs.Items), len(nps.Items))
+	if len(svcs.Items) != 0 {
+		t.Fatalf("B02: expected Service cleaned up on Stopped, got %d", len(svcs.Items))
 	}
 }
 
-// B03: Non-preflight InitContainer and Sidecar ImagePullBackOff/failure must fast-fail without blacklisting healthy node.
+// B03: InitContainer and Sidecar ImagePullBackOff/failure must fast-fail without blacklisting healthy node.
 func TestB03InitContainerAndSidecarFastFailWithoutExcludingNode(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -161,12 +148,12 @@ func TestB03InitContainerAndSidecarFastFailWithoutExcludingNode(t *testing.T) {
 			tk.Status.Phase = trainingv1alpha1.PhaseStarting
 			tk.Status.Round = 2
 			tk.Status.StartedRound = 2
-			tj := &trainerv1alpha1.TrainJob{
+			js := &jobsetv1alpha2.JobSet{
 				Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 			}
 			pod := workerPod(tk.Name, 2, "gn-ok")
 			tc.mutate(pod)
-			r, c := newReconciler(t, tk, tj, pod, gpuNode("gn-ok", 8))
+			r, c := newReconciler(t, tk, js, pod, gpuNode("gn-ok", 8))
 
 			reconcileOnce(t, r, tk.Name)
 			got := getTask(t, c, tk.Name)
@@ -179,70 +166,6 @@ func TestB03InitContainerAndSidecarFastFailWithoutExcludingNode(t *testing.T) {
 					got.Status.RestartCount, got.Status.Phase, got.Status.Reason)
 			}
 		})
-	}
-}
-
-// B07: GPUUtilizationLow must recover to False when SM utilization rebounds and Warn must not spam.
-func TestB07GPUUtilizationRecoveryAndIndependentEvaluation(t *testing.T) {
-	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	segStart := metav1.NewTime(base)
-	utilVal := "2.0"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Errorf("expected HTTP POST for PromQL query, got %s", r.Method)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"value":[1734000000,"` + utilVal + `"]}]}}`))
-	}))
-	defer srv.Close()
-
-	tk := task("gpu-recover", 1, 1)
-	tk.Spec.FaultTolerance.StallDetection = &trainingv1alpha1.StallDetectionSpec{
-		Enabled:                  true,
-		LogInactivitySeconds:     3600,
-		MinGPUUtilizationPercent: new(int32(10)),
-		GPUIdleDurationSeconds:   60,
-		Action:                   "Warn",
-	}
-	tk.Status.Phase = trainingv1alpha1.PhaseRunning
-	tk.Status.Round = 2
-	tk.Status.StartedRound = 2
-	tk.Status.SegmentStartedAt = &segStart
-
-	tj := &trainerv1alpha1.TrainJob{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
-	}
-	pod := workerPod(tk.Name, 2, "gn-1")
-	pod.Status.Phase = corev1.PodRunning
-	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
-		Name: render.NodeContainerName, Ready: true,
-		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: segStart}},
-	}}
-
-	now := base.Add(10 * time.Second)
-	r, c := newReconciler(t, tk, tj, pod, gpuNode("gn-1", 8))
-	r.GPUUtilizationReader = &PrometheusGPUReader{BaseURL: srv.URL}
-	r.Now = func() time.Time { return now }
-
-	// Step 1: Starts idle window.
-	reconcileOnce(t, r, tk.Name)
-	// Step 2: Past 60s -> ConditionGPUUtilizationLow=True.
-	now = base.Add(80 * time.Second)
-	reconcileOnce(t, r, tk.Name)
-	got := getTask(t, c, tk.Name)
-	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionGPUUtilizationLow)
-	if cond == nil || cond.Status != metav1.ConditionTrue {
-		t.Fatalf("expected GPUUtilizationLow=True, got %+v", cond)
-	}
-
-	// Step 3: GPU rebounds to 85% -> ConditionGPUUtilizationLow recovers to False (B07).
-	utilVal = "85.0"
-	now = base.Add(100 * time.Second)
-	reconcileOnce(t, r, tk.Name)
-	got = getTask(t, c, tk.Name)
-	cond = meta.FindStatusCondition(got.Status.Conditions, ConditionGPUUtilizationLow)
-	if cond == nil || cond.Status != metav1.ConditionFalse {
-		t.Fatalf("B07: expected GPUUtilizationLow to recover to False, got %+v", cond)
 	}
 }
 
@@ -292,30 +215,39 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 	}
 }
 
-// B10: resolveModelMounts must reject overlap with datasetMounts, configMounts, and scratchMounts.
-func TestB10ModelMountConflictAgainstDatasetConfigScratch(t *testing.T) {
+// B10: resolveModelMounts must reject overlap with volumes (PVC, ConfigMap, EmptyDir).
+func TestB10ModelMountConflictAgainstVolumes(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate func(*trainingv1alpha1.TrainTask)
 	}{
 		{
-			name: "overlaps datasetMount default path",
+			name: "overlaps PVC volume",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{{Name: "ds1", ClaimName: "ds-pvc"}}
+				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+					Name: "ds1", MountPath: "/datasets/ds1",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ds-pvc"},
+				}}
 				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/datasets/ds1/sub"}}
 			},
 		},
 		{
-			name: "overlaps configMount",
+			name: "overlaps configMap volume",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.ConfigMounts = []trainingv1alpha1.ConfigMount{{ConfigMapName: "cm", MountPath: "/etc/train"}}
+				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+					Name: "cfg", MountPath: "/etc/train",
+					ConfigMap: &corev1.ConfigMapVolumeSource{Name: "cm"},
+				}}
 				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/etc/train"}}
 			},
 		},
 		{
-			name: "overlaps scratchMount",
+			name: "overlaps emptyDir volume",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.ScratchMounts = []trainingv1alpha1.ScratchMount{{MountPath: "/tmp/scratch"}}
+				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+					Name: "scratch", MountPath: "/tmp/scratch",
+					EmptyDir: &corev1.EmptyDirVolumeSource{},
+				}}
 				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/tmp/scratch/m"}}
 			},
 		},
@@ -350,10 +282,9 @@ func TestB11OpenSegmentUsesContainerStartedAt(t *testing.T) {
 		},
 	}}
 	tk := task("b11-meter", 2, 4)
-	tk.Status.Segments = nil
 	tk.Status.SegmentStartedAt = nil
 	r, _ := newReconciler(t, tk)
-	r.openSegmentFromPods(tk, tk, render.Round{RunID: 1, Round: 2}, pods, fixedNow)
+	r.openSegmentFromPods(tk, pods, fixedNow)
 	if tk.Status.SegmentStartedAt == nil || !tk.Status.SegmentStartedAt.Time.Equal(containerStarted) {
 		t.Fatalf("B11: SegmentStartedAt = %v, want container StartedAt %v (not pod StartTime %v)",
 			tk.Status.SegmentStartedAt, containerStarted, podScheduled)
@@ -418,82 +349,6 @@ func TestB14PredicateTriggersOnAllowlistedKueueAnnotations(t *testing.T) {
 	}
 }
 
-// Async TelemetryProber uses batch PromQL query and emits GenericEvent only on state transitions.
-func TestTelemetryProberBatchPromQLAndNoRedirectSSRF(t *testing.T) {
-	// 1. URL validation rejects non-http/https schemes.
-	if err := ValidatePrometheusURL("file:///etc/passwd"); err == nil {
-		t.Fatal("ValidatePrometheusURL must reject file:// scheme")
-	}
-
-	// 2. Redirects are blocked to prevent SSRF bypass.
-	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
-	}))
-	defer redirectSrv.Close()
-	redirReader := &PrometheusGPUReader{BaseURL: redirectSrv.URL}
-	if _, err := redirReader.BatchPodGPUUtilization(context.Background()); err == nil {
-		t.Fatal("PrometheusGPUReader must reject HTTP redirects")
-	}
-
-	// 3. Batch query fetches all pods in 1 HTTP POST request and TelemetryProber emits GenericEvent on idle.
-	var hits int
-	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		if r.Method != http.MethodPost {
-			t.Errorf("expected POST, got %s", r.Method)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"namespace":"training","pod":"async-gpu-node-0-0"},"value":[1734000000,"1.5"]}]}}`))
-	}))
-	defer promSrv.Close()
-
-	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	segStart := metav1.NewTime(base)
-	tk := task("async-gpu", 1, 1)
-	tk.Spec.FaultTolerance.StallDetection = &trainingv1alpha1.StallDetectionSpec{
-		Enabled:                  true,
-		LogInactivitySeconds:     3600,
-		MinGPUUtilizationPercent: new(int32(10)),
-		GPUIdleDurationSeconds:   60,
-		Action:                   testStallActionRestart,
-	}
-	tk.Status.Phase = trainingv1alpha1.PhaseRunning
-	tk.Status.Round = 1
-	tk.Status.StartedRound = 1
-	tk.Status.SegmentStartedAt = &segStart
-	pod := workerPod(tk.Name, 1, "gn-1")
-	pod.Name = "async-gpu-node-0-0"
-
-	s := testScheme(t)
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(tk, pod).Build()
-	evCh := make(chan event.GenericEvent, 4)
-	now := base.Add(10 * time.Second)
-	prober := &TelemetryProber{
-		Client:    c,
-		GPUReader: &PrometheusGPUReader{BaseURL: promSrv.URL},
-		Events:    evCh,
-		Now:       func() time.Time { return now },
-	}
-
-	prober.sweepOnce(context.Background())
-	if hits != 1 {
-		t.Fatalf("expected 1 batch PromQL query, got %d", hits)
-	}
-	if len(evCh) != 0 {
-		t.Fatalf("first tick must not emit event before idle duration elapses")
-	}
-
-	now = base.Add(90 * time.Second)
-	prober.sweepOnce(context.Background())
-	if len(evCh) != 1 {
-		t.Fatalf("expected 1 GenericEvent wakeup after GPU idle threshold exceeded, got %d", len(evCh))
-	}
-	snap := prober.Snapshot(tk)
-	if !snap.detected || snap.reason != trainingv1alpha1.ReasonGPUIdleDetected {
-		t.Fatalf("unexpected prober snapshot: %+v", snap)
-	}
-}
-
 // Native sidecar SIGTERM (exit 143) when main container finishes must NEVER be misclassified as StartupCheckFailed.
 func TestNativeSidecarSIGTERMNotMisclassifiedAsStartupFailure(t *testing.T) {
 	tk := task("sidecar-teardown", 2, 0)
@@ -503,7 +358,7 @@ func TestNativeSidecarSIGTERMNotMisclassifiedAsStartupFailure(t *testing.T) {
 	tk.Status.Phase = trainingv1alpha1.PhaseStarting
 	tk.Status.Round = 2
 	tk.Status.StartedRound = 2
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	headPod := workerPod(tk.Name, 2, "gn-ok")
@@ -520,7 +375,7 @@ func TestNativeSidecarSIGTERMNotMisclassifiedAsStartupFailure(t *testing.T) {
 	pendingFollower.Name = tk.Name + "-node-0-1"
 	pendingFollower.Status.Phase = corev1.PodPending
 
-	r, c := newReconciler(t, tk, tj, headPod, pendingFollower, gpuNode("gn-ok", 8))
+	r, c := newReconciler(t, tk, js, headPod, pendingFollower, gpuNode("gn-ok", 8))
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
 	if got.Status.Phase == trainingv1alpha1.PhaseFailed || got.Status.Phase == trainingv1alpha1.PhaseRecovering {
@@ -529,7 +384,7 @@ func TestNativeSidecarSIGTERMNotMisclassifiedAsStartupFailure(t *testing.T) {
 	}
 }
 
-// TestStartingRoundPrioritizesDoneOverAllRunning ensures a fast TrainJob that completes
+// TestStartingRoundPrioritizesDoneOverAllRunning ensures a fast JobSet that completes
 // before the Starting->Running transition is reconciled concludes immediately rather than
 // getting stuck in Running until MaxRuntimeSeconds.
 func TestStartingRoundPrioritizesDoneOverAllRunning(t *testing.T) {
@@ -538,14 +393,14 @@ func TestStartingRoundPrioritizesDoneOverAllRunning(t *testing.T) {
 	tk.Status.StartedRound = 2
 	tk.Status.StartingSince = timePtr(fixedNow.Add(-5 * time.Second))
 
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
 		Namespace: tk.Namespace,
-		Status: trainerv1alpha1.TrainJobStatus{
+		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{
-				Type:   trainerv1alpha1.TrainJobComplete,
+				Type:   string(jobsetv1alpha2.JobSetCompleted),
 				Status: metav1.ConditionTrue,
-				Reason: "Succeeded",
+				Reason: "AllJobsCompleted",
 			}},
 		},
 	}
@@ -559,12 +414,12 @@ func TestStartingRoundPrioritizesDoneOverAllRunning(t *testing.T) {
 		}},
 	}}
 
-	r, c := newReconciler(t, tk, tj, p, gpuNode("gn-fast", 8))
+	r, c := newReconciler(t, tk, js, p, gpuNode("gn-fast", 8))
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
 	if got.Status.Phase != trainingv1alpha1.PhaseSucceeded {
-		t.Fatalf("phase = %s, want Succeeded when TrainJob is already Complete while pod shows Running", got.Status.Phase)
+		t.Fatalf("phase = %s, want Succeeded when JobSet is already Completed while pod shows Running", got.Status.Phase)
 	}
 	if got.Status.MeteredSeconds != 3 {
 		t.Fatalf("meteredSeconds = %d, want 3 anchored to container StartedAt", got.Status.MeteredSeconds)
@@ -579,18 +434,18 @@ func TestBudgetExhaustedTerminalSchedulesAutoGC(t *testing.T) {
 	tk.Spec.FaultTolerance.MaxRestarts = 0
 	tk.Status.StartedRound = 2
 
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
 		Namespace: tk.Namespace,
-		Status: trainerv1alpha1.TrainJobStatus{
+		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{
-				Type:   trainerv1alpha1.TrainJobFailed,
+				Type:   string(jobsetv1alpha2.JobSetFailed),
 				Status: metav1.ConditionTrue,
 				Reason: "Failed",
 			}},
 		},
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 	gcSec := int32(30)
 	r.DeleteFinishedTasksAfterSeconds = &gcSec
 

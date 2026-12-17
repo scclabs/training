@@ -25,8 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/adapters/modelhub"
@@ -55,12 +54,12 @@ func TestCrossNamespaceModelCacheBlockedUnlessAllowlisted(t *testing.T) {
 	if len(got.Status.ModelMounts) != 0 {
 		t.Fatalf("status.modelMounts leaked foreign claim: %+v", got.Status.ModelMounts)
 	}
-	var rt trainerv1alpha1.TrainingRuntime
+	var js jobsetv1alpha2.JobSet
 	err := c.Get(context.Background(), types.NamespacedName{
 		Namespace: testNamespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
-	}, &rt)
+	}, &js)
 	if !apierrors.IsNotFound(err) {
-		t.Fatalf("TrainingRuntime created for forbidden cross-ns cache (%v)", err)
+		t.Fatalf("JobSet created for forbidden cross-ns cache (%v)", err)
 	}
 
 	// Explicitly allowlisting "tenant-b" permits the mount.
@@ -91,16 +90,13 @@ func TestModelCacheUnsafeSubPathRejected(t *testing.T) {
 func TestDeclarativeExcludedNodesDoesNotReportUnrelatedClusterNode(t *testing.T) {
 	tk := task("tenant-a-job", 1, 0)
 	tk.Status.StartedRound = 2
-	tk.Status.Workers = []trainingv1alpha1.WorkerPod{
-		{Name: tk.Name + "-node-0-0", WorkerIndex: 0, Node: "gn-tenant-a"},
-	}
 	// Spec excludes an unrelated node: it must NOT file a NodeReport or kill the running round.
 	tk.Spec.ExcludedNodes = []string{"gn-tenant-b-healthy"}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	pod := workerPod(tk.Name, 2, "gn-tenant-a")
-	r, c := newReconciler(t, tk, tj, pod, gpuNode("gn-tenant-a", 8), gpuNode("gn-tenant-b-healthy", 8))
+	r, c := newReconciler(t, tk, js, pod, gpuNode("gn-tenant-a", 8), gpuNode("gn-tenant-b-healthy", 8))
 
 	reconcileOnce(t, r, tk.Name)
 

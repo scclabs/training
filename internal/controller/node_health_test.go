@@ -27,8 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/adapters/nodehealth"
@@ -94,10 +93,10 @@ func TestContainerExitOnUnhealthyConditionNodeClassifiesAsNodeFailure(t *testing
 		Type:   corev1.NodeConditionType("GPUHealthy"),
 		Status: corev1.ConditionFalse,
 	})
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
-	r, c := newReconciler(t, tk, pod, tj, node)
+	r, c := newReconciler(t, tk, pod, js, node)
 	r.UnhealthyNodeConditions = mustRules(ParseNodeConditionRules([]string{"GPUHealthy=False"}))
 
 	reconcileOnce(t, r, tk.Name)
@@ -119,8 +118,8 @@ func TestContainerExitOnUnhealthyConditionNodeClassifiesAsNodeFailure(t *testing
 }
 
 // A node quarantined with a configured unhealthy taint triggers NodeFailure
-// even when NodeReady is True and TrainJob already settled as Failed.
-func TestTrainJobFailedOnTaintedNodeUpgradesToNodeFailure(t *testing.T) {
+// even when NodeReady is True and JobSet already settled as Failed.
+func TestJobSetFailedOnTaintedNodeUpgradesToNodeFailure(t *testing.T) {
 	tk := task("tainted-node", 1, 0)
 	tk.Status.StartedRound = 2
 	pod := workerPod(tk.Name, 2, "gn-quarantine")
@@ -142,17 +141,17 @@ func TestTrainJobFailedOnTaintedNodeUpgradesToNodeFailure(t *testing.T) {
 		Value:  "true",
 		Effect: corev1.TaintEffectNoSchedule,
 	}}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
-		Status: trainerv1alpha1.TrainJobStatus{
+		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{
-				Type:   trainerv1alpha1.TrainJobFailed,
+				Type:   string(jobsetv1alpha2.JobSetFailed),
 				Status: metav1.ConditionTrue,
 				Reason: "JobSetFailed",
 			}},
 		},
 	}
-	r, c := newReconciler(t, tk, pod, tj, node)
+	r, c := newReconciler(t, tk, pod, js, node)
 	r.UnhealthyNodeTaints = mustRules(ParseNodeTaintRules([]string{testUnhealthyTaintKey}))
 
 	reconcileOnce(t, r, tk.Name)
@@ -181,10 +180,10 @@ func TestNodeFailureBudgetExhaustionAndContinueReset(t *testing.T) {
 	tk.Status.NodeFailureCount = 1
 	tk.Status.StartedRound = 2
 	pod := workerPod(tk.Name, 2, "gn-dead")
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
-	r, c := newReconciler(t, tk, pod, tj)
+	r, c := newReconciler(t, tk, pod, js)
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -226,10 +225,10 @@ func TestFailureSummaryCapturedAndTruncatedOnHealthyNode(t *testing.T) {
 			},
 		}},
 	}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
-	r, c := newReconciler(t, tk, pod, tj, gpuNode("gn-ok", 8))
+	r, c := newReconciler(t, tk, pod, js, gpuNode("gn-ok", 8))
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -336,10 +335,10 @@ func TestGreyFaultFilesSuspectedNodeReportAndExcludesNode(t *testing.T) {
 			},
 		}},
 	}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
-	r, c := newReconciler(t, tk, pod0, pod1, tj, gpuNode("gn-suspect", 8), gpuNode("gn-peer", 8))
+	r, c := newReconciler(t, tk, pod0, pod1, js, gpuNode("gn-suspect", 8), gpuNode("gn-peer", 8))
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -368,14 +367,13 @@ func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
 	tk := task("manual-evict", 2, 0)
 	tk.Spec.ExcludedNodes = []string{stragglerNode}
 	tk.Status.StartedRound = 2
-	tk.Status.Workers = []trainingv1alpha1.WorkerPod{
-		{Name: tk.Name + "-node-0-0", WorkerIndex: 0, Node: "gn-good"},
-		{Name: tk.Name + "-node-0-1", WorkerIndex: 1, Node: stragglerNode},
-	}
-	tj := &trainerv1alpha1.TrainJob{
+	pod0 := workerPod(tk.Name, 2, "gn-good")
+	pod1 := workerPod(tk.Name, 2, stragglerNode)
+	pod1.Name = tk.Name + "-node-0-1"
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
-	r, c := newReconciler(t, tk, tj, gpuNode("gn-good", 8), gpuNode(stragglerNode, 8))
+	r, c := newReconciler(t, tk, js, pod0, pod1, gpuNode("gn-good", 8), gpuNode(stragglerNode, 8))
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -409,14 +407,14 @@ func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
 func TestNodeHealthPredicateAndMapNodeToTasks(t *testing.T) {
 	active := task("active-on-gn1", 1, 0)
 	active.Status.Phase = trainingv1alpha1.PhaseRunning
-	active.Status.Workers = []trainingv1alpha1.WorkerPod{{Name: "p0", Node: "gn-1"}}
 
 	done := task("done-on-gn1", 1, 0)
 	done.Status.Phase = trainingv1alpha1.PhaseSucceeded
-	done.Status.Workers = []trainingv1alpha1.WorkerPod{{Name: "p1", Node: "gn-1"}}
 
-	pod := workerPod(active.Name, 2, "gn-1")
-	r, _ := newReconciler(t, active, done, pod)
+	activePod := workerPod(active.Name, 2, "gn-1")
+	donePod := workerPod(done.Name, 2, "gn-1")
+	donePod.Status.Phase = corev1.PodSucceeded
+	r, _ := newReconciler(t, active, done, activePod, donePod)
 	r.UnhealthyNodeTaints = mustRules(ParseNodeTaintRules([]string{testUnhealthyTaintKey}))
 
 	pred := r.nodeHealthTransitionPredicate()

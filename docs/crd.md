@@ -2,40 +2,54 @@
 
 ## 使用指南
 
-### 最小单角色任务
+### 1. PyTorch 分布式任务（单角色，开箱即用 `torchrun`）
+
+单角色任务自动注入 `PET_NNODES`、`PET_NODE_RANK`、`PET_MASTER_ADDR`、`PET_MASTER_PORT`、`PET_NPROC_PER_NODE` 与 `NNODES`/`NODE_RANK`/`MASTER_ADDR`/`MASTER_PORT`，可直接运行 `torchrun`：
 
 ```yaml
 apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
-  name: hello
+  name: pytorch-ddp
   namespace: training-demo
 spec:
-  image: busybox:1.36
-  command: ["echo hello from ${NODE_RANK}/${NNODES}"]
+  image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime
+  command:
+    - |
+      torchrun \
+        --nnodes="${PET_NNODES}" \
+        --nproc_per_node="${PET_NPROC_PER_NODE}" \
+        --node_rank="${PET_NODE_RANK}" \
+        --master_addr="${PET_MASTER_ADDR}" \
+        --master_port="${PET_MASTER_PORT}" \
+        train.py
   workers: 2
   resources:
-    gpusPerWorker: 0
-    cpu: "2"
-    memory: 4Gi
+    gpusPerWorker: 8
+    cpu: "64"
+    memory: 512Gi
 ```
 
-### 多角色异构任务（Ray / RLHF + Leader 完成策略 + 端口与 Sidecar）
+### 2. Ray 多角色异构任务（Head + Worker + Leader 完成 + TensorBoard Sidecar）
+
+通过 `spec.roles[]` + `completionPolicy: Leader` 编排 Ray 集群，头节点退出 0 后整个任务完成并自动回收 Worker 与原生 Sidecar：
 
 ```yaml
 apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
-  name: rlhf-posttrain
+  name: rlhf-ray
   namespace: training-demo
 spec:
-  framework: Ray
   completionPolicy: Leader
-  image: rayproject/ray:2.40.0
+  image: rayproject/ray:2.40.0-py311-gpu
   roles:
     - name: head
       replicas: 1
-      command: ["ray start --head --port=6379 && python run_rlhf.py"]
+      command:
+        - |
+          ray start --head --port=6379 --dashboard-host=0.0.0.0 --dashboard-port=8265
+          python run_rlhf.py
       resources: {gpusPerWorker: 0, cpu: "8", memory: 32Gi}
       ports:
         - name: dashboard
@@ -43,12 +57,18 @@ spec:
           expose: true
     - name: worker
       replicas: 2
-      command: ["ray start --address=${RAY_HEAD_ADDR} --block"]
+      command:
+        - ray start --address="${LEADER_ADDR}:6379" --block
       instanceTypeRef: gpu-5090-8x
+  volumes:
+    - name: logs
+      mountPath: /logs
+      persistentVolumeClaim:
+        claimName: train-logs-pvc
   sidecars:
     - name: tensorboard
       image: tensorflow/tensorflow:2.16.1
-      command: ["tensorboard --logdir=/logs --bind_all"]
+      command: ["tensorboard --logdir=/logs --bind_all --port=6006"]
       leaderOnly: true
       ports:
         - name: tb
@@ -56,49 +76,86 @@ spec:
           expose: true
 ```
 
-### 挂载数据、对象存储数据集与模型缓存
+访问暴露的 Dashboard / TensorBoard 服务：控制器会自动创建指向 Rank-0 的 ClusterIP Service 并将地址写入 `status.endpoints[]`，可直接通过 `kubectl -n training-demo port-forward svc/<service-name> 6006:6006` 或集群网关访问。
+
+### 3. MPI 多机任务（Launcher + Worker 或原生 `sshd` Sidecar）
+
+利用 `JOBSET_DNS_SUBDOMAIN` 与 JobSet Headless DNS，可在 `spec.roles[]` 中通过原生 Sidecar（或在 worker 主命令）托管 `sshd`，并用同命名空间 Secret 挂载免密 SSH 密钥：
+
+```yaml
+apiVersion: training.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: mpi-allreduce
+  namespace: training-demo
+spec:
+  completionPolicy: Leader
+  image: example/mpi-nccl:latest
+  volumes:
+    - name: ssh-keys
+      mountPath: /etc/ssh-keys
+      secret:
+        secretName: mpi-ssh-key   # 自动以 0400 只读挂载
+  roles:
+    - name: launcher
+      replicas: 1
+      command:
+        - |
+          HOSTS=$(seq 0 $((WORKER_REPLICAS - 1)) | awk -v sub="${JOBSET_DNS_SUBDOMAIN}" '{printf "%s-worker-0-%d.%s:8\n", sub, $1, sub}' | paste -sd,)
+          mpirun -np $((WORKER_REPLICAS * 8)) -H "${HOSTS}" ./allreduce
+      resources: {gpusPerWorker: 0, cpu: "4", memory: 8Gi}
+    - name: worker
+      replicas: 2
+      command:
+        - /usr/sbin/sshd -D -p 2222 -h /etc/ssh-keys/host_key
+      resources: {gpusPerWorker: 8, cpu: "64", memory: 512Gi}
+```
+
+### 4. 统一卷挂载（DevBox 风格 `spec.volumes[]`）与模型缓存
+
+`spec.volumes[]` 与 `DevBox` 卷定义保持一致，每项必须且仅能指定 `persistentVolumeClaim`、`secret`、`configMap`、`emptyDir` 之一：
 
 ```yaml
 spec:
-  sharedStorage:
-    - claimName: project-data
+  volumes:
+    - name: project-data
       mountPath: /data
-  datasetMounts:
-    - name: corpus
-      uri: s3://ml-bucket/corpus/v1     # 通过 --dataset-csi-driver 挂载（默认只读，挂载至 /datasets/corpus）
-      secretRef: s3-creds               # 仅传递给 CSI nodePublishSecretRef，控制器不读取 Secret
+      persistentVolumeClaim:
+        claimName: project-data-pvc
+    - name: train-config
+      mountPath: /etc/train
+      configMap:
+        name: train-hyperparams
+    - name: api-creds
+      mountPath: /etc/creds
+      secret:
+        secretName: training-creds      # 控制器不读取 Secret，默认 0400 只读挂载
+    - name: local-scratch
+      mountPath: /scratch
+      emptyDir:
+        sizeLimit: 50Gi
+  checkpoint:
+    dir: /data/checkpoints              # 必须位于可写 persistentVolumeClaim 挂载路径下
+    preStopCommand: "kill -USR1 1 && sleep 10"
   modelMounts:
-    - modelCache: qwen2-bf16-cache
+    - modelCache: qwen2-bf16-cache      # 可选 ModelHub SPI（--enable-modelhub-integration=true）
       mountPath: /models/qwen2
 ```
 
-### 预检、失败保留现场、弹性与 Spot 算力
+### 5. 失败保留现场与 Spot 算力
 
 ```yaml
 spec:
-  capacityType: Spot                    # 映射 Spot 优先级与容忍，并在 status.segments[] 标注 Spot 计费档位
-  elastic:
-    minWorkers: 2
-    maxWorkers: 4                       # 节点/预检/抢占失败时自动缩容至 >=2 继续训练
-  preflightCheck:
-    enabled: true
-    timeoutSeconds: 120
+  capacityType: Spot                    # 映射 Spot 优先级、Spot 容忍污点与 capacity-type 标签
   debug:
-    retainOnFailureSeconds: 1800        # 失败后保持容器存活 30m 供 exec 排查
-  faultTolerance:
-    stallDetection:
-      enabled: true
-      logInactivitySeconds: 1800
-      minGPUUtilizationPercent: 5       # 需控制器配置 --prometheus-url
-      gpuIdleDurationSeconds: 1800
-      action: Warn                      # Warn | Restart | Fail
+    retainOnFailureSeconds: 1800        # 非 0 退出后保持容器存活 30m 供 kubectl exec 排查
 ```
 
 ### 平台保留环境变量
 
-以下变量由平台自动注入，禁止在 `spec.env` 中覆盖：`TASK_ID`、`RUN_ID`、`RESTART_COUNT`、`NNODES`、`NODE_RANK`、`MASTER_ADDR`、`MASTER_PORT`、`CHECKPOINT_DIR`、`ROLE_NAME`、`ROLE_INDEX`、`ROLE_REPLICAS`、`TOTAL_WORKERS`、`LEADER_ADDR` 及 `PET_*`。
+以下变量由平台自动注入，禁止在 `spec.env` 中覆盖：`TASK_ID`、`RUN_ID`、`RESTART_COUNT`、`NNODES`、`NODE_RANK`、`MASTER_ADDR`、`MASTER_PORT`、`JOBSET_DNS_SUBDOMAIN`、`CHECKPOINT_DIR`、`ROLE_NAME`、`ROLE_INDEX`、`ROLE_REPLICAS`、`TOTAL_WORKERS`、`LEADER_ADDR` 及 `PET_*`。
 
-可由用户在 `spec.env` 覆盖的默认协调变量：`TORCH_NCCL_ASYNC_ERROR_HANDLING=1`（AMD/Ascend 自动切换对应变量）、`RAY_HEAD_ADDR`、`RAY_ROLE`、`MPI_MASTER_ADDR`、`MPI_WORLD_SIZE`、`MPI_HOSTLIST`、`RDZV_BACKEND`、`RDZV_ENDPOINT`、`MIN_WORKERS`、`MAX_WORKERS` 及多角色 `<ROLE>_HOST` / `<ROLE>_REPLICAS`。
+可由用户在 `spec.env` 覆盖的默认协调变量：`TORCH_NCCL_ASYNC_ERROR_HANDLING=1`（AMD/Ascend 自动切换对应变量）及多角色 `<ROLE>_HOST` / `<ROLE>_REPLICAS`。
 
 ## CRD 字段参考
 
@@ -108,32 +165,34 @@ spec:
 
 | 字段 | 类型 | 默认 | 约束 / 说明 |
 | --- | --- | --- | --- |
-| `framework` | enum | `PyTorch` | `PyTorch` / `Ray` / `MPI` / `Plain`（轻量分布式协调环境变量约定，非独立 KubeRay/MPIOperator 替代） |
 | `completionPolicy` | enum | `All` | `All`（所有角色退出 0）或 `Leader`（首个角色退出 0 即成功） |
-| `capacityType` | enum | `Guaranteed` | `Guaranteed` / `Spot`，用于 Kueue 优先级与 `RunSegment` 分档计量 |
+| `capacityType` | enum | `Guaranteed` | `Guaranteed` / `Spot`，用于 Kueue 优先级、Spot 容忍与标签标注 |
 | `image` / `command` | string / []string | 单角色必填 | 多角色时可作为默认值，或由每个 `role` 单独指定 |
 | `imagePullPolicy` | enum | — | `Always` / `IfNotPresent` / `Never`（同 `runID` 内冻结） |
 | `podAnnotations` | map[string]string | — | 自定义 worker Pod 注解（最多 32 项，禁止 `kueue.x-k8s.io/` 与 `training.scclabs.dev/` 保留前缀，同 `runID` 内冻结） |
 | `workers` | int32 | `1` | `1–256`（单角色静态规模） |
-| `elastic` | *ElasticSpec | — | `{minWorkers, maxWorkers}`，与 `roles` 互斥；故障驱动降级缩容续跑（`continue`/`rerun` 恢复至 `maxWorkers`） |
-| `roles` | []RoleSpec | — | 最多 8 个异构角色，与 `elastic` 互斥 |
+| `roles` | []RoleSpec | — | 最多 8 个异构角色（与单角色 `workers` 分开使用） |
 | `resources` | WorkerResources | `{gpusPerWorker:1, cpu:"8", memory:"32Gi"}` | 每 worker 默认算力，可选 `ephemeralStorage`（如 `"50Gi"`），`/dev/shm` 按 `--shared-memory-ratio` 挂载 |
 | `gpuType` / `instanceTypeRef` | string | — | 节点 GPU 标签筛选或集群级 `InstanceType` 只读展开 |
 | `ports` | []ContainerPortSpec | — | 最多 16 个端口，`expose: true` 自动创建指向 Rank-0 的 ClusterIP Service |
-| `sharedStorage` | []StorageMount | — | PVC 挂载（常规只读/读写 PVC 优先使用本字段） |
-| `datasetMounts` | []DatasetMountSpec | — | CSI URI（需配置 `--dataset-csi-driver`，支持可选 `volumeAttributes` 适配不同 CSI 驱动）或兼容 PVC 数据集挂载，默认只读 |
+| `volumes` | []TrainTaskVolume | — | 与 DevBox 一致的统一卷列表（最多 32 项，每项一选一 `persistentVolumeClaim`/`secret`/`configMap`/`emptyDir`） |
 | `modelMounts` | []ModelMountSpec | — | 可选 `ModelCache` 只读挂载（需开启 `--enable-modelhub-integration=true`） |
-| `configMounts` / `scratchMounts` | []ConfigMount / []ScratchMount | — | ConfigMap/Secret 只读文件与 EmptyDir 临时盘 |
 | `initContainers` / `sidecars` | []InitContainerSpec / []SidecarSpec | — | 最多各 4 个；`sidecars` 为 K8s 原生 Sidecar（`restartPolicy=Always`），支持 `leaderOnly` |
-| `preflightCheck` | *PreflightCheckSpec | — | 启动前预检（GPU/RDMA/Storage/CustomCommand），失败计入 `maxNodeFailures` |
 | `debug` | *DebugSpec | — | `{retainOnFailureSeconds, release}`，失败保留现场（`release` 在同 `runID` 内可变） |
 | `topology` | *TopologySpec | — | `{required\|preferred}`（Kueue TAS / `podAffinity`） |
 | `checkpoint` | *CheckpointSpec | — | `{dir, preStopCommand}`，注入 `CHECKPOINT_DIR` 并默认提升宽限期至 `120s` |
 | `rdma` | *bool | 继承 | 单一优先级：`spec.rdma` > `InstanceType.rdma` > 独立多机 ≥8 卡自动开启 |
-| `faultTolerance` | FaultTolerance | — | `autoRestart`、`maxRestarts`(10)、`maxPreemptions`(40)、`maxNodeFailures`(20)、`queueTimeoutSeconds`(86400)、`maxRuntimeSeconds`(604800)、`stallDetection`（日志 + DCGM GPU 利用率） |
+| `faultTolerance` | FaultTolerance | — | `autoRestart`、`maxRestarts`(10)、`maxPreemptions`(40)、`maxNodeFailures`(20)、`queueTimeoutSeconds`(86400)、`maxRuntimeSeconds`(604800) |
 | `excludedNodes` | []string | — | 声明式人工排除节点（同 `runID` 内可变）；命中活跃 worker 时上报 `NodeReport(source=user)` 并重排 |
-| `resumeToken` | string | — | 声明式从终态继续运行（同 `runID` 内可变），保留累计计量并重置预算 |
+| `resumeToken` | string | — | 声明式从终态继续运行（同 `runID` 内可变），保留累计控制面计时并重置预算 |
 | `suspend` | bool | `false` | 暂停/恢复任务 |
 | `runID` | int32 | `1` | `>= 1`，单调不减；递增时解锁全部冻结字段并重新开跑 |
 
-**`status` 关键字段**：`phase`（含 `DebugHolding`）、`startingStep`（含 `PreflightCheck`）、`message`、`reason`、`runID`、`round`、`startedRound`、`currentWorkers`、`resolvedTotalGPUs`、`workerSummary`（`{total, running, ready, failed}`）、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`debugHoldUntil`、`endpoints[]`、`segments[]`（含 `totalGPUs` 与 `capacityType`）、`meteredSeconds`、`meteredGPUSeconds`、`workers[]`（含 `role`，终态自动裁剪释放 etcd 空间）、`instanceType`、`modelMounts[]`、`conditions[]`。
+**`status` 关键字段（O(1) 常数空间）**：`phase`（含 `DebugHolding`）、`startingStep`、`message`、`reason`、`runID`、`round`、`startedRound`、`resolvedTotalGPUs`、`workerSummary`（`{total, pending, running, ready, succeeded, failed}`）、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`debugHoldUntil`、`endpoints[]`、`meteredSeconds`（控制面累计运行秒数，用于 `maxRuntimeSeconds`）、`instanceType`、`modelMounts[]`、`conditions[]`。
+
+## v0.8.x → v0.9.0 迁移指南
+
+- **执行内核收敛为纯原生 `JobSet`**：不再依赖 Kubeflow Trainer v2，Kueue 仅需启用 `jobset.x-k8s.io/jobset`。
+- **卷模型统一为 `spec.volumes[]`**：原 `sharedStorage`、`configMounts`、`scratchMounts`、`datasetMounts` 统一迁移至 DevBox 风格的 `spec.volumes[]`（`persistentVolumeClaim`/`configMap`/`secret`/`emptyDir`）；`modelMounts` 保持不变。
+- **状态瘦身与计量解耦**：移除 `status.segments[]`、`status.workers[]`、`status.meteredGPUSeconds` 与任务级计量指标；Pod 实时列表请使用 `kubectl get pods -l training.scclabs.dev/task=<name>`，详细 GPU/存储账单交由外部 `metering` 组件采集。
+- **精简非核心 Spec 与运维开关**：移除 `spec.framework`、`spec.elastic`、`spec.preflightCheck`、`spec.faultTolerance.stallDetection` 及控制器侧 `--execution-backend`、`--enable-task-network-policy`、`--prometheus-*`、`--shard-*` 等冗余参数。

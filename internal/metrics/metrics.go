@@ -14,23 +14,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package metrics registers Prometheus metrics for Training.
+// Package metrics registers Prometheus control-plane metrics for Training.
 package metrics
 
 import (
-	"strconv"
 	"sync"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
-
-// terminalSeriesRetention bounds how long completed tasks emit per-task metered
-// series when per-task metrics are explicitly enabled.
-const terminalSeriesRetention = time.Hour
 
 var (
 	// RoundTerminationsTotal counts ended rounds by end reason.
@@ -90,21 +84,6 @@ var allPhases = []trainingv1alpha1.TrainTaskPhase{
 	trainingv1alpha1.PhaseInterrupted,
 }
 
-var smallRunIDs = func() [65]string {
-	var table [65]string
-	for i := range table {
-		table[i] = strconv.Itoa(i)
-	}
-	return table
-}()
-
-func runIDLabel(id int32) string {
-	if id >= 0 && int(id) < len(smallRunIDs) {
-		return smallRunIDs[id]
-	}
-	return strconv.Itoa(int(id))
-}
-
 const labelNamespace = "namespace"
 
 var (
@@ -123,26 +102,6 @@ var (
 		"Number of nodes currently excluded by non-terminal TrainTasks.",
 		nil, nil,
 	)
-	meteredSecondsDesc = prometheus.NewDesc(
-		"training_task_metered_seconds",
-		"Accumulated metered seconds for an active or recently finished TrainTask run.",
-		[]string{labelNamespace, "name", "run_id"}, nil,
-	)
-	meteredGPUSecondsDesc = prometheus.NewDesc(
-		"training_task_metered_gpu_seconds",
-		"Accumulated metered GPU-seconds for an active or recently finished TrainTask run.",
-		[]string{labelNamespace, "name", "run_id"}, nil,
-	)
-	namespaceMeteredGPUSecondsDesc = prometheus.NewDesc(
-		"training_namespace_metered_gpu_seconds",
-		"Total metered GPU-seconds across all TrainTasks in a namespace.",
-		[]string{labelNamespace}, nil,
-	)
-	namespaceMeteredGPUSecondsByTierDesc = prometheus.NewDesc(
-		"training_namespace_metered_gpu_seconds_by_tier",
-		"Total metered GPU-seconds partitioned by namespace and capacity tier (Guaranteed or Spot).",
-		[]string{labelNamespace, "capacity_type"}, nil,
-	)
 	activeGPUsByNamespaceDesc = prometheus.NewDesc(
 		"training_active_gpus_by_namespace",
 		"Total GPUs allocated to currently Running TrainTasks partitioned by namespace and GPU type.",
@@ -151,11 +110,6 @@ var (
 )
 
 func taskActiveGPUs(t *trainingv1alpha1.TrainTask) int64 {
-	if n := len(t.Status.Segments); n > 0 && t.Status.Segments[n-1].EndedAt == nil {
-		if g := t.Status.Segments[n-1].EffectiveTotalGPUs(); g > 0 {
-			return g
-		}
-	}
 	if t.Status.ResolvedTotalGPUs > 0 {
 		return int64(t.Status.ResolvedTotalGPUs)
 	}

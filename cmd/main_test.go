@@ -25,14 +25,19 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+)
+
+const (
+	testNetworkingAPIGroup = "networking.k8s.io"
+	testPodsLogResource    = "pods/log"
+	testTrainerAPIGroup    = "trainer.kubeflow.org"
+	testNodeName           = "node"
 )
 
 func TestManagerSchemeCoversWatchedTypes(t *testing.T) {
@@ -40,10 +45,7 @@ func TestManagerSchemeCoversWatchedTypes(t *testing.T) {
 		&corev1.Node{},
 		&corev1.Pod{},
 		&corev1.Service{},
-		&networkingv1.NetworkPolicy{},
 		&trainingv1alpha1.TrainTask{},
-		&trainerv1alpha1.TrainJob{},
-		&trainerv1alpha1.TrainingRuntime{},
 		&jobsetv1alpha2.JobSet{},
 	} {
 		gvks, _, err := scheme.ObjectKinds(obj)
@@ -114,11 +116,10 @@ func TestManagerCacheTransformsStripHeavyUnusedFields(t *testing.T) {
 	}
 }
 
-func TestManagerCacheServiceAndNetworkPolicyTransforms(t *testing.T) {
+func TestManagerCacheServiceAndJobSetTransforms(t *testing.T) {
 	opts := managerCacheOptions()
 
-	// Service & NetworkPolicy must have managed label selector AND strip unused fields.
-	var foundSvc, foundNP bool
+	var foundSvc, foundJS bool
 	for k, v := range opts.ByObject {
 		switch k.(type) {
 		case *corev1.Service:
@@ -133,51 +134,25 @@ func TestManagerCacheServiceAndNetworkPolicyTransforms(t *testing.T) {
 			if err != nil || len(out.(*corev1.Service).Annotations) != 0 {
 				t.Fatalf("Service transform failed: %+v %v", out, err)
 			}
-		case *networkingv1.NetworkPolicy:
-			foundNP = true
-			if v.Label == nil || v.Label.Empty() {
-				t.Fatal("NetworkPolicy cache must filter by managed-by label selector")
-			}
-			np := &networkingv1.NetworkPolicy{}
-			np.Name = "np"
-			np.Annotations = map[string]string{lastAppliedConfigAnnotation: "{}"}
-			out, err := v.Transform(np)
-			if err != nil || len(out.(*networkingv1.NetworkPolicy).Annotations) != 0 {
-				t.Fatalf("NetworkPolicy transform failed: %+v %v", out, err)
-			}
 		case *jobsetv1alpha2.JobSet:
-			if v.Label != nil {
-				t.Fatalf("JobSet cache must not filter by managed-by label (Trainer v2 JobSets may be unlabeled): %v", v.Label)
+			foundJS = true
+			if v.Label == nil || v.Label.Empty() {
+				t.Fatal("JobSet cache must filter by managed-by label selector")
 			}
 			if v.Transform == nil {
-				t.Fatal("JobSet cache must still apply transformJobSet")
+				t.Fatal("JobSet cache must apply transformJobSet")
 			}
 		}
 	}
-	if !foundSvc || !foundNP {
-		t.Fatalf("expected Service and NetworkPolicy in cache ByObject: svc=%v np=%v", foundSvc, foundNP)
+	if !foundSvc || !foundJS {
+		t.Fatalf("expected Service and JobSet in cache ByObject: svc=%v js=%v", foundSvc, foundJS)
 	}
 }
 
-func TestManagerCacheWatchNamespacesAndShardSelector(t *testing.T) {
-	opts, err := buildManagerCacheOptions([]string{"ns-a", "ns-b"}, "training.scclabs.dev/shard=0")
-	if err != nil {
-		t.Fatalf("buildManagerCacheOptions: %v", err)
-	}
+func TestManagerCacheWatchNamespaces(t *testing.T) {
+	opts := buildManagerCacheOptions([]string{"ns-a", "ns-b"})
 	if len(opts.DefaultNamespaces) != 2 {
 		t.Fatalf("DefaultNamespaces = %v, want 2 namespaces", opts.DefaultNamespaces)
-	}
-	var hasTaskSel bool
-	for k, v := range opts.ByObject {
-		if _, ok := k.(*trainingv1alpha1.TrainTask); ok && v.Label != nil && !v.Label.Empty() {
-			hasTaskSel = true
-		}
-	}
-	if !hasTaskSel {
-		t.Fatal("shard-label-selector must apply to TrainTask Informer")
-	}
-	if _, err := buildManagerCacheOptions(nil, "invalid===selector"); err == nil {
-		t.Fatal("invalid shard-label-selector must return error")
 	}
 }
 
@@ -236,11 +211,14 @@ func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
 	if !strings.Contains(section, "- create") {
 		t.Fatalf("nodereports RBAC missing create:\n%s", section)
 	}
-	if strings.Contains(text, "finalizers") || strings.Contains(text, "- configmaps") {
-		t.Fatalf("helm rbac.yaml still contains dead finalizers or configmaps rules")
+	for _, forbidden := range []string{
+		"finalizers", "- configmaps", testPodsLogResource, testNetworkingAPIGroup, testTrainerAPIGroup,
+	} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("helm rbac.yaml still contains forbidden rule %q", forbidden)
+		}
 	}
 
-	// If helm is available on PATH, render both standalone and full-integration modes.
 	helmBin, err := exec.LookPath("helm")
 	if err != nil {
 		return
@@ -253,7 +231,7 @@ func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
 	standalone := string(standaloneOut)
 	for _, absent := range []string{
 		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev",
-		"networking.k8s.io", "finalizers", "secrets", "configmaps",
+		testNetworkingAPIGroup, testTrainerAPIGroup, testPodsLogResource, "finalizers", "secrets", "configmaps",
 	} {
 		if strings.Contains(standalone, absent) {
 			t.Fatalf("default standalone RBAC must NOT grant %q:\n%s", absent, standalone)
@@ -264,14 +242,13 @@ func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
 		"--set", "controller.enableWorkspaceIntegration=true",
 		"--set", "controller.enableModelHubIntegration=true",
 		"--set", "controller.enableNodeReporting=true",
-		"--set", "controller.enableTaskNetworkPolicy=true",
 	).CombinedOutput()
 	if err != nil {
 		t.Fatalf("helm template full rbac failed: %v\n%s", err, fullOut)
 	}
 	full := string(fullOut)
 	for _, present := range []string{
-		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev", "networking.k8s.io",
+		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev",
 	} {
 		if !strings.Contains(full, present) {
 			t.Fatalf("opt-in RBAC missing %q:\n%s", present, full)

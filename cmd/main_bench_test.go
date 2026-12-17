@@ -77,10 +77,10 @@ func makeHeavyPod(i int) *corev1.Pod {
 	p.Name = fmt.Sprintf("task-%04d-r1-1-node-0-0", i)
 	p.Namespace = "bench-ns"
 	p.Labels = map[string]string{
-		"training.scclabs.dev/task":                   fmt.Sprintf("task-%04d", i),
-		"training.scclabs.dev/round":                  "1",
-		"training.scclabs.dev/run-id":                 "1",
-		"trainer.kubeflow.org/trainjob-ancestor-step": "trainer",
+		"training.scclabs.dev/task":             fmt.Sprintf("task-%04d", i),
+		"training.scclabs.dev/round":            "1",
+		"training.scclabs.dev/run-id":           "1",
+		"jobset.sigs.k8s.io/replicatedjob-name": testNodeName,
 	}
 	p.Annotations = map[string]string{
 		"batch.kubernetes.io/job-completion-index":         "0",
@@ -94,7 +94,7 @@ func makeHeavyPod(i int) *corev1.Pod {
 	p.Spec = corev1.PodSpec{
 		NodeName: fmt.Sprintf("gpu-node-%04d", i%100),
 		Containers: []corev1.Container{{
-			Name:    "node",
+			Name:    testNodeName,
 			Image:   "ghcr.io/scclabs/train:latest",
 			Command: []string{"/bin/sh", "-c", strings.Repeat("echo training\n", 100)},
 			Env:     env,
@@ -104,7 +104,7 @@ func makeHeavyPod(i int) *corev1.Pod {
 		Phase:      corev1.PodRunning,
 		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 		ContainerStatuses: []corev1.ContainerStatus{{
-			Name: "node",
+			Name: testNodeName,
 			State: corev1.ContainerState{
 				Running: &corev1.ContainerStateRunning{},
 			},

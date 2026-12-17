@@ -24,25 +24,19 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
-	"sigs.k8s.io/controller-runtime/pkg/source"
-
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/core"
@@ -59,8 +53,6 @@ const (
 	ConditionStopped = "Stopped"
 	// ConditionDebugHolding reports an active hold-on-failure inspection window.
 	ConditionDebugHolding = "DebugHolding"
-	// ConditionGPUUtilizationLow reports sustained GPU idle / low utilization warnings.
-	ConditionGPUUtilizationLow = "GPUUtilizationLow"
 	// ConditionSpecValid reports defense-in-depth spec validation state.
 	ConditionSpecValid = "SpecValid"
 	// ConditionInstanceTypeReady reports whether spec.instanceTypeRef resolved.
@@ -97,12 +89,8 @@ type TrainTaskReconciler struct {
 	// Embedded render options eliminate duplicate field plumbing across reconciler and renderer.
 	render.Options
 
-	AllowedDatasetSchemes           []string
-	EnableTaskNetworkPolicy         bool
 	DefaultTTLSecondsAfterFinished  *int32
 	DeleteFinishedTasksAfterSeconds *int32
-	CompactWorkerStatus             bool
-	ExecutionBackend                string
 
 	UnhealthyNodeConditions []NodeConditionRule
 	UnhealthyNodeTaints     []NodeTaintRule
@@ -112,40 +100,21 @@ type TrainTaskReconciler struct {
 	ModelMountResolver core.ModelMountResolver
 	FaultSink          core.FaultSink
 
-	// ShardCount and ShardID enable horizontal multi-replica sharding by TrainTask key hash.
-	ShardCount int
-	ShardID    int
-
-	// TelemetryProber runs async log/GPU polling off the reconcile hot path.
-	TelemetryProber *TelemetryProber
-	TelemetryEvents <-chan event.GenericEvent
-
-	// Synchronous readers remain injectable for deterministic unit tests.
-	LogTimestampReader   LogTimestampReader
-	GPUUtilizationReader GPUUtilizationReader
-
 	// MaxConcurrentReconciles bounds parallel TrainTask reconciles (defaults to 16).
 	MaxConcurrentReconciles int
 
 	// Now and BackoffJitter are overridable for deterministic tests.
 	Now           func() time.Time
 	BackoffJitter func(base time.Duration) time.Duration
-
-	stall stallTracker
 }
 
 // +kubebuilder:rbac:groups=training.scclabs.dev,resources=traintasks,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=training.scclabs.dev,resources=traintasks/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs/status,verbs=get
-// +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainingruntimes,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
-// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
@@ -153,17 +122,11 @@ type TrainTaskReconciler struct {
 func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
-	if !OwnsShard(req.Namespace, req.Name, r.ShardCount, r.ShardID) {
-		return ctrl.Result{}, nil
-	}
-
 	var task trainingv1alpha1.TrainTask
 	if err := r.Get(ctx, req.NamespacedName, &task); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	taskKey := task.Namespace + "/" + task.Name
 	if !task.DeletionTimestamp.IsZero() {
-		r.stall.delete(taskKey)
 		return ctrl.Result{}, nil
 	}
 
@@ -183,10 +146,6 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	result, err := r.reconcile(ctx, &task, now, delta)
 	if err != nil {
 		return ctrl.Result{}, err
-	}
-
-	if task.Status.Phase.IsTerminal() {
-		r.stall.delete(taskKey)
 	}
 
 	if !equalStatus(&origTask.Status, &task.Status) {
@@ -212,9 +171,6 @@ func (r *TrainTaskReconciler) validateDefenseInDepth(task *trainingv1alpha1.Trai
 	opts := validation.Options{
 		EnforceDefaultQueue:       r.EnforceDefaultQueue && r.DefaultQueueName != "" && r.DefaultQueueName != render.NoQueue,
 		AllowCustomServiceAccount: r.AllowCustomServiceAccount,
-		AllowedDatasetSchemes:     r.AllowedDatasetSchemes,
-		RequireDatasetCSIDriver:   true,
-		DatasetCSIDriver:          r.DatasetCSIDriver,
 		SkipModelMountPaths:       true,
 	}
 	errs := validation.ValidateTrainTaskCreate(task, opts)
@@ -265,11 +221,6 @@ func (r *TrainTaskReconciler) beginRun(
 	task.Status.ExcludedNodes = slices.Clone(task.Spec.ExcludedNodes)
 	task.Status.ObservedResumeToken = strings.TrimSpace(task.Spec.ResumeToken)
 	task.Status.MeteredSeconds = 0
-	task.Status.MeteredGPUSeconds = 0
-	task.Status.ArchivedMeteredSeconds = 0
-	task.Status.ArchivedMeteredGPUSeconds = 0
-	task.Status.Segments = nil
-	task.Status.Workers = nil
 	task.Status.WorkerSummary = nil
 	task.Status.Endpoints = nil
 	task.Status.StartedAt = nil
@@ -282,7 +233,6 @@ func (r *TrainTaskReconciler) beginRun(
 	task.Status.Reason = ""
 	task.Status.StartingStep = ""
 	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
-	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionGPUUtilizationLow)
 
 	if !task.Spec.WantsRunning() {
 		task.Status.Phase = trainingv1alpha1.PhaseStopped
@@ -320,7 +270,7 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 			continue
 		}
 		r.excludeNode(task, nodeName, delta)
-		if taskHasWorkerOnNode(task, nodeName) {
+		if r.taskHasPodOnNode(ctx, task, round, nodeName) {
 			r.reportSuspectedNode(ctx, task, round, nodeName, "user", "UserExcludedNode",
 				fmt.Sprintf("user excluded node %s via spec.excludedNodes", nodeName))
 			affectedRunning = true
@@ -330,37 +280,6 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 		return true, r.finishRound(task, round, now, trainingv1alpha1.ReasonNodeFailure, "", delta)
 	}
 	return false, ctrl.Result{}
-}
-
-func (r *TrainTaskReconciler) ensureTaskNetworkPolicy(
-	ctx context.Context,
-	task *trainingv1alpha1.TrainTask,
-	opts render.Options,
-) error {
-	if !r.EnableTaskNetworkPolicy {
-		return nil
-	}
-	desired := render.TaskNetworkPolicy(task, opts)
-	if err := controllerutil.SetControllerReference(task, desired, r.Scheme); err != nil {
-		return err
-	}
-	var existing networkingv1.NetworkPolicy
-	err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
-	switch {
-	case apierrors.IsNotFound(err):
-		if err := r.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create network policy: %w", err)
-		}
-	case err != nil:
-		return fmt.Errorf("get network policy: %w", err)
-	case metav1.IsControlledBy(&existing, task) && !apiequality.Semantic.DeepEqual(existing.Spec, desired.Spec):
-		orig := existing.DeepCopy()
-		existing.Spec = desired.Spec
-		if err := r.Patch(ctx, &existing, client.MergeFrom(orig)); err != nil {
-			return fmt.Errorf("patch network policy: %w", err)
-		}
-	}
-	return nil
 }
 
 func (r *TrainTaskReconciler) ensureTaskServices(
@@ -440,9 +359,6 @@ func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	b = r.roundBackend().RegisterWatches(b)
 
-	if r.TelemetryEvents != nil {
-		b = b.WatchesRawSource(source.Channel(r.TelemetryEvents, &handler.EnqueueRequestForObject{}))
-	}
 	if r.FlavorResolver != nil {
 		b = r.FlavorResolver.SetupWatch(mgr, b, r.tasksForFlavor)
 		if ndr, ok := r.FlavorResolver.(core.NamespaceDefaultsResolver); ok {
@@ -455,23 +371,9 @@ func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return b.Named("traintask").Complete(r)
 }
 
-func (r *TrainTaskReconciler) mapJobSetToTask(ctx context.Context, obj client.Object) []ctrl.Request {
-	ns := obj.GetNamespace()
-	name := obj.GetName()
-	var tj trainerv1alpha1.TrainJob
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &tj); err != nil {
-		return nil
-	}
-	if taskName, ok := tj.Labels[taskLabel]; ok && OwnsShard(ns, taskName, r.ShardCount, r.ShardID) {
-		return []ctrl.Request{{Namespace: ns, Name: taskName}}
-	}
-	return nil
-}
-
 func (r *TrainTaskReconciler) mapPodToTask(_ context.Context, obj client.Object) []ctrl.Request {
 	labels := obj.GetLabels()
-	if taskName, ok := labels[taskLabel]; ok && taskName != "" &&
-		OwnsShard(obj.GetNamespace(), taskName, r.ShardCount, r.ShardID) {
+	if taskName, ok := labels[taskLabel]; ok && taskName != "" {
 		return []ctrl.Request{{Namespace: obj.GetNamespace(), Name: taskName}}
 	}
 	return nil
@@ -498,13 +400,4 @@ func (r *TrainTaskReconciler) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
-}
-
-func taskHasWorkerOnNode(task *trainingv1alpha1.TrainTask, nodeName string) bool {
-	for _, w := range task.Status.Workers {
-		if w.Node == nodeName {
-			return true
-		}
-	}
-	return false
 }

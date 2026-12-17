@@ -5,10 +5,10 @@
 ## 1. 安装前确认
 
 ```bash
-# 必须存在：Kubeflow Trainer v2 与 JobSet
-kubectl get crd -o name | grep -E 'trainer.kubeflow.org|jobset.x-k8s.io'
+# 必须存在：JobSet
+kubectl get crd -o name | grep 'jobset.x-k8s.io'
 
-# 可选：Kueue（成组排队）与 cert-manager（Webhook TLS）
+# 可选：Kueue（成组排队，启用 jobset.x-k8s.io/jobset）与 cert-manager（Webhook TLS）
 kubectl get crd -o name | grep -E 'kueue.x-k8s.io|certificates.cert-manager.io'
 ```
 
@@ -19,7 +19,7 @@ kubectl get crd -o name | grep -E 'kueue.x-k8s.io|certificates.cert-manager.io'
 helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
   -n training-system --create-namespace
 
-# 无 cert-manager 时（字段冻结仍由 CRD CEL 兜底）：
+# 无 cert-manager 时（字段冻结与基础校验仍由 CRD CEL 与控制器纵深防御兜底）：
 helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
   -n training-system --create-namespace \
   --set webhook.enabled=false
@@ -45,10 +45,10 @@ kubectl -n training-demo get traintasks -w
 
 ## 4. 进阶特性实战
 
-- **多角色 Ray/RLHF**：在 `spec.roles[]` 中定义 `head`（0 GPU）与 `worker`（N GPU），设 `framework: Ray` 与 `completionPolicy: Leader`，头节点退出 0 后整个任务即成功并回收工作节点。
+- **多角色 Ray / MPI / RLHF**：在 `spec.roles[]` 中定义 `head`/`launcher`（0 GPU）与 `worker`（N GPU），设 `completionPolicy: Leader`，头节点退出 0 后整个任务即成功并回收工作节点与 Sidecar（示例见 [crd.md](crd.md)）。
 - **失败保留现场**：设置 `spec.debug.retainOnFailureSeconds: 600`，命令异常退出后容器停留在 `DebugHolding`，可直接 `kubectl exec` 排查，完毕后执行 `kubectl training release-debug <name>` 提前释放。
-- **端口暴露与原生 Sidecar**：在 `spec.ports[]` 或 `spec.sidecars[].ports[]` 设 `expose: true`，控制器自动创建 ClusterIP Service 并将地址写入 `status.endpoints[]`。
-- **启动前预检与弹性缩容**：开启 `spec.preflightCheck.enabled: true` 在开跑前验证存储/GPU/RDMA；开启 `spec.elastic: {minWorkers: 2, maxWorkers: 4}` 在节点故障时自动缩容续跑。
+- **端口暴露与原生 Sidecar（如 TensorBoard）**：在 `spec.ports[]` 或 `spec.sidecars[].ports[]` 设 `expose: true`，控制器自动创建 ClusterIP Service 并将地址写入 `status.endpoints[]`，通过 `kubectl port-forward svc/<service-name> 6006:6006` 访问。
+- **统一卷模型**：通过 DevBox 风格的 `spec.volumes[]` 统一声明 PVC、ConfigMap、Secret 与 EmptyDir 挂载。
 
 ## 5. 声明式干预
 
@@ -57,7 +57,7 @@ kubectl -n training-demo get traintasks -w
 kubectl -n training-demo patch traintask verify-basic --type=merge -p '{"spec":{"suspend":true}}'
 kubectl -n training-demo patch traintask verify-basic --type=merge -p '{"spec":{"suspend":false}}'
 
-# 从终态继续（保留 runID 与计量）
+# 从终态继续（保留 runID）
 kubectl -n training-demo patch traintask verify-basic --type=merge -p "{\"spec\":{\"resumeToken\":\"r-$(date +%s)\"}}"
 
 # 重跑（递增 runID）

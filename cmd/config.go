@@ -24,9 +24,7 @@ import (
 
 	"sigs.k8s.io/yaml"
 
-	"github.com/scclabs/training/internal/controller"
 	"github.com/scclabs/training/internal/render"
-	"github.com/scclabs/training/pkg/naming"
 )
 
 // managerFlags holds operator configuration loadable from either a structured
@@ -58,36 +56,21 @@ type managerFlags struct {
 	EnforceDefaultQueue             bool    `json:"enforceDefaultQueue,omitempty"`
 	AllowHostNetwork                bool    `json:"allowHostNetwork,omitempty"`
 	AllowRDMAIPCLock                bool    `json:"allowRDMAIPCLock,omitempty"`
-	AllowPreflightInitDevices       bool    `json:"allowPreflightInitDevices,omitempty"`
 	StrictWorkerSecurity            bool    `json:"strictWorkerSecurity,omitempty"`
-	EnableTaskNetworkPolicy         bool    `json:"enableTaskNetworkPolicy,omitempty"`
-	ExposedPortIngressNamespaces    string  `json:"exposedPortIngressNamespaces,omitempty"`
 	PassthroughLabelPrefixes        string  `json:"passthroughLabelPrefixes,omitempty"`
 	AllowedModelNamespaces          string  `json:"allowedModelNamespaces,omitempty"`
 	RDMAResourceName                string  `json:"rdmaResourceName,omitempty"`
 	RDMAPerWorker                   int     `json:"rdmaPerWorker,omitempty"`
-	DatasetCSIDriver                string  `json:"datasetCSIDriver,omitempty"`
-	AllowedDatasetURISchemes        string  `json:"allowedDatasetURISchemes,omitempty"`
 	DefaultMasterPort               int     `json:"defaultMasterPort,omitempty"`
 	DefaultCheckpointGraceSeconds   int64   `json:"defaultCheckpointGraceSeconds,omitempty"`
 	DefaultTTLSeconds               int     `json:"defaultTTLSecondsAfterFinished,omitempty"`
 	DeleteFinishedTasksAfterSeconds int     `json:"deleteFinishedTasksAfterSeconds,omitempty"`
-	CompactWorkerStatus             bool    `json:"compactWorkerStatus,omitempty"`
-	ExecutionBackend                string  `json:"executionBackend,omitempty"`
 	UnhealthyNodeConditions         string  `json:"unhealthyNodeConditions,omitempty"`
 	UnhealthyNodeTaints             string  `json:"unhealthyNodeTaints,omitempty"`
 	EnableNodeReporting             bool    `json:"enableNodeReporting,omitempty"`
 	EnableWorkspaceIntegration      bool    `json:"enableWorkspaceIntegration,omitempty"`
 	EnableModelHubIntegration       bool    `json:"enableModelHubIntegration,omitempty"`
-	PrometheusURL                   string  `json:"prometheusURL,omitempty"`
-	GPUUtilMetric                   string  `json:"gpuUtilMetric,omitempty"`
-	PrometheusCAFile                string  `json:"prometheusCAFile,omitempty"`
-	PrometheusBearerTokenFile       string  `json:"prometheusBearerTokenFile,omitempty"`
-	EnablePerTaskMetrics            bool    `json:"enablePerTaskMetrics,omitempty"`
 	WatchNamespaces                 string  `json:"watchNamespaces,omitempty"`
-	ShardCount                      int     `json:"shardCount,omitempty"`
-	ShardID                         int     `json:"shardID,omitempty"`
-	ShardLabelSelector              string  `json:"shardLabelSelector,omitempty"`
 	EnableWebhook                   bool    `json:"enableWebhook,omitempty"`
 	KubeAPIQPS                      float64 `json:"kubeAPIQPS,omitempty"`
 	KubeAPIBurst                    int     `json:"kubeAPIBurst,omitempty"`
@@ -110,18 +93,13 @@ func defaultManagerFlags() *managerFlags {
 		SharedMemoryRatio:               0.5,
 		AllowHostNetwork:                true,
 		AllowRDMAIPCLock:                true,
-		AllowPreflightInitDevices:       true,
 		StrictWorkerSecurity:            true,
 		RDMAResourceName:                string(render.RDMAKey),
 		RDMAPerWorker:                   1,
-		AllowedDatasetURISchemes:        strings.Join(naming.DefaultAllowedDatasetSchemes, ","),
 		DefaultMasterPort:               29500,
 		DefaultCheckpointGraceSeconds:   render.DefaultCheckpointGraceSeconds,
 		DefaultTTLSeconds:               -1,
 		DeleteFinishedTasksAfterSeconds: -1,
-		ExecutionBackend:                controller.ExecutionBackendTrainer,
-		GPUUtilMetric:                   controller.DefaultGPUUtilMetric,
-		ShardCount:                      1,
 		EnableWebhook:                   true,
 		KubeAPIQPS:                      50,
 		KubeAPIBurst:                    100,
@@ -177,25 +155,14 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Allow hostNetwork when RDMA mode is HostNetwork.")
 	fs.BoolVar(&f.AllowRDMAIPCLock, "allow-rdma-ipc-lock", f.AllowRDMAIPCLock,
 		"Add IPC_LOCK capability to RDMA worker containers (disable when PSA baseline enforces node RLIMIT_MEMLOCK).")
-	fs.BoolVar(&f.AllowPreflightInitDevices, "allow-preflight-init-devices", f.AllowPreflightInitDevices,
-		"Allow preflight initContainer to request GPU/RDMA devices "+
-			"(disable to run hardware preflight inside the main container).")
 	fs.BoolVar(&f.StrictWorkerSecurity, "strict-worker-security", f.StrictWorkerSecurity,
 		"Drop all capabilities (keeping IPC_LOCK for RDMA when allowed) and disallow privilege escalation.")
-	fs.BoolVar(&f.EnableTaskNetworkPolicy, "enable-task-network-policy", f.EnableTaskNetworkPolicy,
-		"Create per-TrainTask NetworkPolicy isolating ingress and blocking metadata egress.")
-	fs.StringVar(&f.ExposedPortIngressNamespaces, "exposed-port-ingress-namespaces", f.ExposedPortIngressNamespaces,
-		"Comma-separated additional namespaces allowed to reach exposed task service ports.")
 	fs.StringVar(&f.PassthroughLabelPrefixes, "passthrough-label-prefixes", f.PassthroughLabelPrefixes,
 		"Comma-separated non-Kueue label key prefixes propagated to rendered child objects.")
 	fs.StringVar(&f.AllowedModelNamespaces, "allowed-model-namespaces", f.AllowedModelNamespaces,
 		"Comma-separated namespaces permitted for cross-namespace model catalog mounts.")
 	fs.StringVar(&f.RDMAResourceName, "rdma-resource-name", f.RDMAResourceName, "Default RDMA extended resource name.")
 	fs.IntVar(&f.RDMAPerWorker, "rdma-per-worker", f.RDMAPerWorker, "Default RDMA devices requested per worker.")
-	fs.StringVar(&f.DatasetCSIDriver, "dataset-csi-driver", f.DatasetCSIDriver,
-		"CSI driver name used when rendering spec.datasetMounts[].uri volumes (empty disables CSI URI mounts).")
-	fs.StringVar(&f.AllowedDatasetURISchemes, "allowed-dataset-uri-schemes", f.AllowedDatasetURISchemes,
-		"Comma-separated URI schemes permitted in spec.datasetMounts[].uri.")
 	fs.IntVar(&f.DefaultMasterPort, "default-master-port", f.DefaultMasterPort, "Default rendezvous port for MASTER_PORT.")
 	fs.Int64Var(&f.DefaultCheckpointGraceSeconds, "default-checkpoint-grace-seconds", f.DefaultCheckpointGraceSeconds,
 		"Default terminationGracePeriodSeconds when checkpoint is set.")
@@ -203,10 +170,6 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Default seconds after completion before round resources are cleaned up (-1 disables).")
 	fs.IntVar(&f.DeleteFinishedTasksAfterSeconds, "delete-finished-tasks-after-seconds", f.DeleteFinishedTasksAfterSeconds,
 		"Optional seconds after completion before terminal TrainTask CRs are garbage collected (-1 disables).")
-	fs.BoolVar(&f.CompactWorkerStatus, "compact-worker-status", f.CompactWorkerStatus,
-		"Omit healthy Ready workers from status.workers[] while keeping full counts in status.workerSummary.")
-	fs.StringVar(&f.ExecutionBackend, "execution-backend", f.ExecutionBackend,
-		"Workload execution backend: trainer (Kubeflow Trainer v2, default) or jobset (standalone native JobSet).")
 	fs.StringVar(&f.UnhealthyNodeConditions, "unhealthy-node-conditions", f.UnhealthyNodeConditions,
 		"Comma-separated NodeConditions marking a node unhealthy (e.g. 'GPUXidError,GPUHealthy=False').")
 	fs.StringVar(&f.UnhealthyNodeTaints, "unhealthy-node-taints", f.UnhealthyNodeTaints,
@@ -217,23 +180,8 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Enable optional external workspace.scclabs.dev InstanceType resolution and watch.")
 	fs.BoolVar(&f.EnableModelHubIntegration, "enable-modelhub-integration", f.EnableModelHubIntegration,
 		"Enable optional external modelhub.scclabs.dev ModelCache resolution and watch.")
-	fs.StringVar(&f.PrometheusURL, "prometheus-url", f.PrometheusURL,
-		"Optional Prometheus/VictoriaMetrics HTTP base URL for batch GPU utilization idle detection.")
-	fs.StringVar(&f.GPUUtilMetric, "gpu-util-metric", f.GPUUtilMetric,
-		"Prometheus metric name queried for GPU/NPU utilization idle detection (default DCGM_FI_DEV_GPU_UTIL).")
-	fs.StringVar(&f.PrometheusCAFile, "prometheus-ca-file", f.PrometheusCAFile,
-		"Optional PEM CA bundle file for --prometheus-url.")
-	fs.StringVar(&f.PrometheusBearerTokenFile, "prometheus-bearer-token-file", f.PrometheusBearerTokenFile,
-		"Optional bearer token file for --prometheus-url (auto-reloads on rotation).")
-	fs.BoolVar(&f.EnablePerTaskMetrics, "enable-per-task-metrics", f.EnablePerTaskMetrics,
-		"Expose per-task metered gauges (disabled by default to keep Prometheus cardinality O(namespaces)).")
 	fs.StringVar(&f.WatchNamespaces, "watch-namespaces", f.WatchNamespaces,
 		"Optional comma-separated namespace list restricting informer watches for unitized deployments.")
-	fs.IntVar(&f.ShardCount, "shard-count", f.ShardCount,
-		"Total number of horizontal controller shards (1 disables sharding).")
-	fs.IntVar(&f.ShardID, "shard-id", f.ShardID, "Zero-based shard index owned by this replica when --shard-count > 1.")
-	fs.StringVar(&f.ShardLabelSelector, "shard-label-selector", f.ShardLabelSelector,
-		"Optional label selector (e.g. 'training.scclabs.dev/shard=0') applied to TrainTask caches.")
 	fs.BoolVar(&f.EnableWebhook, "enable-webhook", f.EnableWebhook,
 		"Serve TrainTask admission webhook.")
 	fs.Float64Var(&f.KubeAPIQPS, "kube-api-qps", f.KubeAPIQPS, "QPS limit for Kubernetes API client calls.")

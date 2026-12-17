@@ -27,18 +27,18 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
 )
 
-// A round whose TrainJob was started by the operator and then removed by the
+// A round whose JobSet was started by the operator and then removed by the
 // platform is a preemption, not a fresh start.
-func TestVanishedTrainJobCountsAsPreemption(t *testing.T) {
+func TestVanishedJobSetCountsAsPreemption(t *testing.T) {
 	tk := task("preempt-me", 1, 0)
 	tk.Status.StartedRound = 2
 	r, c := newReconciler(t, tk)
@@ -84,13 +84,13 @@ func TestRestartsExhaustedFails(t *testing.T) {
 	tk.Spec.FaultTolerance.MaxRestarts = 1
 	tk.Status.StartedRound = 2
 	tk.Status.RestartCount = 1
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
-		Status: trainerv1alpha1.TrainJobStatus{
-			Conditions: []metav1.Condition{{Type: trainerv1alpha1.TrainJobFailed, Status: metav1.ConditionTrue}},
+		Status: jobsetv1alpha2.JobSetStatus{
+			Conditions: []metav1.Condition{{Type: string(jobsetv1alpha2.JobSetFailed), Status: metav1.ConditionTrue}},
 		},
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -106,17 +106,17 @@ func TestRestartsExhaustedFails(t *testing.T) {
 	}
 }
 
-// A completed TrainJob succeeds the task without spending any budget.
-func TestCompletedTrainJobSucceeds(t *testing.T) {
+// A completed JobSet succeeds the task without spending any budget.
+func TestCompletedJobSetSucceeds(t *testing.T) {
 	tk := task("done", 1, 0)
 	tk.Status.StartedRound = 2
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
-		Status: trainerv1alpha1.TrainJobStatus{
-			Conditions: []metav1.Condition{{Type: trainerv1alpha1.TrainJobComplete, Status: metav1.ConditionTrue}},
+		Status: jobsetv1alpha2.JobSetStatus{
+			Conditions: []metav1.Condition{{Type: string(jobsetv1alpha2.JobSetCompleted), Status: metav1.ConditionTrue}},
 		},
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -130,27 +130,26 @@ func TestCompletedTrainJobSucceeds(t *testing.T) {
 }
 
 // A round that starts and finishes between two polls is still Starting when the
-// TrainJob completes. It must reach Succeeded rather than requeue forever, and
-// the metered segment must be backdated to the workers' start.
-func TestCompletedTrainJobSucceedsFromStarting(t *testing.T) {
+// JobSet completes. It must reach Succeeded rather than requeue forever, and
+// the metered window must be backdated to the workers' start.
+func TestCompletedJobSetSucceedsFromStarting(t *testing.T) {
 	tk := task("fast", 2, 0)
 	tk.Status.StartedRound = 2
 	tk.Status.Phase = trainingv1alpha1.PhaseStarting
-	tk.Status.Workers = nil
 	started := metav1.NewTime(fixedNow.Add(-90 * time.Second))
 	tk.Status.StartingSince = &started
 	round := render.Round{RunID: 1, Round: 2}
 
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, round), Namespace: tk.Namespace,
-		Status: trainerv1alpha1.TrainJobStatus{
-			Conditions: []metav1.Condition{{Type: trainerv1alpha1.TrainJobComplete, Status: metav1.ConditionTrue}},
+		Status: jobsetv1alpha2.JobSetStatus{
+			Conditions: []metav1.Condition{{Type: string(jobsetv1alpha2.JobSetCompleted), Status: metav1.ConditionTrue}},
 		},
 	}
 	pod := workerPod(tk.Name, 2, "gn-a")
 	pod.Status.Phase = corev1.PodSucceeded
 	pod.Status.StartTime = &started
-	r, c := newReconciler(t, tk, tj, pod)
+	r, c := newReconciler(t, tk, js, pod)
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -166,19 +165,16 @@ func TestCompletedTrainJobSucceedsFromStarting(t *testing.T) {
 	}
 }
 
-// Metering is measured on segments; exceeding max runtime ends the run.
+// Metering tracks cumulative running duration; exceeding max runtime ends the run.
 func TestMaxRuntimeIsEnforcedOnMeteredTime(t *testing.T) {
 	tk := task("long-run", 2, 0)
 	tk.Spec.FaultTolerance.MaxRuntimeSeconds = 1800
 	tk.Status.StartedRound = 2
 	tk.Status.SegmentStartedAt = timePtr(fixedNow.Add(-time.Hour))
-	tk.Status.Segments = []trainingv1alpha1.RunSegment{{
-		RunID: 1, Round: 2, StartedAt: timePtr(fixedNow.Add(-time.Hour)),
-		Workers: 2}}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -189,12 +185,11 @@ func TestMaxRuntimeIsEnforcedOnMeteredTime(t *testing.T) {
 	if got.Status.Reason != trainingv1alpha1.ReasonMaxRuntimeExceeded {
 		t.Fatalf("reason = %q", got.Status.Reason)
 	}
-	// One hour of metered time on two workers.
 	if got.Status.MeteredSeconds < 3600 {
 		t.Fatalf("meteredSeconds = %d, want >= 3600", got.Status.MeteredSeconds)
 	}
-	if got.Status.Segments[0].EndedAt == nil {
-		t.Fatal("the open segment must be closed")
+	if got.Status.SegmentStartedAt != nil {
+		t.Fatal("the open runtime segment must be closed")
 	}
 }
 
@@ -207,9 +202,6 @@ func TestQueueTimeoutInterrupts(t *testing.T) {
 	tk.Status.StartedRound = 0
 	tk.Status.QueuedSince = timePtr(fixedNow.Add(-2 * time.Hour))
 	tk.Status.SegmentStartedAt = timePtr(fixedNow.Add(-2 * time.Hour))
-	tk.Status.Segments = []trainingv1alpha1.RunSegment{{
-		RunID: 1, Round: 1, StartedAt: timePtr(fixedNow.Add(-2 * time.Hour)),
-		Workers: 1}}
 	r, c := newReconciler(t, tk, gpuNode("gn-a", 8))
 
 	reconcileOnce(t, r, tk.Name)
@@ -224,34 +216,31 @@ func TestQueueTimeoutInterrupts(t *testing.T) {
 	if got.Status.SegmentStartedAt != nil {
 		t.Fatal("queue timeout must close the open metering segment")
 	}
-	if got.Status.Segments[0].EndedAt == nil {
-		t.Fatal("the segment must be closed")
-	}
 }
 
-// A TrainJob Kueue has not admitted keeps the task Queued: the queue wait stays
+// A JobSet Kueue has not admitted keeps the task Queued: the queue wait stays
 // open and the startup clock has not started.
-func TestSuspendedTrainJobKeepsTaskQueued(t *testing.T) {
+func TestSuspendedJobSetKeepsTaskQueued(t *testing.T) {
 	tk := task("waiting", 2, 8)
 	tk.Status = trainingv1alpha1.TrainTaskStatus{
 		RunID: 1, Round: 1, StartedRound: 1,
 		Phase:       trainingv1alpha1.PhaseQueued,
 		QueuedSince: timePtr(fixedNow.Add(-10 * time.Minute)),
 	}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
-		Spec: trainerv1alpha1.TrainJobSpec{Suspend: new(true)},
+		Spec: jobsetv1alpha2.JobSetSpec{Suspend: new(true)},
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 
 	res := reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
 	if got.Status.Phase != trainingv1alpha1.PhaseQueued {
-		t.Fatalf("phase = %q, want Queued while Kueue holds the TrainJob", got.Status.Phase)
+		t.Fatalf("phase = %q, want Queued while Kueue holds the JobSet", got.Status.Phase)
 	}
 	if got.Status.QueuedSince == nil {
-		t.Fatal("the queue wait must stay open while the TrainJob is suspended")
+		t.Fatal("the queue wait must stay open while the JobSet is suspended")
 	}
 	if got.Status.StartingSince != nil {
 		t.Fatal("the startup clock must not start before admission")
@@ -273,7 +262,7 @@ func TestSuspendedTrainJobKeepsTaskQueued(t *testing.T) {
 
 // A suspended round that waited past the queue timeout is interrupted, not
 // started.
-func TestSuspendedTrainJobTimesOut(t *testing.T) {
+func TestSuspendedJobSetTimesOut(t *testing.T) {
 	tk := task("no-quota", 2, 8)
 	tk.Spec.FaultTolerance.QueueTimeoutSeconds = 3600
 	tk.Status = trainingv1alpha1.TrainTaskStatus{
@@ -281,11 +270,11 @@ func TestSuspendedTrainJobTimesOut(t *testing.T) {
 		Phase:       trainingv1alpha1.PhaseQueued,
 		QueuedSince: timePtr(fixedNow.Add(-2 * time.Hour)),
 	}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
-		Spec: trainerv1alpha1.TrainJobSpec{Suspend: new(true)},
+		Spec: jobsetv1alpha2.JobSetSpec{Suspend: new(true)},
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -298,17 +287,17 @@ func TestSuspendedTrainJobTimesOut(t *testing.T) {
 	}
 }
 
-// Kueue re-suspends an admitted TrainJob to evict it: that is a preemption and
+// Kueue re-suspends an admitted JobSet to evict it: that is a preemption and
 // must not spend the user's restart budget.
 func TestKueueEvictionIsPreemption(t *testing.T) {
 	tk := task("evicted", 2, 8)
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
-		Spec: trainerv1alpha1.TrainJobSpec{Suspend: new(true)},
+		Spec: jobsetv1alpha2.JobSetSpec{Suspend: new(true)},
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -322,18 +311,18 @@ func TestKueueEvictionIsPreemption(t *testing.T) {
 	}
 }
 
-// Once Kueue unsuspends the TrainJob the round starts and the queue wait ends.
-func TestAdmittedTrainJobStartsTask(t *testing.T) {
+// Once Kueue unsuspends the JobSet the round starts and the queue wait ends.
+func TestAdmittedJobSetStartsTask(t *testing.T) {
 	tk := task("admitted", 2, 8)
 	tk.Status = trainingv1alpha1.TrainTaskStatus{
 		RunID: 1, Round: 1, StartedRound: 1,
 		Phase:       trainingv1alpha1.PhaseQueued,
 		QueuedSince: timePtr(fixedNow.Add(-10 * time.Minute)),
 	}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -349,7 +338,7 @@ func TestAdmittedTrainJobStartsTask(t *testing.T) {
 	}
 }
 
-// Without a queue the TrainJob is created unsuspended and the round starts
+// Without a queue the JobSet is created unsuspended and the round starts
 // right away.
 func TestNoQueueStartsWithoutKueue(t *testing.T) {
 	tk := task("direct", 1, 0)
@@ -358,24 +347,24 @@ func TestNoQueueStartsWithoutKueue(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 
-	var tj trainerv1alpha1.TrainJob
+	var js jobsetv1alpha2.JobSet
 	name := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &tj); err != nil {
-		t.Fatalf("get trainjob: %v", err)
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &js); err != nil {
+		t.Fatalf("get jobset: %v", err)
 	}
-	if tj.Spec.Suspend != nil && *tj.Spec.Suspend {
-		t.Fatal("without a queue the TrainJob must start unsuspended")
+	if js.Spec.Suspend != nil && *js.Spec.Suspend {
+		t.Fatal("without a queue the JobSet must start unsuspended")
 	}
-	if _, ok := tj.Labels[render.QueueNameLabel]; ok {
-		t.Fatal("without a queue the TrainJob must not carry a Kueue queue label")
+	if _, ok := js.Labels[render.QueueNameLabel]; ok {
+		t.Fatal("without a queue the JobSet must not carry a Kueue queue label")
 	}
 	if got := getTask(t, c, tk.Name); got.Status.Phase != trainingv1alpha1.PhaseStarting {
 		t.Fatalf("phase = %q, want Starting", got.Status.Phase)
 	}
 }
 
-// With a queue configured the TrainJob waits suspended for Kueue.
-func TestQueuedTrainJobWaitsForKueue(t *testing.T) {
+// With a queue configured the JobSet waits suspended for Kueue.
+func TestQueuedJobSetWaitsForKueue(t *testing.T) {
 	tk := task("queued", 1, 0)
 	tk.Labels = map[string]string{render.QueueNameLabel: "research"}
 	tk.Status = trainingv1alpha1.TrainTaskStatus{RunID: 1, Round: 1, Phase: trainingv1alpha1.PhaseQueued}
@@ -383,16 +372,16 @@ func TestQueuedTrainJobWaitsForKueue(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 
-	var tj trainerv1alpha1.TrainJob
+	var js jobsetv1alpha2.JobSet
 	name := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &tj); err != nil {
-		t.Fatalf("get trainjob: %v", err)
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &js); err != nil {
+		t.Fatalf("get jobset: %v", err)
 	}
-	if tj.Labels[render.QueueNameLabel] != "research" {
-		t.Fatalf("queue label = %q, want research", tj.Labels[render.QueueNameLabel])
+	if js.Labels[render.QueueNameLabel] != "research" {
+		t.Fatalf("queue label = %q, want research", js.Labels[render.QueueNameLabel])
 	}
-	if tj.Spec.Suspend == nil || !*tj.Spec.Suspend {
-		t.Fatal("a queued TrainJob must be created suspended")
+	if js.Spec.Suspend == nil || !*js.Spec.Suspend {
+		t.Fatal("a queued JobSet must be created suspended")
 	}
 	if got := getTask(t, c, tk.Name); got.Status.Phase != trainingv1alpha1.PhaseQueued {
 		t.Fatalf("phase = %q, want Queued", got.Status.Phase)
@@ -404,10 +393,10 @@ func TestNodeFailureExcludesNode(t *testing.T) {
 	tk := task("node-gone", 1, 0)
 	tk.Status.StartedRound = 2
 	pod := workerPod(tk.Name, 2, "gn-gone")
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
-	r, c := newReconciler(t, tk, pod, tj, gpuNode("gn-a", 8))
+	r, c := newReconciler(t, tk, pod, js, gpuNode("gn-a", 8))
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -449,19 +438,16 @@ func TestExcludedNodesAreCapped(t *testing.T) {
 	}
 }
 
-// Stopping releases the round and closes an open segment.
+// Stopping releases the round and closes an open runtime window.
 func TestStopReleasesWorkers(t *testing.T) {
 	tk := task("stop-me", 1, 0)
 	tk.Spec.Suspend = true
 	tk.Status.StartedRound = 2
 	tk.Status.SegmentStartedAt = timePtr(fixedNow.Add(-30 * time.Minute))
-	tk.Status.Segments = []trainingv1alpha1.RunSegment{{
-		RunID: 1, Round: 2, StartedAt: timePtr(fixedNow.Add(-30 * time.Minute)),
-		Workers: 1}}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -530,8 +516,9 @@ func workerPod(taskName string, round int32, node string) *corev1.Pod {
 		Namespace: testNamespace,
 		Labels: map[string]string{
 			"training.scclabs.dev/task": taskName,
+			render.RunIDLabel:           "1",
 			roundLabel:                  strconv.Itoa(int(round)),
-			render.TrainerNodeLabel:     render.TrainerNodeValue,
+			render.RoleLabel:            render.DefaultRoleName,
 		},
 		Annotations: map[string]string{"batch.kubernetes.io/job-completion-index": "0"},
 		Spec:        corev1.PodSpec{NodeName: node},
@@ -589,7 +576,7 @@ func TestContinueFromSucceededBumpsRound(t *testing.T) {
 
 	got := getTask(t, c, tk.Name)
 	if got.Status.Round != 3 {
-		t.Fatalf("round = %d, want 3 so next round does not collide with completed TrainJob", got.Status.Round)
+		t.Fatalf("round = %d, want 3 so next round does not collide with completed JobSet", got.Status.Round)
 	}
 	if got.Status.Phase == trainingv1alpha1.PhaseSucceeded {
 		t.Fatal("continue must un-terminate Succeeded task")
@@ -611,17 +598,17 @@ func TestRecoveringRespectsNextRoundAfterBackoff(t *testing.T) {
 	if res.RequeueAfter <= 0 {
 		t.Fatalf("expected positive RequeueAfter while in backoff, got %v", res.RequeueAfter)
 	}
-	var tj trainerv1alpha1.TrainJob
+	var js jobsetv1alpha2.JobSet
 	name := render.Names(tk.Name, render.Round{RunID: 1, Round: 2})
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &tj); !apierrors.IsNotFound(err) {
-		t.Fatalf("TrainJob must not be created before NextRoundAfter, err=%v", err)
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &js); !apierrors.IsNotFound(err) {
+		t.Fatalf("JobSet must not be created before NextRoundAfter, err=%v", err)
 	}
 
 	// Advance past backoff window.
 	now = fixedNow.Add(31 * time.Second)
 	reconcileOnce(t, r, tk.Name)
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &tj); err != nil {
-		t.Fatalf("TrainJob must be created once backoff elapsed: %v", err)
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &js); err != nil {
+		t.Fatalf("JobSet must be created once backoff elapsed: %v", err)
 	}
 }
 
@@ -639,10 +626,10 @@ func TestPodFailedWithDeletionTimestampIsNotPreempted(t *testing.T) {
 			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 2}},
 		}},
 	}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
-	r, c := newReconciler(t, tk, pod, tj, gpuNode("gn-a", 8))
+	r, c := newReconciler(t, tk, pod, js, gpuNode("gn-a", 8))
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -672,11 +659,11 @@ func TestNodeUnknownRespectsGracePeriod(t *testing.T) {
 			}},
 		},
 	}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 3}), Namespace: tk.Namespace,
 	}
 	now := fixedNow
-	r, c := newReconciler(t, tk, pod, node, tj)
+	r, c := newReconciler(t, tk, pod, node, js)
 	r.Now = func() time.Time { return now }
 
 	// Within 1m grace: task stays Running and node is not excluded.
@@ -697,43 +684,32 @@ func TestNodeUnknownRespectsGracePeriod(t *testing.T) {
 	}
 }
 
-func TestRound2OpenSegmentFromPodsAndGPUSeconds(t *testing.T) {
+func TestRound2OpenSegmentFromPodsAccumulatesMeteredSeconds(t *testing.T) {
 	tk := task("fast-r2", 2, 8)
 	tk.Status.StartedRound = 2
 	tk.Status.Round = 2
 	tk.Status.Phase = trainingv1alpha1.PhaseStarting
-	tk.Status.Segments = []trainingv1alpha1.RunSegment{{
-		RunID: 1, Round: 1, EndReason: trainingv1alpha1.ReasonExitCode,
-		StartedAt: timePtr(fixedNow.Add(-10 * time.Minute)),
-		EndedAt:   timePtr(fixedNow.Add(-9 * time.Minute)),
-		Workers:   2, GPUsPerWorker: 8, MeteredSeconds: 60,
-	}}
+	tk.Status.MeteredSeconds = 60
 	started := metav1.NewTime(fixedNow.Add(-30 * time.Second))
 	tk.Status.StartingSince = &started
 
 	round := render.Round{RunID: 1, Round: 2}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, round), Namespace: tk.Namespace,
-		Status: trainerv1alpha1.TrainJobStatus{
-			Conditions: []metav1.Condition{{Type: trainerv1alpha1.TrainJobComplete, Status: metav1.ConditionTrue}},
+		Status: jobsetv1alpha2.JobSetStatus{
+			Conditions: []metav1.Condition{{Type: string(jobsetv1alpha2.JobSetCompleted), Status: metav1.ConditionTrue}},
 		},
 	}
 	pod := workerPod(tk.Name, 2, "gn-a")
 	pod.Status.Phase = corev1.PodSucceeded
 	pod.Status.StartTime = &started
-	r, c := newReconciler(t, tk, tj, pod)
+	r, c := newReconciler(t, tk, js, pod)
 
 	reconcileOnce(t, r, tk.Name)
 
 	got := getTask(t, c, tk.Name)
-	if len(got.Status.Segments) != 2 {
-		t.Fatalf("segments = %d, want 2", len(got.Status.Segments))
-	}
 	if got.Status.MeteredSeconds != 90 {
 		t.Fatalf("meteredSeconds = %d, want 90 (60 + 30)", got.Status.MeteredSeconds)
-	}
-	if got.Status.MeteredGPUSeconds != 90*16 {
-		t.Fatalf("meteredGPUSeconds = %d, want %d", got.Status.MeteredGPUSeconds, 90*16)
 	}
 }
 
@@ -747,17 +723,13 @@ func TestTTLSecondsAfterFinishedDeletesRoundResources(t *testing.T) {
 	tk.Status.CompletionTime = timePtr(fixedNow.Add(-2 * time.Minute))
 
 	name := render.Names(tk.Name, render.Round{RunID: 1, Round: 2})
-	tj := &trainerv1alpha1.TrainJob{Name: name, Namespace: tk.Namespace}
-	rt := &trainerv1alpha1.TrainingRuntime{Name: name, Namespace: tk.Namespace}
-	r, c := newReconciler(t, tk, tj, rt)
+	js := &jobsetv1alpha2.JobSet{Name: name, Namespace: tk.Namespace}
+	r, c := newReconciler(t, tk, js)
 
 	reconcileOnce(t, r, tk.Name)
 
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: tk.Namespace, Name: name}, &trainerv1alpha1.TrainJob{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected TrainJob to be deleted after TTL, err=%v", err)
-	}
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: tk.Namespace, Name: name}, &trainerv1alpha1.TrainingRuntime{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected TrainingRuntime to be deleted after TTL, err=%v", err)
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: tk.Namespace, Name: name}, &jobsetv1alpha2.JobSet{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected JobSet to be deleted after TTL, err=%v", err)
 	}
 }
 
@@ -793,12 +765,12 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				// Simulate a cluster admission webhook (e.g. Kueue LocalQueue defaulting)
 				// forcing Spec.Suspend=true even when TrainTask opted out with queueName="none".
-				if tj, ok := obj.(*trainerv1alpha1.TrainJob); ok {
-					if tj.Labels == nil {
-						tj.Labels = map[string]string{}
+				if js, ok := obj.(*jobsetv1alpha2.JobSet); ok {
+					if js.Labels == nil {
+						js.Labels = map[string]string{}
 					}
-					tj.Labels[render.QueueNameLabel] = "default"
-					tj.Spec.Suspend = new(true)
+					js.Labels[render.QueueNameLabel] = "default"
+					js.Spec.Suspend = new(true)
 				}
 				return cl.Create(ctx, obj, opts...)
 			},
@@ -814,7 +786,7 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 		Now:               func() time.Time { return fixedNow },
 	}
 
-	// Reconcile 1: TrainJob created suspended by webhook -> must enter Queued (not Starting).
+	// Reconcile 1: JobSet created suspended by webhook -> must enter Queued (not Starting).
 	reconcileOnce(t, r, tk.Name)
 	got := getTask(t, c, tk.Name)
 	if got.Status.Phase != trainingv1alpha1.PhaseQueued || got.Status.PreemptionCount != 0 {
@@ -830,14 +802,14 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 			got.Status.Phase, got.Status.PreemptionCount)
 	}
 
-	// Simulate Kueue admitting the TrainJob by clearing Spec.Suspend.
-	var tj trainerv1alpha1.TrainJob
+	// Simulate Kueue admitting the JobSet by clearing Spec.Suspend.
+	var js jobsetv1alpha2.JobSet
 	key := types.NamespacedName{Namespace: tk.Namespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1})}
-	if err := c.Get(context.Background(), key, &tj); err != nil {
+	if err := c.Get(context.Background(), key, &js); err != nil {
 		t.Fatal(err)
 	}
-	tj.Spec.Suspend = new(false)
-	if err := c.Update(context.Background(), &tj); err != nil {
+	js.Spec.Suspend = new(false)
+	if err := c.Update(context.Background(), &js); err != nil {
 		t.Fatal(err)
 	}
 
@@ -848,25 +820,23 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 	}
 }
 
-// A TrainJob that hits its own activeDeadlineSeconds ends the run the same way
-// the operator's maxRuntimeSeconds does: no retry, no restart budget spent. The
-// next round would be rendered without the deadline, so retrying would
-// silently drop the user's limit.
-func TestTrainJobDeadlineExceededEndsRun(t *testing.T) {
+// A JobSet that hits its own activeDeadlineSeconds ends the run the same way
+// the operator's maxRuntimeSeconds does: no retry, no restart budget spent.
+func TestJobSetDeadlineExceededEndsRun(t *testing.T) {
 	tk := task("deadline", 1, 0)
 	tk.Status.StartedRound = 2
 	tk.Status.Round = 2
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
-		Status: trainerv1alpha1.TrainJobStatus{
+		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{
-				Type:   trainerv1alpha1.TrainJobFailed,
+				Type:   string(jobsetv1alpha2.JobSetFailed),
 				Status: metav1.ConditionTrue,
-				Reason: trainerv1alpha1.TrainJobDeadlineExceededReason,
+				Reason: "DeadlineExceeded",
 			}},
 		},
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -885,30 +855,29 @@ func TestTrainJobDeadlineExceededEndsRun(t *testing.T) {
 	}
 }
 
-// The same deadline ends the run when the TrainJob turns terminal before the
+// The same deadline ends the run when the JobSet turns terminal before the
 // task ever reached Running.
-func TestTrainJobDeadlineExceededEndsRunFromStarting(t *testing.T) {
+func TestJobSetDeadlineExceededEndsRunFromStarting(t *testing.T) {
 	tk := task("deadline-fast", 2, 0)
 	tk.Status.StartedRound = 2
 	tk.Status.Round = 2
 	tk.Status.Phase = trainingv1alpha1.PhaseStarting
-	tk.Status.Workers = nil
 	started := metav1.NewTime(fixedNow.Add(-90 * time.Second))
 	tk.Status.StartingSince = &started
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
-		Status: trainerv1alpha1.TrainJobStatus{
+		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{
-				Type:   trainerv1alpha1.TrainJobFailed,
+				Type:   string(jobsetv1alpha2.JobSetFailed),
 				Status: metav1.ConditionTrue,
-				Reason: trainerv1alpha1.TrainJobDeadlineExceededReason,
+				Reason: "DeadlineExceeded",
 			}},
 		},
 	}
 	pod := workerPod(tk.Name, 2, "gn-a")
 	pod.Status.Phase = corev1.PodFailed
 	pod.Status.StartTime = &started
-	r, c := newReconciler(t, tk, tj, pod)
+	r, c := newReconciler(t, tk, js, pod)
 
 	reconcileOnce(t, r, tk.Name)
 

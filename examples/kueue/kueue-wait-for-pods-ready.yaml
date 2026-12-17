@@ -2,7 +2,7 @@
 # node quarantine taints (scclabs.dev/node-unhealthy / scclabs.dev/node-suspected).
 #
 # Tainting a node does not reduce ClusterQueue nominalQuota. Enabling
-# waitForPodsReady ensures that if a gang TrainJob is admitted by Kueue but
+# waitForPodsReady ensures that if a gang JobSet is admitted by Kueue but
 # cannot schedule all workers due to quarantined nodes, Kueue evicts and
 # requeues the Workload after timeout instead of holding quota indefinitely.
 apiVersion: config.kueue.x-k8s.io/v1beta2

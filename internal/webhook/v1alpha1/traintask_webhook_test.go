@@ -31,6 +31,7 @@ const (
 	testPVCClaim   = "pvc"
 	testFlavorH100 = "h100-8x"
 	testQwen2Cache = "qwen2"
+	testVolData    = "data"
 )
 
 func mkTask() *trainingv1alpha1.TrainTask {
@@ -70,7 +71,7 @@ func TestCreateRequiresImageAndCommand(t *testing.T) {
 
 func TestCreateRejectsReservedEnv(t *testing.T) {
 	w := &TrainTaskWebhook{}
-	for _, name := range []string{"RUN_ID", "MASTER_ADDR", "PET_NNODES"} {
+	for _, name := range []string{"RUN_ID", "MASTER_ADDR", "PET_NNODES", "JOBSET_DNS_SUBDOMAIN"} {
 		task := mkTask()
 		task.Spec.Env = []corev1.EnvVar{{Name: name, Value: "x"}}
 		if _, err := w.ValidateCreate(context.Background(), task); err == nil {
@@ -104,14 +105,18 @@ func TestCreateRejectsBadEnvNames(t *testing.T) {
 func TestCreateRejectsMountPathProblems(t *testing.T) {
 	w := &TrainTaskWebhook{}
 	cases := map[string]string{
-		"relative":   "data",
+		"relative":   testVolData,
 		"root":       "/",
 		"dotdot":     "/data/../etc",
 		"whitespace": "/my data",
 	}
 	for name, p := range cases {
 		task := mkTask()
-		task.Spec.SharedStorage = []trainingv1alpha1.StorageMount{{ClaimName: testPVCClaim, MountPath: p}}
+		task.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+			Name:                  testVolData,
+			MountPath:             p,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testPVCClaim},
+		}}
 		if _, err := w.ValidateCreate(context.Background(), task); err == nil {
 			t.Fatalf("%s mount path %q must be rejected", name, p)
 		}
@@ -121,9 +126,9 @@ func TestCreateRejectsMountPathProblems(t *testing.T) {
 func TestCreateRejectsOverlappingMounts(t *testing.T) {
 	w := &TrainTaskWebhook{}
 	task := mkTask()
-	task.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
-		{ClaimName: "a", MountPath: testMount},
-		{ClaimName: "b", MountPath: "/data/nested"},
+	task.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{Name: "a", MountPath: testMount, PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "a"}},
+		{Name: "b", MountPath: "/data/nested", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "b"}},
 	}
 	if _, err := w.ValidateCreate(context.Background(), task); err == nil {
 		t.Fatal("nested mounts must be rejected")
@@ -131,9 +136,9 @@ func TestCreateRejectsOverlappingMounts(t *testing.T) {
 
 	// Sibling paths are fine.
 	task = mkTask()
-	task.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
-		{ClaimName: "a", MountPath: testMount},
-		{ClaimName: "b", MountPath: "/data2"},
+	task.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{Name: "a", MountPath: testMount, PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "a"}},
+		{Name: "b", MountPath: "/data2", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "b"}},
 	}
 	if _, err := w.ValidateCreate(context.Background(), task); err != nil {
 		t.Fatalf("sibling mounts rejected: %v", err)
@@ -215,7 +220,11 @@ func TestCreateRejectsDevShmOverlap(t *testing.T) {
 	w := &TrainTaskWebhook{}
 	for _, p := range []string{"/dev/shm", "/dev/shm/cache", "/dev"} {
 		tk := mkTask()
-		tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{{ClaimName: testPVCClaim, MountPath: p}}
+		tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+			Name:                  "shm",
+			MountPath:             p,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testPVCClaim},
+		}}
 		if _, err := w.ValidateCreate(context.Background(), tk); err == nil {
 			t.Fatalf("mount %q overlapping /dev/shm must be rejected", p)
 		}
@@ -299,34 +308,25 @@ func TestUpdateFreezesStructuralFieldsWithinARun(t *testing.T) {
 	}
 }
 
-func TestValidateMultiRoleElasticSidecarsPortsDatasetsAndDebug(t *testing.T) {
+func TestValidateMultiRoleSidecarsPortsAndDebug(t *testing.T) {
 	w := &TrainTaskWebhook{}
 
-	// Valid multi-role + sidecar + dataset + debug + preflight.
+	// Valid multi-role + sidecar + volumes + debug.
 	okTask := mkTask()
-	okTask.Spec.Framework = trainingv1alpha1.FrameworkRay
 	okTask.Spec.CompletionPolicy = trainingv1alpha1.CompletionPolicyLeader
 	okTask.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{Name: "head", Replicas: 1, Command: []string{"ray start --head"}, Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}}},
-		{Name: "worker", Replicas: 2, Command: []string{"ray start --address=$RAY_HEAD_ADDR"}},
+		{Name: "worker", Replicas: 2, Command: []string{"ray start --address=$PET_MASTER_ADDR:6379"}},
 	}
 	okTask.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{
 		{Name: "tb", Image: testBusyboxImage, Command: []string{"sleep 10"}, Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}}},
 	}
-	okTask.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{
-		{Name: "ds1", URI: "s3://bucket/prefix"},
+	okTask.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{Name: testVolData, MountPath: "/datasets", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testPVCClaim}},
 	}
-	okTask.Spec.PreflightCheck = &trainingv1alpha1.PreflightCheckSpec{Enabled: true, TimeoutSeconds: 60}
 	okTask.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
 	if _, err := w.ValidateCreate(context.Background(), okTask); err != nil {
 		t.Fatalf("valid multi-role task rejected: %v", err)
-	}
-
-	// Roles + Elastic mutually exclusive.
-	badCombo := okTask.DeepCopy()
-	badCombo.Spec.Elastic = &trainingv1alpha1.ElasticSpec{MinWorkers: 1, MaxWorkers: 2}
-	if _, err := w.ValidateCreate(context.Background(), badCombo); err == nil {
-		t.Fatal("roles+elastic must be rejected")
 	}
 
 	// Duplicate role names rejected.
@@ -336,13 +336,13 @@ func TestValidateMultiRoleElasticSidecarsPortsDatasetsAndDebug(t *testing.T) {
 		t.Fatal("duplicate role names must be rejected")
 	}
 
-	// Sidecar colliding with reserved preflight container name rejected.
+	// Sidecar colliding with primary container name rejected.
 	badSidecar := mkTask()
 	badSidecar.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{
-		{Name: "training-preflight", Image: testBusyboxImage, Command: []string{"sleep 10"}},
+		{Name: "node", Image: testBusyboxImage, Command: []string{"sleep 10"}},
 	}
 	if _, err := w.ValidateCreate(context.Background(), badSidecar); err == nil {
-		t.Fatal("sidecar colliding with reserved preflight name must be rejected")
+		t.Fatal("sidecar colliding with primary container name must be rejected")
 	}
 
 	// Invalid debug hold window (< 60s) rejected.
@@ -352,11 +352,17 @@ func TestValidateMultiRoleElasticSidecarsPortsDatasetsAndDebug(t *testing.T) {
 		t.Fatal("retainOnFailureSeconds < 60 must be rejected")
 	}
 
-	// Dataset URI overlap with sharedStorage rejected.
-	overlapDS := mkTask()
-	overlapDS.Spec.SharedStorage = []trainingv1alpha1.StorageMount{{ClaimName: "pvc", MountPath: "/datasets"}}
-	overlapDS.Spec.DatasetMounts = []trainingv1alpha1.DatasetMountSpec{{Name: "ds1", URI: "s3://b/p"}}
-	if _, err := w.ValidateCreate(context.Background(), overlapDS); err == nil {
-		t.Fatal("overlapping dataset mountPath must be rejected")
+	// Volume with multiple sources rejected.
+	badVol := mkTask()
+	badVol.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{
+			Name:                  "dual",
+			MountPath:             "/dual",
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc"},
+			EmptyDir:              &corev1.EmptyDirVolumeSource{},
+		},
+	}
+	if _, err := w.ValidateCreate(context.Background(), badVol); err == nil {
+		t.Fatal("volume with multiple sources must be rejected")
 	}
 }

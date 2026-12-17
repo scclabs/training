@@ -29,8 +29,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
-
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
 )
@@ -42,22 +40,6 @@ func indexedListOpts(namespace, field, fieldVal string) []client.ListOption {
 	}
 	opts = append(opts, client.MatchingFields{field: fieldVal})
 	return opts
-}
-
-func (r *TrainTaskReconciler) listTaskTrainJobs(ctx context.Context, task *trainingv1alpha1.TrainTask) ([]trainerv1alpha1.TrainJob, error) {
-	var list trainerv1alpha1.TrainJobList
-	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
-		return nil, err
-	}
-	return list.Items, nil
-}
-
-func (r *TrainTaskReconciler) listTaskTrainingRuntimes(ctx context.Context, task *trainingv1alpha1.TrainTask) ([]trainerv1alpha1.TrainingRuntime, error) {
-	var list trainerv1alpha1.TrainingRuntimeList
-	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
-		return nil, err
-	}
-	return list.Items, nil
 }
 
 func (r *TrainTaskReconciler) listTaskJobSets(ctx context.Context, task *trainingv1alpha1.TrainTask) ([]jobsetv1alpha2.JobSet, error) {
@@ -107,7 +89,7 @@ func (r *TrainTaskReconciler) roundPods(
 				continue
 			}
 		}
-		if p.Labels[render.TrainerNodeLabel] == render.TrainerNodeValue || p.Labels[render.RoleLabel] != "" {
+		if p.Labels[render.RoleLabel] != "" {
 			out = append(out, *p)
 		}
 	}
@@ -115,21 +97,62 @@ func (r *TrainTaskReconciler) roundPods(
 	return out, nil
 }
 
+func (r *TrainTaskReconciler) taskHasPodOnNode(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	round render.Round,
+	nodeName string,
+) bool {
+	if nodeName == "" || task.Status.Phase.IsTerminal() {
+		return false
+	}
+	roundStr := strconv.Itoa(int(round.Round))
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, indexedListOpts(task.Namespace, PodTaskRoundIndexField, task.Name+"/"+roundStr)...); err != nil {
+		return false
+	}
+	wantRun := strconv.Itoa(int(round.RunID))
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Spec.NodeName != nodeName {
+			continue
+		}
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if v, ok := p.Labels[render.RunIDLabel]; ok && v != wantRun {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (r *TrainTaskReconciler) listTasksOnNode(ctx context.Context, nodeName string) []reconcile.Request {
 	if nodeName == "" {
 		return nil
 	}
-	var list trainingv1alpha1.TrainTaskList
-	if err := r.List(ctx, &list, indexedListOpts("", WorkerNodeIndexField, nodeName)...); err != nil {
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, indexedListOpts("", PodNodeNameIndexField, nodeName)...); err != nil {
 		return nil
 	}
-	out := make([]reconcile.Request, 0, len(list.Items))
-	for i := range list.Items {
-		tk := &list.Items[i]
-		if tk.Status.Phase.IsTerminal() || !OwnsShard(tk.Namespace, tk.Name, r.ShardCount, r.ShardID) {
+	seen := make(map[types.NamespacedName]bool, len(pods.Items))
+	out := make([]reconcile.Request, 0, len(pods.Items))
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tk)})
+		taskName := p.Labels[taskLabel]
+		if taskName == "" {
+			continue
+		}
+		key := types.NamespacedName{Namespace: p.Namespace, Name: taskName}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, reconcile.Request{NamespacedName: key})
 	}
 	return out
 }
@@ -145,7 +168,7 @@ func (r *TrainTaskReconciler) listActiveTasksByFlavor(ctx context.Context, flavo
 	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		tk := &list.Items[i]
-		if tk.Status.Phase.IsTerminal() || !OwnsShard(tk.Namespace, tk.Name, r.ShardCount, r.ShardID) {
+		if tk.Status.Phase.IsTerminal() {
 			continue
 		}
 		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tk)})
@@ -164,7 +187,7 @@ func (r *TrainTaskReconciler) listActiveTasksInNamespace(ctx context.Context, na
 	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		tk := &list.Items[i]
-		if tk.Status.Phase.IsTerminal() || !OwnsShard(tk.Namespace, tk.Name, r.ShardCount, r.ShardID) {
+		if tk.Status.Phase.IsTerminal() {
 			continue
 		}
 		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tk)})
@@ -184,7 +207,7 @@ func (r *TrainTaskReconciler) listActiveTasksByModelCache(ctx context.Context, n
 	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		tk := &list.Items[i]
-		if tk.Status.Phase.IsTerminal() || !OwnsShard(tk.Namespace, tk.Name, r.ShardCount, r.ShardID) {
+		if tk.Status.Phase.IsTerminal() {
 			continue
 		}
 		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tk)})
