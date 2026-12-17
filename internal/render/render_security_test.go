@@ -118,31 +118,31 @@ func TestKueueAndWorkspaceMetadataSpoofingBlocked(t *testing.T) {
 		EnforceDefaultQueue:      true,
 		PassthroughLabelPrefixes: []string{"workspace.scclabs.dev/"},
 	}
-	tj := TrainJob(tk, Round{RunID: 1, Round: 1}, opts)
-	if tj.Labels[QueueNameLabel] != "enforced-q" {
-		t.Fatalf("queue-name = %q, want enforced-q when EnforceDefaultQueue=true", tj.Labels[QueueNameLabel])
+	js := JobSet(tk, Round{RunID: 1, Round: 1}, opts)
+	if js.Labels[QueueNameLabel] != "enforced-q" {
+		t.Fatalf("queue-name = %q, want enforced-q when EnforceDefaultQueue=true", js.Labels[QueueNameLabel])
 	}
-	if tj.Spec.Suspend == nil || !*tj.Spec.Suspend {
-		t.Fatal("TrainJob must remain suspended when default queue is enforced")
+	if js.Spec.Suspend == nil || !*js.Spec.Suspend {
+		t.Fatal("JobSet must remain suspended when default queue is enforced")
 	}
 	for _, forbidden := range []string{"kueue.x-k8s.io/prebuilt-workload-name", "kueue.x-k8s.io/workload", LabelInstanceType} {
-		if _, ok := tj.Labels[forbidden]; ok {
-			t.Fatalf("forbidden/spoofed label %q leaked onto TrainJob: %+v", forbidden, tj.Labels)
+		if _, ok := js.Labels[forbidden]; ok {
+			t.Fatalf("forbidden/spoofed label %q leaked onto JobSet: %+v", forbidden, js.Labels)
 		}
 	}
-	if tj.Labels[testWorkspaceNameLabel] != "ws-a" {
-		t.Fatalf("configured passthrough label lost: %+v", tj.Labels)
+	if js.Labels[testWorkspaceNameLabel] != "ws-a" {
+		t.Fatalf("configured passthrough label lost: %+v", js.Labels)
 	}
-	if _, ok := tj.Annotations["kueue.x-k8s.io/parent-workload"]; ok {
-		t.Fatalf("forbidden annotation leaked onto TrainJob: %+v", tj.Annotations)
+	if _, ok := js.Annotations["kueue.x-k8s.io/parent-workload"]; ok {
+		t.Fatalf("forbidden annotation leaked onto JobSet: %+v", js.Annotations)
 	}
-	if tj.Annotations[testPriorityClassAnnotation] != "high-prio" {
-		t.Fatalf("allowlisted priority annotation lost: %+v", tj.Annotations)
+	if js.Annotations[testPriorityClassAnnotation] != "high-prio" {
+		t.Fatalf("allowlisted priority annotation lost: %+v", js.Annotations)
 	}
 
 	// Without passthrough prefixes, workspace labels are not blindly copied.
-	tjNoPrefix := TrainJob(tk, Round{RunID: 1, Round: 1}, Options{})
-	if _, ok := tjNoPrefix.Labels[testWorkspaceNameLabel]; ok {
-		t.Fatalf("unconfigured prefix label leaked onto TrainJob: %+v", tjNoPrefix.Labels)
+	jsNoPrefix := JobSet(tk, Round{RunID: 1, Round: 1}, Options{})
+	if _, ok := jsNoPrefix.Labels[testWorkspaceNameLabel]; ok {
+		t.Fatalf("unconfigured prefix label leaked onto JobSet: %+v", jsNoPrefix.Labels)
 	}
 }

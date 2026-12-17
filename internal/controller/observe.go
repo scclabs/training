@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
-	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -30,7 +29,6 @@ import (
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
-	"github.com/scclabs/training/pkg/naming"
 )
 
 func (r *TrainTaskReconciler) observeDebugHoldingRound(
@@ -81,42 +79,7 @@ func (r *TrainTaskReconciler) observeRunningRound(
 	if failed := r.detectWorkerFailure(ctx, task, round, pods, now, delta); failed != "" {
 		return r.finishRound(task, round, now, failed, "", delta)
 	}
-	outcome := r.evaluateStall(ctx, task, pods, now)
-	if outcome.gpuRecovered {
-		if cond := meta.FindStatusCondition(task.Status.Conditions, ConditionGPUUtilizationLow); cond != nil &&
-			cond.Status == metav1.ConditionTrue {
-			r.setCondition(task, ConditionGPUUtilizationLow, metav1.ConditionFalse, "GPUUtilizationRecovered",
-				"GPU utilization recovered above configured threshold")
-		}
-	}
-	if outcome.detected {
-		redacted := naming.RedactSecrets(outcome.summary)
-		cfg := task.Spec.FaultTolerance.StallDetection
-		if cfg != nil && cfg.Action == stallActionWarn {
-			prev := meta.FindStatusCondition(task.Status.Conditions, ConditionGPUUtilizationLow)
-			r.setCondition(task, ConditionGPUUtilizationLow, metav1.ConditionTrue, outcome.reason, redacted)
-			if prev == nil || prev.Status != metav1.ConditionTrue || prev.Reason != outcome.reason {
-				delta.deferEvent(corev1.EventTypeWarning, outcome.reason, redacted)
-			}
-			return r.runningRequeueResult(task, now)
-		}
-		task.Status.LastFailureSummary = redacted
-		if cfg != nil && cfg.Action == stallActionFail {
-			r.endRun(task, now, outcome.reason, delta)
-			if outcome.reason == trainingv1alpha1.ReasonGPUIdleDetected {
-				task.Status.Message = "Failed: sustained low GPU utilization detected"
-			} else {
-				task.Status.Message = "Failed: training stall detected"
-			}
-			return r.maybeCleanupTTL(task, now, delta)
-		}
-		return r.finishRound(task, round, now, outcome.reason, "", delta)
-	}
-	res := r.runningRequeueResult(task, now)
-	if outcome.requeueAfter > 0 && (res.RequeueAfter == 0 || outcome.requeueAfter < res.RequeueAfter) {
-		res.RequeueAfter = outcome.requeueAfter
-	}
-	return res
+	return r.runningRequeueResult(task, now)
 }
 
 func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now time.Time) (*corev1.Pod, time.Duration) {
@@ -195,7 +158,6 @@ func (r *TrainTaskReconciler) finishRound(
 		task.Status.Reason = reason
 		task.Status.Message = "Succeeded: all target workers exited cleanly"
 		task.Status.CompletionTime = timePtr(now)
-		task.Status.Workers = nil
 		task.Status.Endpoints = nil
 		delta.deferNetworkCleanup()
 		delta.terminalTransition(trainingv1alpha1.PhaseSucceeded, reason)
@@ -208,7 +170,7 @@ func (r *TrainTaskReconciler) finishRound(
 	case trainingv1alpha1.ReasonPreempted:
 		task.Status.PreemptionCount++
 		failureClassCount = task.Status.PreemptionCount
-	case trainingv1alpha1.ReasonNodeFailure, trainingv1alpha1.ReasonPreflightFailed:
+	case trainingv1alpha1.ReasonNodeFailure:
 		task.Status.NodeFailureCount++
 		failureClassCount = task.Status.NodeFailureCount
 	default:
@@ -237,16 +199,6 @@ func (r *TrainTaskReconciler) finishRound(
 		terminalReason = trainingv1alpha1.ReasonRestartsExhausted
 		r.terminal(task, now, trainingv1alpha1.PhaseFailed, terminalReason, "Failed: automatic restart budget exhausted", delta)
 	default:
-		if el := task.Spec.Elastic; el != nil &&
-			(reason == trainingv1alpha1.ReasonNodeFailure ||
-				reason == trainingv1alpha1.ReasonPreflightFailed ||
-				reason == trainingv1alpha1.ReasonPreempted) &&
-			task.Status.CurrentWorkers > el.MinWorkers {
-			prev := task.Status.CurrentWorkers
-			task.Status.CurrentWorkers = max(prev-1, el.MinWorkers)
-			delta.deferEvent(corev1.EventTypeNormal, "ElasticScaleDown",
-				fmt.Sprintf("scaled elastic workers from %d to %d after %s", prev, task.Status.CurrentWorkers, reason))
-		}
 		backoff := r.applyBackoffJitter(failureBackoff(failureClassCount))
 		task.Status.Phase = trainingv1alpha1.PhaseRecovering
 		task.Status.Reason = reason
@@ -306,7 +258,6 @@ func (r *TrainTaskReconciler) terminal(
 	task.Status.CompletionTime = timePtr(now)
 	task.Status.NextRoundAfter = nil
 	task.Status.DebugHoldUntil = nil
-	task.Status.Workers = nil
 	task.Status.Endpoints = nil
 	delta.deferNetworkCleanup()
 	delta.terminalTransition(phase, reason)
@@ -334,7 +285,6 @@ func (r *TrainTaskReconciler) endRun(
 	task.Status.CompletionTime = timePtr(now)
 	task.Status.NextRoundAfter = nil
 	task.Status.DebugHoldUntil = nil
-	task.Status.Workers = nil
 	task.Status.Endpoints = nil
 	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
 	delta.terminalTransition(phase, reason)
@@ -353,7 +303,6 @@ func (r *TrainTaskReconciler) stopRound(
 	task.Status.StartedRound = 0
 	delta.deferDelete(round)
 	delta.deferNetworkCleanup()
-	task.Status.Workers = nil
 	task.Status.Endpoints = nil
 	task.Status.StartingStep = ""
 	task.Status.QueuedSince = nil
@@ -398,7 +347,6 @@ func (r *TrainTaskReconciler) concludeRound(
 
 func (r *TrainTaskReconciler) refreshWorkers(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) {
 	summary := &trainingv1alpha1.WorkerSummary{Total: int32(len(pods))}
-	workers := make([]trainingv1alpha1.WorkerPod, 0, len(pods))
 	for i := range pods {
 		p := &pods[i]
 		ready := podReady(p)
@@ -413,21 +361,8 @@ func (r *TrainTaskReconciler) refreshWorkers(task *trainingv1alpha1.TrainTask, p
 		case corev1.PodFailed:
 			summary.Failed++
 		}
-		if r.CompactWorkerStatus && ready && p.Status.Phase == corev1.PodRunning {
-			continue
-		}
-		idx, _ := strconv.Atoi(p.Annotations["batch.kubernetes.io/job-completion-index"])
-		workers = append(workers, trainingv1alpha1.WorkerPod{
-			Name:        p.Name,
-			Role:        p.Labels[render.RoleLabel],
-			WorkerIndex: int32(idx),
-			Node:        p.Spec.NodeName,
-			Phase:       string(p.Status.Phase),
-			Ready:       ready,
-		})
 	}
 	task.Status.WorkerSummary = summary
-	task.Status.Workers = workers
 }
 
 func allRunning(pods []corev1.Pod, want int) bool {

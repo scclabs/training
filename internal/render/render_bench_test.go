@@ -25,7 +25,7 @@ import (
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
-func BenchmarkTrainingRuntimeAndTrainJob(b *testing.B) {
+func BenchmarkJobSet(b *testing.B) {
 	env := make([]corev1.EnvVar, 0, 64)
 	for i := range 64 {
 		env = append(env, corev1.EnvVar{Name: fmt.Sprintf("VAR_%02d", i), Value: "val"})
@@ -41,9 +41,9 @@ func BenchmarkTrainingRuntimeAndTrainJob(b *testing.B) {
 				Memory:        "512Gi",
 			},
 			Env: env,
-			SharedStorage: []trainingv1alpha1.StorageMount{
-				{ClaimName: testDataClaim, MountPath: "/data"},
-				{ClaimName: "ckpt", MountPath: "/ckpt"},
+			Volumes: []trainingv1alpha1.TrainTaskVolume{
+				{Name: testDataClaim, MountPath: "/data", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testDataClaim}},
+				{Name: "ckpt", MountPath: "/ckpt", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ckpt"}},
 			},
 		},
 	}
@@ -62,9 +62,8 @@ func BenchmarkTrainingRuntimeAndTrainJob(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		rt := TrainingRuntime(tk, round, opts)
-		tj := TrainJob(tk, round, opts)
-		if rt == nil || tj == nil {
+		js := JobSet(tk, round, opts)
+		if js == nil {
 			b.Fatal("unexpected nil")
 		}
 	}

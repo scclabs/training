@@ -34,9 +34,6 @@ import (
 type TrainTaskWebhook struct {
 	EnforceDefaultQueue       bool
 	AllowCustomServiceAccount bool
-	AllowedDatasetSchemes     []string
-	RequireDatasetCSIDriver   bool
-	DatasetCSIDriver          string
 }
 
 var _ admission.Validator[*trainingv1alpha1.TrainTask] = &TrainTaskWebhook{}
@@ -62,9 +59,6 @@ func (w *TrainTaskWebhook) options() validation.Options {
 	return validation.Options{
 		EnforceDefaultQueue:       w.EnforceDefaultQueue,
 		AllowCustomServiceAccount: w.AllowCustomServiceAccount,
-		AllowedDatasetSchemes:     w.AllowedDatasetSchemes,
-		RequireDatasetCSIDriver:   w.RequireDatasetCSIDriver,
-		DatasetCSIDriver:          w.DatasetCSIDriver,
 	}
 }
 

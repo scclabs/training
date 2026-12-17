@@ -1,27 +1,29 @@
-# 弹性伸缩（Elastic minWorkers=1, maxWorkers=2）与 Spot 分级计量。
-# 期望：第 1 轮以 2 workers (Spot) 启动；用户排障将 1 个节点加入 spec.excludedNodes 后，
-# 控制器触发 ElasticScaleDown 将 currentWorkers 缩至 1 并进入第 2 轮，第 2 轮检测到 NNODES=1 正常退出。
+# Spot 分级算力 + 声明式节点排除（spec.excludedNodes）故障恢复验证。
+# 期望：第 1 轮以 Spot 优先级启动；用户排障将故障节点加入 spec.excludedNodes 后，
+# 控制器将任务切入第 2 轮（不消耗重启预算，仅记入 nodeFailureCount）并避开该节点成功退出。
 apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
-  name: verify-elastic-spot
+  name: verify-spot-exclude
 spec:
-  description: 弹性缩容（2 -> 1）与 Spot 分级计量验证
+  description: Spot 分级算力与声明式节点排除恢复验证
   capacityType: Spot
   image: busybox:1.36
   command:
     - |
       set -eu
-      echo "nnodes=${NNODES} min=${MIN_WORKERS} max=${MAX_WORKERS} rdzv=${RDZV_BACKEND} endpoint=${RDZV_ENDPOINT}"
-      if [ "${NNODES}" = "1" ]; then
-        echo "elastic-scaled-down-ok"
-        sleep 3
-        exit 0
-      fi
-      sleep 180
-  elastic:
-    minWorkers: 1
-    maxWorkers: 2
+      echo "nnodes=${NNODES} subdomain=${JOBSET_DNS_SUBDOMAIN} restart=${RESTART_COUNT}"
+      case "${JOBSET_DNS_SUBDOMAIN}" in
+        *-r1-1)
+          sleep 180
+          ;;
+        *)
+          echo "rescheduled-after-node-exclusion-ok"
+          sleep 3
+          exit 0
+          ;;
+      esac
+  workers: 1
   resources:
     gpusPerWorker: 0
     cpu: "500m"

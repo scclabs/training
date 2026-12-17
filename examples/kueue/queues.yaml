@@ -7,7 +7,7 @@
 # 2) ClusterQueue 定义配额；配额定多少，就能同时放下多少张 GPU 的整任务。
 # 3) 每个命名空间一个 LocalQueue，TrainTask 用 metadata.labels["kueue.x-k8s.io/queue-name"] 引用它。
 #
-# 配额放不下一个 TrainJob 的全部 worker 时，Kueue 不会部分放行 —— 这就是成组调度。
+# 配额放不下一个 JobSet 的全部 worker 时，Kueue 不会部分放行 —— 这就是成组调度。
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:

@@ -102,7 +102,14 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		t.Fatalf("read helm rbac.yaml: %v", err)
 	}
 	rbacText := string(rbacBytes)
-	for _, forbidden := range []string{"- secrets\n", "finalizers", "- configmaps\n"} {
+	for _, forbidden := range []string{
+		"- secrets\n",
+		"finalizers",
+		"- configmaps\n",
+		"pods/log",
+		"networking.k8s.io",
+		"trainer.kubeflow.org",
+	} {
 		if strings.Contains(rbacText, forbidden) {
 			t.Errorf("Gate 4: charts/training/templates/rbac.yaml contains forbidden rule %q", strings.TrimSpace(forbidden))
 		}
@@ -111,7 +118,6 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		"enableWorkspaceIntegration",
 		"enableModelHubIntegration",
 		"enableNodeReporting",
-		"enableTaskNetworkPolicy",
 	} {
 		if !strings.Contains(rbacText, condGuard) {
 			t.Errorf("Gate 4: charts/training/templates/rbac.yaml missing conditional guard %q", condGuard)

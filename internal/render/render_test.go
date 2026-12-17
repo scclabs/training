@@ -64,44 +64,44 @@ func TestNamesStayWithinDNSLabel(t *testing.T) {
 	}
 }
 
-func TestTrainJobQueueNameAndSuspend(t *testing.T) {
+func TestJobSetQueueNameAndSuspend(t *testing.T) {
 	const defaultQueue = "team-a"
 	round := Round{RunID: 1, Round: 1}
 
 	// No queue anywhere: the operator leaves scheduling alone.
 	tk := task(2, 8)
-	tj := TrainJob(tk, round, Options{})
-	if _, ok := tj.Labels[QueueNameLabel]; ok {
-		t.Fatal("an unqueued TrainJob must not carry a Kueue queue label")
+	js := JobSet(tk, round, Options{})
+	if _, ok := js.Labels[QueueNameLabel]; ok {
+		t.Fatal("an unqueued JobSet must not carry a Kueue queue label")
 	}
-	if tj.Spec.Suspend != nil {
-		t.Fatal("an unqueued TrainJob must be created unsuspended")
+	if js.Spec.Suspend != nil {
+		t.Fatal("an unqueued JobSet must be created unsuspended")
 	}
 
 	// The operator default applies when the task names no queue.
-	tj = TrainJob(tk, round, Options{DefaultQueueName: defaultQueue})
-	if got := tj.Labels[QueueNameLabel]; got != defaultQueue {
+	js = JobSet(tk, round, Options{DefaultQueueName: defaultQueue})
+	if got := js.Labels[QueueNameLabel]; got != defaultQueue {
 		t.Fatalf("queue label = %q, want %q", got, defaultQueue)
 	}
-	if tj.Spec.Suspend == nil || !*tj.Spec.Suspend {
-		t.Fatal("a queued TrainJob must be created suspended for Kueue")
+	if js.Spec.Suspend == nil || !*js.Spec.Suspend {
+		t.Fatal("a queued JobSet must be created suspended for Kueue")
 	}
 
 	// The task's own queue label overrides the default.
 	tk.Labels = map[string]string{QueueNameLabel: "research"}
-	tj = TrainJob(tk, round, Options{DefaultQueueName: defaultQueue})
-	if got := tj.Labels[QueueNameLabel]; got != "research" {
+	js = JobSet(tk, round, Options{DefaultQueueName: defaultQueue})
+	if got := js.Labels[QueueNameLabel]; got != "research" {
 		t.Fatalf("queue label = %q, want research", got)
 	}
 
 	// "none" opts a single task out even when a default queue exists.
 	tk.Labels = map[string]string{QueueNameLabel: NoQueue}
-	tj = TrainJob(tk, round, Options{DefaultQueueName: defaultQueue})
-	if _, ok := tj.Labels[QueueNameLabel]; ok {
+	js = JobSet(tk, round, Options{DefaultQueueName: defaultQueue})
+	if _, ok := js.Labels[QueueNameLabel]; ok {
 		t.Fatal("queue-name=none must not carry a Kueue queue label")
 	}
-	if tj.Spec.Suspend != nil {
-		t.Fatal("queue-name=none must not suspend the TrainJob")
+	if js.Spec.Suspend != nil {
+		t.Fatal("queue-name=none must not suspend the JobSet")
 	}
 }
 
@@ -158,6 +158,7 @@ func TestPlatformEnvAndReservedNames(t *testing.T) {
 	tk.Spec.Env = []corev1.EnvVar{
 		{Name: "RUN_ID", Value: "hijack"},
 		{Name: "PET_NNODES", Value: "1"},
+		{Name: "JOBSET_DNS_SUBDOMAIN", Value: "evil"},
 		{Name: "MY_VAR", Value: "ok"},
 	}
 	pod := WorkerPodSpec(tk, Round{RunID: 4, Round: 2, RestartCount: 3}, Options{})
@@ -171,14 +172,20 @@ func TestPlatformEnvAndReservedNames(t *testing.T) {
 	if env["RESTART_COUNT"].Value != "3" {
 		t.Fatalf("RESTART_COUNT = %q", env["RESTART_COUNT"].Value)
 	}
-	if env["NNODES"].Value != "3" {
-		t.Fatalf("NNODES = %q", env["NNODES"].Value)
+	if env["NNODES"].Value != "3" || env["PET_NNODES"].Value != "3" {
+		t.Fatalf("NNODES=%q PET_NNODES=%q, want 3", env["NNODES"].Value, env["PET_NNODES"].Value)
 	}
-	if env["MASTER_ADDR"].Value != "nccl-r4-2-node-0-0.nccl-r4-2" {
-		t.Fatalf("MASTER_ADDR = %q", env["MASTER_ADDR"].Value)
+	if env["MASTER_ADDR"].Value != "nccl-r4-2-node-0-0.nccl-r4-2" || env["PET_MASTER_ADDR"].Value != "nccl-r4-2-node-0-0.nccl-r4-2" {
+		t.Fatalf("MASTER_ADDR=%q PET_MASTER_ADDR=%q", env["MASTER_ADDR"].Value, env["PET_MASTER_ADDR"].Value)
 	}
-	if _, ok := env["PET_NNODES"]; ok {
-		t.Fatal("PET_* is injected by Trainer and must not be duplicated")
+	if env["MASTER_PORT"].Value != "29500" || env["PET_MASTER_PORT"].Value != "29500" {
+		t.Fatalf("MASTER_PORT=%q PET_MASTER_PORT=%q", env["MASTER_PORT"].Value, env["PET_MASTER_PORT"].Value)
+	}
+	if env["PET_NPROC_PER_NODE"].Value != "1" {
+		t.Fatalf("PET_NPROC_PER_NODE = %q, want 1", env["PET_NPROC_PER_NODE"].Value)
+	}
+	if env["JOBSET_DNS_SUBDOMAIN"].Value != "nccl-r4-2" {
+		t.Fatalf("JOBSET_DNS_SUBDOMAIN = %q, want nccl-r4-2", env["JOBSET_DNS_SUBDOMAIN"].Value)
 	}
 	if env["MY_VAR"].Value != "ok" {
 		t.Fatal("user variables must be kept")
@@ -189,6 +196,10 @@ func TestPlatformEnvAndReservedNames(t *testing.T) {
 	if env["NODE_RANK"].ValueFrom == nil ||
 		!strings.Contains(env["NODE_RANK"].ValueFrom.FieldRef.FieldPath, "job-completion-index") {
 		t.Fatal("NODE_RANK must come from the Job completion index annotation")
+	}
+	if env["PET_NODE_RANK"].ValueFrom == nil ||
+		!strings.Contains(env["PET_NODE_RANK"].ValueFrom.FieldRef.FieldPath, "job-completion-index") {
+		t.Fatal("PET_NODE_RANK must come from the Job completion index annotation")
 	}
 
 	// User may explicitly override TORCH_NCCL_ASYNC_ERROR_HANDLING.
@@ -228,9 +239,9 @@ func TestWorkerAntiAffinityAndExclusion(t *testing.T) {
 
 func TestStorageMounts(t *testing.T) {
 	tk := task(1, 1)
-	tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
-		{ClaimName: testDataClaim, MountPath: "/data"},
-		{ClaimName: "pub", MountPath: "/public", ReadOnly: true},
+	tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{Name: testDataClaim, MountPath: "/data", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testDataClaim}},
+		{Name: "pub", MountPath: "/public", ReadOnly: true, PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pub"}},
 	}
 	pod := WorkerPodSpec(tk, Round{RunID: 1, Round: 1}, Options{})
 	byPath := map[string]corev1.VolumeMount{}
@@ -245,7 +256,7 @@ func TestStorageMounts(t *testing.T) {
 	if !ok {
 		t.Fatal("/data is not mounted")
 	}
-	if vols[shared.Name].PersistentVolumeClaim.ClaimName != "data" {
+	if vols[shared.Name].PersistentVolumeClaim.ClaimName != testDataClaim {
 		t.Fatal("wrong claim for /data")
 	}
 	pub, ok := byPath["/public"]
@@ -283,31 +294,33 @@ func TestCommandEntryPointIsPOSIXShell(t *testing.T) {
 }
 
 func TestJobSetNeverRestartsOnItsOwn(t *testing.T) {
-	rt := TrainingRuntime(task(2, 8), Round{RunID: 3, Round: 1}, Options{})
-	if rt.Spec.Template.Spec.FailurePolicy.MaxRestarts != 0 {
+	js := JobSet(task(2, 8), Round{RunID: 3, Round: 1}, Options{})
+	if js.Spec.FailurePolicy.MaxRestarts != 0 {
 		t.Fatal("JobSet must not restart: the operator owns restart accounting")
 	}
-	if rt.Spec.Template.Spec.SuccessPolicy.Operator != "All" {
+	if js.Spec.SuccessPolicy.Operator != "All" {
 		t.Fatal("all trainer nodes must succeed for the round to succeed")
 	}
-	if *rt.Spec.MLPolicy.NumNodes != 2 {
-		t.Fatalf("numNodes = %d", *rt.Spec.MLPolicy.NumNodes)
+	rj := js.Spec.ReplicatedJobs[0]
+	if rj.Template.Spec.Parallelism == nil || *rj.Template.Spec.Parallelism != 2 ||
+		rj.Template.Spec.Completions == nil || *rj.Template.Spec.Completions != 2 {
+		t.Fatalf("parallelism/completions = %v/%v, want 2/2", rj.Template.Spec.Parallelism, rj.Template.Spec.Completions)
 	}
-	pod := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template
-	if pod.Labels[TrainerNodeLabel] != "trainer" {
-		t.Fatal("the node replicated job needs the trainer ancestor label")
+	pod := rj.Template.Spec.Template
+	if pod.Labels[RoleLabel] != DefaultRoleName {
+		t.Fatalf("role label = %q, want %q", pod.Labels[RoleLabel], DefaultRoleName)
 	}
 	if pod.Spec.Containers[0].Name != NodeContainerName {
 		t.Fatal("container must be named node")
 	}
-	if *rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.BackoffLimit != 0 {
+	if *rj.Template.Spec.BackoffLimit != 0 {
 		t.Fatal("backoffLimit must be 0 so a failed pod ends the round")
 	}
 	// MASTER_ADDR is a DNS name; without the JobSet network there is no
 	// headless Service and the name cannot resolve.
-	net := rt.Spec.Template.Spec.Network
-	if net == nil || net.EnableDNSHostnames == nil || !*net.EnableDNSHostnames {
-		t.Fatal("the runtime must enable DNS hostnames for MASTER_ADDR")
+	net := js.Spec.Network
+	if net == nil || net.EnableDNSHostnames == nil || !*net.EnableDNSHostnames || net.PublishNotReadyAddresses == nil || !*net.PublishNotReadyAddresses {
+		t.Fatalf("JobSet network must enable DNS hostnames and publishNotReadyAddresses, got %+v", net)
 	}
 	_ = time.Second
 }
@@ -428,13 +441,16 @@ func TestWorkspaceLabelsAndInstanceTypePropagation(t *testing.T) {
 
 	round := Round{RunID: 1, Round: 1}
 	opts := Options{PassthroughLabelPrefixes: []string{"workspace.scclabs.dev/"}}
-	rt := TrainingRuntime(tk, round, opts)
-	podMeta := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
-	if rt.Labels[testWorkspaceNameLabel] != wsName || rt.Labels[LabelInstanceType] != instType {
-		t.Fatalf("runtime labels missing passthrough/instanceType: %+v", rt.Labels)
+	js := JobSet(tk, round, opts)
+	podMeta := js.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
+	if js.Labels[testWorkspaceNameLabel] != wsName || js.Labels[LabelInstanceType] != instType || js.Labels[QueueNameLabel] != "gpu-queue" {
+		t.Fatalf("JobSet labels missing passthrough/instanceType/queue: %+v", js.Labels)
 	}
-	if _, ok := rt.Labels["unrelated.example/key"]; ok {
-		t.Fatalf("unexpected unrelated label propagated: %+v", rt.Labels)
+	if _, ok := js.Labels["unrelated.example/key"]; ok {
+		t.Fatalf("unexpected unrelated label propagated: %+v", js.Labels)
+	}
+	if js.Annotations[testPriorityClassAnnotation] != prioName {
+		t.Fatalf("JobSet annotations = %+v", js.Annotations)
 	}
 	if podMeta.Labels[LabelInstanceType] != instType || podMeta.Labels[testWorkspaceNameLabel] != wsName {
 		t.Fatalf("pod template labels = %+v", podMeta.Labels)
@@ -444,14 +460,6 @@ func TestWorkspaceLabelsAndInstanceTypePropagation(t *testing.T) {
 	}
 	if _, ok := podMeta.Annotations["unrelated.example/ann"]; ok {
 		t.Fatalf("unexpected unrelated annotation: %+v", podMeta.Annotations)
-	}
-
-	tj := TrainJob(tk, round, opts)
-	if tj.Labels[QueueNameLabel] != "gpu-queue" || tj.Labels[LabelInstanceType] != instType {
-		t.Fatalf("TrainJob labels = %+v", tj.Labels)
-	}
-	if tj.Annotations[testPriorityClassAnnotation] != prioName {
-		t.Fatalf("TrainJob annotations = %+v", tj.Annotations)
 	}
 }
 
@@ -465,19 +473,19 @@ func TestQueueNameLabelTakesPrecedence(t *testing.T) {
 	if got := QueueName(tk, Options{DefaultQueueName: queueDefault}); got != queueOndemand {
 		t.Fatalf("QueueName with label = %q, want %s", got, queueOndemand)
 	}
-	tj := TrainJob(tk, Round{RunID: 1, Round: 1}, Options{})
-	if tj.Labels[QueueNameLabel] != queueOndemand || tj.Spec.Suspend == nil || !*tj.Spec.Suspend {
-		t.Fatalf("TrainJob = labels:%v suspend:%v, want queued on %s", tj.Labels, tj.Spec.Suspend, queueOndemand)
+	js := JobSet(tk, Round{RunID: 1, Round: 1}, Options{})
+	if js.Labels[QueueNameLabel] != queueOndemand || js.Spec.Suspend == nil || !*js.Spec.Suspend {
+		t.Fatalf("JobSet = labels:%v suspend:%v, want queued on %s", js.Labels, js.Spec.Suspend, queueOndemand)
 	}
 
-	// Explicit kueue.x-k8s.io/queue-name=none opts out and does not leak onto runtime/pods.
+	// Explicit kueue.x-k8s.io/queue-name=none opts out and does not leak onto JobSet/pods.
 	tk.Labels = map[string]string{QueueNameLabel: NoQueue}
 	if got := QueueName(tk, Options{DefaultQueueName: queueDefault}); got != "" {
 		t.Fatalf("QueueName with none = %q, want empty", got)
 	}
-	rtOptOut := TrainingRuntime(tk, Round{RunID: 1, Round: 1}, Options{DefaultQueueName: queueDefault})
-	if _, ok := rtOptOut.Labels[QueueNameLabel]; ok {
-		t.Fatalf("queue-name=none leaked onto TrainingRuntime labels: %+v", rtOptOut.Labels)
+	jsOptOut := JobSet(tk, Round{RunID: 1, Round: 1}, Options{DefaultQueueName: queueDefault})
+	if _, ok := jsOptOut.Labels[QueueNameLabel]; ok {
+		t.Fatalf("queue-name=none leaked onto JobSet labels: %+v", jsOptOut.Labels)
 	}
 }
 

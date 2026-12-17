@@ -17,11 +17,6 @@ limitations under the License.
 package render
 
 import (
-	"fmt"
-	"maps"
-	"net/url"
-	"strings"
-
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -42,159 +37,46 @@ func sharedMemoryVolume(memory resource.Quantity, ratio float64) corev1.Volume {
 	}
 }
 
-func appendStorage(
+func appendVolumes(
 	volumes []corev1.Volume,
 	mounts []corev1.VolumeMount,
-	items []trainingv1alpha1.StorageMount,
-	prefix string,
+	items []trainingv1alpha1.TrainTaskVolume,
 ) ([]corev1.Volume, []corev1.VolumeMount) {
-	for i, s := range items {
-		name := fmt.Sprintf("%s-%d", prefix, i)
+	for i := range items {
+		v := &items[i]
+		var src corev1.VolumeSource
+		readOnly := v.ReadOnly
+		switch {
+		case v.PersistentVolumeClaim != nil:
+			pvc := v.PersistentVolumeClaim.DeepCopy()
+			readOnly = readOnly || pvc.ReadOnly
+			pvc.ReadOnly = readOnly
+			src.PersistentVolumeClaim = pvc
+		case v.Secret != nil:
+			sec := v.Secret.DeepCopy()
+			if sec.DefaultMode == nil {
+				mode := int32(0o400)
+				sec.DefaultMode = &mode
+			}
+			readOnly = true
+			src.Secret = sec
+		case v.ConfigMap != nil:
+			readOnly = true
+			src.ConfigMap = v.ConfigMap.DeepCopy()
+		case v.EmptyDir != nil:
+			src.EmptyDir = v.EmptyDir.DeepCopy()
+		default:
+			continue
+		}
 		volumes = append(volumes, corev1.Volume{
-			Name: name,
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-				ClaimName: s.ClaimName,
-				ReadOnly:  s.ReadOnly,
-			},
+			Name:         v.Name,
+			VolumeSource: src,
 		})
 		mounts = append(mounts, corev1.VolumeMount{
-			Name:      name,
-			MountPath: s.MountPath,
-			SubPath:   s.SubPath,
-			ReadOnly:  s.ReadOnly,
-		})
-	}
-	return volumes, mounts
-}
-
-func appendDatasetMounts(
-	volumes []corev1.Volume,
-	mounts []corev1.VolumeMount,
-	items []trainingv1alpha1.DatasetMountSpec,
-	prefix string,
-	opts Options,
-) ([]corev1.Volume, []corev1.VolumeMount) {
-	driver := strings.TrimSpace(opts.DatasetCSIDriver)
-	for i, ds := range items {
-		name := fmt.Sprintf("%s-%d", prefix, i)
-		readOnly := true
-		if ds.ReadOnly != nil {
-			readOnly = *ds.ReadOnly
-		}
-		mountPath := strings.TrimSpace(ds.MountPath)
-		if mountPath == "" {
-			mountPath = "/datasets/" + ds.Name
-		}
-		if ds.ClaimName != "" {
-			volumes = append(volumes, corev1.Volume{
-				Name: name,
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-					ClaimName: ds.ClaimName,
-					ReadOnly:  readOnly,
-				},
-			})
-		} else {
-			if driver == "" {
-				continue
-			}
-			attrs := map[string]string{"uri": ds.URI}
-			if u, err := url.Parse(ds.URI); err == nil {
-				if u.Scheme != "" {
-					attrs["scheme"] = u.Scheme
-				}
-				if u.Host != "" {
-					attrs["bucket"] = u.Host
-				}
-				if p := strings.TrimPrefix(u.Path, "/"); p != "" {
-					attrs["prefix"] = p
-				}
-			}
-			if len(ds.VolumeAttributes) > 0 {
-				maps.Copy(attrs, ds.VolumeAttributes)
-			}
-			csiVol := &corev1.CSIVolumeSource{
-				Driver:           driver,
-				ReadOnly:         &readOnly,
-				VolumeAttributes: attrs,
-			}
-			if ds.SecretRef != "" {
-				csiVol.NodePublishSecretRef = &corev1.LocalObjectReference{Name: ds.SecretRef}
-			}
-			volumes = append(volumes, corev1.Volume{
-				Name: name,
-				CSI:  csiVol,
-			})
-		}
-		mounts = append(mounts, corev1.VolumeMount{
-			Name:      name,
-			MountPath: mountPath,
-			SubPath:   ds.SubPath,
+			Name:      v.Name,
+			MountPath: v.MountPath,
+			SubPath:   v.SubPath,
 			ReadOnly:  readOnly,
-		})
-	}
-	return volumes, mounts
-}
-
-func appendConfigMounts(
-	volumes []corev1.Volume,
-	mounts []corev1.VolumeMount,
-	items []trainingv1alpha1.ConfigMount,
-	prefix string,
-) ([]corev1.Volume, []corev1.VolumeMount) {
-	for i, c := range items {
-		name := fmt.Sprintf("%s-%d", prefix, i)
-		vol := corev1.Volume{Name: name}
-		if c.ConfigMapName != "" {
-			mode := int32(0o444)
-			if c.DefaultMode != nil {
-				mode = *c.DefaultMode
-			}
-			vol.ConfigMap = &corev1.ConfigMapVolumeSource{
-				Name:        c.ConfigMapName,
-				Items:       c.Items,
-				DefaultMode: &mode,
-			}
-		} else {
-			mode := int32(0o400)
-			if c.DefaultMode != nil {
-				mode = *c.DefaultMode
-			}
-			vol.Secret = &corev1.SecretVolumeSource{
-				SecretName:  c.SecretName,
-				Items:       c.Items,
-				DefaultMode: &mode,
-			}
-		}
-		volumes = append(volumes, vol)
-		mounts = append(mounts, corev1.VolumeMount{
-			Name:      name,
-			MountPath: c.MountPath,
-			ReadOnly:  true,
-		})
-	}
-	return volumes, mounts
-}
-
-func appendScratchMounts(
-	volumes []corev1.Volume,
-	mounts []corev1.VolumeMount,
-	items []trainingv1alpha1.ScratchMount,
-	prefix string,
-) ([]corev1.Volume, []corev1.VolumeMount) {
-	for i, s := range items {
-		name := fmt.Sprintf("%s-%d", prefix, i)
-		ed := &corev1.EmptyDirVolumeSource{Medium: s.Medium}
-		if s.SizeLimit != nil {
-			q := s.SizeLimit.DeepCopy()
-			ed.SizeLimit = &q
-		}
-		volumes = append(volumes, corev1.Volume{
-			Name:     name,
-			EmptyDir: ed,
-		})
-		mounts = append(mounts, corev1.VolumeMount{
-			Name:      name,
-			MountPath: s.MountPath,
 		})
 	}
 	return volumes, mounts

@@ -100,18 +100,28 @@ func TestWebhookBlocksPathTraversalAndUnsafeRefs(t *testing.T) {
 		mutate func(*trainingv1alpha1.TrainTask)
 	}{
 		{
-			name: "sharedStorage subPath traversal",
+			name: "volume subPath traversal",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
-					{ClaimName: testPVCClaim, MountPath: "/data", SubPath: "../../etc"},
+				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+					{
+						Name:                  testVolData,
+						MountPath:             "/data",
+						SubPath:               "../../etc",
+						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testPVCClaim},
+					},
 				}
 			},
 		},
 		{
-			name: "sharedStorage absolute subPath",
+			name: "volume absolute subPath",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
-					{ClaimName: testPVCClaim, MountPath: "/data", SubPath: "/etc/passwd"},
+				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+					{
+						Name:                  testVolData,
+						MountPath:             "/data",
+						SubPath:               "/etc/passwd",
+						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testPVCClaim},
+					},
 				}
 			},
 		},
@@ -134,10 +144,14 @@ func TestWebhookBlocksPathTraversalAndUnsafeRefs(t *testing.T) {
 			},
 		},
 		{
-			name: "modelMounts overlapping sharedStorage",
+			name: "modelMounts overlapping volumes",
 			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
-					{ClaimName: testPVCClaim, MountPath: "/models"},
+				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+					{
+						Name:                  "models",
+						MountPath:             "/models",
+						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testPVCClaim},
+					},
 				}
 				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{
 					{ModelCache: testQwen2Cache},

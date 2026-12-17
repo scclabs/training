@@ -18,7 +18,7 @@ limitations under the License.
 
 // Package contract checks the contract between this operator and a real
 // kube-apiserver: the CRDs it ships accept and default what it expects, and
-// the Kubeflow Trainer objects it renders pass the real Trainer CRD schema.
+// the JobSet objects it renders pass the real JobSet CRD schema.
 //
 // The fake client used by the unit tests does no schema validation and no
 // defaulting, so neither can regress unnoticed there. These tests start only
@@ -44,8 +44,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
-
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/adapters/workspace"
@@ -63,19 +62,17 @@ func run(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "KUBEBUILDER_ASSETS is not set; run these tests through `make test-contract`")
 		return 1
 	}
-	trainerCRDs, err := trainerCRDPaths()
+	jobSetCRD, err := jobSetCRDPath()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 
-	crdPaths := append(
-		[]string{
-			filepath.Join("..", "..", "config", "crd", "bases"),
-			filepath.Join("testdata"),
-		},
-		trainerCRDs...,
-	)
+	crdPaths := []string{
+		filepath.Join("..", "..", "config", "crd", "bases"),
+		filepath.Join("testdata"),
+		jobSetCRD,
+	}
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     crdPaths,
 		ErrorIfCRDPathMissing: true,
@@ -94,7 +91,7 @@ func run(m *testing.M) int {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
-	utilruntime.Must(trainerv1alpha1.AddToScheme(s))
+	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
 	k8sClient, err = client.New(cfg, client.Options{Scheme: s})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Failed to build client:", err)
@@ -108,19 +105,15 @@ func run(m *testing.M) int {
 	return m.Run()
 }
 
-// trainerCRDPaths locates the TrainJob and TrainingRuntime CRDs inside the
-// Kubeflow Trainer module pinned by go.mod, so the schema under test always
-// matches the Go types the operator compiles against.
-func trainerCRDPaths() ([]string, error) {
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/kubeflow/trainer/v2").Output()
+// jobSetCRDPath locates the JobSet CRD inside the sigs.k8s.io/jobset module
+// pinned by go.mod, so the schema under test always matches the Go types the
+// operator compiles against.
+func jobSetCRDPath() (string, error) {
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/jobset").Output()
 	if err != nil {
-		return nil, fmt.Errorf("locating the Trainer module: %w", err)
+		return "", fmt.Errorf("locating the JobSet module: %w", err)
 	}
-	dir := filepath.Join(strings.TrimSpace(string(out)), "manifests", "base", "crds")
-	return []string{
-		filepath.Join(dir, "trainer.kubeflow.org_trainjobs.yaml"),
-		filepath.Join(dir, "trainer.kubeflow.org_trainingruntimes.yaml"),
-	}, nil
+	return filepath.Join(strings.TrimSpace(string(out)), "config", "components", "crd", "bases", "jobset.x-k8s.io_jobsets.yaml"), nil
 }
 
 func ctx(t *testing.T) context.Context {
@@ -155,10 +148,10 @@ func renderedTask(
 	return tk
 }
 
-// TestRenderedObjectsPassTrainerSchema creates what the controller renders for
-// a range of task shapes against the real Trainer CRDs. The fake client would
+// TestRenderedObjectsPassJobSetSchema creates what the controller renders for
+// a range of task shapes against the real JobSet CRD. The fake client would
 // accept any structure here.
-func TestRenderedObjectsPassTrainerSchema(t *testing.T) {
+func TestRenderedObjectsPassJobSetSchema(t *testing.T) {
 	opts := render.Options{
 		GPULabel:          "nvidia.com/gpu.product",
 		GPUTolerationKeys: []string{"nvidia.com/gpu"},
@@ -177,8 +170,13 @@ func TestRenderedObjectsPassTrainerSchema(t *testing.T) {
 		}), render.Round{RunID: 2, Round: 1}},
 		{"restart-with-excluded-nodes", renderedTask("restart", 2, 8, nil),
 			render.Round{RunID: 1, Round: 3, RestartCount: 2, ExcludedNodes: []string{"gn-a", "gn-b"}}},
-		{"storage-env-selectors", renderedTask("storage", 1, 1, func(tk *trainingv1alpha1.TrainTask) {
-			tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{{ClaimName: "data", MountPath: "/data"}}
+		{"volumes-env-selectors", renderedTask("storage", 1, 1, func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+				{Name: "data", MountPath: "/data", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+				{Name: "cfg", MountPath: "/etc/train", ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "train-cfg"}}},
+				{Name: "creds", MountPath: "/etc/creds", Secret: &corev1.SecretVolumeSource{SecretName: "train-secret"}},
+				{Name: "scratch", MountPath: "/scratch", EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			}
 			tk.Spec.Env = []corev1.EnvVar{{Name: "FOO", Value: "bar"}}
 			tk.Spec.NodeSelector = map[string]string{"pool": "gpu"}
 			tk.Spec.Tolerations = []corev1.Toleration{{Key: "dedicated", Operator: corev1.TolerationOpExists}}
@@ -192,13 +190,9 @@ func TestRenderedObjectsPassTrainerSchema(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := render.TrainingRuntime(tc.task, tc.round, opts)
-			if err := k8sClient.Create(ctx(t), rt); err != nil {
-				t.Fatalf("TrainingRuntime rejected by the Trainer CRD: %v", err)
-			}
-			tj := render.TrainJob(tc.task, tc.round, opts)
-			if err := k8sClient.Create(ctx(t), tj); err != nil {
-				t.Fatalf("TrainJob rejected by the Trainer CRD: %v", err)
+			js := render.JobSet(tc.task, tc.round, opts)
+			if err := k8sClient.Create(ctx(t), js); err != nil {
+				t.Fatalf("JobSet rejected by the JobSet CRD: %v", err)
 			}
 		})
 	}
@@ -333,8 +327,8 @@ func TestTrainTaskSchemaRejects(t *testing.T) {
 
 // TestWorkspaceInstanceTypeContract creates real workspace.scclabs.dev/v1alpha1
 // InstanceType objects against the synced upstream CRD, parses them with
-// render.ParseInstanceType, and verifies that the rendered TrainingRuntime and
-// TrainJob pass the real Trainer CRD schema.
+// workspace.ParseInstanceType, and verifies that the rendered JobSet passes
+// the real JobSet CRD schema.
 func TestWorkspaceInstanceTypeContract(t *testing.T) {
 	flavors := []*unstructured.Unstructured{
 		{Object: map[string]any{
@@ -408,15 +402,11 @@ func TestWorkspaceInstanceTypeContract(t *testing.T) {
 			})
 			eff := render.ApplyFlavorShape(tk, shape)
 			round := render.Round{RunID: 1, Round: 1, Flavor: &shape}
-			rt := render.TrainingRuntime(eff, round, opts)
-			if err := k8sClient.Create(ctx(t), rt); err != nil {
-				t.Fatalf("TrainingRuntime rejected: %v", err)
+			js := render.JobSet(eff, round, opts)
+			if err := k8sClient.Create(ctx(t), js); err != nil {
+				t.Fatalf("JobSet rejected: %v", err)
 			}
-			tj := render.TrainJob(eff, round, opts)
-			if err := k8sClient.Create(ctx(t), tj); err != nil {
-				t.Fatalf("TrainJob rejected: %v", err)
-			}
-			podSpec := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+			podSpec := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
 			gotGPUs := podSpec.Containers[0].Resources.Requests[render.GPUKey]
 			if gotGPUs.Value() != tc.wantGPUs {
 				t.Fatalf("gpu request = %d, want %d", gotGPUs.Value(), tc.wantGPUs)
@@ -430,7 +420,7 @@ func TestWorkspaceInstanceTypeContract(t *testing.T) {
 
 // TestWorkspaceDefaultFlavorContract verifies that workspace.Resolver reads a real
 // workspace.scclabs.dev/v1alpha1 Workspace object from kube-apiserver, resolves its
-// spec.compute.defaultInstanceType and managed-queue flag, and renders Trainer objects
+// spec.compute.defaultInstanceType and managed-queue flag, and renders a JobSet
 // passing the real CRD schema without conflicting Kueue priority labels.
 func TestWorkspaceDefaultFlavorContract(t *testing.T) {
 	ws := &unstructured.Unstructured{Object: map[string]any{
@@ -461,8 +451,7 @@ func TestWorkspaceDefaultFlavorContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve(%s): %v", defaults.DefaultFlavorRef, err)
 	}
-	tk := renderedTask("ws-default-plain", 1, 0, func(tk *trainingv1alpha1.TrainTask) {
-		tk.Spec.Framework = trainingv1alpha1.FrameworkPlain
+	tk := renderedTask("ws-default-cpu", 1, 0, func(tk *trainingv1alpha1.TrainTask) {
 		tk.Labels = map[string]string{render.QueueNameLabel: "reserved"}
 	})
 	eff := render.ApplyFlavorShape(tk, shape)
@@ -475,24 +464,21 @@ func TestWorkspaceDefaultFlavorContract(t *testing.T) {
 		SkipDefaultPriorityClass: defaults.QueuePriorityManaged,
 	}
 	round := render.Round{RunID: 1, Round: 1, Flavor: &shape}
-	rt := render.TrainingRuntime(eff, round, opts)
-	if err := k8sClient.Create(ctx(t), rt); err != nil {
-		t.Fatalf("TrainingRuntime rejected: %v", err)
+	js := render.JobSet(eff, round, opts)
+	if err := k8sClient.Create(ctx(t), js); err != nil {
+		t.Fatalf("JobSet rejected: %v", err)
 	}
-	tj := render.TrainJob(eff, round, opts)
-	if err := k8sClient.Create(ctx(t), tj); err != nil {
-		t.Fatalf("TrainJob rejected: %v", err)
-	}
-	if _, exists := tj.Labels[render.KueueWorkloadPriorityClassLabel]; exists {
-		t.Fatalf("managed Workspace TrainJob should not set default priority-class label: %v", tj.Labels)
+	if _, exists := js.Labels[render.KueueWorkloadPriorityClassLabel]; exists {
+		t.Fatalf("managed Workspace JobSet should not set default priority-class label: %v", js.Labels)
 	}
 }
 
 // TestTrainTaskCELValidation checks that CRD CEL rules enforce runID
-// monotonicity, frozen worker fields, reserved env names, and envFrom mutual
-// exclusion natively in kube-apiserver without any validating webhook.
+// monotonicity, frozen worker fields, reserved env names, DevBox-aligned
+// volumes one-of rules, and envFrom mutual exclusion natively in kube-apiserver
+// without any validating webhook.
 func TestTrainTaskCELValidation(t *testing.T) {
-	// 1. Create-time CEL rejections (reserved env & invalid envFrom).
+	// 1. Create-time CEL rejections.
 	createRejects := []struct {
 		name   string
 		mutate func(spec map[string]any)
@@ -503,6 +489,9 @@ func TestTrainTaskCELValidation(t *testing.T) {
 		{"reserved PET_ prefix env", func(s map[string]any) {
 			s["env"] = []any{map[string]any{"name": "PET_NODE_RANK", "value": "0"}}
 		}},
+		{"reserved JOBSET_DNS_SUBDOMAIN env", func(s map[string]any) {
+			s["env"] = []any{map[string]any{"name": "JOBSET_DNS_SUBDOMAIN", "value": "override"}}
+		}},
 		{"envFrom neither ref", func(s map[string]any) {
 			s["envFrom"] = []any{map[string]any{"prefix": "APP_"}}
 		}},
@@ -512,17 +501,33 @@ func TestTrainTaskCELValidation(t *testing.T) {
 				"secretRef":    map[string]any{"name": "sec"},
 			}}
 		}},
-		{"sharedStorage subPath traversal", func(s map[string]any) {
-			s["sharedStorage"] = []any{map[string]any{
-				"claimName": "pvc",
+		{"volume missing source", func(s map[string]any) {
+			s["volumes"] = []any{map[string]any{
+				"name":      "empty",
 				"mountPath": "/data",
-				"subPath":   "../../etc",
 			}}
 		}},
-		{"sharedStorage /dev/shm overlap", func(s map[string]any) {
-			s["sharedStorage"] = []any{map[string]any{
-				"claimName": "pvc",
-				"mountPath": "/dev/shm/cache",
+		{"volume multiple sources", func(s map[string]any) {
+			s["volumes"] = []any{map[string]any{
+				"name":                  "dual",
+				"mountPath":             "/data",
+				"persistentVolumeClaim": map[string]any{"claimName": "pvc"},
+				"emptyDir":              map[string]any{},
+			}}
+		}},
+		{"volume subPath traversal", func(s map[string]any) {
+			s["volumes"] = []any{map[string]any{
+				"name":                  "data",
+				"mountPath":             "/data",
+				"subPath":               "../../etc",
+				"persistentVolumeClaim": map[string]any{"claimName": "pvc"},
+			}}
+		}},
+		{"volume /dev/shm overlap", func(s map[string]any) {
+			s["volumes"] = []any{map[string]any{
+				"name":                  "shm",
+				"mountPath":             "/dev/shm/cache",
+				"persistentVolumeClaim": map[string]any{"claimName": "pvc"},
 			}}
 		}},
 		{"workingDir traversal", func(s map[string]any) {
@@ -533,12 +538,6 @@ func TestTrainTaskCELValidation(t *testing.T) {
 		}},
 		{"debug retainOnFailureSeconds too low", func(s map[string]any) {
 			s["debug"] = map[string]any{"retainOnFailureSeconds": int64(30)}
-		}},
-		{"datasetMount URI with credentials", func(s map[string]any) {
-			s["datasetMounts"] = []any{map[string]any{
-				"name": "ds",
-				"uri":  "s3://ak:sk@bucket/prefix",
-			}}
 		}},
 		{"role reserved env", func(s map[string]any) {
 			s["roles"] = []any{map[string]any{
@@ -590,8 +589,11 @@ func TestTrainTaskCELValidation(t *testing.T) {
 		{"modelMounts", func(x *trainingv1alpha1.TrainTask) {
 			x.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: "qwen"}}
 		}},
-		{"sharedStorage", func(x *trainingv1alpha1.TrainTask) {
-			x.Spec.SharedStorage = []trainingv1alpha1.StorageMount{{ClaimName: "pvc", MountPath: "/mnt"}}
+		{"volumes", func(x *trainingv1alpha1.TrainTask) {
+			x.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+				Name: "mnt", MountPath: "/mnt",
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc"},
+			}}
 		}},
 		{"imagePullSecrets", func(x *trainingv1alpha1.TrainTask) {
 			x.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "sec"}}
@@ -651,13 +653,11 @@ func TestTrainTaskCELValidation(t *testing.T) {
 	}
 }
 
-// TestMultiRoleAndNewFeaturesContract verifies multi-role TrainingRuntime + TrainJob
-// objects, elastic/debug/preflight/datasetMounts/sidecars/ports pass real kube-apiserver
-// and Trainer v2 CRD validation.
+// TestMultiRoleAndNewFeaturesContract verifies multi-role JobSet objects,
+// debug/volumes/sidecars/ports pass real kube-apiserver and JobSet CRD validation.
 func TestMultiRoleAndNewFeaturesContract(t *testing.T) {
 	multi := &trainingv1alpha1.TrainTask{
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Framework:        trainingv1alpha1.FrameworkRay,
 			CompletionPolicy: trainingv1alpha1.CompletionPolicyLeader,
 			CapacityType:     trainingv1alpha1.CapacitySpot,
 			Image:            "rayproject/ray:2.40.0",
@@ -672,7 +672,7 @@ func TestMultiRoleAndNewFeaturesContract(t *testing.T) {
 				{
 					Name:      "worker",
 					Replicas:  2,
-					Command:   []string{"ray start --address=${RAY_HEAD_ADDR}"},
+					Command:   []string{"ray start --address=${PET_MASTER_ADDR}:6379"},
 					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: 1, CPU: "4", Memory: "8Gi"},
 				},
 			},
@@ -683,11 +683,12 @@ func TestMultiRoleAndNewFeaturesContract(t *testing.T) {
 				Ports:      []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 				LeaderOnly: true,
 			}},
-			PreflightCheck: &trainingv1alpha1.PreflightCheckSpec{Enabled: true},
-			Debug:          &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
-			DatasetMounts: []trainingv1alpha1.DatasetMountSpec{{
-				Name: "corpus",
-				URI:  "s3://datasets/corpus/v1",
+			Debug: &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
+			Volumes: []trainingv1alpha1.TrainTaskVolume{{
+				Name:                  "corpus",
+				MountPath:             "/datasets/corpus",
+				ReadOnly:              true,
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "corpus-pvc"},
 			}},
 		},
 	}
@@ -698,28 +699,15 @@ func TestMultiRoleAndNewFeaturesContract(t *testing.T) {
 	}
 
 	round := render.Round{RunID: 1, Round: 1}
-	rt := render.TrainingRuntime(multi, round, render.Options{})
-	if err := k8sClient.Create(ctx(t), rt); err != nil {
-		t.Fatalf("multi-role TrainingRuntime rejected by Trainer v2 CRD: %v", err)
-	}
-	tj := render.TrainJob(multi, round, render.Options{})
-	if err := k8sClient.Create(ctx(t), tj); err != nil {
-		t.Fatalf("multi-role TrainJob rejected by Trainer v2 CRD: %v", err)
+	js := render.JobSet(multi, round, render.Options{})
+	if err := k8sClient.Create(ctx(t), js); err != nil {
+		t.Fatalf("multi-role JobSet rejected by JobSet CRD: %v", err)
 	}
 	svcs, _ := render.TaskServices(multi, round)
 	for _, svc := range svcs {
 		if err := k8sClient.Create(ctx(t), svc); err != nil {
 			t.Fatalf("endpoint Service rejected: %v", err)
 		}
-	}
-
-	// Roles + Elastic must be mutually exclusive by CRD CEL.
-	bad := multi.DeepCopy()
-	bad.Name = "contract-roles-elastic"
-	bad.ResourceVersion = ""
-	bad.Spec.Elastic = &trainingv1alpha1.ElasticSpec{MinWorkers: 1, MaxWorkers: 2}
-	if err := k8sClient.Create(ctx(t), bad); err == nil || !apierrors.IsInvalid(err) {
-		t.Fatalf("roles+elastic must be rejected by CEL, got %v", err)
 	}
 }
 

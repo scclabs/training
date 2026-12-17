@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"hash/fnv"
 	"maps"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -29,8 +28,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
-
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
 )
@@ -39,31 +36,18 @@ const (
 	// ModelCacheIndexField indexes TrainTask objects by "<namespace>/<modelCache>".
 	ModelCacheIndexField = "spec.modelMounts.key"
 
-	// WorkerNodeIndexField indexes active (non-terminal) TrainTask objects by worker node name.
-	WorkerNodeIndexField = "status.workers.node"
+	// PodNodeNameIndexField indexes managed Pods by spec.nodeName for O(1) node-failure fan-out.
+	PodNodeNameIndexField = "spec.nodeName"
 
 	// PodTaskRoundIndexField indexes Pods by "<task>/<round>".
 	PodTaskRoundIndexField = "metadata.labels.task-round"
 
-	// TaskLabelIndexField indexes TrainJobs, TrainingRuntimes, and Services by task label.
+	// TaskLabelIndexField indexes JobSets and Services by task label.
 	TaskLabelIndexField = "metadata.labels.task"
 
 	// JobSetNameIndexField indexes batch Jobs by jobset-name label.
 	JobSetNameIndexField = "metadata.labels.jobset-name"
 )
-
-// OwnsShard deterministically assigns <namespace>/<name> to a shard via FNV-32a.
-// Shared across TrainTaskReconciler and MetricsStore.
-func OwnsShard(namespace, name string, shardCount, shardID int) bool {
-	if shardCount <= 1 {
-		return true
-	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(namespace))
-	_, _ = h.Write([]byte{'/'})
-	_, _ = h.Write([]byte(name))
-	return int(h.Sum32()%uint32(shardCount)) == shardID
-}
 
 // ExtractModelCacheRefs returns "<namespace>/<modelCache>" keys for every modelMount.
 func ExtractModelCacheRefs(rawObj client.Object) []string {
@@ -85,19 +69,13 @@ func ExtractModelCacheRefs(rawObj client.Object) []string {
 	return keys
 }
 
-// ExtractActiveWorkerNodes returns placed worker node names for non-terminal TrainTasks.
-func ExtractActiveWorkerNodes(rawObj client.Object) []string {
-	task, ok := rawObj.(*trainingv1alpha1.TrainTask)
-	if !ok || task.Status.Phase.IsTerminal() || len(task.Status.Workers) == 0 {
+// ExtractPodNodeName returns the scheduled node name of a managed Pod.
+func ExtractPodNodeName(rawObj client.Object) []string {
+	pod, ok := rawObj.(*corev1.Pod)
+	if !ok || pod.Spec.NodeName == "" {
 		return nil
 	}
-	nodes := make([]string, 0, len(task.Status.Workers))
-	for _, w := range task.Status.Workers {
-		if w.Node != "" {
-			nodes = append(nodes, w.Node)
-		}
-	}
-	return nodes
+	return []string{pod.Spec.NodeName}
 }
 
 // ExtractPodTaskRound indexes a Pod by "<task>/<round>".
@@ -139,11 +117,9 @@ func RegisterTrainTaskFieldIndexes(
 		field string
 		fn    client.IndexerFunc
 	}{
-		{&trainingv1alpha1.TrainTask{}, WorkerNodeIndexField, ExtractActiveWorkerNodes},
+		{&corev1.Pod{}, PodNodeNameIndexField, ExtractPodNodeName},
 		{&corev1.Pod{}, PodTaskRoundIndexField, ExtractPodTaskRound},
 		{&corev1.Service{}, TaskLabelIndexField, ExtractTaskLabel},
-		{&trainerv1alpha1.TrainJob{}, TaskLabelIndexField, ExtractTaskLabel},
-		{&trainerv1alpha1.TrainingRuntime{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&jobsetv1alpha2.JobSet{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&batchv1.Job{}, JobSetNameIndexField, ExtractJobSetName},
 	}
@@ -206,29 +182,6 @@ func kueueAnnotationsChanged(oldAnn, newAnn map[string]string) bool {
 		}
 	}
 	return false
-}
-
-// trainJobEventPredicate triggers only when Suspend, Conditions, or DeletionTimestamp change.
-func trainJobEventPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(_ event.CreateEvent) bool { return true },
-		DeleteFunc: func(_ event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldTJ, ok1 := e.ObjectOld.(*trainerv1alpha1.TrainJob)
-			newTJ, ok2 := e.ObjectNew.(*trainerv1alpha1.TrainJob)
-			if !ok1 || !ok2 {
-				return true
-			}
-			if oldTJ.DeletionTimestamp.IsZero() != newTJ.DeletionTimestamp.IsZero() {
-				return true
-			}
-			if suspended(oldTJ) != suspended(newTJ) {
-				return true
-			}
-			return !equalConditions(oldTJ.Status.Conditions, newTJ.Status.Conditions)
-		},
-		GenericFunc: func(_ event.GenericEvent) bool { return false },
-	}
 }
 
 // jobSetEventPredicate triggers when Suspend, Conditions, or DeletionTimestamp change.
@@ -319,31 +272,4 @@ func containerWaitOrTermChanged(a, b []corev1.ContainerStatus) bool {
 		}
 	}
 	return false
-}
-
-// deleteOrDeletingPredicate ignores Create/Update noise for immutable owned resources.
-func deleteOrDeletingPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(_ event.CreateEvent) bool { return false },
-		DeleteFunc: func(_ event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			return e.ObjectOld != nil && e.ObjectNew != nil &&
-				e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero()
-		},
-		GenericFunc: func(_ event.GenericEvent) bool { return false },
-	}
-}
-
-// deleteOrCreateOrDeletingPredicate ignores status-only updates on JobSet.
-func deleteOrCreateOrDeletingPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(_ event.CreateEvent) bool { return true },
-		DeleteFunc: func(_ event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			return e.ObjectOld != nil && e.ObjectNew != nil &&
-				(e.ObjectOld.GetUID() != e.ObjectNew.GetUID() ||
-					e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero())
-		},
-		GenericFunc: func(_ event.GenericEvent) bool { return false },
-	}
 }

@@ -29,17 +29,10 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
-
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/pkg/naming"
-)
-
-const (
-	stallActionWarn = "Warn"
-	stallActionFail = "Fail"
 )
 
 func (r *TrainTaskReconciler) reconcile(
@@ -112,7 +105,7 @@ func (r *TrainTaskReconciler) reconcile(
 	task.Status.RunID = task.Spec.RunID
 	task.Status.ResolvedTotalGPUs = render.TotalGPUsForRound(effective, round)
 
-	liveSec, _ := task.Status.LiveMeteredTotals(now)
+	liveSec := task.Status.LiveMeteredSeconds(now)
 	if limit := task.Spec.FaultTolerance.MaxRuntimeSeconds; limit > 0 && liveSec >= limit {
 		r.endRun(task, now, trainingv1alpha1.ReasonMaxRuntimeExceeded, delta)
 		return r.maybeCleanupTTL(task, now, delta), nil
@@ -163,14 +156,14 @@ func (r *TrainTaskReconciler) reconcile(
 		if h.deleting {
 			log.FromContext(ctx).V(1).Info("Waiting for foreign round workload to terminate",
 				"trainTask", task.Name, "kind", h.kind, "workload", h.name)
-			delta.deferEvent(corev1.EventTypeNormal, "ForeignTrainJobTerminating",
+			delta.deferEvent(corev1.EventTypeNormal, "ForeignWorkloadTerminating",
 				fmt.Sprintf("waiting for leftover %s %s to go", h.kind, h.name))
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 		if delErr := backend.DeleteForeign(ctx, h); delErr != nil && !apierrors.IsNotFound(delErr) {
 			return ctrl.Result{}, fmt.Errorf("delete foreign %s: %w", h.kind, delErr)
 		}
-		delta.deferEvent(corev1.EventTypeNormal, "ForeignTrainJobDeleted",
+		delta.deferEvent(corev1.EventTypeNormal, "ForeignWorkloadDeleted",
 			fmt.Sprintf("deleted leftover %s %s owned by another TrainTask", h.kind, h.name))
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
@@ -193,7 +186,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 		return r.maybeCleanupTTL(task, now, delta), nil
 	}
 
-	h, err := r.startRound(ctx, task, effective, round, nsDefaults, delta)
+	h, err := r.startRound(ctx, task, effective, round, nsDefaults)
 	if err != nil {
 		if isAdmissionRejection(err) {
 			return r.recordAdmissionRejection(ctx, task, round, now, err, delta), nil
@@ -261,19 +254,15 @@ func (r *TrainTaskReconciler) startRound(
 	task, effective *trainingv1alpha1.TrainTask,
 	round render.Round,
 	nsDefaults core.NamespaceDefaults,
-	delta *roundMetricDelta,
 ) (roundHandle, error) {
 	opts := r.Options
 	if nsDefaults.QueuePriorityManaged {
 		opts.SkipDefaultPriorityClass = true
 	}
-	if err := r.ensureTaskNetworkPolicy(ctx, task, opts); err != nil {
-		return roundHandle{}, err
-	}
 	if err := r.ensureTaskServices(ctx, task, effective, round); err != nil {
 		return roundHandle{}, err
 	}
-	return r.roundBackend().CreateRound(ctx, task, effective, round, opts, delta)
+	return r.roundBackend().CreateRound(ctx, task, effective, round, opts)
 }
 
 func (r *TrainTaskReconciler) observeRound(
@@ -306,7 +295,7 @@ func (r *TrainTaskReconciler) observeRound(
 	wantWorkers := int(render.TotalWorkersForRound(effective, round))
 
 	if task.Status.Phase == trainingv1alpha1.PhaseStarting || task.Status.Phase == trainingv1alpha1.PhaseRecovering {
-		return r.observeStartingRound(ctx, task, effective, h, round, pods, wantWorkers, now, delta), nil
+		return r.observeStartingRound(ctx, task, h, round, pods, wantWorkers, now, delta), nil
 	}
 	if task.Status.Phase == trainingv1alpha1.PhaseDebugHolding {
 		return r.observeDebugHoldingRound(ctx, task, h, round, pods, now, delta), nil
@@ -367,7 +356,7 @@ func queueRequeueResult(task *trainingv1alpha1.TrainTask, now time.Time) ctrl.Re
 
 func (r *TrainTaskReconciler) observeStartingRound(
 	ctx context.Context,
-	task, effective *trainingv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	h roundHandle,
 	round render.Round,
 	pods []corev1.Pod,
@@ -377,7 +366,7 @@ func (r *TrainTaskReconciler) observeStartingRound(
 ) ctrl.Result {
 	if h.done {
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
-		r.openSegmentFromPods(task, effective, round, pods, now)
+		r.openSegmentFromPods(task, pods, now)
 		return r.concludeRound(task, round, now, reason, delta)
 	}
 	if allRunning(pods, wantWorkers) {
@@ -388,12 +377,12 @@ func (r *TrainTaskReconciler) observeStartingRound(
 			}
 			delta.observeStartup(it, max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0))
 		}
-		r.markRunning(task, effective, round, pods, now)
+		r.markRunning(task, now)
 		delta.deferEvent(corev1.EventTypeNormal, "Running", "all workers are running")
 		return r.runningRequeueResult(task, now)
 	}
 	if holdPod, wait := detectDebugHoldPod(task, pods, now); holdPod != nil {
-		r.openSegmentFromPods(task, effective, round, pods, now)
+		r.openSegmentFromPods(task, pods, now)
 		return r.enterDebugHolding(task, holdPod, now, delta)
 	} else if wait > 0 {
 		return ctrl.Result{RequeueAfter: wait}
@@ -429,30 +418,12 @@ func startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, 
 }
 
 func (r *TrainTaskReconciler) runningRequeueResult(task *trainingv1alpha1.TrainTask, now time.Time) ctrl.Result {
-	var requeue time.Duration
 	if limit := task.Spec.FaultTolerance.MaxRuntimeSeconds; limit > 0 {
-		liveSec, _ := task.Status.LiveMeteredTotals(now)
+		liveSec := task.Status.LiveMeteredSeconds(now)
 		rem := max(limit-liveSec, 1)
-		requeue = time.Duration(rem) * time.Second
+		return ctrl.Result{RequeueAfter: time.Duration(rem) * time.Second}
 	}
-	if r.TelemetryProber == nil {
-		if threshold := effectiveStallThreshold(task.Spec.FaultTolerance.StallDetection); threshold > 0 && r.LogTimestampReader != nil {
-			probe := min(max(threshold/3, 15*time.Second), 5*time.Minute)
-			if requeue == 0 || probe < requeue {
-				requeue = probe
-			}
-		}
-		if _, gpuWindow := effectiveGPUIdleThreshold(task.Spec.FaultTolerance.StallDetection); gpuWindow > 0 && r.GPUUtilizationReader != nil {
-			probe := min(max(gpuWindow/3, 15*time.Second), 5*time.Minute)
-			if requeue == 0 || probe < requeue {
-				requeue = probe
-			}
-		}
-	}
-	if requeue == 0 {
-		return ctrl.Result{}
-	}
-	return ctrl.Result{RequeueAfter: requeue}
+	return ctrl.Result{}
 }
 
 func (r *TrainTaskReconciler) resumeStopped(task *trainingv1alpha1.TrainTask) {
@@ -468,7 +439,6 @@ func (r *TrainTaskReconciler) resetForContinue(task *trainingv1alpha1.TrainTask,
 	task.Status.CurrentWorkers = task.Spec.DesiredTotalWorkers()
 	task.Status.Round = max(task.Status.Round, 0) + 1
 	task.Status.StartedRound = 0
-	task.Status.Workers = nil
 	task.Status.WorkerSummary = nil
 	task.Status.Endpoints = nil
 	task.Status.Phase = trainingv1alpha1.PhaseQueued
@@ -482,27 +452,4 @@ func (r *TrainTaskReconciler) resetForContinue(task *trainingv1alpha1.TrainTask,
 	task.Status.DebugHoldUntil = nil
 	r.setCondition(task, ConditionStopped, metav1.ConditionFalse, condReason, condMsg)
 	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
-	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionGPUUtilizationLow)
-}
-
-func suspended(tj *trainerv1alpha1.TrainJob) bool {
-	return tj.Spec.Suspend != nil && *tj.Spec.Suspend
-}
-
-func trainJobOutcome(tj *trainerv1alpha1.TrainJob) (bool, string) {
-	for _, c := range tj.Status.Conditions {
-		if c.Status != metav1.ConditionTrue {
-			continue
-		}
-		switch c.Type {
-		case trainerv1alpha1.TrainJobComplete:
-			return true, trainingv1alpha1.ReasonSucceeded
-		case trainerv1alpha1.TrainJobFailed:
-			if c.Reason == trainerv1alpha1.TrainJobDeadlineExceededReason {
-				return true, trainingv1alpha1.ReasonMaxRuntimeExceeded
-			}
-			return true, trainingv1alpha1.ReasonExitCode
-		}
-	}
-	return false, ""
 }

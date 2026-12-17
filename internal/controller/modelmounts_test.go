@@ -26,8 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/adapters/modelhub"
@@ -72,13 +71,13 @@ func TestModelMountsBindReadyCache(t *testing.T) {
 
 	reconcileOnce(t, r, tk.Name)
 
-	var rt trainerv1alpha1.TrainingRuntime
+	var js jobsetv1alpha2.JobSet
 	if err := c.Get(context.Background(), types.NamespacedName{
 		Namespace: testNamespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
-	}, &rt); err != nil {
-		t.Fatalf("get training runtime: %v", err)
+	}, &js); err != nil {
+		t.Fatalf("get jobset: %v", err)
 	}
-	pod := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	pod := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
 	var found *corev1.VolumeMount
 	for i := range pod.Containers[0].VolumeMounts {
 		if pod.Containers[0].VolumeMounts[i].MountPath == testCachePath {
@@ -99,8 +98,8 @@ func TestModelMountsBindReadyCache(t *testing.T) {
 	if m := got.Status.ModelMounts[0]; m.ClaimName != testClaimName || m.MountPath != testCachePath {
 		t.Fatalf("status.modelMounts = %+v", got.Status.ModelMounts)
 	}
-	if len(got.Spec.ModelMounts) != 1 || len(got.Spec.SharedStorage) != 0 {
-		t.Fatalf("stored spec = %+v / %+v, want the user's bytes untouched", got.Spec.ModelMounts, got.Spec.SharedStorage)
+	if len(got.Spec.ModelMounts) != 1 || len(got.Spec.Volumes) != 0 {
+		t.Fatalf("stored spec = %+v / %+v, want the user's bytes untouched", got.Spec.ModelMounts, got.Spec.Volumes)
 	}
 	if cond := meta.FindStatusCondition(got.Status.Conditions, ConditionModelMountsReady); cond == nil || cond.Status != "True" {
 		t.Fatalf("condition = %+v", cond)
@@ -120,12 +119,12 @@ func TestModelMountsWaitForUnresolvedCache(t *testing.T) {
 	if cond == nil || cond.Reason != "ModelCacheNotReady" {
 		t.Fatalf("condition = %+v", cond)
 	}
-	var rt trainerv1alpha1.TrainingRuntime
+	var js jobsetv1alpha2.JobSet
 	err := c.Get(context.Background(), types.NamespacedName{
 		Namespace: testNamespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
-	}, &rt)
+	}, &js)
 	if !apierrors.IsNotFound(err) {
-		t.Fatalf("training runtime exists (%v), want none while the cache warms", err)
+		t.Fatalf("jobset exists (%v), want none while the cache warms", err)
 	}
 
 	// The cache becomes ready: the next reconcile starts the round.
@@ -146,16 +145,20 @@ func TestModelMountsWaitForUnresolvedCache(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 	if err := c.Get(context.Background(), types.NamespacedName{
 		Namespace: testNamespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
-	}, &rt); err != nil {
-		t.Fatalf("training runtime not created after the cache warmed: %v", err)
+	}, &js); err != nil {
+		t.Fatalf("jobset not created after the cache warmed: %v", err)
 	}
 }
 
 // A cache path that collides with an explicit mount is rejected.
 func TestModelMountsRejectPathConflict(t *testing.T) {
 	tk := freshTask("conflicted", 1, 1)
-	tk.Spec.SharedStorage = []trainingv1alpha1.StorageMount{
-		{ClaimName: testDatasetsClaim, MountPath: testCachePath},
+	tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{
+			Name:                  "datasets",
+			MountPath:             testCachePath,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testDatasetsClaim},
+		},
 	}
 	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName}}
 	r, c := newReconciler(t, tk, modelCache(testCacheName, "Ready", testClaimName, ""))
@@ -197,30 +200,37 @@ func TestTasksForModelCache(t *testing.T) {
 }
 
 // Mount paths overlap when one equals the other or nests under it, whatever
-// the claim, matching the webhook's rule for sharedStorage.
+// the claim, matching the webhook's rule for volumes.
 // A nested mount silently hides part of the outer volume, and two mounts at
 // one path make the Pod invalid.
 func TestModelMountsRejectOverlappingPaths(t *testing.T) {
+	pvcVol := func(name, claim, path string) trainingv1alpha1.TrainTaskVolume {
+		return trainingv1alpha1.TrainTaskVolume{
+			Name:                  name,
+			MountPath:             path,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim},
+		}
+	}
 	cases := []struct {
 		name      string
-		storage   []trainingv1alpha1.StorageMount
+		volumes   []trainingv1alpha1.TrainTaskVolume
 		mountPath string
 		claim     string
 		reason    string
 	}{
 		{
-			name:      "nested under sharedStorage with another claim",
-			storage:   []trainingv1alpha1.StorageMount{{ClaimName: testDatasetsClaim, MountPath: "/models"}},
+			name:      "nested under PVC volume with another claim",
+			volumes:   []trainingv1alpha1.TrainTaskVolume{pvcVol("ds", testDatasetsClaim, "/models")},
 			mountPath: "/models/qwen2-cache", claim: testClaimName, reason: reasonMountPathConflict,
 		},
 		{
 			name:      "equal path with the same claim",
-			storage:   []trainingv1alpha1.StorageMount{{ClaimName: testClaimName, MountPath: testCachePath}},
+			volumes:   []trainingv1alpha1.TrainTaskVolume{pvcVol("same", testClaimName, testCachePath)},
 			mountPath: testCachePath, claim: testClaimName, reason: reasonMountPathConflict,
 		},
 		{
-			name:      "nested under sharedStorage data dir",
-			storage:   []trainingv1alpha1.StorageMount{{ClaimName: "public", MountPath: "/data"}},
+			name:      "nested under PVC data dir",
+			volumes:   []trainingv1alpha1.TrainTaskVolume{pvcVol("pub", "public", "/data")},
 			mountPath: "/data/models/qwen2-cache", claim: testClaimName, reason: reasonMountPathConflict,
 		},
 		{
@@ -229,14 +239,14 @@ func TestModelMountsRejectOverlappingPaths(t *testing.T) {
 		},
 		{
 			name:      "sibling path sharing a name prefix is allowed",
-			storage:   []trainingv1alpha1.StorageMount{{ClaimName: testDatasetsClaim, MountPath: "/models/qwen2"}},
+			volumes:   []trainingv1alpha1.TrainTaskVolume{pvcVol("sib", testDatasetsClaim, "/models/qwen2")},
 			mountPath: testCachePath, claim: testClaimName, reason: "",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tk := freshTask("overlap", 1, 1)
-			tk.Spec.SharedStorage = tc.storage
+			tk.Spec.Volumes = tc.volumes
 			tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{
 				ModelCache: testCacheName, MountPath: tc.mountPath,
 			}}

@@ -173,7 +173,7 @@ func validateSidecars(
 		sp := p.Index(i)
 		if err := naming.ValidateResourceName(sc.Name); err != nil {
 			errs = append(errs, field.Invalid(sp.Child("name"), sc.Name, err.Error()))
-		} else if sc.Name == ReservedContainerNode || sc.Name == ReservedContainerPreflight {
+		} else if sc.Name == ReservedContainerNode {
 			errs = append(errs, field.Forbidden(sp.Child("name"),
 				"sidecar name collides with reserved container name"))
 		} else if seen[sc.Name] {
@@ -215,7 +215,7 @@ func validateInitContainers(
 		ip := p.Index(i)
 		if err := naming.ValidateResourceName(ic.Name); err != nil {
 			errs = append(errs, field.Invalid(ip.Child("name"), ic.Name, err.Error()))
-		} else if ic.Name == ReservedContainerNode || ic.Name == ReservedContainerPreflight {
+		} else if ic.Name == ReservedContainerNode {
 			errs = append(errs, field.Forbidden(ip.Child("name"),
 				"initContainer name collides with reserved container name"))
 		} else if seen[ic.Name] {
@@ -230,21 +230,6 @@ func validateInitContainers(
 		}
 		errs = append(errs, validateEnv(ip.Child("env"), ic.Env)...)
 		errs = append(errs, validateEnvFrom(ip.Child("envFrom"), ic.EnvFrom)...)
-	}
-	return errs
-}
-
-func validatePreflight(p *field.Path, pf *trainingv1alpha1.PreflightCheckSpec) field.ErrorList {
-	if pf == nil {
-		return nil
-	}
-	var errs field.ErrorList
-	if pf.TimeoutSeconds != 0 && (pf.TimeoutSeconds < 10 || pf.TimeoutSeconds > 600) {
-		errs = append(errs, field.Invalid(p.Child("timeoutSeconds"), pf.TimeoutSeconds,
-			"must be between 10 and 600"))
-	}
-	if strings.ContainsRune(pf.CustomCommand, '\x00') {
-		errs = append(errs, field.Invalid(p.Child("customCommand"), "", "must not contain NUL bytes"))
 	}
 	return errs
 }

@@ -31,10 +31,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/metrics"
@@ -122,8 +122,8 @@ func reconcilerFor(t *testing.T, c client.Client) *TrainTaskReconciler {
 }
 
 // crashedWorkerTask builds a task whose current round's worker exited with code 1,
-// plus the TrainJob of that round: one reconcile ends the round.
-func crashedWorkerTask(name string, restartCount int32) (*trainingv1alpha1.TrainTask, *trainerv1alpha1.TrainJob, *corev1.Pod) {
+// plus the JobSet of that round: one reconcile ends the round.
+func crashedWorkerTask(name string, restartCount int32) (*trainingv1alpha1.TrainTask, *jobsetv1alpha2.JobSet, *corev1.Pod) {
 	tk := task(name, 1, 0)
 	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 2
@@ -137,11 +137,11 @@ func crashedWorkerTask(name string, restartCount int32) (*trainingv1alpha1.Train
 			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
 		}},
 	}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
 		Namespace: tk.Namespace,
 	}
-	return tk, tj, pod
+	return tk, js, pod
 }
 
 // A freshly created, suspended round seen while the task is still Recovering
@@ -155,12 +155,12 @@ func TestSuspendedRoundWhileRecoveringQueuesWithoutPreemption(t *testing.T) {
 	tk.Status.Round = 2
 	tk.Status.RestartCount = 1
 	tk.Status.StartedRound = 1
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
 		Namespace: tk.Namespace,
-		Spec:      trainerv1alpha1.TrainJobSpec{Suspend: new(true)},
+		Spec:      jobsetv1alpha2.JobSetSpec{Suspend: new(true)},
 	}
-	r, c := newReconciler(t, tk, tj)
+	r, c := newReconciler(t, tk, js)
 	rec := events.NewFakeRecorder(16)
 	r.Recorder = rec
 
@@ -179,7 +179,7 @@ func TestSuspendedRoundWhileRecoveringQueuesWithoutPreemption(t *testing.T) {
 	}
 }
 
-// A failed round whose status write conflicts must not delete its TrainJob or
+// A failed round whose status write conflicts must not delete its JobSet or
 // emit events. The next reconcile persists and settles the round exactly once.
 func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 	tk := task("conflict-round", 1, 0)
@@ -196,18 +196,18 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
 		}},
 	}
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
 		Namespace: tk.Namespace,
 	}
 
 	s := testScheme(t)
-	ownRoundJobs([]client.Object{tk, pod, tj})
+	ownRoundJobs([]client.Object{tk, pod, js})
 	conflicted := false
 	c := withControllerIndexes(fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
-		WithObjects(tk, pod, tj, gpuNode("gn-a", 8))).
+		WithObjects(tk, pod, js, gpuNode("gn-a", 8))).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
@@ -234,7 +234,7 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 	r.Scheme = s
 	rec := events.NewFakeRecorder(16)
 	r.Recorder = rec
-	tjKey := types.NamespacedName{Namespace: tk.Namespace, Name: tj.Name}
+	jsKey := types.NamespacedName{Namespace: tk.Namespace, Name: js.Name}
 
 	roundBefore := roundTerminations(trainingv1alpha1.ReasonExitCode)
 	terminalBefore := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted)
@@ -253,9 +253,9 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 	if got := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted) - terminalBefore; got != 0 {
 		t.Fatalf("terminal transitions after a lost status write = %v, want 0", got)
 	}
-	var still trainerv1alpha1.TrainJob
-	if err := c.Get(context.Background(), tjKey, &still); err != nil {
-		t.Fatalf("TrainJob must still exist after a lost status write: %v", err)
+	var still jobsetv1alpha2.JobSet
+	if err := c.Get(context.Background(), jsKey, &still); err != nil {
+		t.Fatalf("JobSet must still exist after a lost status write: %v", err)
 	}
 	if n := countEvents(drainEvents(rec), "RoundFailed"); n != 0 {
 		t.Fatalf("RoundFailed events after lost status write = %d, want 0", n)
@@ -279,8 +279,8 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 	if n := taskTerminal(trainingv1alpha1.PhaseFailed, trainingv1alpha1.ReasonRestartsExhausted) - terminalBefore; n != 0 {
 		t.Fatalf("terminal transitions for a restarted round = %v, want 0", n)
 	}
-	if err := c.Get(context.Background(), tjKey, &still); !apierrors.IsNotFound(err) {
-		t.Fatalf("TrainJob should be deleted after the outcome is persisted, err=%v", err)
+	if err := c.Get(context.Background(), jsKey, &still); !apierrors.IsNotFound(err) {
+		t.Fatalf("JobSet should be deleted after the outcome is persisted, err=%v", err)
 	}
 	if n := countEvents(drainEvents(rec), "RoundFailed"); n != 1 {
 		t.Fatalf("RoundFailed events = %d, want 1", n)
@@ -388,11 +388,11 @@ func TestRoundMetricsCountASettledRoundOnce(t *testing.T) {
 // A round that succeeds ends the task: one round termination and one terminal
 // transition, no more.
 func TestSuccessMetricsCountOnce(t *testing.T) {
-	tk, tj, pod := crashedWorkerTask("success-metrics", 0)
-	tj.Status.Conditions = []metav1.Condition{{
-		Type: trainerv1alpha1.TrainJobComplete, Status: metav1.ConditionTrue, Reason: "Succeeded",
+	tk, js, pod := crashedWorkerTask("success-metrics", 0)
+	js.Status.Conditions = []metav1.Condition{{
+		Type: string(jobsetv1alpha2.JobSetCompleted), Status: metav1.ConditionTrue, Reason: "AllJobsCompleted",
 	}}
-	r, c := newReconciler(t, tk, pod, tj, gpuNode("gn-a", 8))
+	r, c := newReconciler(t, tk, pod, js, gpuNode("gn-a", 8))
 
 	roundBefore := roundTerminations(trainingv1alpha1.ReasonSucceeded)
 	terminalBefore := taskTerminal(trainingv1alpha1.PhaseSucceeded, trainingv1alpha1.ReasonSucceeded)
@@ -411,7 +411,7 @@ func TestSuccessMetricsCountOnce(t *testing.T) {
 }
 
 // injectOneStatusConflict returns a client whose first TrainTask status write
-// fails with a conflict, and the TrainJob key whose existence the tests check.
+// fails with a conflict, and the JobSet key whose existence the tests check.
 func injectOneStatusConflict(t *testing.T, s *runtime.Scheme, objs ...client.Object) client.Client {
 	t.Helper()
 	conflicted := false
@@ -453,22 +453,22 @@ func TestMaxRuntimeConflictKeepsRoundUntilPersisted(t *testing.T) {
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	tk.Status.MeteredSeconds = 120
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
 		Namespace: tk.Namespace,
 	}
 	s := testScheme(t)
-	ownRoundJobs([]client.Object{tk, tj})
-	c := injectOneStatusConflict(t, s, tk, tj)
+	ownRoundJobs([]client.Object{tk, js})
+	c := injectOneStatusConflict(t, s, tk, js)
 	r, _ := newReconciler(t)
 	r.Client = c
 	r.Scheme = s
-	tjKey := types.NamespacedName{Namespace: tk.Namespace, Name: tj.Name}
+	jsKey := types.NamespacedName{Namespace: tk.Namespace, Name: js.Name}
 
 	reconcileOnce(t, r, tk.Name)
-	var still trainerv1alpha1.TrainJob
-	if err := c.Get(context.Background(), tjKey, &still); err != nil {
-		t.Fatalf("TrainJob must survive a lost terminal status write: %v", err)
+	var still jobsetv1alpha2.JobSet
+	if err := c.Get(context.Background(), jsKey, &still); err != nil {
+		t.Fatalf("JobSet must survive a lost terminal status write: %v", err)
 	}
 
 	reconcileOnce(t, r, tk.Name)
@@ -479,8 +479,8 @@ func TestMaxRuntimeConflictKeepsRoundUntilPersisted(t *testing.T) {
 	if got.Status.PreemptionCount != 0 {
 		t.Fatalf("preemptionCount=%d, want 0: the round must not read as platform-removed", got.Status.PreemptionCount)
 	}
-	if err := c.Get(context.Background(), tjKey, &still); !apierrors.IsNotFound(err) {
-		t.Fatalf("TrainJob should be deleted once the terminal status is durable, err=%v", err)
+	if err := c.Get(context.Background(), jsKey, &still); !apierrors.IsNotFound(err) {
+		t.Fatalf("JobSet should be deleted once the terminal status is durable, err=%v", err)
 	}
 }
 
@@ -493,22 +493,22 @@ func TestStopConflictKeepsRoundUntilPersisted(t *testing.T) {
 	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
-	tj := &trainerv1alpha1.TrainJob{
+	js := &jobsetv1alpha2.JobSet{
 		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
 		Namespace: tk.Namespace,
 	}
 	s := testScheme(t)
-	ownRoundJobs([]client.Object{tk, tj})
-	c := injectOneStatusConflict(t, s, tk, tj)
+	ownRoundJobs([]client.Object{tk, js})
+	c := injectOneStatusConflict(t, s, tk, js)
 	r, _ := newReconciler(t)
 	r.Client = c
 	r.Scheme = s
-	tjKey := types.NamespacedName{Namespace: tk.Namespace, Name: tj.Name}
+	jsKey := types.NamespacedName{Namespace: tk.Namespace, Name: js.Name}
 
 	reconcileOnce(t, r, tk.Name)
-	var still trainerv1alpha1.TrainJob
-	if err := c.Get(context.Background(), tjKey, &still); err != nil {
-		t.Fatalf("TrainJob must survive a lost Stopped status write: %v", err)
+	var still jobsetv1alpha2.JobSet
+	if err := c.Get(context.Background(), jsKey, &still); err != nil {
+		t.Fatalf("JobSet must survive a lost Stopped status write: %v", err)
 	}
 
 	reconcileOnce(t, r, tk.Name)
@@ -516,7 +516,7 @@ func TestStopConflictKeepsRoundUntilPersisted(t *testing.T) {
 	if got.Status.Phase != trainingv1alpha1.PhaseStopped {
 		t.Fatalf("phase=%q, want Stopped", got.Status.Phase)
 	}
-	if err := c.Get(context.Background(), tjKey, &still); !apierrors.IsNotFound(err) {
-		t.Fatalf("TrainJob should be deleted once Stopped is durable, err=%v", err)
+	if err := c.Get(context.Background(), jsKey, &still); !apierrors.IsNotFound(err) {
+		t.Fatalf("JobSet should be deleted once Stopped is durable, err=%v", err)
 	}
 }

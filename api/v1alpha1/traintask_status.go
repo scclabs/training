@@ -48,13 +48,12 @@ const (
 	PhaseInterrupted TrainTaskPhase = "Interrupted"
 )
 
-// End reasons recorded on a run segment and in status.message.
+// End reasons recorded in status.reason and events.
 const (
 	ReasonSucceeded             = "Succeeded"
 	ReasonExitCode              = "ExitCode"
 	ReasonPreempted             = "Preempted"
 	ReasonNodeFailure           = "NodeFailure"
-	ReasonPreflightFailed       = "PreflightFailed"
 	ReasonStartupCheckFailed    = "StartupCheckFailed"
 	ReasonMaxRuntimeExceeded    = "MaxRuntimeExceeded"
 	ReasonRestartsExhausted     = "RestartsExhausted"
@@ -62,8 +61,6 @@ const (
 	ReasonNodeFailuresExhausted = "NodeFailuresExhausted"
 	ReasonQueueTimeout          = "QueueTimeout"
 	ReasonUserStopped           = "UserStopped"
-	ReasonStallDetected         = "StallDetected"
-	ReasonGPUIdleDetected       = "GPUIdleDetected"
 	ReasonDebugHolding          = "DebugHolding"
 )
 
@@ -72,7 +69,6 @@ const (
 	StepAllocatingResources = "AllocatingResources"
 	StepPullingImage        = "PullingImage"
 	StepMountingStorage     = "MountingStorage"
-	StepPreflightCheck      = "PreflightCheck"
 	StepStartingContainers  = "StartingContainers"
 )
 
@@ -82,42 +78,6 @@ type ResolvedModelMount struct {
 	ClaimName  string `json:"claimName"`
 	MountPath  string `json:"mountPath"`
 	SubPath    string `json:"subPath,omitempty"`
-}
-
-// RunSegment is one metered run segment: from the moment every worker is running
-// to the moment the round ends.
-type RunSegment struct {
-	RunID          int32        `json:"runID"`
-	Round          int32        `json:"round"`
-	StartedAt      *metav1.Time `json:"startedAt,omitempty"`
-	EndedAt        *metav1.Time `json:"endedAt,omitempty"`
-	EndReason      string       `json:"endReason,omitempty"`
-	MeteredSeconds int64        `json:"meteredSeconds"`
-	Workers        int32        `json:"workers,omitempty"`
-	GPUsPerWorker  int32        `json:"gpusPerWorker,omitempty"`
-	// TotalGPUs records the exact GPU sum across all roles/workers for heterogeneous jobs.
-	TotalGPUs int32 `json:"totalGPUs,omitempty"`
-	// CapacityType records Guaranteed or Spot for differential billing.
-	CapacityType CapacityType `json:"capacityType,omitempty"`
-}
-
-// EffectiveTotalGPUs returns the segment's total GPU count, supporting both
-// heterogeneous TotalGPUs and legacy Workers * GPUsPerWorker records.
-func (seg *RunSegment) EffectiveTotalGPUs() int64 {
-	if seg.TotalGPUs > 0 {
-		return int64(seg.TotalGPUs)
-	}
-	return int64(seg.Workers) * int64(seg.GPUsPerWorker)
-}
-
-// WorkerPod reports one worker's placement.
-type WorkerPod struct {
-	Name        string `json:"name"`
-	Role        string `json:"role,omitempty"`
-	WorkerIndex int32  `json:"workerIndex,omitempty"`
-	Node        string `json:"node,omitempty"`
-	Phase       string `json:"phase,omitempty"`
-	Ready       bool   `json:"ready,omitempty"`
 }
 
 // WorkerSummary provides a compact count summary of worker pod states.
@@ -139,47 +99,43 @@ type ServiceEndpoint struct {
 	URL         string          `json:"url"`
 }
 
-// TrainTaskStatus defines the observed state of TrainTask.
+// TrainTaskStatus defines the O(1) control-plane observed state of TrainTask.
+// Detailed time-sliced billing is delegated to the dedicated metering subsystem.
 type TrainTaskStatus struct {
-	Phase                     TrainTaskPhase       `json:"phase,omitempty"`
-	Message                   string               `json:"message,omitempty"`
-	Reason                    string               `json:"reason,omitempty"`
-	StartingStep              string               `json:"startingStep,omitempty"`
-	RunID                     int32                `json:"runID,omitempty"`
-	Round                     int32                `json:"round,omitempty"`
-	StartedRound              int32                `json:"startedRound,omitempty"`
-	CurrentWorkers            int32                `json:"currentWorkers,omitempty"`
-	ResolvedTotalGPUs         int32                `json:"resolvedTotalGPUs,omitempty"`
-	RestartCount              int32                `json:"restartCount,omitempty"`
-	PreemptionCount           int32                `json:"preemptionCount,omitempty"`
-	NodeFailureCount          int32                `json:"nodeFailureCount,omitempty"`
-	MaxRestarts               int32                `json:"maxRestarts,omitempty"`
-	MaxPreemptions            int32                `json:"maxPreemptions,omitempty"`
-	MaxNodeFailures           int32                `json:"maxNodeFailures,omitempty"`
-	LastFailureSummary        string               `json:"lastFailureSummary,omitempty"`
-	ExcludedNodes             []string             `json:"excludedNodes,omitempty"`
-	ObservedResumeToken       string               `json:"observedResumeToken,omitempty"`
-	QueuedSince               *metav1.Time         `json:"queuedSince,omitempty"`
-	StartingSince             *metav1.Time         `json:"startingSince,omitempty"`
-	NextRoundAfter            *metav1.Time         `json:"nextRoundAfter,omitempty"`
-	DebugHoldUntil            *metav1.Time         `json:"debugHoldUntil,omitempty"`
-	SegmentStartedAt          *metav1.Time         `json:"segmentStartedAt,omitempty"`
-	MeteredSeconds            int64                `json:"meteredSeconds,omitempty"`
-	MeteredGPUSeconds         int64                `json:"meteredGPUSeconds,omitempty"`
-	ArchivedMeteredSeconds    int64                `json:"archivedMeteredSeconds,omitempty"`
-	ArchivedMeteredGPUSeconds int64                `json:"archivedMeteredGPUSeconds,omitempty"`
-	Segments                  []RunSegment         `json:"segments,omitempty"`
-	Workers                   []WorkerPod          `json:"workers,omitempty"`
-	WorkerSummary             *WorkerSummary       `json:"workerSummary,omitempty"`
-	Endpoints                 []ServiceEndpoint    `json:"endpoints,omitempty"`
-	StartedAt                 *metav1.Time         `json:"startedAt,omitempty"`
-	CompletionTime            *metav1.Time         `json:"completionTime,omitempty"`
-	ObservedGeneration        int64                `json:"observedGeneration,omitempty"`
-	InstanceType              string               `json:"instanceType,omitempty"`
-	Resources                 *WorkerResources     `json:"resources,omitempty"`
-	GPUType                   string               `json:"gpuType,omitempty"`
-	ModelMounts               []ResolvedModelMount `json:"modelMounts,omitempty"`
-	Conditions                []metav1.Condition   `json:"conditions,omitempty"`
+	Phase               TrainTaskPhase       `json:"phase,omitempty"`
+	Message             string               `json:"message,omitempty"`
+	Reason              string               `json:"reason,omitempty"`
+	StartingStep        string               `json:"startingStep,omitempty"`
+	RunID               int32                `json:"runID,omitempty"`
+	Round               int32                `json:"round,omitempty"`
+	StartedRound        int32                `json:"startedRound,omitempty"`
+	CurrentWorkers      int32                `json:"currentWorkers,omitempty"`
+	ResolvedTotalGPUs   int32                `json:"resolvedTotalGPUs,omitempty"`
+	RestartCount        int32                `json:"restartCount,omitempty"`
+	PreemptionCount     int32                `json:"preemptionCount,omitempty"`
+	NodeFailureCount    int32                `json:"nodeFailureCount,omitempty"`
+	MaxRestarts         int32                `json:"maxRestarts,omitempty"`
+	MaxPreemptions      int32                `json:"maxPreemptions,omitempty"`
+	MaxNodeFailures     int32                `json:"maxNodeFailures,omitempty"`
+	LastFailureSummary  string               `json:"lastFailureSummary,omitempty"`
+	ExcludedNodes       []string             `json:"excludedNodes,omitempty"`
+	ObservedResumeToken string               `json:"observedResumeToken,omitempty"`
+	QueuedSince         *metav1.Time         `json:"queuedSince,omitempty"`
+	StartingSince       *metav1.Time         `json:"startingSince,omitempty"`
+	NextRoundAfter      *metav1.Time         `json:"nextRoundAfter,omitempty"`
+	DebugHoldUntil      *metav1.Time         `json:"debugHoldUntil,omitempty"`
+	SegmentStartedAt    *metav1.Time         `json:"segmentStartedAt,omitempty"`
+	MeteredSeconds      int64                `json:"meteredSeconds,omitempty"`
+	WorkerSummary       *WorkerSummary       `json:"workerSummary,omitempty"`
+	Endpoints           []ServiceEndpoint    `json:"endpoints,omitempty"`
+	StartedAt           *metav1.Time         `json:"startedAt,omitempty"`
+	CompletionTime      *metav1.Time         `json:"completionTime,omitempty"`
+	ObservedGeneration  int64                `json:"observedGeneration,omitempty"`
+	InstanceType        string               `json:"instanceType,omitempty"`
+	Resources           *WorkerResources     `json:"resources,omitempty"`
+	GPUType             string               `json:"gpuType,omitempty"`
+	ModelMounts         []ResolvedModelMount `json:"modelMounts,omitempty"`
+	Conditions          []metav1.Condition   `json:"conditions,omitempty"`
 }
 
 // IsTerminal reports whether the phase is final.
@@ -191,23 +147,12 @@ func (p TrainTaskPhase) IsTerminal() bool {
 	return false
 }
 
-// LiveMeteredTotals computes total metered seconds and GPU-seconds at time now,
-// dynamically including any open running segment without requiring periodic
-// status writes to etcd.
-func (st *TrainTaskStatus) LiveMeteredTotals(now time.Time) (int64, int64) {
-	if len(st.Segments) == 0 && st.ArchivedMeteredSeconds == 0 && st.ArchivedMeteredGPUSeconds == 0 {
-		return st.MeteredSeconds, st.MeteredGPUSeconds
+// LiveMeteredSeconds computes total active runtime seconds at time now,
+// dynamically including any currently running round without periodic etcd writes.
+func (st *TrainTaskStatus) LiveMeteredSeconds(now time.Time) int64 {
+	seconds := st.MeteredSeconds
+	if st.SegmentStartedAt != nil && !now.IsZero() {
+		seconds += max(int64(now.Sub(st.SegmentStartedAt.Time).Seconds()), 0)
 	}
-	seconds := st.ArchivedMeteredSeconds
-	gpuSeconds := st.ArchivedMeteredGPUSeconds
-	for i := range st.Segments {
-		seg := &st.Segments[i]
-		sec := seg.MeteredSeconds
-		if seg.EndedAt == nil && st.SegmentStartedAt != nil && !now.IsZero() {
-			sec = max(int64(now.Sub(st.SegmentStartedAt.Time).Seconds()), 0)
-		}
-		seconds += sec
-		gpuSeconds += sec * seg.EffectiveTotalGPUs()
-	}
-	return seconds, gpuSeconds
+	return seconds
 }

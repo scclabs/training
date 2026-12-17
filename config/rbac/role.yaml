@@ -16,12 +16,6 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - pods/log
-  verbs:
-  - get
-- apiGroups:
-  - ""
-  resources:
   - services
   verbs:
   - create
@@ -52,8 +46,12 @@ rules:
   resources:
   - jobsets
   verbs:
+  - create
+  - delete
   - get
   - list
+  - patch
+  - update
   - watch
 - apiGroups:
   - modelhub.scclabs.dev
@@ -64,40 +62,11 @@ rules:
   - list
   - watch
 - apiGroups:
-  - networking.k8s.io
-  resources:
-  - networkpolicies
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - nodehealth.scclabs.dev
   resources:
   - nodereports
   verbs:
   - create
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - trainingruntimes
-  - trainjobs
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - watch
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - trainjobs/status
-  verbs:
-  - get
 - apiGroups:
   - training.scclabs.dev
   resources:

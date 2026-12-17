@@ -1,11 +1,11 @@
 apiVersion: v2
 name: training
 description: >-
-  Training — 零外部耦合的云原生分布式 GPU 训练任务执行内核，基于 Kubeflow Trainer v2 与 Kueue
-  提供多角色异构编排、弹性容错、故障现场保留、启动预检、异步硬件空转治理与分层按段计量。
+  Training — 零外部耦合的云原生分布式 GPU 训练任务执行内核，基于原生 JobSet 与 Kueue
+  提供多角色异构编排、三预算容错隔离、故障现场保留与可选 SPI 生态适配。
 type: application
-version: 0.8.2
-appVersion: "0.8.2"
+version: 0.9.0
+appVersion: "0.9.0"
 kubeVersion: ">=1.28.0-0"
 home: https://github.com/scclabs/training
 sources:
@@ -13,7 +13,7 @@ sources:
 keywords:
   - kubernetes
   - operator
-  - kubeflow-trainer
+  - jobset
   - gpu
   - training
 annotations:

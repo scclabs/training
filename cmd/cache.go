@@ -17,31 +17,24 @@ limitations under the License.
 package main
 
 import (
-	"fmt"
-
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
-
-	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
 )
 
 const lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 
 func managerCacheOptions() cache.Options {
-	opts, _ := buildManagerCacheOptions(nil, "")
-	return opts
+	return buildManagerCacheOptions(nil)
 }
 
-func buildManagerCacheOptions(watchNamespaces []string, shardSelectorRaw string) (cache.Options, error) {
+func buildManagerCacheOptions(watchNamespaces []string) cache.Options {
 	managedSel := labels.SelectorFromSet(labels.Set{render.ManagedByLabel: render.ManagedByValue})
 	byObj := map[client.Object]cache.ByObject{
 		&corev1.Pod{}: {
@@ -52,10 +45,6 @@ func buildManagerCacheOptions(watchNamespaces []string, shardSelectorRaw string)
 			Label:     managedSel,
 			Transform: transformService,
 		},
-		&networkingv1.NetworkPolicy{}: {
-			Label:     managedSel,
-			Transform: transformNetworkPolicy,
-		},
 		&corev1.Node{}: {
 			Transform: transformNode,
 		},
@@ -64,27 +53,9 @@ func buildManagerCacheOptions(watchNamespaces []string, shardSelectorRaw string)
 			Transform: transformJob,
 		},
 		&jobsetv1alpha2.JobSet{}: {
-			// Do not restrict JobSet cache by managed-by label: Kubeflow Trainer v2 may create
-			// backing JobSets without copying runtime labels (and rolling upgrades have existing
-			// unlabeled JobSets), which would hide them from ResolveJobSetUID and RoundNameAvailable.
+			Label:     managedSel,
 			Transform: transformJobSet,
 		},
-		&trainerv1alpha1.TrainingRuntime{}: {
-			Label:     managedSel,
-			Transform: transformTrainingRuntime,
-		},
-		&trainerv1alpha1.TrainJob{}: {
-			Label:     managedSel,
-			Transform: transformTrainJob,
-		},
-	}
-
-	if shardSelectorRaw != "" {
-		sel, err := labels.Parse(shardSelectorRaw)
-		if err != nil {
-			return cache.Options{}, fmt.Errorf("parse --shard-label-selector: %w", err)
-		}
-		byObj[&trainingv1alpha1.TrainTask{}] = cache.ByObject{Label: sel}
 	}
 
 	opts := cache.Options{
@@ -98,7 +69,7 @@ func buildManagerCacheOptions(watchNamespaces []string, shardSelectorRaw string)
 		}
 		opts.DefaultNamespaces = nsMap
 	}
-	return opts, nil
+	return opts
 }
 
 func stripReadOnlyMetadata(obj any) (any, error) {
@@ -179,16 +150,6 @@ func transformService(obj any) (any, error) {
 	return s, nil
 }
 
-func transformNetworkPolicy(obj any) (any, error) {
-	np, ok := obj.(*networkingv1.NetworkPolicy)
-	if !ok {
-		return stripReadOnlyMetadata(obj)
-	}
-	np.ManagedFields = nil
-	np.Annotations = nil
-	return np, nil
-}
-
 func transformJob(obj any) (any, error) {
 	j, ok := obj.(*batchv1.Job)
 	if !ok {
@@ -211,27 +172,4 @@ func transformJobSet(obj any) (any, error) {
 	js.Spec = jobsetv1alpha2.JobSetSpec{Suspend: js.Spec.Suspend}
 	js.Status = jobsetv1alpha2.JobSetStatus{Conditions: js.Status.Conditions}
 	return js, nil
-}
-
-func transformTrainingRuntime(obj any) (any, error) {
-	rt, ok := obj.(*trainerv1alpha1.TrainingRuntime)
-	if !ok {
-		return stripReadOnlyMetadata(obj)
-	}
-	rt.ManagedFields = nil
-	rt.Annotations = nil
-	rt.Spec = trainerv1alpha1.TrainingRuntimeSpec{}
-	return rt, nil
-}
-
-func transformTrainJob(obj any) (any, error) {
-	tj, ok := obj.(*trainerv1alpha1.TrainJob)
-	if !ok {
-		return stripReadOnlyMetadata(obj)
-	}
-	tj.ManagedFields = nil
-	tj.Annotations = nil
-	tj.Spec = trainerv1alpha1.TrainJobSpec{Suspend: tj.Spec.Suspend}
-	tj.Status = trainerv1alpha1.TrainJobStatus{Conditions: tj.Status.Conditions}
-	return tj, nil
 }

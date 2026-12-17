@@ -43,7 +43,7 @@ jobs:
           make test
 
   # Starts a real kube-apiserver and etcd (envtest) to check the shipped CRDs and
-  # the rendered Trainer objects against real schemas. Kept as its own job so a
+  # the rendered JobSet objects against real schemas. Kept as its own job so a
   # failed envtest binary download never masks the unit-test result.
   contract:
     permissions:

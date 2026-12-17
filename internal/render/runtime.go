@@ -25,8 +25,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
-
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
@@ -115,10 +113,6 @@ func resolveRoles(task *trainingv1alpha1.TrainTask, r Round) []resolvedRole {
 	return out
 }
 
-func useTorchMLPolicy(task *trainingv1alpha1.TrainTask) bool {
-	return len(task.Spec.Roles) == 0 && task.Spec.EffectiveFramework() == trainingv1alpha1.FrameworkPyTorch
-}
-
 // TotalGPUsForRound sums exact GPUs across all roles for metering.
 func TotalGPUsForRound(task *trainingv1alpha1.TrainTask, r Round) int32 {
 	var total int32
@@ -141,43 +135,12 @@ func TotalWorkersForRound(task *trainingv1alpha1.TrainTask, r Round) int32 {
 	return total
 }
 
-// TrainingRuntime renders the per-round runtime that fully describes all workers/roles.
-func TrainingRuntime(task *trainingv1alpha1.TrainTask, r Round, opts Options) *trainerv1alpha1.TrainingRuntime {
-	name := Names(task.Name, r)
-	runtimeLabels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
-	torchSingle := useTorchMLPolicy(task)
-	jsSpec := buildJobSetSpec(task, r, opts, torchSingle)
-
-	var mlPolicy *trainerv1alpha1.MLPolicy
-	if torchSingle {
-		eff := EffectiveWorkers(task, r)
-		mlPolicy = &trainerv1alpha1.MLPolicy{
-			NumNodes: &eff,
-			Torch:    &trainerv1alpha1.TorchMLPolicySource{},
-		}
-	}
-
-	return &trainerv1alpha1.TrainingRuntime{
-		Name:      name,
-		Namespace: task.Namespace,
-		Labels:    runtimeLabels,
-		Spec: trainerv1alpha1.TrainingRuntimeSpec{
-			MLPolicy: mlPolicy,
-			Template: trainerv1alpha1.JobSetTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: runtimeLabels},
-				Spec:       jsSpec,
-			},
-		},
-	}
-}
-
-// JobSet renders a standalone native JobSet for clusters running with the
-// optional jobset execution backend (no Kubeflow Trainer v2 dependency).
+// JobSet renders the native JobSet that executes a TrainTask round.
 func JobSet(task *trainingv1alpha1.TrainTask, r Round, opts Options) *jobsetv1alpha2.JobSet {
 	name := Names(task.Name, r)
 	labels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
 	annotations := propagatedAnnotations(task)
-	spec := buildJobSetSpec(task, r, opts, false)
+	spec := buildJobSetSpec(task, r, opts)
 
 	applyQueueMetadata(task, opts, labels, annotations, func(suspend bool) {
 		spec.Suspend = new(suspend)
@@ -196,7 +159,6 @@ func buildJobSetSpec(
 	task *trainingv1alpha1.TrainTask,
 	r Round,
 	opts Options,
-	torchSingle bool,
 ) jobsetv1alpha2.JobSetSpec {
 	roles := resolveRoles(task, r)
 	var totalWorkers int32
@@ -214,16 +176,19 @@ func buildJobSetSpec(
 	for _, rr := range roles {
 		podLabels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
 		podLabels[RoleLabel] = rr.name
-		if torchSingle {
-			podLabels[TrainerNodeLabel] = TrainerNodeValue
-		}
 		if rr.instanceTypeRef != "" {
 			podLabels[LabelInstanceType] = rr.instanceTypeRef
 		}
 
+		completions := rr.replicas
+		parallelism := rr.replicas
+		mode := batchv1.IndexedCompletion
 		podAnnotations := rolePodAnnotations(task, rr, totalWorkers, queueEnabled, debugHoldEnabled, basePodAnnotations)
 		jobSpec := batchv1.JobSpec{
-			BackoffLimit: new(int32(0)),
+			Completions:    &completions,
+			Parallelism:    &parallelism,
+			CompletionMode: &mode,
+			BackoffLimit:   new(int32(0)),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      podLabels,
@@ -231,14 +196,6 @@ func buildJobSetSpec(
 				},
 				Spec: rolePodSpec(task, r, rr, roles, totalWorkers, opts),
 			},
-		}
-		if !torchSingle {
-			completions := rr.replicas
-			parallelism := rr.replicas
-			mode := batchv1.IndexedCompletion
-			jobSpec.Completions = &completions
-			jobSpec.Parallelism = &parallelism
-			jobSpec.CompletionMode = &mode
 		}
 
 		replicatedJobs = append(replicatedJobs, jobsetv1alpha2.ReplicatedJob{
@@ -332,42 +289,6 @@ func WorkerPodSpec(task *trainingv1alpha1.TrainTask, r Round, opts Options) core
 		total += rr.replicas
 	}
 	return rolePodSpec(task, r, roles[0], roles, total, opts)
-}
-
-// TrainJob renders the TrainJob that hands the round to the Trainer controller.
-func TrainJob(task *trainingv1alpha1.TrainTask, r Round, opts Options) *trainerv1alpha1.TrainJob {
-	name := Names(task.Name, r)
-	labels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
-	annotations := propagatedAnnotations(task)
-
-	var trainerSpec *trainerv1alpha1.Trainer
-	if useTorchMLPolicy(task) {
-		numNodes := EffectiveWorkers(task, r)
-		trainerSpec = &trainerv1alpha1.Trainer{
-			Image:    new(task.Spec.Image),
-			NumNodes: &numNodes,
-		}
-	}
-
-	tj := &trainerv1alpha1.TrainJob{
-		Name:        name,
-		Namespace:   task.Namespace,
-		Labels:      labels,
-		Annotations: annotations,
-		Spec: trainerv1alpha1.TrainJobSpec{
-			RuntimeRef: trainerv1alpha1.RuntimeRef{
-				Name:     name,
-				APIGroup: new(trainerv1alpha1.GroupVersion.Group),
-				Kind:     new(trainerv1alpha1.TrainingRuntimeKind),
-			},
-			Trainer: trainerSpec,
-		},
-	}
-
-	applyQueueMetadata(task, opts, labels, annotations, func(suspend bool) {
-		tj.Spec.Suspend = new(suspend)
-	})
-	return tj
 }
 
 func applyQueueMetadata(

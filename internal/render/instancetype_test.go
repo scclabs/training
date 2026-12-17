@@ -90,8 +90,8 @@ func TestFlavorRDMAAndEphemeralStorageRendering(t *testing.T) {
 	tkNoRDMA.Spec.InstanceTypeRef = testFlavorName
 	tkNoRDMA.Spec.RDMA = new(false)
 	effNoRDMA := ApplyFlavorShape(tkNoRDMA, *flavor)
-	rtNoRDMA := TrainingRuntime(effNoRDMA, Round{RunID: 1, Round: 1, Flavor: flavor}, Options{})
-	podNoRDMA := rtNoRDMA.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template
+	jsNoRDMA := JobSet(effNoRDMA, Round{RunID: 1, Round: 1, Flavor: flavor}, Options{})
+	podNoRDMA := jsNoRDMA.Spec.ReplicatedJobs[0].Template.Spec.Template
 	if podNoRDMA.Spec.HostNetwork {
 		t.Fatalf("unexpected HostNetwork with spec.rdma=false")
 	}
@@ -107,8 +107,8 @@ func TestFlavorRDMAAndEphemeralStorageRendering(t *testing.T) {
 	tkRDMA := task(2, 1)
 	tkRDMA.Spec.InstanceTypeRef = testFlavorName
 	effRDMA := ApplyFlavorShape(tkRDMA, *flavor)
-	rtRDMA := TrainingRuntime(effRDMA, Round{RunID: 1, Round: 1, Flavor: flavor}, Options{})
-	podRDMA := rtRDMA.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template
+	jsRDMA := JobSet(effRDMA, Round{RunID: 1, Round: 1, Flavor: flavor}, Options{})
+	podRDMA := jsRDMA.Spec.ReplicatedJobs[0].Template.Spec.Template
 	if podRDMA.Spec.HostNetwork {
 		t.Fatalf("Multus mode must not enable HostNetwork")
 	}
@@ -124,9 +124,9 @@ func TestInstanceTypeRefLabelsWorkers(t *testing.T) {
 	tk := task(2, 4)
 	tk.Spec.InstanceTypeRef = testFlavorName
 	round := Round{RunID: 1, Round: 1}
-	rt := TrainingRuntime(tk, round, Options{})
-	podMeta := rt.Spec.Template.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
-	if rt.Labels[LabelInstanceType] != testFlavorName || podMeta.Labels[LabelInstanceType] != testFlavorName {
-		t.Fatalf("labels = rt:%v pod:%v", rt.Labels, podMeta.Labels)
+	js := JobSet(tk, round, Options{})
+	podMeta := js.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
+	if js.Labels[LabelInstanceType] != testFlavorName || podMeta.Labels[LabelInstanceType] != testFlavorName {
+		t.Fatalf("labels = js:%v pod:%v", js.Labels, podMeta.Labels)
 	}
 }

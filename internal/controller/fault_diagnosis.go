@@ -39,11 +39,6 @@ func (r *TrainTaskReconciler) updateStartingStep(task *trainingv1alpha1.TrainTas
 		p := &pods[i]
 		switch p.Status.Phase {
 		case corev1.PodPending:
-			for _, ics := range p.Status.InitContainerStatuses {
-				if ics.Name == render.PreflightContainerName && (ics.State.Running != nil || ics.State.Waiting != nil) {
-					step = laterStep(step, trainingv1alpha1.StepPreflightCheck)
-				}
-			}
 			for _, cs := range p.Status.ContainerStatuses {
 				if cs.State.Waiting == nil {
 					continue
@@ -78,8 +73,7 @@ var startingStepOrder = map[string]int{
 	trainingv1alpha1.StepAllocatingResources: 0,
 	trainingv1alpha1.StepMountingStorage:     1,
 	trainingv1alpha1.StepPullingImage:        2,
-	trainingv1alpha1.StepPreflightCheck:      3,
-	trainingv1alpha1.StepStartingContainers:  4,
+	trainingv1alpha1.StepStartingContainers:  3,
 }
 
 func laterStep(cur, next string) string {
@@ -97,13 +91,7 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 	now time.Time,
 	delta *roundMetricDelta,
 ) string {
-	// 1. Preflight failures (either dedicated initContainer or main-container preflight gate)
-	// are attributed to infrastructure (NodeFailure).
-	if reason := r.detectPreflightFailure(ctx, task, round, pods, delta); reason != "" {
-		return reason
-	}
-
-	// 2. Inspect main containers, initContainers, and native sidecars for image/config/exit failures.
+	// Inspect main containers, initContainers, and native sidecars for image/config/exit failures.
 	for i := range pods {
 		p := &pods[i]
 		if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) {
@@ -115,7 +103,7 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 				task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
 				return trainingv1alpha1.ReasonStartupCheckFailed
 			}
-			if ics.Name != render.PreflightContainerName && !isNativeSidecar(task, ics.Name) {
+			if !isNativeSidecar(task, ics.Name) {
 				if term := ics.State.Terminated; term != nil && term.ExitCode != 0 {
 					msg := strings.TrimSpace(term.Message)
 					if msg == "" {
@@ -202,11 +190,6 @@ func (r *TrainTaskReconciler) enrichTerminalFailure(
 	if reason != trainingv1alpha1.ReasonExitCode {
 		return reason
 	}
-	if task.Spec.PreflightCheck != nil && task.Spec.PreflightCheck.Enabled {
-		if msg, node, ok := extractMainPreflightFailure(pods); ok {
-			return r.recordPreflightFailure(ctx, task, round, node, msg, delta)
-		}
-	}
 	summary, firstNode := extractFirstFailure(pods)
 	redacted := naming.RedactSecrets(summary)
 	if redacted != "" {
@@ -266,11 +249,6 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 		return trainingv1alpha1.ReasonNodeFailure
 	}
 	if hasExitFailure {
-		if task.Spec.PreflightCheck != nil && task.Spec.PreflightCheck.Enabled {
-			if msg, node, ok := extractMainPreflightFailure(pods); ok {
-				return r.recordPreflightFailure(ctx, task, round, node, msg, delta)
-			}
-		}
 		if firstNode != "" && isSuspectedHardwareOrCommFault(redacted) {
 			r.excludeNode(task, firstNode, delta)
 			r.reportSuspectedNode(ctx, task, round, firstNode, "training", "SuspectedHardwareOrCommFault", redacted)
@@ -320,90 +298,6 @@ func leaderRoleSucceeded(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) bo
 		}
 	}
 	return leaderCount > 0 && succeeded == leaderCount
-}
-
-func (r *TrainTaskReconciler) detectPreflightFailure(
-	ctx context.Context,
-	task *trainingv1alpha1.TrainTask,
-	round render.Round,
-	pods []corev1.Pod,
-	delta *roundMetricDelta,
-) string {
-	for i := range pods {
-		p := &pods[i]
-		for _, ics := range p.Status.InitContainerStatuses {
-			if ics.Name != render.PreflightContainerName {
-				continue
-			}
-			if term := ics.State.Terminated; term != nil && term.ExitCode != 0 {
-				msg := strings.TrimSpace(term.Message)
-				if msg == "" {
-					msg = fmt.Sprintf("preflight check exited with code %d on pod %s", term.ExitCode, p.Name)
-				}
-				return r.recordPreflightFailure(ctx, task, round, p.Spec.NodeName, msg, delta)
-			}
-		}
-	}
-	if task.Spec.PreflightCheck != nil && task.Spec.PreflightCheck.Enabled {
-		if msg, node, ok := extractMainPreflightFailure(pods); ok {
-			return r.recordPreflightFailure(ctx, task, round, node, msg, delta)
-		}
-	}
-	return ""
-}
-
-func (r *TrainTaskReconciler) recordPreflightFailure(
-	ctx context.Context,
-	task *trainingv1alpha1.TrainTask,
-	round render.Round,
-	nodeName, msg string,
-	delta *roundMetricDelta,
-) string {
-	redacted := naming.RedactSecrets(truncateSummary(msg))
-	task.Status.LastFailureSummary = redacted
-	task.Status.Message = "Preflight failed: " + redacted
-	if nodeName != "" {
-		r.excludeNode(task, nodeName, delta)
-		r.reportSuspectedNode(ctx, task, round, nodeName,
-			"training", "PreflightCheckFailed", redacted)
-	}
-	return trainingv1alpha1.ReasonPreflightFailed
-}
-
-// extractMainPreflightFailure detects preflight gate failures emitted from the main
-// worker container when hardware preflight runs in-container instead of an initContainer.
-func extractMainPreflightFailure(pods []corev1.Pod) (string, string, bool) {
-	var (
-		bestMsg  string
-		bestNode string
-		bestTime time.Time
-		found    bool
-	)
-	for i := range pods {
-		for _, cs := range pods[i].Status.ContainerStatuses {
-			if cs.Name != render.NodeContainerName {
-				continue
-			}
-			term := cs.State.Terminated
-			if term == nil || term.ExitCode == 0 {
-				continue
-			}
-			idx := strings.Index(term.Message, render.PreflightFailureMarker)
-			if idx < 0 {
-				continue
-			}
-			msg := strings.TrimSpace(term.Message[idx+len(render.PreflightFailureMarker):])
-			if msg == "" {
-				msg = fmt.Sprintf("preflight check exited with code %d on pod %s", term.ExitCode, pods[i].Name)
-			}
-			finished := term.FinishedAt.Time
-			if found && (finished.IsZero() || (!bestTime.IsZero() && !finished.Before(bestTime))) {
-				continue
-			}
-			bestMsg, bestNode, bestTime, found = msg, pods[i].Spec.NodeName, finished, true
-		}
-	}
-	return bestMsg, bestNode, found
 }
 
 // extractFirstFailure locks onto the container that failed earliest in the round,

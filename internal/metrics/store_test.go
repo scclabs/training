@@ -19,20 +19,15 @@ package metrics
 import (
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func TestIncrementalMetricsStore(t *testing.T) {
-	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	st := NewStore(true)
-	st.Now = func() time.Time { return now }
+	st := NewStore()
 
-	segStart := metav1.NewTime(now.Add(-10 * time.Second))
 	t1 := &trainingv1alpha1.TrainTask{
 		Name:      "t1",
 		Namespace: "ml",
@@ -42,11 +37,9 @@ func TestIncrementalMetricsStore(t *testing.T) {
 			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: 8},
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
-			Phase:            trainingv1alpha1.PhaseRunning,
-			GPUType:          "H100",
-			ExcludedNodes:    []string{"n1"},
-			SegmentStartedAt: &segStart,
-			Segments:         []trainingv1alpha1.RunSegment{{RunID: 1, Round: 1, Workers: 2, GPUsPerWorker: 8}},
+			Phase:         trainingv1alpha1.PhaseRunning,
+			GPUType:       "H100",
+			ExcludedNodes: []string{"n1"},
 		},
 	}
 	st.Upsert(t1)
@@ -54,9 +47,8 @@ func TestIncrementalMetricsStore(t *testing.T) {
 	ch := make(chan prometheus.Metric, 64)
 	st.Collect(ch)
 	close(ch)
-	// Per-task series disabled -> O(namespaces) metric count (small constant).
 	if len(ch) > 15 {
-		t.Fatalf("expected O(namespaces) metrics when per-task disabled, got %d", len(ch))
+		t.Fatalf("expected O(namespaces) metrics, got %d", len(ch))
 	}
 	if st.activeGPUs != 16 || st.excludedNodes != 1 {
 		t.Fatalf("expected activeGPUs=16 excludedNodes=1, got %v / %v", st.activeGPUs, st.excludedNodes)
@@ -69,7 +61,7 @@ func TestIncrementalMetricsStore(t *testing.T) {
 }
 
 func BenchmarkMetricsStore10000Tasks(b *testing.B) {
-	st := NewStore(true)
+	st := NewStore()
 	for i := range 10000 {
 		st.Upsert(&trainingv1alpha1.TrainTask{
 			Name:      fmt.Sprintf("task-%05d", i),
@@ -80,9 +72,8 @@ func BenchmarkMetricsStore10000Tasks(b *testing.B) {
 				Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: 8},
 			},
 			Status: trainingv1alpha1.TrainTaskStatus{
-				Phase:             trainingv1alpha1.PhaseSucceeded,
-				MeteredSeconds:    3600,
-				MeteredGPUSeconds: 28800,
+				Phase:          trainingv1alpha1.PhaseSucceeded,
+				MeteredSeconds: 3600,
 			},
 		})
 	}

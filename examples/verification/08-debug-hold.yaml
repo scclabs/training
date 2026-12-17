@@ -1,6 +1,6 @@
 # 失败保留现场（Debug Hold-on-Failure）与声明式提前释放（spec.debug.release=true）。
 # 期望：命令以退出码 42 失败后 Pod 保持 Running（Ready=False），任务进入 DebugHolding 且支持 kubectl exec；
-# 设置 spec.debug.release=true 后立即释放并进入 Failed (Reason=RestartsExhausted，segments[0].endReason=ExitCode)。
+# 设置 spec.debug.release=true 后立即释放并进入 Failed (Reason=RestartsExhausted，status.failureSummary 记录 ExitCode 42)。
 apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:

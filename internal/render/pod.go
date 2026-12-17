@@ -84,16 +84,12 @@ func rolePodSpec(
 		Name:      SharedMemoryVolumeName,
 		MountPath: naming.PlatformShmPath,
 	}}
-	volumes, mounts = appendStorage(volumes, mounts, spec.SharedStorage, "shared")
-	volumes, mounts = appendDatasetMounts(volumes, mounts, spec.DatasetMounts, "dataset", opts)
-	volumes, mounts = appendConfigMounts(volumes, mounts, spec.ConfigMounts, "cfg")
-	volumes, mounts = appendScratchMounts(volumes, mounts, spec.ScratchMounts, "scratch")
+	volumes, mounts = appendVolumes(volumes, mounts, spec.Volumes)
 
 	baseEnv := rolePlatformEnv(task, r, rr, allRoles, totalWorkers, opts)
 	env := mergeEnv(baseEnv, rr.env)
 
-	pfPlan := buildPreflightPlan(spec, rr, rdmaOn, opts)
-	command, readinessProbe := buildMainContainerCommand(spec, rr.command, pfPlan)
+	command, readinessProbe := buildMainContainerCommand(spec, rr.command)
 
 	grace := int64(30)
 	if spec.Checkpoint != nil {
@@ -134,10 +130,7 @@ func rolePodSpec(
 		}
 	}
 
-	var initContainers []corev1.Container
-	if pf := renderPreflightContainer(spec, rr, pfPlan, limits, mounts, env, opts); pf != nil {
-		initContainers = append(initContainers, *pf)
-	}
+	initContainers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Sidecars))
 	initContainers = append(initContainers, renderInitContainers(spec, mounts, baseEnv, opts)...)
 	initContainers = append(initContainers, renderSidecars(spec, rr.isLeader, mounts, baseEnv, opts)...)
 
@@ -182,14 +175,11 @@ func rolePodSpec(
 func buildMainContainerCommand(
 	spec *trainingv1alpha1.TrainTaskSpec,
 	cmdLines []string,
-	pfPlan *preflightPlan,
 ) ([]string, *corev1.Probe) {
 	script := strings.Join(cmdLines, "\n")
-	var retainSec int64
-	var readinessProbe *corev1.Probe
 	if spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 {
-		retainSec = spec.Debug.RetainOnFailureSeconds
-		readinessProbe = &corev1.Probe{
+		retainSec := spec.Debug.RetainOnFailureSeconds
+		readinessProbe := &corev1.Probe{
 			Exec: &corev1.ExecAction{
 				Command: []string{posixShell, "-c", "test ! -f " + DebugHoldFlagPath},
 			},
@@ -197,15 +187,9 @@ func buildMainContainerCommand(
 			PeriodSeconds:       2,
 			FailureThreshold:    1,
 		}
-	}
-	switch {
-	case pfPlan != nil && pfPlan.inMainWorkload:
-		return mainPreflightCommand(pfPlan, script, retainSec), readinessProbe
-	case retainSec > 0:
 		return debugRetainCommand(script, retainSec), readinessProbe
-	default:
-		return containerCommand(script), readinessProbe
 	}
+	return containerCommand(script), nil
 }
 
 func shouldUseHostNetwork(rdmaOn bool, flavor *FlavorShape, opts Options) bool {
@@ -356,6 +340,14 @@ func rolePlatformEnv(
 		},
 	}
 
+	nproc := rr.resources.GPUsPerWorker
+	if rr.flavor != nil {
+		nproc = rr.flavor.GPUs
+	}
+	if nproc <= 0 {
+		nproc = 1
+	}
+
 	env := []corev1.EnvVar{
 		{Name: "TASK_ID", Value: task.Name},
 		{Name: "RUN_ID", Value: strconv.Itoa(int(r.RunID))},
@@ -364,11 +356,17 @@ func rolePlatformEnv(
 		{Name: "MASTER_ADDR", Value: leaderAddr},
 		{Name: "MASTER_PORT", Value: masterPort},
 		{Name: "NODE_RANK", ValueFrom: indexField.DeepCopy()},
+		{Name: "PET_NNODES", Value: strconv.Itoa(int(rr.replicas))},
+		{Name: "PET_NODE_RANK", ValueFrom: indexField.DeepCopy()},
+		{Name: "PET_MASTER_ADDR", Value: leaderAddr},
+		{Name: "PET_MASTER_PORT", Value: masterPort},
+		{Name: "PET_NPROC_PER_NODE", Value: strconv.Itoa(int(nproc))},
 		{Name: "ROLE_NAME", Value: rr.name},
 		{Name: "ROLE_INDEX", ValueFrom: indexField.DeepCopy()},
 		{Name: "ROLE_REPLICAS", Value: strconv.Itoa(int(rr.replicas))},
 		{Name: "TOTAL_WORKERS", Value: strconv.Itoa(int(totalWorkers))},
 		{Name: "LEADER_ADDR", Value: leaderAddr},
+		{Name: "JOBSET_DNS_SUBDOMAIN", Value: roundName},
 	}
 
 	switch inferAcceleratorVendor(rr.flavor, opts) {
@@ -403,39 +401,6 @@ func rolePlatformEnv(
 				corev1.EnvVar{Name: prefix + "_REPLICAS", Value: strconv.Itoa(int(peer.replicas))},
 			)
 		}
-	}
-
-	switch task.Spec.EffectiveFramework() {
-	case trainingv1alpha1.FrameworkRay:
-		rayRole := "worker"
-		if rr.isLeader {
-			rayRole = "head"
-		}
-		env = append(env,
-			corev1.EnvVar{Name: "RAY_HEAD_ADDR", Value: leaderAddr + ":6379"},
-			corev1.EnvVar{Name: "RAY_ROLE", Value: rayRole},
-		)
-	case trainingv1alpha1.FrameworkMPI:
-		hosts := make([]string, 0, totalWorkers)
-		for _, peer := range allRoles {
-			for idx := range peer.replicas {
-				hosts = append(hosts, RoleHostAddr(roundName, peer.name, idx))
-			}
-		}
-		env = append(env,
-			corev1.EnvVar{Name: "MPI_MASTER_ADDR", Value: leaderAddr},
-			corev1.EnvVar{Name: "MPI_WORLD_SIZE", Value: strconv.Itoa(int(totalWorkers))},
-			corev1.EnvVar{Name: "MPI_HOSTLIST", Value: strings.Join(hosts, ",")},
-		)
-	}
-
-	if el := task.Spec.Elastic; el != nil {
-		env = append(env,
-			corev1.EnvVar{Name: "RDZV_BACKEND", Value: "c10d"},
-			corev1.EnvVar{Name: "RDZV_ENDPOINT", Value: leaderAddr + ":" + masterPort},
-			corev1.EnvVar{Name: "MIN_WORKERS", Value: strconv.Itoa(int(el.MinWorkers))},
-			corev1.EnvVar{Name: "MAX_WORKERS", Value: strconv.Itoa(int(el.MaxWorkers))},
-		)
 	}
 
 	if task.Spec.Checkpoint != nil && task.Spec.Checkpoint.Dir != "" {

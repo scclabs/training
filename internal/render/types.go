@@ -14,9 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package render turns a TrainTask into the Kubeflow Trainer v2 objects that run
-// it: one namespaced TrainingRuntime per round, one TrainJob referencing it,
-// optional per-task NetworkPolicy, and optional ClusterIP Services for exposed ports.
+// Package render turns a TrainTask into the native JobSet objects that run it,
+// along with optional ClusterIP Services for exposed ports.
 package render
 
 import (
@@ -34,28 +33,13 @@ import (
 )
 
 const (
-	// TrainerNodeLabel marks the replicated job whose pods receive PET_* variables.
-	TrainerNodeLabel = "trainer.kubeflow.org/trainjob-ancestor-step"
-
-	// TrainerNodeValue is the label value Trainer v2 attaches to single-role PyTorch worker pods.
-	TrainerNodeValue = "trainer"
-
 	appNameLabel      = "app.kubernetes.io/name"
 	appNameValue      = "training"
 	appComponentLabel = "app.kubernetes.io/component"
 	posixShell        = "/bin/sh"
 
-	// NodeContainerName is the container name Trainer v2 renders for training pods.
+	// NodeContainerName is the container name rendered for training worker pods.
 	NodeContainerName = validation.ReservedContainerNode
-
-	// PreflightContainerName is the init container executing pre-start environment checks.
-	PreflightContainerName = validation.ReservedContainerPreflight
-
-	// PreflightFailureMarker prefixes stderr diagnostics when hardware preflight runs
-	// inside the main worker container (e.g. flavor-managed workloads where extended
-	// resources belong exclusively to the primary container), allowing the controller
-	// to attribute the failure to ReasonPreflightFailed (maxNodeFailures).
-	PreflightFailureMarker = "[training-preflight-failed] "
 
 	// DefaultRoleName is the single-role ReplicatedJob name.
 	DefaultRoleName = "node"
@@ -144,9 +128,6 @@ const (
 	// spec.checkpoint is configured and terminationGracePeriodSeconds is unset.
 	DefaultCheckpointGraceSeconds int64 = 120
 
-	// DefaultPreflightTimeoutSeconds caps preflight checks when unset.
-	DefaultPreflightTimeoutSeconds int32 = 120
-
 	// RDMAModeHostNetwork re-exports core.RDMAModeHostNetwork for render callers.
 	RDMAModeHostNetwork = core.RDMAModeHostNetwork
 	// RDMAModeMultus re-exports core.RDMAModeMultus for render callers.
@@ -177,15 +158,12 @@ type Options struct {
 	EnforceDefaultQueue           bool
 	RDMAResourceName              string
 	RDMAPerWorker                 int32
-	DatasetCSIDriver              string
 	DefaultMasterPort             int32
 	DefaultCheckpointGraceSeconds int64
 	DisallowHostNetwork           bool
 	DisallowRDMAIPCLock           bool
-	DisallowPreflightInitDevices  bool
 	RelaxedWorkerSecurity         bool
 	PassthroughLabelPrefixes      []string
-	ExposedPortIngressNamespaces  []string
 }
 
 // IsAllowedKueueLabel reports whether label key k may be supplied by users.
@@ -243,7 +221,7 @@ type Round struct {
 	RoleFlavors      map[string]*FlavorShape
 }
 
-// Names returns the name shared by the TrainingRuntime and TrainJob of a round.
+// Names returns the deterministic JobSet name for a round.
 func Names(taskName string, r Round) string {
 	suffix := fmt.Sprintf("r%d-%d", r.RunID, r.Round)
 	full := taskName + "-" + suffix
@@ -253,14 +231,14 @@ func Names(taskName string, r Round) string {
 	return naming.QualifiedName(taskName, suffix)
 }
 
-// MasterAddr is the rendezvous address of worker 0 for a single-role TrainJob.
-func MasterAddr(trainJobName string) string {
-	return RoleHostAddr(trainJobName, DefaultRoleName, 0)
+// MasterAddr is the rendezvous address of worker 0 for a single-role JobSet.
+func MasterAddr(jobSetName string) string {
+	return RoleHostAddr(jobSetName, DefaultRoleName, 0)
 }
 
 // RoleHostAddr returns the deterministic JobSet headless DNS address for role index i.
-func RoleHostAddr(trainJobName, roleName string, index int32) string {
-	return fmt.Sprintf("%s-%s-0-%d.%s", trainJobName, roleName, index, trainJobName)
+func RoleHostAddr(jobSetName, roleName string, index int32) string {
+	return fmt.Sprintf("%s-%s-0-%d.%s", jobSetName, roleName, index, jobSetName)
 }
 
 // MasterPort returns the effective rendezvous port for a task.
@@ -281,9 +259,6 @@ func EffectiveWorkers(task *trainingv1alpha1.TrainTask, r Round) int32 {
 	}
 	if task == nil {
 		return 1
-	}
-	if task.Spec.Elastic != nil && task.Spec.Elastic.MaxWorkers > 0 {
-		return task.Spec.Elastic.MaxWorkers
 	}
 	if task.Spec.Workers > 0 {
 		return task.Spec.Workers

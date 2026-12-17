@@ -20,8 +20,10 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -240,8 +242,12 @@ func (r *TrainTaskReconciler) resolveModelMounts(
 	}
 
 	taken := validation.CollectNonModelMountPaths(&effective.Spec)
+	usedNames := make(map[string]bool, len(effective.Spec.Volumes)+len(task.Spec.ModelMounts))
+	for i := range effective.Spec.Volumes {
+		usedNames[effective.Spec.Volumes[i].Name] = true
+	}
 	resolved := make([]trainingv1alpha1.ResolvedModelMount, 0, len(task.Spec.ModelMounts))
-	for _, mount := range task.Spec.ModelMounts {
+	for i, mount := range task.Spec.ModelMounts {
 		res, err := r.ModelMountResolver.Resolve(ctx, task.Namespace, mount)
 		if err != nil {
 			reason := "ModelCacheUnavailable"
@@ -271,17 +277,24 @@ func (r *TrainTaskReconciler) resolveModelMounts(
 		}
 		taken = append(taken, cleaned)
 
+		volName := uniqueModelVolumeName(usedNames, i, res.ModelCache)
+		usedNames[volName] = true
+
 		resolved = append(resolved, trainingv1alpha1.ResolvedModelMount{
 			ModelCache: res.ModelCache,
 			ClaimName:  res.ClaimName,
 			MountPath:  cleaned,
 			SubPath:    res.SubPath,
 		})
-		effective.Spec.SharedStorage = append(effective.Spec.SharedStorage, trainingv1alpha1.StorageMount{
-			ClaimName: res.ClaimName,
+		effective.Spec.Volumes = append(effective.Spec.Volumes, trainingv1alpha1.TrainTaskVolume{
+			Name:      volName,
 			MountPath: cleaned,
-			ReadOnly:  true,
 			SubPath:   res.SubPath,
+			ReadOnly:  true,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+				ClaimName: res.ClaimName,
+				ReadOnly:  true,
+			},
 		})
 	}
 
@@ -305,6 +318,19 @@ func firstOverlap(p string, taken []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func uniqueModelVolumeName(used map[string]bool, idx int, cacheName string) string {
+	base := naming.QualifiedName("model-"+strconv.Itoa(idx), cacheName)
+	if !used[base] {
+		return base
+	}
+	for n := 1; ; n++ {
+		cand := naming.QualifiedName("model-"+strconv.Itoa(idx)+"-"+strconv.Itoa(n), cacheName)
+		if !used[cand] {
+			return cand
+		}
+	}
 }
 
 // tasksForFlavor wakes non-terminal TrainTasks referencing the changed flavor.

@@ -21,13 +21,11 @@ import (
 	"fmt"
 	"time"
 
-	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
-	"github.com/scclabs/training/pkg/naming"
 )
 
 func (r *TrainTaskReconciler) maybeCleanupTTL(
@@ -99,12 +97,5 @@ func (r *TrainTaskReconciler) cleanupTaskNetworkResources(
 				_ = r.Delete(ctx, &svcs[i])
 			}
 		}
-	}
-	if r.EnableTaskNetworkPolicy {
-		np := &networkingv1.NetworkPolicy{
-			Name:      naming.QualifiedName(task.Name, "netpol"),
-			Namespace: task.Namespace,
-		}
-		_ = r.Delete(ctx, np)
 	}
 }

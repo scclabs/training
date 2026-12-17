@@ -8,8 +8,7 @@ kind: TrainTask
 metadata:
   name: verify-multirole
 spec:
-  description: 多角色 Ray 拓扑 + Leader 完成 + 端口暴露 + leaderOnly 原生 Sidecar
-  framework: Ray
+  description: 多角色拓扑 + Leader 完成 + 端口暴露 + leaderOnly 原生 Sidecar
   completionPolicy: Leader
   image: busybox:1.36
   roles:
@@ -18,7 +17,7 @@ spec:
       command:
         - |
           set -eu
-          echo "role=${ROLE_NAME} idx=${ROLE_INDEX} total=${TOTAL_WORKERS} ray_role=${RAY_ROLE} ray_head=${RAY_HEAD_ADDR} head_rep=${HEAD_REPLICAS} worker_rep=${WORKER_REPLICAS}"
+          echo "role=${ROLE_NAME} idx=${ROLE_INDEX} total=${TOTAL_WORKERS} leader=${LEADER_ADDR} dns=${JOBSET_DNS_SUBDOMAIN} head_rep=${HEAD_REPLICAS} worker_rep=${WORKER_REPLICAS}"
           mkdir -p /tmp/www && echo "head-ok" > /tmp/www/index.html
           httpd -p 8080 -h /tmp/www
           sleep 20
@@ -36,7 +35,7 @@ spec:
       command:
         - |
           set -eu
-          echo "role=${ROLE_NAME} idx=${ROLE_INDEX} leader=${LEADER_ADDR} ray_role=${RAY_ROLE} ray_head=${RAY_HEAD_ADDR}"
+          echo "role=${ROLE_NAME} idx=${ROLE_INDEX} leader=${LEADER_ADDR} dns=${JOBSET_DNS_SUBDOMAIN}"
           sleep 300
       resources:
         gpusPerWorker: 0

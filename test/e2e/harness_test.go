@@ -30,7 +30,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -38,7 +37,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,7 +50,6 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -69,8 +66,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
-
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/adapters/modelhub"
@@ -187,10 +182,6 @@ func buildBinary(pkgPath, outPath string) error {
 }
 
 func collectCRDPaths() ([]string, error) {
-	trainerDir, err := goModuleDir("github.com/kubeflow/trainer/v2")
-	if err != nil {
-		return nil, err
-	}
 	jobSetDir, err := goModuleDir("sigs.k8s.io/jobset")
 	if err != nil {
 		return nil, err
@@ -199,8 +190,6 @@ func collectCRDPaths() ([]string, error) {
 		filepath.Join("..", "..", "config", "crd", "bases"),
 		filepath.Join("..", "contract", "testdata"),
 		filepath.Join("testdata"),
-		filepath.Join(trainerDir, "manifests", "base", "crds", "trainer.kubeflow.org_trainingruntimes.yaml"),
-		filepath.Join(trainerDir, "manifests", "base", "crds", "trainer.kubeflow.org_trainjobs.yaml"),
 		filepath.Join(jobSetDir, "config", "components", "crd", "bases", "jobset.x-k8s.io_jobsets.yaml"),
 	}, nil
 }
@@ -217,7 +206,6 @@ func buildScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
-	utilruntime.Must(trainerv1alpha1.AddToScheme(s))
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
 	s.AddKnownTypeWithName(workspace.InstanceTypeGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(
@@ -412,40 +400,29 @@ func (b *syncBuffer) String() string {
 }
 
 type managerOpts struct {
-	watchNamespaces           []string
-	configFile                string
-	enableWebhook             bool
-	webhookNamespace          string
-	enableLeaderElection      bool
-	leaderElectionNamespace   string
-	defaultQueueName          string
-	enforceDefaultQueue       bool
-	executionBackend          string
-	enableNetworkPolicy       bool
-	exposedPortIngressNS      []string
-	enableWorkspace           bool
-	enableModelHub            bool
-	allowedModelNamespaces    []string
-	enableNodeReporting       bool
-	prometheusURL             string
-	prometheusTokenFile       string
-	enablePerTaskMetrics      bool
-	defaultTTLSeconds         *int
-	deleteFinishedAfterSecs   *int
-	allowCustomSA             bool
-	allowHostNetwork          *bool
-	allowRDMAIPCLock          *bool
-	allowPreflightInitDevices *bool
-	compactWorkerStatus       bool
-	datasetCSIDriver          string
-	spotPriorityClass         string
-	guaranteedPriorityClass   string
-	passthroughLabelPrefixes  []string
-	unhealthyNodeConditions   []string
-	unhealthyNodeTaints       []string
-	shardCount                int
-	shardID                   int
-	extraArgs                 []string
+	watchNamespaces          []string
+	configFile               string
+	enableWebhook            bool
+	webhookNamespace         string
+	enableLeaderElection     bool
+	leaderElectionNamespace  string
+	defaultQueueName         string
+	enforceDefaultQueue      bool
+	enableWorkspace          bool
+	enableModelHub           bool
+	allowedModelNamespaces   []string
+	enableNodeReporting      bool
+	defaultTTLSeconds        *int
+	deleteFinishedAfterSecs  *int
+	allowCustomSA            bool
+	allowHostNetwork         *bool
+	allowRDMAIPCLock         *bool
+	spotPriorityClass        string
+	guaranteedPriorityClass  string
+	passthroughLabelPrefixes []string
+	unhealthyNodeConditions  []string
+	unhealthyNodeTaints      []string
+	extraArgs                []string
 }
 
 type managerProcess struct {
@@ -470,12 +447,7 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 		{"--config", opts.configFile},
 		{"--watch-namespaces", strings.Join(opts.watchNamespaces, ",")},
 		{"--default-queue-name", opts.defaultQueueName},
-		{"--execution-backend", opts.executionBackend},
-		{"--exposed-port-ingress-namespaces", strings.Join(opts.exposedPortIngressNS, ",")},
 		{"--allowed-model-namespaces", strings.Join(opts.allowedModelNamespaces, ",")},
-		{"--prometheus-url", opts.prometheusURL},
-		{"--prometheus-bearer-token-file", opts.prometheusTokenFile},
-		{"--dataset-csi-driver", opts.datasetCSIDriver},
 		{"--spot-priority-class", opts.spotPriorityClass},
 		{"--guaranteed-priority-class", opts.guaranteedPriorityClass},
 		{"--passthrough-label-prefixes", strings.Join(opts.passthroughLabelPrefixes, ",")},
@@ -491,13 +463,10 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 		on   bool
 	}{
 		{"--enforce-default-queue", opts.enforceDefaultQueue},
-		{"--enable-task-network-policy", opts.enableNetworkPolicy},
 		{"--enable-workspace-integration", opts.enableWorkspace},
 		{"--enable-modelhub-integration", opts.enableModelHub},
 		{"--enable-node-reporting", opts.enableNodeReporting},
-		{"--enable-per-task-metrics", opts.enablePerTaskMetrics},
 		{"--allow-custom-service-account", opts.allowCustomSA},
-		{"--compact-worker-status", opts.compactWorkerStatus},
 	} {
 		if pair.on {
 			args = append(args, pair.flag+"=true")
@@ -509,7 +478,6 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 	}{
 		{"--allow-host-network", opts.allowHostNetwork},
 		{"--allow-rdma-ipc-lock", opts.allowRDMAIPCLock},
-		{"--allow-preflight-init-devices", opts.allowPreflightInitDevices},
 	} {
 		if pair.val != nil {
 			args = append(args, fmt.Sprintf("%s=%t", pair.flag, *pair.val))
@@ -520,12 +488,6 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 	}
 	if opts.deleteFinishedAfterSecs != nil {
 		args = append(args, "--delete-finished-tasks-after-seconds="+strconv.Itoa(*opts.deleteFinishedAfterSecs))
-	}
-	if opts.shardCount > 1 {
-		args = append(args,
-			"--shard-count="+strconv.Itoa(opts.shardCount),
-			"--shard-id="+strconv.Itoa(opts.shardID),
-		)
 	}
 	return args
 }
@@ -795,16 +757,6 @@ func waitTaskPhase(t *testing.T, ns, name string, want trainingv1alpha1.TrainTas
 	return &got
 }
 
-func waitTrainJob(t *testing.T, ns, name string) *trainerv1alpha1.TrainJob {
-	t.Helper()
-	var tj trainerv1alpha1.TrainJob
-	waitFor(t, fmt.Sprintf("TrainJob %s/%s", ns, name), func() (bool, error) {
-		err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: name}, &tj)
-		return err == nil, err
-	})
-	return &tj
-}
-
 func waitJobSet(t *testing.T, ns, name string) *jobsetv1alpha2.JobSet {
 	t.Helper()
 	var js jobsetv1alpha2.JobSet
@@ -813,16 +765,6 @@ func waitJobSet(t *testing.T, ns, name string) *jobsetv1alpha2.JobSet {
 		return err == nil, err
 	})
 	return &js
-}
-
-func waitTrainingRuntime(t *testing.T, ns, name string) *trainerv1alpha1.TrainingRuntime {
-	t.Helper()
-	var rt trainerv1alpha1.TrainingRuntime
-	waitFor(t, fmt.Sprintf("TrainingRuntime %s/%s", ns, name), func() (bool, error) {
-		err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: name}, &rt)
-		return err == nil, err
-	})
-	return &rt
 }
 
 func createTestNode(t *testing.T, prefix string) string {
@@ -926,58 +868,18 @@ func cleanupNodeReportsForTask(t *testing.T, taskName string) {
 	})
 }
 
-func setTrainJobSuspend(t *testing.T, ns, name string, suspend bool) *trainerv1alpha1.TrainJob {
-	t.Helper()
-	var tj trainerv1alpha1.TrainJob
-	waitFor(t, fmt.Sprintf("patch TrainJob %s/%s suspend=%v", ns, name, suspend), func() (bool, error) {
-		if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: name}, &tj); err != nil {
-			return false, err
-		}
-		orig := tj.DeepCopy()
-		tj.Spec.Suspend = new(suspend)
-		if err := e2eClient.Patch(testCtx(t), &tj, client.MergeFrom(orig)); err != nil {
-			return false, err
-		}
-		return true, nil
-	})
-	return &tj
-}
-
-func completeTrainJob(t *testing.T, ns, name string, succeeded bool) {
-	t.Helper()
-	condType := trainerv1alpha1.TrainJobComplete
-	reason := "Succeeded"
-	if !succeeded {
-		condType = trainerv1alpha1.TrainJobFailed
-		reason = "Failed"
-	}
-	waitFor(t, fmt.Sprintf("complete TrainJob %s/%s", ns, name), func() (bool, error) {
-		var tj trainerv1alpha1.TrainJob
-		if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: name}, &tj); err != nil {
-			return false, err
-		}
-		orig := tj.DeepCopy()
-		tj.Status.Conditions = []metav1.Condition{{
-			Type:               condType,
-			Status:             metav1.ConditionTrue,
-			Reason:             reason,
-			Message:            reason,
-			LastTransitionTime: metav1.Now(),
-		}}
-		if err := e2eClient.Status().Patch(testCtx(t), &tj, client.MergeFrom(orig)); err != nil {
-			return false, err
-		}
-		return true, nil
-	})
-}
-
 func completeJobSet(t *testing.T, ns, name string, succeeded bool) {
 	t.Helper()
 	condType := string(jobsetv1alpha2.JobSetCompleted)
 	if !succeeded {
 		condType = string(jobsetv1alpha2.JobSetFailed)
 	}
-	waitFor(t, fmt.Sprintf("complete JobSet %s/%s", ns, name), func() (bool, error) {
+	completeJobSetWithCondition(t, ns, name, condType, condType, condType)
+}
+
+func completeJobSetWithCondition(t *testing.T, ns, name, condType, reason, message string) {
+	t.Helper()
+	waitFor(t, fmt.Sprintf("complete JobSet %s/%s (%s/%s)", ns, name, condType, reason), func() (bool, error) {
 		var js jobsetv1alpha2.JobSet
 		if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: name}, &js); err != nil {
 			return false, err
@@ -986,8 +888,8 @@ func completeJobSet(t *testing.T, ns, name string, succeeded bool) {
 		js.Status.Conditions = []metav1.Condition{{
 			Type:               condType,
 			Status:             metav1.ConditionTrue,
-			Reason:             condType,
-			Message:            condType,
+			Reason:             reason,
+			Message:            message,
 			LastTransitionTime: metav1.Now(),
 		}}
 		if err := e2eClient.Status().Patch(testCtx(t), &js, client.MergeFrom(orig)); err != nil {
@@ -995,31 +897,6 @@ func completeJobSet(t *testing.T, ns, name string, succeeded bool) {
 		}
 		return true, nil
 	})
-}
-
-// ensureBackingJobSet mimics Kubeflow Trainer v2 creating a JobSet owned by TrainJob
-// (with no managed-by label on JobSet.metadata so cache filtering regressions are caught).
-func ensureBackingJobSet(t *testing.T, tj *trainerv1alpha1.TrainJob) *jobsetv1alpha2.JobSet {
-	t.Helper()
-	js := &jobsetv1alpha2.JobSet{
-		Name:      tj.Name,
-		Namespace: tj.Namespace,
-		OwnerReferences: []metav1.OwnerReference{{
-			APIVersion: trainerv1alpha1.GroupVersion.String(),
-			Kind:       "TrainJob",
-			Name:       tj.Name,
-			UID:        tj.UID,
-			Controller: new(true),
-		}},
-	}
-	if err := e2eClient.Create(testCtx(t), js); err != nil && !apierrors.IsAlreadyExists(err) {
-		t.Fatalf("create backing JobSet %s/%s: %v", tj.Namespace, tj.Name, err)
-	}
-	var out jobsetv1alpha2.JobSet
-	if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: tj.Namespace, Name: tj.Name}, &out); err != nil {
-		t.Fatalf("get backing JobSet %s/%s: %v", tj.Namespace, tj.Name, err)
-	}
-	return &out
 }
 
 type podSpecInput struct {
@@ -1060,9 +937,6 @@ func upsertWorkerPod(t *testing.T, in podSpecInput) string {
 	}
 	if in.jobSetUID != "" {
 		labels["jobset.sigs.k8s.io/jobset-uid"] = string(in.jobSetUID)
-	}
-	if role == render.DefaultRoleName {
-		labels[render.TrainerNodeLabel] = render.TrainerNodeValue
 	}
 
 	var existing corev1.Pod
@@ -1142,12 +1016,6 @@ func countListItems(list client.ObjectList) (int, error) {
 	switch l := list.(type) {
 	case *corev1.ServiceList:
 		return len(l.Items), nil
-	case *networkingv1.NetworkPolicyList:
-		return len(l.Items), nil
-	case *trainerv1alpha1.TrainJobList:
-		return len(l.Items), nil
-	case *trainerv1alpha1.TrainingRuntimeList:
-		return len(l.Items), nil
 	case *jobsetv1alpha2.JobSetList:
 		return len(l.Items), nil
 	case *corev1.PodList:
@@ -1157,16 +1025,10 @@ func countListItems(list client.ObjectList) (int, error) {
 	}
 }
 
-func assertNoTaskNetworkResources(t *testing.T, ns, taskName string) {
+func assertNoTaskServices(t *testing.T, ns, taskName string) {
 	t.Helper()
-	assertZeroTaskObjects(t, fmt.Sprintf("cleanup network resources for %s/%s", ns, taskName),
-		ns, taskName, &corev1.ServiceList{}, &networkingv1.NetworkPolicyList{})
-}
-
-func assertNoTaskRoundWorkloads(t *testing.T, ns, taskName string) {
-	t.Helper()
-	assertZeroTaskObjects(t, fmt.Sprintf("cleanup round workloads for %s/%s", ns, taskName),
-		ns, taskName, &trainerv1alpha1.TrainJobList{}, &trainerv1alpha1.TrainingRuntimeList{})
+	assertZeroTaskObjects(t, fmt.Sprintf("cleanup Services for %s/%s", ns, taskName),
+		ns, taskName, &corev1.ServiceList{})
 }
 
 func assertNoTaskJobSets(t *testing.T, ns, taskName string) {
@@ -1191,115 +1053,6 @@ func makeModelCache(ns, name, pvcName string) *unstructured.Unstructured {
 	}}
 	u.SetGroupVersionKind(modelhub.ModelCacheGVK)
 	return u
-}
-
-// --- Mock Prometheus Server with fault injection ---
-
-type promMode int32
-
-const (
-	promModeOK promMode = iota
-	promModeTimeout
-	promModeError500
-	promModeRedirect
-)
-
-type mockPromServer struct {
-	srv           *httptest.Server
-	mode          atomic.Int32
-	hits          atomic.Int64
-	expectedToken atomic.Value
-	mu            sync.RWMutex
-	podUtils      map[string]float64   // "ns/pod" -> util % (direct namespace/pod)
-	exportedUtils map[string][]float64 // "ns/pod" -> multi-GPU series (exported_namespace/exported_pod)
-}
-
-func newMockPromServer(t *testing.T, bearerToken string) *mockPromServer {
-	t.Helper()
-	m := &mockPromServer{
-		podUtils:      map[string]float64{},
-		exportedUtils: map[string][]float64{},
-	}
-	m.expectedToken.Store(bearerToken)
-	m.srv = httptest.NewServer(http.HandlerFunc(m.handle))
-	t.Cleanup(m.srv.Close)
-	return m
-}
-
-func (m *mockPromServer) URL() string { return m.srv.URL }
-
-func (m *mockPromServer) SetMode(mode promMode) { m.mode.Store(int32(mode)) }
-
-func (m *mockPromServer) SetPodUtil(ns, pod string, pct float64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.podUtils[ns+"/"+pod] = pct
-}
-
-func (m *mockPromServer) SetExportedPodUtils(ns, pod string, utils []float64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.exportedUtils[ns+"/"+pod] = append([]float64(nil), utils...)
-}
-
-func (m *mockPromServer) Hits() int64 { return m.hits.Load() }
-
-func (m *mockPromServer) handle(w http.ResponseWriter, r *http.Request) {
-	m.hits.Add(1)
-	if tok, _ := m.expectedToken.Load().(string); tok != "" {
-		if r.Header.Get("Authorization") != "Bearer "+tok {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-	}
-	switch promMode(m.mode.Load()) {
-	case promModeTimeout:
-		select {
-		case <-time.After(4 * time.Second):
-		case <-r.Context().Done():
-		}
-		return
-	case promModeError500:
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	case promModeRedirect:
-		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
-		return
-	}
-
-	m.mu.RLock()
-	results := make([]map[string]any, 0, len(m.podUtils)+len(m.exportedUtils))
-	for k, v := range m.podUtils {
-		ns, pod, _ := strings.Cut(k, "/")
-		results = append(results, map[string]any{
-			"metric": map[string]string{e2eKeyNamespace: ns, "pod": pod},
-			"value":  []any{float64(time.Now().Unix()), fmt.Sprintf("%.1f", v)},
-		})
-	}
-	for k, vals := range m.exportedUtils {
-		ns, pod, _ := strings.Cut(k, "/")
-		for gpuIdx, v := range vals {
-			results = append(results, map[string]any{
-				"metric": map[string]string{
-					e2eKeyNamespace:      "gpu-operator",
-					"pod":                fmt.Sprintf("dcgm-exporter-%d", gpuIdx),
-					"exported_namespace": ns,
-					"exported_pod":       pod,
-				},
-				"value": []any{float64(time.Now().Unix()), fmt.Sprintf("%.1f", v)},
-			})
-		}
-	}
-	m.mu.RUnlock()
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status": "success",
-		"data": map[string]any{
-			"resultType": "vector",
-			"result":     results,
-		},
-	})
 }
 
 func extractMetricValue(metricsText, metricPrefix string) (float64, bool) {

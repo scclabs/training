@@ -11,7 +11,7 @@ imagePullSecrets: []
 
 replicaCount: 2
 
-# Leader election keeps one active reconciler per shard.
+# Leader election keeps one active reconciler.
 leaderElection: true
 
 serviceAccount:
@@ -51,16 +51,9 @@ controller:
   # Add IPC_LOCK capability to RDMA worker containers; set false on PSA baseline clusters
   # where memlock is provided via node RLIMIT_MEMLOCK.
   allowRDMAIPCLock: true
-  # Allow preflight initContainer to request GPU/RDMA devices; set false to run hardware
-  # preflight inside the main worker container (automatic for InstanceType-backed tasks).
-  allowPreflightInitDevices: true
   # Drop all container capabilities (preserving IPC_LOCK when RDMA is enabled and allowed) and
   # set allowPrivilegeEscalation=false on worker containers.
   strictWorkerSecurity: true
-  # Create a per-TrainTask NetworkPolicy restricting ingress and blocking metadata egress.
-  enableTaskNetworkPolicy: false
-  # Comma-separated additional namespaces allowed to access exposed service ports.
-  exposedPortIngressNamespaces: ""
   # Comma-separated non-Kueue label prefixes propagated to child objects.
   passthroughLabelPrefixes: ""
   # Comma-separated namespaces permitted for cross-namespace model catalog mounts.
@@ -68,10 +61,6 @@ controller:
   # Extended resource name and count per worker when RDMA is enabled.
   rdmaResourceName: rdma/hca
   rdmaPerWorker: 1
-  # CSI driver name used for spec.datasetMounts[].uri volumes (empty disables CSI URI mounts).
-  datasetCSIDriver: ""
-  # Comma-separated URI schemes permitted in spec.datasetMounts[].uri.
-  allowedDatasetURISchemes: "s3,tos,oss,gs,cos"
   # Default torch rendezvous port injected as MASTER_PORT.
   defaultMasterPort: 29500
   # Default terminationGracePeriodSeconds when spec.checkpoint is configured.
@@ -80,10 +69,6 @@ controller:
   defaultTTLSecondsAfterFinished: -1
   # Optional seconds after CompletionTime before terminal TrainTask CRs are deleted (-1 disables).
   deleteFinishedTasksAfterSeconds: -1
-  # Omit Ready worker pods from status.workers[] while keeping counts in status.workerSummary.
-  compactWorkerStatus: false
-  # Workload execution backend: "trainer" (Kubeflow Trainer v2, default) or "jobset" (native JobSet).
-  executionBackend: trainer
   # Optional path to a structured YAML configuration file mounted via extraVolumes/extraVolumeMounts.
   configFile: ""
   # Comma-separated NodeConditions marking a node unhealthy, beyond NodeReady.
@@ -94,21 +79,8 @@ controller:
   enableNodeReporting: false
   enableWorkspaceIntegration: false
   enableModelHubIntegration: false
-  # Optional Prometheus/VictoriaMetrics HTTP base URL for batch GPU/NPU utilization idle detection.
-  prometheusURL: ""
-  # Prometheus metric name queried for GPU/NPU utilization (override for AMD ROCm / Ascend NPU).
-  gpuUtilMetric: "DCGM_FI_DEV_GPU_UTIL"
-  prometheusCAFile: ""
-  prometheusBearerTokenFile: ""
-  # Expose per-task metered gauges; disabled by default to keep Prometheus cardinality O(namespaces).
-  enablePerTaskMetrics: false
   # Optional comma-separated namespace filter for unitized multi-tenant deployments.
   watchNamespaces: ""
-  # Horizontal sharding across replicas (shardCount=1 disables sharding).
-  shardCount: 1
-  shardID: 0
-  # Optional label selector (e.g. "training.scclabs.dev/shard=0") for cache-level sharding.
-  shardLabelSelector: ""
   # Kubernetes API client rate limits and controller concurrency.
   kubeAPIQPS: 50
   kubeAPIBurst: 100

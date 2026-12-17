@@ -21,8 +21,6 @@ import (
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
@@ -113,110 +111,4 @@ func TaskServices(task *trainingv1alpha1.TrainTask, r Round) ([]*corev1.Service,
 		}
 	}
 	return svcs, endpoints
-}
-
-// TaskNetworkPolicy builds a per-task NetworkPolicy restricting worker ingress
-// to peer workers of the same TrainTask (plus same-namespace / allowlisted
-// namespace access to explicitly exposed service ports) and blocking egress to
-// link-local and cloud metadata endpoints.
-func TaskNetworkPolicy(task *trainingv1alpha1.TrainTask, opts ...Options) *networkingv1.NetworkPolicy {
-	var opt Options
-	if len(opts) > 0 {
-		opt = opts[0]
-	}
-	name := naming.QualifiedName(task.Name, "netpol")
-	selector := map[string]string{
-		TaskLabel:      task.Name,
-		ManagedByLabel: ManagedByValue,
-	}
-	ingress := []networkingv1.NetworkPolicyIngressRule{{
-		From: []networkingv1.NetworkPolicyPeer{{
-			PodSelector: &metav1.LabelSelector{MatchLabels: selector},
-		}},
-	}}
-	var exposedPorts []networkingv1.NetworkPolicyPort
-	addExposed := func(ports []trainingv1alpha1.ContainerPortSpec) {
-		for _, p := range ports {
-			if !p.Expose {
-				continue
-			}
-			proto := p.Protocol
-			if proto == "" {
-				proto = corev1.ProtocolTCP
-			}
-			port := intstr.FromInt32(p.ContainerPort)
-			exposedPorts = append(exposedPorts, networkingv1.NetworkPolicyPort{
-				Protocol: &proto,
-				Port:     &port,
-			})
-		}
-	}
-	addExposed(task.Spec.Ports)
-	for i := range task.Spec.Roles {
-		addExposed(task.Spec.Roles[i].Ports)
-	}
-	for i := range task.Spec.Sidecars {
-		addExposed(task.Spec.Sidecars[i].Ports)
-	}
-	if len(exposedPorts) > 0 {
-		// Restrict exposed ports to same-namespace pods by default plus any
-		// operator-allowlisted ingress/gateway namespaces, preventing cross-tenant RCE.
-		fromPeers := []networkingv1.NetworkPolicyPeer{{
-			PodSelector: &metav1.LabelSelector{},
-		}}
-		for _, ns := range opt.ExposedPortIngressNamespaces {
-			if ns == "" {
-				continue
-			}
-			fromPeers = append(fromPeers, networkingv1.NetworkPolicyPeer{
-				NamespaceSelector: &metav1.LabelSelector{
-					MatchLabels: map[string]string{"kubernetes.io/metadata.name": ns},
-				},
-			})
-		}
-		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
-			From:  fromPeers,
-			Ports: exposedPorts,
-		})
-	}
-	return &networkingv1.NetworkPolicy{
-		Name:      name,
-		Namespace: task.Namespace,
-		Labels: map[string]string{
-			appNameLabel:      appNameValue,
-			appComponentLabel: "network-isolation",
-			TaskLabel:         task.Name,
-			ManagedByLabel:    ManagedByValue,
-		},
-		Spec: networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{MatchLabels: selector},
-			PolicyTypes: []networkingv1.PolicyType{
-				networkingv1.PolicyTypeIngress,
-				networkingv1.PolicyTypeEgress,
-			},
-			Ingress: ingress,
-			Egress: []networkingv1.NetworkPolicyEgressRule{{
-				To: []networkingv1.NetworkPolicyPeer{
-					{
-						IPBlock: &networkingv1.IPBlock{
-							CIDR: "0.0.0.0/0",
-							Except: []string{
-								"169.254.0.0/16",     // Link-local & AWS/GCP/Azure/Volcengine/Tencent metadata
-								"100.100.100.200/32", // Alibaba Cloud metadata
-							},
-						},
-					},
-					{
-						IPBlock: &networkingv1.IPBlock{
-							CIDR: "::/0",
-							Except: []string{
-								"fd00:ec2::254/128", // AWS IPv6 IMDS
-								"fe80::/10",         // IPv6 link-local
-							},
-						},
-					},
-				},
-			}},
-		},
-	}
 }

@@ -20,7 +20,6 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
-	"fmt"
 	"os"
 	"strings"
 
@@ -28,17 +27,14 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
@@ -62,12 +58,10 @@ func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 
 	utilruntime.Must(trainingv1alpha1.AddToScheme(scheme))
-	utilruntime.Must(trainerv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
-// nolint:gocyclo
 func main() {
 	f := bindFlags(flag.CommandLine)
 	opts := zap.Options{Development: false}
@@ -78,23 +72,6 @@ func main() {
 
 	if err := applyConfigFile(flag.CommandLine, f); err != nil {
 		setupLog.Error(err, "Failed to load manager config")
-		os.Exit(1)
-	}
-	if f.ShardCount < 1 || f.ShardID < 0 || f.ShardID >= f.ShardCount {
-		setupLog.Error(fmt.Errorf("invalid shard configuration"), "Invalid shard flags",
-			"shardCount", f.ShardCount, "shardID", f.ShardID)
-		os.Exit(1)
-	}
-	if err := controller.ValidatePrometheusURL(f.PrometheusURL); err != nil {
-		setupLog.Error(err, "Invalid flag", "flag", "prometheus-url")
-		os.Exit(1)
-	}
-	if err := controller.ValidateGPUUtilMetric(f.GPUUtilMetric); err != nil {
-		setupLog.Error(err, "Invalid flag", "flag", "gpu-util-metric")
-		os.Exit(1)
-	}
-	if err := controller.ValidateExecutionBackend(f.ExecutionBackend); err != nil {
-		setupLog.Error(err, "Invalid flag", "flag", "execution-backend")
 		os.Exit(1)
 	}
 
@@ -131,11 +108,7 @@ func main() {
 		metricsServerOptions.KeyName = f.MetricsCertKey
 	}
 
-	cacheOpts, err := buildManagerCacheOptions(splitList(f.WatchNamespaces), strings.TrimSpace(f.ShardLabelSelector))
-	if err != nil {
-		setupLog.Error(err, "Invalid cache configuration")
-		os.Exit(1)
-	}
+	cacheOpts := buildManagerCacheOptions(splitList(f.WatchNamespaces))
 
 	restCfg := ctrl.GetConfigOrDie()
 	if f.KubeAPIQPS > 0 {
@@ -145,18 +118,13 @@ func main() {
 		restCfg.Burst = f.KubeAPIBurst
 	}
 
-	leaderID := "training.scclabs.dev"
-	if f.ShardCount > 1 {
-		leaderID = fmt.Sprintf("training.scclabs.dev-shard-%d", f.ShardID)
-	}
-
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsServerOptions,
 		WebhookServer:                 webhookServer,
 		HealthProbeBindAddress:        f.ProbeAddr,
 		LeaderElection:                f.EnableLeaderElection,
-		LeaderElectionID:              leaderID,
+		LeaderElectionID:              "training.scclabs.dev",
 		LeaderElectionNamespace:       strings.TrimSpace(os.Getenv("POD_NAMESPACE")),
 		LeaderElectionReleaseOnCancel: true,
 		Cache:                         cacheOpts,
@@ -167,12 +135,7 @@ func main() {
 	}
 
 	enforceQueue := f.EnforceDefaultQueue && f.DefaultQueueName != "" && f.DefaultQueueName != render.NoQueue
-	metricsStore := metrics.NewStore(!f.EnablePerTaskMetrics)
-	if f.ShardCount > 1 {
-		metricsStore.ShardFilter = func(ns, name string) bool {
-			return controller.OwnsShard(ns, name, f.ShardCount, f.ShardID)
-		}
-	}
+	metricsStore := metrics.NewStore()
 	metrics.RegisterWithCollector(metricsStore)
 
 	taskInformer, infErr := mgr.GetCache().GetInformer(context.Background(), &trainingv1alpha1.TrainTask{})
@@ -207,39 +170,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Enable Protobuf wire format on built-in Kubernetes clientset to reduce CPU & allocations.
-	kubeCfg := *mgr.GetConfig()
-	kubeCfg.ContentType = "application/vnd.kubernetes.protobuf"
-	kubeClient, err := kubernetes.NewForConfig(&kubeCfg)
-	if err != nil {
-		setupLog.Error(err, "Failed to create kubernetes clientset")
-		os.Exit(1)
-	}
-
-	var gpuReader controller.GPUUtilizationReader
-	if strings.TrimSpace(f.PrometheusURL) != "" {
-		gpuReader = &controller.PrometheusGPUReader{
-			BaseURL:         strings.TrimSpace(f.PrometheusURL),
-			MetricName:      strings.TrimSpace(f.GPUUtilMetric),
-			CAFile:          strings.TrimSpace(f.PrometheusCAFile),
-			BearerTokenFile: strings.TrimSpace(f.PrometheusBearerTokenFile),
-		}
-	}
-
-	telemetryCh := make(chan event.GenericEvent, 1024)
-	prober := &controller.TelemetryProber{
-		Client:     mgr.GetClient(),
-		LogReader:  &controller.KubeLogTimestampReader{Client: kubeClient},
-		GPUReader:  gpuReader,
-		Events:     telemetryCh,
-		ShardCount: f.ShardCount,
-		ShardID:    f.ShardID,
-	}
-	if err := mgr.Add(prober); err != nil {
-		setupLog.Error(err, "Failed to register telemetry prober")
-		os.Exit(1)
-	}
-
 	// Wire optional external ecosystem adapters ONLY when explicitly enabled.
 	var flavorResolver core.FlavorResolver
 	if f.EnableWorkspaceIntegration {
@@ -258,8 +188,6 @@ func main() {
 	}
 
 	passthroughPrefixes := splitList(f.PassthroughLabelPrefixes)
-	allowedSchemes := splitList(f.AllowedDatasetURISchemes)
-	datasetCSI := strings.TrimSpace(f.DatasetCSIDriver)
 
 	if err := (&controller.TrainTaskReconciler{
 		Client:                          mgr.GetClient(),
@@ -278,30 +206,19 @@ func main() {
 		EnforceDefaultQueue:             enforceQueue,
 		RDMAResourceName:                f.RDMAResourceName,
 		RDMAPerWorker:                   int32(f.RDMAPerWorker),
-		DatasetCSIDriver:                datasetCSI,
 		DefaultMasterPort:               int32(f.DefaultMasterPort),
 		DefaultCheckpointGraceSeconds:   f.DefaultCheckpointGraceSeconds,
 		DisallowHostNetwork:             !f.AllowHostNetwork,
 		DisallowRDMAIPCLock:             !f.AllowRDMAIPCLock,
-		DisallowPreflightInitDevices:    !f.AllowPreflightInitDevices,
 		RelaxedWorkerSecurity:           !f.StrictWorkerSecurity,
 		PassthroughLabelPrefixes:        passthroughPrefixes,
-		ExposedPortIngressNamespaces:    splitList(f.ExposedPortIngressNamespaces),
-		AllowedDatasetSchemes:           allowedSchemes,
-		EnableTaskNetworkPolicy:         f.EnableTaskNetworkPolicy,
 		DefaultTTLSecondsAfterFinished:  defaultTTLPtr,
 		DeleteFinishedTasksAfterSeconds: deleteFinishedPtr,
-		CompactWorkerStatus:             f.CompactWorkerStatus,
-		ExecutionBackend:                strings.TrimSpace(f.ExecutionBackend),
 		UnhealthyNodeConditions:         unhealthyConditionRules,
 		UnhealthyNodeTaints:             unhealthyTaintRules,
 		FlavorResolver:                  flavorResolver,
 		ModelMountResolver:              modelResolver,
 		FaultSink:                       faultSink,
-		ShardCount:                      f.ShardCount,
-		ShardID:                         f.ShardID,
-		TelemetryProber:                 prober,
-		TelemetryEvents:                 telemetryCh,
 		MaxConcurrentReconciles:         f.ConcurrentTrainTaskReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "traintask")
@@ -312,9 +229,6 @@ func main() {
 		if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
 			EnforceDefaultQueue:       enforceQueue,
 			AllowCustomServiceAccount: f.AllowCustomServiceAccount,
-			AllowedDatasetSchemes:     allowedSchemes,
-			RequireDatasetCSIDriver:   true,
-			DatasetCSIDriver:          datasetCSI,
 		}); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "TrainTask")
 			os.Exit(1)
@@ -331,8 +245,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("Starting manager", "gpuLabel", f.GPULabel, "webhook", f.EnableWebhook,
-		"executionBackend", f.ExecutionBackend, "shardCount", f.ShardCount, "shardID", f.ShardID)
+	setupLog.Info("Starting manager", "gpuLabel", f.GPULabel, "webhook", f.EnableWebhook)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
