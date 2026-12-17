@@ -20,11 +20,13 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -501,4 +503,246 @@ func TestWorkerSummaryCountsSucceededAndSparseActiveIndexes(t *testing.T) {
 	if summary == nil || summary.Running != 1 || summary.Ready != 1 || summary.Succeeded != 1 || summary.Pending != 0 || summary.Failed != 0 {
 		t.Fatalf("refreshWorkers = %+v, want running=1 ready=1 succeeded=1", summary)
 	}
+}
+
+func withEventFieldIndexes(b *fake.ClientBuilder) *fake.ClientBuilder {
+	return withControllerIndexes(b).
+		WithIndex(&corev1.Event{}, "involvedObject.name", func(obj client.Object) []string {
+			if ev, ok := obj.(*corev1.Event); ok && ev.InvolvedObject.Name != "" {
+				return []string{ev.InvolvedObject.Name}
+			}
+			return nil
+		}).
+		WithIndex(&corev1.Event{}, "involvedObject.kind", func(obj client.Object) []string {
+			if ev, ok := obj.(*corev1.Event); ok && ev.InvolvedObject.Kind != "" {
+				return []string{ev.InvolvedObject.Kind}
+			}
+			return nil
+		})
+}
+
+func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T) {
+	t.Run("deterministic JobSet ValidatingAdmissionPolicy fast-fails and redacts secrets", func(t *testing.T) {
+		tk := task("vap-reject", 1, 0)
+		tk.Spec.FaultTolerance = trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0}
+		tk.Status.Round = 1
+		tk.Status.StartedRound = 1
+		tk.Status.Phase = trainingv1alpha1.PhaseStarting
+		tk.Status.StartingSince = timePtr(fixedNow.Add(-10 * time.Second))
+
+		jsName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+		js := &jobsetv1alpha2.JobSet{
+			Name:      jsName,
+			Namespace: testNamespace,
+			UID:       types.UID("uid-js-vap"),
+			Labels:    render.ObjectLabels(tk.Name, render.Round{RunID: 1, Round: 1}),
+		}
+		ev := &corev1.Event{
+			Name:      "js-vap-ev",
+			Namespace: testNamespace,
+			Type:      corev1.EventTypeWarning,
+			Reason:    reasonJobCreationFailed,
+			Message: `job "` + jsName + `-node-0" creation failed with error: jobs.batch "` + jsName +
+				`-node-0" is forbidden: ValidatingAdmissionPolicy 'workspace-workload-image-policy' ` +
+				`denied request Authorization: Bearer secret-vap-tok`,
+			InvolvedObject: corev1.ObjectReference{
+				Kind: "JobSet", Namespace: testNamespace, Name: jsName, UID: js.UID,
+			},
+			LastTimestamp: metav1.NewTime(fixedNow.Add(-2 * time.Second)),
+		}
+		ownRoundJobs([]client.Object{tk, js})
+		s := testScheme(t)
+		c := withEventFieldIndexes(fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
+			WithObjects(tk, js, ev)).Build()
+		r := &TrainTaskReconciler{
+			Client:    c,
+			APIReader: c,
+			Scheme:    s,
+			Now:       func() time.Time { return fixedNow },
+		}
+
+		reconcileOnce(t, r, tk.Name)
+		got := getTask(t, c, tk.Name)
+		if got.Status.Phase != trainingv1alpha1.PhaseFailed ||
+			got.Status.Reason != trainingv1alpha1.ReasonRestartsExhausted {
+			t.Fatalf("got phase=%s reason=%s, want Failed(RestartsExhausted)", got.Status.Phase, got.Status.Reason)
+		}
+		if len(got.Status.ExcludedNodes) != 0 || got.Status.NodeFailureCount != 0 {
+			t.Fatalf("must not blacklist nodes on policy rejection: excluded=%v nf=%d",
+				got.Status.ExcludedNodes, got.Status.NodeFailureCount)
+		}
+		if got.Status.LastFailureSummary == "" ||
+			!containsAll(got.Status.LastFailureSummary, "ValidatingAdmissionPolicy", "[REDACTED]") ||
+			containsAll(got.Status.LastFailureSummary, "secret-vap-tok") {
+			t.Fatalf("unexpected LastFailureSummary: %q", got.Status.LastFailureSummary)
+		}
+		var jsCheck jobsetv1alpha2.JobSet
+		if err := c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: jsName}, &jsCheck); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected JobSet to be deleted on terminal fast-fail, got err=%v", err)
+		}
+	})
+
+	t.Run("deterministic child Job PodSecurity FailedCreate fast-fails", func(t *testing.T) {
+		tk := task("psa-reject", 1, 0)
+		tk.Spec.FaultTolerance = trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0}
+		tk.Status.Round = 1
+		tk.Status.StartedRound = 1
+		tk.Status.Phase = trainingv1alpha1.PhaseStarting
+		tk.Status.StartingSince = timePtr(fixedNow.Add(-10 * time.Second))
+
+		jsName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+		js := &jobsetv1alpha2.JobSet{
+			Name:      jsName,
+			Namespace: testNamespace,
+			UID:       types.UID("uid-js-psa"),
+			Labels:    render.ObjectLabels(tk.Name, render.Round{RunID: 1, Round: 1}),
+		}
+		job := &batchv1.Job{
+			Name:      jsName + "-node-0",
+			Namespace: testNamespace,
+			UID:       types.UID("uid-job-psa"),
+			Labels:    map[string]string{jobsetv1alpha2.JobSetNameKey: jsName},
+		}
+		ev := &corev1.Event{
+			Name:      "job-psa-ev",
+			Namespace: testNamespace,
+			Type:      corev1.EventTypeWarning,
+			Reason:    reasonFailedCreate,
+			Message:   `Error creating: pods "psa-reject-r1-1-node-0-" is forbidden: violates PodSecurity "baseline:latest"`,
+			InvolvedObject: corev1.ObjectReference{
+				Kind: "Job", Namespace: testNamespace, Name: job.Name, UID: job.UID,
+			},
+			LastTimestamp: metav1.NewTime(fixedNow.Add(-1 * time.Second)),
+		}
+		ownRoundJobs([]client.Object{tk, js})
+		s := testScheme(t)
+		c := withEventFieldIndexes(fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
+			WithObjects(tk, js, job, ev)).Build()
+		r := &TrainTaskReconciler{
+			Client:    c,
+			APIReader: c,
+			Scheme:    s,
+			Now:       func() time.Time { return fixedNow },
+		}
+
+		reconcileOnce(t, r, tk.Name)
+		got := getTask(t, c, tk.Name)
+		if got.Status.Phase != trainingv1alpha1.PhaseFailed ||
+			got.Status.Reason != trainingv1alpha1.ReasonRestartsExhausted {
+			t.Fatalf("got phase=%s reason=%s, want Failed(RestartsExhausted)", got.Status.Phase, got.Status.Reason)
+		}
+		if !containsAll(got.Status.LastFailureSummary, "violates PodSecurity") {
+			t.Fatalf("unexpected LastFailureSummary: %q", got.Status.LastFailureSummary)
+		}
+	})
+
+	t.Run("transient quota error surfaces in Starting without fast-failing", func(t *testing.T) {
+		tk := task("quota-wait", 1, 0)
+		tk.Spec.FaultTolerance = trainingv1alpha1.FaultTolerance{AutoRestart: false, MaxRestarts: 0}
+		tk.Status.Round = 1
+		tk.Status.StartedRound = 1
+		tk.Status.Phase = trainingv1alpha1.PhaseStarting
+		tk.Status.StartingSince = timePtr(fixedNow.Add(-10 * time.Second))
+
+		jsName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+		js := &jobsetv1alpha2.JobSet{
+			Name:      jsName,
+			Namespace: testNamespace,
+			UID:       types.UID("uid-js-quota"),
+			Labels:    render.ObjectLabels(tk.Name, render.Round{RunID: 1, Round: 1}),
+		}
+		ev := &corev1.Event{
+			Name:      "js-quota-ev",
+			Namespace: testNamespace,
+			Type:      corev1.EventTypeWarning,
+			Reason:    reasonJobCreationFailed,
+			Message:   `job "` + jsName + `-node-0" creation failed with error: jobs.batch "` + jsName + `-node-0" is forbidden: exceeded quota: namespace-quota`,
+			InvolvedObject: corev1.ObjectReference{
+				Kind: "JobSet", Namespace: testNamespace, Name: jsName, UID: js.UID,
+			},
+			LastTimestamp: metav1.NewTime(fixedNow.Add(-2 * time.Second)),
+		}
+		ownRoundJobs([]client.Object{tk, js})
+		s := testScheme(t)
+		c := withEventFieldIndexes(fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
+			WithObjects(tk, js, ev)).Build()
+		r := &TrainTaskReconciler{
+			Client:    c,
+			APIReader: c,
+			Scheme:    s,
+			Now:       func() time.Time { return fixedNow },
+		}
+
+		res := reconcileOnce(t, r, tk.Name)
+		got := getTask(t, c, tk.Name)
+		if got.Status.Phase != trainingv1alpha1.PhaseStarting {
+			t.Fatalf("phase = %s, want Starting (transient quota error must not fast-fail)", got.Status.Phase)
+		}
+		if !containsAll(got.Status.Message, "exceeded quota") || !containsAll(got.Status.LastFailureSummary, "exceeded quota") {
+			t.Fatalf("expected quota message surfaced, got msg=%q summary=%q", got.Status.Message, got.Status.LastFailureSummary)
+		}
+		if res.RequeueAfter != jobCreationCheckInterval {
+			t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, jobCreationCheckInterval)
+		}
+	})
+
+	t.Run("events RBAC forbidden degrades gracefully", func(t *testing.T) {
+		tk := task("rbac-degrade", 1, 0)
+		tk.Status.Round = 1
+		tk.Status.StartedRound = 1
+		tk.Status.Phase = trainingv1alpha1.PhaseStarting
+		tk.Status.StartingSince = timePtr(fixedNow.Add(-10 * time.Second))
+
+		jsName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+		js := &jobsetv1alpha2.JobSet{
+			Name:      jsName,
+			Namespace: testNamespace,
+			UID:       types.UID("uid-js-rbac"),
+			Labels:    render.ObjectLabels(tk.Name, render.Round{RunID: 1, Round: 1}),
+		}
+		ownRoundJobs([]client.Object{tk, js})
+		s := testScheme(t)
+		c := withEventFieldIndexes(fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
+			WithObjects(tk, js).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, isEv := list.(*corev1.EventList); isEv {
+						return apierrors.NewForbidden(schema.GroupResource{Resource: "events"}, "", nil)
+					}
+					return cl.List(ctx, list, opts...)
+				},
+			})).Build()
+		r := &TrainTaskReconciler{
+			Client:    c,
+			APIReader: c,
+			Scheme:    s,
+			Now:       func() time.Time { return fixedNow },
+		}
+
+		res := reconcileOnce(t, r, tk.Name)
+		got := getTask(t, c, tk.Name)
+		if got.Status.Phase != trainingv1alpha1.PhaseStarting {
+			t.Fatalf("phase = %s, want Starting on RBAC degrade", got.Status.Phase)
+		}
+		if res.RequeueAfter != jobCreationCheckInterval {
+			t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, jobCreationCheckInterval)
+		}
+	})
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if !strings.Contains(s, sub) {
+			return false
+		}
+	}
+	return true
 }

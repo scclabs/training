@@ -45,6 +45,6 @@ kubectl training logs hello --role head --rank 0 -f -n training-demo
 ## 常见故障速查
 
 - **一直停在 `Queued`**：确认 `metadata.labels["kueue.x-k8s.io/queue-name"]`（或 `defaultQueueName`）指向同命名空间存在的 `LocalQueue`，Kueue 已启用 `jobset.x-k8s.io/jobset` 且 ClusterQueue 配额充足。若 `status.conditions` 显示 `Queued=False(AdmissionRejected)`，直接检查 `status.message` 获取准入 Webhook 拒绝原因。
-- **卡在 `Starting` / `StartupCheckFailed`**：查看 `status.startingStep`（`AllocatingResources` / `MountingStorage` / `PullingImage` / `StartingContainers`）以及对应 Pod 事件（`kubectl -n <ns> get pods -l training.scclabs.dev/task=<name>`）。
+- **卡在 `Starting` / `StartupCheckFailed`**：查看 `status.startingStep`（`AllocatingResources` / `MountingStorage` / `PullingImage` / `StartingContainers`）、`status.lastFailureSummary` 以及对应 Pod/JobSet 事件（`kubectl -n <ns> get pods -l training.scclabs.dev/task=<name>`）。若下游 `batch/v1 Job` 或 Pod 创建被 `ValidatingAdmissionPolicy`/PSA 等确定性策略拒绝，控制器会在约 5s 内透出脱敏后的 `JobCreationFailed`/`FailedCreate` 摘要并快速失败；若是瞬态配额不足（`exceeded quota`），则在 `Starting` 阶段透出等待原因并继续等待配额释放。
 - **停在 `DebugHolding`**：任务配置了 `spec.debug.retainOnFailureSeconds` 且容器非 0 退出。先通过 `kubectl -n <ns> get pods -l training.scclabs.dev/task=<name>` 找到 worker Pod，执行 `kubectl exec -it <pod> -c node -- sh` 排查现场，完毕后运行 `kubectl training release-debug <name>` 或设置 `spec.debug.release=true` 立即释放。
 - **编辑被 CEL/Webhook 拒绝**：同一 `runID` 内 worker 规格不可变，仅 `suspend`、`resumeToken`、`excludedNodes`、`debug.release`、`faultTolerance`、`ttlSecondsAfterFinished` 与 `description` 允许原地修改；如需调整镜像、命令、卷或资源，递增 `spec.runID` 即可。

@@ -70,6 +70,7 @@ const (
 	roundLabel = render.RoundLabel
 
 	startupTimeout             = 15 * time.Minute
+	jobCreationCheckInterval   = 5 * time.Second
 	nodeUnknownGrace           = time.Minute
 	admissionRetryInterval     = 30 * time.Second
 	defaultFlavorRetryInterval = 15 * time.Second
@@ -116,7 +117,7 @@ type TrainTaskReconciler struct {
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=events,verbs=get;list;create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile drives one TrainTask through its lifecycle with a single status patch point.

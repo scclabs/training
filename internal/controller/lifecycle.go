@@ -252,7 +252,11 @@ func (r *TrainTaskReconciler) startOrQueue(
 		task.Status.StartingSince = timePtr(now)
 		task.Status.Message = "Starting: waiting for worker scheduling"
 		r.setCondition(task, ConditionQueued, metav1.ConditionTrue, ConditionReasonAdmitted, "queueing disabled")
-		return ctrl.Result{RequeueAfter: startupTimeout}, nil
+		requeue := startupTimeout
+		if r.APIReader != nil && jobCreationCheckInterval < requeue {
+			requeue = jobCreationCheckInterval
+		}
+		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
 
 	task.Status.Phase = trainingv1alpha1.PhaseQueued
@@ -470,10 +474,13 @@ func (r *TrainTaskReconciler) observeStartingRound(
 		return r.enterDebugHolding(task, holdPod, now, delta)
 	}
 	r.updateStartingStep(task, pods)
-	if stepFailed := r.detectStartupFailure(ctx, task, round, pods, now, delta); stepFailed != "" {
+	if stepFailed := r.detectStartupFailure(ctx, task, h, round, pods, wantWorkers, now, delta); stepFailed != "" {
 		return r.finishRound(ctx, task, round, now, stepFailed, "", delta)
 	}
 	res := startingRequeueResult(task, pods, now)
+	if len(pods) < wantWorkers && r.APIReader != nil && (res.RequeueAfter == 0 || jobCreationCheckInterval < res.RequeueAfter) {
+		res.RequeueAfter = jobCreationCheckInterval
+	}
 	if holdWait > 0 && (res.RequeueAfter == 0 || holdWait < res.RequeueAfter) {
 		res.RequeueAfter = holdWait
 	}

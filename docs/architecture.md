@@ -50,7 +50,7 @@ Queued → Starting → Running ────────────────
 | --- | --- | --- | --- |
 | `Succeeded` | `JobSet` `Completed=True` | 无 | `Succeeded` |
 | `ExitCode` | 容器非 0 退出（且节点健康） | `maxRestarts` | `DebugHolding` / `Recovering` / `Failed(RestartsExhausted)` |
-| `StartupCheckFailed` | 镜像拉取/配置错误，或准入后 15m 未全部 Running | `maxRestarts` | `Recovering` / `Failed(RestartsExhausted)` |
+| `StartupCheckFailed` | 镜像拉取/配置错误、下游 `JobSet`/`Job` 策略或准入创建拒绝（`JobCreationFailed`/`FailedCreate`），或准入后 15m 未全部 Running | `maxRestarts` | `Recovering` / `Failed(RestartsExhausted)` |
 | `NodeFailure` | 节点失健、命中不健康 Condition/Taint、或 `spec.excludedNodes` 命中运行节点 | `maxNodeFailures` | `Recovering`（排除节点）/ `Interrupted(NodeFailuresExhausted)` |
 | `Preempted` | Pod `Evicted`、Kueue 重新挂起、本轮 `JobSet` 或健康节点 Pod 被删除 | `maxPreemptions` | `Recovering` / `Interrupted(PreemptionsExhausted)` |
 | `MaxRuntimeExceeded` | `meteredSeconds` 达上限（或 `JobSet` `DeadlineExceeded`） | 无 | `Failed` |
