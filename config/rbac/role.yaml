@@ -23,7 +23,6 @@ rules:
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - ""
@@ -50,8 +49,6 @@ rules:
   - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - modelhub.scclabs.dev
@@ -72,12 +69,9 @@ rules:
   resources:
   - traintasks
   verbs:
-  - create
   - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - training.scclabs.dev

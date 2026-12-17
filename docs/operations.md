@@ -32,7 +32,7 @@ kubectl -n training-demo patch traintask hello --type=merge -p '{"spec":{"exclud
 # 提前释放失败保留现场（DebugHolding）
 kubectl -n training-demo patch traintask hello --type=merge -p '{"spec":{"debug":{"release":true}}}'
 
-# 使用 kubectl-training 插件（等价于上述声明式 patch，并支持多角色日志查看与按 worker 索引上报故障节点）
+# 使用 kubectl-training 插件（等价于上述声明式 patch；支持乐观锁冲突重试、多角色默认定位 leader 角色与按 worker 索引上报故障节点）
 kubectl training list -n training-demo
 kubectl training stop hello -n training-demo
 kubectl training continue hello -n training-demo

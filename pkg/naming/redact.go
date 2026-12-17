@@ -40,11 +40,10 @@ var secretRules = []redactRule{
 		re:   regexp.MustCompile(`(?i)\b(bearer\s+|basic\s+)[A-Za-z0-9\-._~+/]+=*`),
 		repl: "${1}[REDACTED]",
 	},
-	// URL embedded credentials: scheme://user:pass@host.
+	// URL embedded credentials across any URI scheme: scheme://user:pass@host.
 	{
 		re: regexp.MustCompile(
-			`(?i)\b((?:https?|s3|tos|oss|gs|cos|redis|postgres|postgresql|mysql|mongodb)://` +
-				`[^:\s/@]+:)([^@\s/]+)(@)`,
+			`(?i)\b([a-z][a-z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)`,
 		),
 		repl: "${1}[REDACTED]${3}",
 	},
@@ -53,20 +52,22 @@ var secretRules = []redactRule{
 		re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
 		repl: "[REDACTED]",
 	},
-	// Cloud & ML provider tokens (AWS, Aliyun, GitHub, GitLab, OpenAI/Anthropic, HF, W&B).
+	// Cloud & ML provider tokens (AWS, Aliyun, GCP, GitHub, GitLab, OpenAI/Anthropic, HF, W&B, Slack).
 	{
 		re: regexp.MustCompile(
-			`\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|LTAI[0-9A-Za-z]{12,24}|` +
+			`\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|LTAI[0-9A-Za-z]{12,24}|AIza[0-9A-Za-z\-_]{35,}|` +
 				`gh[pousr]_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9\-_]{20,}|` +
-				`sk-[A-Za-z0-9\-_]{20,}|hf_[A-Za-z0-9]{20,}|wandb_v1_[A-Za-z0-9_]{20,})\b`,
+				`sk-[A-Za-z0-9\-_]{20,}|hf_[A-Za-z0-9]{20,}|wandb_v1_[A-Za-z0-9_]{20,}|` +
+				`xox[baprs]-[0-9A-Za-z\-]{10,})\b`,
 		),
 		repl: "[REDACTED]",
 	},
-	// Key-value & query-parameter secret assignments.
+	// Key-value, prefixed env var, header & query-parameter secret assignments
+	// (e.g. HF_TOKEN=..., AWS_SECRET_ACCESS_KEY=..., WANDB_API_KEY=..., DB_PASSWORD=..., X-Auth-Token: ...).
 	{
 		re: regexp.MustCompile(
-			`(?i)(^|[\s?&;,{"'])((?:password|passwd|secret(?:[_-]?key)?|client[_-]?secret|` +
-				`token|api[_-]?key|x-api-key|access[_-]?key|sig|signature)\s*[:=]\s*["']?)([^\s"',;}{&]+)`,
+			`(?i)(^|[\s?&;,{"'])((?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|secret(?:[_-]?access[_-]?key|[_-]?key)?|` +
+				`client[_-]?secret|token|api[_-]?key|access[_-]?key|private[_-]?key|sig|signature)\s*[:=]\s*["']?)([^\s"',;}{&]+)`,
 		),
 		repl: "${1}${2}[REDACTED]",
 	},

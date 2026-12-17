@@ -29,15 +29,104 @@ import (
 	"github.com/scclabs/training/pkg/naming"
 )
 
+func validateImageRef(img string, required bool) error {
+	if strings.TrimSpace(img) == "" {
+		if required {
+			return fmt.Errorf("image is required")
+		}
+		return nil
+	}
+	if naming.HasControlOrNUL(img) || strings.ContainsAny(img, " \t\n\r") {
+		return fmt.Errorf("image must not contain whitespace or control characters")
+	}
+	return nil
+}
+
+func validateCommandLines(cmd []string, required bool) error {
+	if len(cmd) == 0 || strings.TrimSpace(strings.Join(cmd, "")) == "" {
+		if required {
+			return fmt.Errorf("startup command is required")
+		}
+		return nil
+	}
+	if len(cmd) > 64 {
+		return fmt.Errorf("command cannot exceed 64 entries")
+	}
+	for _, line := range cmd {
+		if strings.ContainsRune(line, '\x00') {
+			return fmt.Errorf("command must not contain NUL bytes")
+		}
+	}
+	return nil
+}
+
+func validateCoreEnumsAndLimits(p *field.Path, spec *trainingv1alpha1.TrainTaskSpec) field.ErrorList {
+	var errs field.ErrorList
+	switch spec.CompletionPolicy {
+	case "", trainingv1alpha1.CompletionPolicyAll, trainingv1alpha1.CompletionPolicyLeader:
+	default:
+		errs = append(errs, field.Invalid(p.Child("completionPolicy"), spec.CompletionPolicy, "must be All or Leader"))
+	}
+	switch spec.CapacityType {
+	case "", trainingv1alpha1.CapacityGuaranteed, trainingv1alpha1.CapacitySpot:
+	default:
+		errs = append(errs, field.Invalid(p.Child("capacityType"), spec.CapacityType, "must be Guaranteed or Spot"))
+	}
+	if spec.MasterPort != nil && (*spec.MasterPort < 1024 || *spec.MasterPort > 65535) {
+		errs = append(errs, field.Invalid(p.Child("masterPort"), *spec.MasterPort,
+			"masterPort must be between 1024 and 65535"))
+	}
+	if spec.TerminationGracePeriodSeconds != nil &&
+		(*spec.TerminationGracePeriodSeconds < 0 || *spec.TerminationGracePeriodSeconds > 3600) {
+		errs = append(errs, field.Invalid(p.Child("terminationGracePeriodSeconds"),
+			*spec.TerminationGracePeriodSeconds, "must be between 0 and 3600"))
+	}
+	if spec.TTLSecondsAfterFinished != nil && *spec.TTLSecondsAfterFinished < 0 {
+		errs = append(errs, field.Invalid(p.Child("ttlSecondsAfterFinished"),
+			*spec.TTLSecondsAfterFinished, "must be >= 0"))
+	}
+	if spec.RunID < 0 {
+		errs = append(errs, field.Invalid(p.Child("runID"), spec.RunID, "must be >= 1"))
+	}
+	return errs
+}
+
+func validateFaultTolerance(p *field.Path, ft trainingv1alpha1.FaultTolerance) field.ErrorList {
+	var errs field.ErrorList
+	if ft.MaxRestarts < 0 || ft.MaxRestarts > 100 {
+		errs = append(errs, field.Invalid(p.Child("maxRestarts"), ft.MaxRestarts, "must be between 0 and 100"))
+	}
+	if ft.MaxPreemptions != nil && (*ft.MaxPreemptions < 0 || *ft.MaxPreemptions > 1000) {
+		errs = append(errs, field.Invalid(p.Child("maxPreemptions"), *ft.MaxPreemptions, "must be between 0 and 1000"))
+	}
+	if ft.MaxNodeFailures != nil && (*ft.MaxNodeFailures < 0 || *ft.MaxNodeFailures > 1000) {
+		errs = append(errs, field.Invalid(p.Child("maxNodeFailures"), *ft.MaxNodeFailures, "must be between 0 and 1000"))
+	}
+	if ft.QueueTimeoutSeconds < 0 || (ft.QueueTimeoutSeconds > 0 && ft.QueueTimeoutSeconds < 60) {
+		errs = append(errs, field.Invalid(p.Child("queueTimeoutSeconds"), ft.QueueTimeoutSeconds, "must be >= 60"))
+	}
+	if ft.MaxRuntimeSeconds < 0 ||
+		(ft.MaxRuntimeSeconds > 0 && (ft.MaxRuntimeSeconds < 60 || ft.MaxRuntimeSeconds > 2592000)) {
+		errs = append(errs, field.Invalid(p.Child("maxRuntimeSeconds"), ft.MaxRuntimeSeconds,
+			"must be between 60 and 2592000"))
+	}
+	return errs
+}
+
 func validateRoles(root *field.Path, spec *trainingv1alpha1.TrainTaskSpec) field.ErrorList {
 	var errs field.ErrorList
 	p := root.Child("roles")
+	if len(spec.Roles) > 8 {
+		errs = append(errs, field.TooMany(p, len(spec.Roles), 8))
+	}
 	seen := make(map[string]bool, len(spec.Roles))
 	for i := range spec.Roles {
 		role := &spec.Roles[i]
 		rp := p.Index(i)
-		if err := naming.ValidateResourceName(role.Name); err != nil {
-			errs = append(errs, field.Invalid(rp.Child("name"), role.Name, err.Error()))
+		if len(role.Name) > 32 {
+			errs = append(errs, field.TooLong(rp.Child("name"), role.Name, 32))
+		} else if nameErrs := k8svalidation.IsDNS1123Label(role.Name); len(nameErrs) > 0 {
+			errs = append(errs, field.Invalid(rp.Child("name"), role.Name, strings.Join(nameErrs, "; ")))
 		} else if seen[role.Name] {
 			errs = append(errs, field.Duplicate(rp.Child("name"), role.Name))
 		}
@@ -48,14 +137,17 @@ func validateRoles(root *field.Path, spec *trainingv1alpha1.TrainTaskSpec) field
 		}
 		if strings.TrimSpace(role.Image) == "" && strings.TrimSpace(spec.Image) == "" {
 			errs = append(errs, field.Required(rp.Child("image"), "image is required when spec.image is empty"))
+		} else if role.Image != "" {
+			if err := validateImageRef(role.Image, false); err != nil {
+				errs = append(errs, field.Invalid(rp.Child("image"), role.Image, err.Error()))
+			}
 		}
 		cmd := role.Command
 		if len(cmd) == 0 {
 			cmd = spec.Command
 		}
-		if len(cmd) == 0 || strings.TrimSpace(strings.Join(cmd, "")) == "" {
-			errs = append(errs, field.Required(rp.Child("command"),
-				"command is required when spec.command is empty"))
+		if err := validateCommandLines(cmd, true); err != nil {
+			errs = append(errs, field.Invalid(rp.Child("command"), "", err.Error()))
 		}
 		if role.InstanceTypeRef != "" {
 			if err := naming.ValidateResourceName(role.InstanceTypeRef); err != nil {
@@ -180,11 +272,11 @@ func validateSidecars(
 			errs = append(errs, field.Duplicate(sp.Child("name"), sc.Name))
 		}
 		seen[sc.Name] = true
-		if strings.TrimSpace(sc.Image) == "" {
-			errs = append(errs, field.Required(sp.Child("image"), "image is required"))
+		if err := validateImageRef(sc.Image, true); err != nil {
+			errs = append(errs, field.Invalid(sp.Child("image"), sc.Image, err.Error()))
 		}
-		if len(sc.Command) == 0 || strings.TrimSpace(strings.Join(sc.Command, "")) == "" {
-			errs = append(errs, field.Required(sp.Child("command"), "command is required"))
+		if err := validateCommandLines(sc.Command, true); err != nil {
+			errs = append(errs, field.Invalid(sp.Child("command"), "", err.Error()))
 		}
 		if sc.CPU != "" {
 			if qty, err := resource.ParseQuantity(sc.CPU); err != nil || qty.Sign() <= 0 || qty.Cmp(maxCPU) > 0 {
@@ -222,11 +314,11 @@ func validateInitContainers(
 			errs = append(errs, field.Duplicate(ip.Child("name"), ic.Name))
 		}
 		seen[ic.Name] = true
-		if strings.TrimSpace(ic.Image) == "" {
-			errs = append(errs, field.Required(ip.Child("image"), "image is required"))
+		if err := validateImageRef(ic.Image, true); err != nil {
+			errs = append(errs, field.Invalid(ip.Child("image"), ic.Image, err.Error()))
 		}
-		if len(ic.Command) == 0 || strings.TrimSpace(strings.Join(ic.Command, "")) == "" {
-			errs = append(errs, field.Required(ip.Child("command"), "command is required"))
+		if err := validateCommandLines(ic.Command, true); err != nil {
+			errs = append(errs, field.Invalid(ip.Child("command"), "", err.Error()))
 		}
 		errs = append(errs, validateEnv(ip.Child("env"), ic.Env)...)
 		errs = append(errs, validateEnvFrom(ip.Child("envFrom"), ic.EnvFrom)...)
@@ -261,6 +353,9 @@ func validateExcludedNodes(p *field.Path, nodes []string) field.ErrorList {
 
 func validateResources(resPath *field.Path, res trainingv1alpha1.WorkerResources) field.ErrorList {
 	var errs field.ErrorList
+	if res.GPUsPerWorker < 0 {
+		errs = append(errs, field.Invalid(resPath.Child("gpusPerWorker"), res.GPUsPerWorker, "must be >= 0"))
+	}
 	checkPos := func(fieldName, raw string) {
 		if raw == "" {
 			return

@@ -46,8 +46,7 @@ func (m *mountPathTracker) check(idx *field.Path, rawPath string, requireNormali
 		return
 	}
 	if requireNormalized {
-		if strings.HasSuffix(rawPath, "/") || strings.Contains(rawPath, "//") ||
-			slices.Contains(strings.Split(rawPath, "/"), ".") {
+		if strings.HasSuffix(rawPath, "/") || strings.Contains(rawPath, "//") || hasDotSegment(rawPath) {
 			m.errs = append(m.errs, field.Invalid(idx, rawPath,
 				"mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"))
 			return
@@ -97,6 +96,9 @@ func validateVolumes(
 	volumes []trainingv1alpha1.TrainTaskVolume,
 	t *mountPathTracker,
 ) {
+	if len(volumes) > 32 {
+		t.errs = append(t.errs, field.TooMany(volPath, len(volumes), 32))
+	}
 	seenName := make(map[string]bool, len(volumes))
 	for i := range volumes {
 		v := &volumes[i]
@@ -178,11 +180,19 @@ func validateVolumeSubPath(subPath string) error {
 	if err := naming.ValidateSubPath(subPath); err != nil {
 		return err
 	}
-	if strings.HasSuffix(subPath, "/") || strings.Contains(subPath, "//") ||
-		slices.Contains(strings.Split(subPath, "/"), ".") {
+	if strings.HasSuffix(subPath, "/") || strings.Contains(subPath, "//") || hasDotSegment(subPath) {
 		return fmt.Errorf("subPath %q must be a clean relative path without trailing '/', '//', '.' or '..'", subPath)
 	}
 	return nil
+}
+
+func hasDotSegment(p string) bool {
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "." {
+			return true
+		}
+	}
+	return false
 }
 
 func validateModeAndItems(
@@ -196,9 +206,16 @@ func validateModeAndItems(
 			"defaultMode must be between 0 and 0777"))
 	}
 	for ji, item := range items {
+		ip := p.Child("items").Index(ji)
+		if strings.TrimSpace(item.Key) == "" {
+			t.errs = append(t.errs, field.Required(ip.Child("key"), "item key is required"))
+		}
 		if err := naming.ValidateRelativeKeyPath(item.Path); err != nil {
-			t.errs = append(t.errs, field.Invalid(p.Child("items").Index(ji).Child("path"),
-				item.Path, err.Error()))
+			t.errs = append(t.errs, field.Invalid(ip.Child("path"), item.Path, err.Error()))
+		}
+		if item.Mode != nil && (*item.Mode < 0 || *item.Mode > 0o777) {
+			t.errs = append(t.errs, field.Invalid(ip.Child("mode"), *item.Mode,
+				"item mode must be between 0 and 0777"))
 		}
 	}
 }

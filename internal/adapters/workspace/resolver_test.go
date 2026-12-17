@@ -18,6 +18,7 @@ package workspace
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -50,6 +51,9 @@ const (
 	testDefaultITKey = "defaultInstanceType"
 	testCPU2C4G      = "cpu-2c4g"
 	testGPU50901x    = "gpu-5090-1x"
+	testResourcesKey = "resources"
+	testRDMAResKey   = "rdma/hca"
+	testNamespaceKey = "namespace"
 )
 
 func flavorObject(spec map[string]any) *unstructured.Unstructured {
@@ -72,8 +76,8 @@ func TestParseInstanceType(t *testing.T) {
 		"ephemeralStorage": testEphemeral2Ti,
 		testRDMAKey: map[string]any{
 			testModeKey: core.RDMAModeHostNetwork,
-			"resources": map[string]any{
-				"rdma/hca": "1",
+			testResourcesKey: map[string]any{
+				testRDMAResKey: "1",
 			},
 		},
 		"nodeSelector": map[string]any{testPoolKey: testFlavorPool},
@@ -98,7 +102,7 @@ func TestParseInstanceType(t *testing.T) {
 	if shape.RDMA == nil || shape.RDMA.Mode != core.RDMAModeHostNetwork {
 		t.Fatalf("rdma = %+v", shape.RDMA)
 	}
-	if q := shape.RDMA.Resources["rdma/hca"]; q.Value() != 1 {
+	if q := shape.RDMA.Resources[testRDMAResKey]; q.Value() != 1 {
 		t.Fatalf("rdma resources = %+v", shape.RDMA.Resources)
 	}
 	if len(shape.Tolerations) != 2 || shape.Tolerations[0].Key != "nvidia.com/gpu" || shape.Tolerations[1].Value != testGPUKey {
@@ -132,7 +136,7 @@ func TestParseInstanceTypeRejectsInvalidFields(t *testing.T) {
 		{"legacy bool rdma", flavorObject(map[string]any{testCPUKey: "8", testMemKey: testMem64Gi, testRDMAKey: true})},
 		{"invalid rdma mode", flavorObject(map[string]any{
 			testCPUKey: "8", testMemKey: testMem64Gi,
-			testRDMAKey: map[string]any{testModeKey: "Warp", "resources": map[string]any{"rdma/hca": "1"}},
+			testRDMAKey: map[string]any{testModeKey: "Warp", testResourcesKey: map[string]any{testRDMAResKey: "1"}},
 		})},
 		{"empty rdma resources", flavorObject(map[string]any{
 			testCPUKey: "8", testMemKey: testMem64Gi,
@@ -192,11 +196,11 @@ func TestResolveNamespaceDefaults(t *testing.T) {
 		},
 	}, nil)
 	wsCustom := workspaceObject("ws-custom", map[string]any{
-		"namespace": "team-custom",
+		testNamespaceKey: "team-custom",
 		testComputeKey: map[string]any{
 			testDefaultITKey: testGPU50901x,
 		},
-	}, map[string]any{"namespace": "team-custom"})
+	}, map[string]any{testNamespaceKey: "team-custom"})
 	wsNoCompute := workspaceObject("ws-plain", map[string]any{}, nil)
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(wsStrict, wsCustom, wsNoCompute).Build()
@@ -280,4 +284,163 @@ func TestWorkspaceDefaultsPredicate(t *testing.T) {
 	if !p.Update(event.UpdateEvent{ObjectOld: oldWS, ObjectNew: changedDefaultWS}) {
 		t.Fatal("defaultInstanceType change must trigger reconcile")
 	}
+}
+
+func TestResolverIndexedNamespaceDefaultsAndFlavorCache(t *testing.T) {
+	s := runtime.NewScheme()
+	s.AddKnownTypeWithName(InstanceTypeGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(WorkspaceGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(WorkspaceListGVK, &unstructured.UnstructuredList{})
+
+	flavor := flavorObject(map[string]any{
+		testCPUKey: "8", testMemKey: testMem64Gi, testGPUKey: int64(2),
+	})
+	flavor.SetResourceVersion("100")
+
+	listCalls := 0
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(flavor).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			listCalls++
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+
+	r := &Resolver{Client: c}
+	r.wsSynced = func() bool { return true }
+
+	// Populate workspace index via watch handlers.
+	ws := workspaceObject("ws-custom", map[string]any{
+		testNamespaceKey: "team-alpha",
+		testComputeKey:   map[string]any{testDefaultITKey: testGPU50901x},
+	}, map[string]any{testNamespaceKey: "team-alpha"})
+	r.upsertWorkspaceIndex(ws)
+
+	got, err := r.ResolveNamespaceDefaults(context.Background(), "team-alpha", nil)
+	if err != nil || got.DefaultFlavorRef != testGPU50901x || !got.QueuePriorityManaged {
+		t.Fatalf("indexed ResolveNamespaceDefaults(team-alpha) = (%+v, %v)", got, err)
+	}
+	// Unmatched namespace must return zero in O(1) with ZERO List calls.
+	gotMiss, err := r.ResolveNamespaceDefaults(context.Background(), "plain-ns", nil)
+	if err != nil || gotMiss != (core.NamespaceDefaults{}) {
+		t.Fatalf("indexed ResolveNamespaceDefaults(plain-ns) = (%+v, %v)", gotMiss, err)
+	}
+	if listCalls != 0 {
+		t.Fatalf("expected 0 Workspace List calls when index is synced, got %d", listCalls)
+	}
+
+	// Update target namespace & delete removes stale index entries.
+	wsMoved := workspaceObject("ws-custom", map[string]any{
+		testNamespaceKey: "team-beta",
+		testComputeKey:   map[string]any{testDefaultITKey: testCPU2C4G},
+	}, map[string]any{testNamespaceKey: "team-beta"})
+	r.upsertWorkspaceIndex(wsMoved)
+	if d, _ := r.ResolveNamespaceDefaults(context.Background(), "team-alpha", nil); d != (core.NamespaceDefaults{}) {
+		t.Fatalf("stale namespace team-alpha still indexed: %+v", d)
+	}
+	if d, _ := r.ResolveNamespaceDefaults(context.Background(), "team-beta", nil); d.DefaultFlavorRef != testCPU2C4G {
+		t.Fatalf("moved namespace team-beta = %+v, want %s", d, testCPU2C4G)
+	}
+	r.deleteWorkspaceIndex("ws-custom")
+	if d, _ := r.ResolveNamespaceDefaults(context.Background(), "team-beta", nil); d != (core.NamespaceDefaults{}) {
+		t.Fatalf("deleted workspace still indexed: %+v", d)
+	}
+
+	// RV-keyed flavor cache hits on matching RV and refreshes on RV change or eviction.
+	f1, err := r.Resolve(context.Background(), testFlavorName)
+	if err != nil || f1.GPUs != 2 {
+		t.Fatalf("Resolve(rv=100) = (%+v, %v)", f1, err)
+	}
+	f2, err := r.Resolve(context.Background(), testFlavorName)
+	if err != nil || f2.GPUs != 2 {
+		t.Fatalf("cached Resolve(rv=100) = (%+v, %v)", f2, err)
+	}
+	r.evictFlavor(testFlavorName)
+	r.flavorMu.RLock()
+	_, stillCached := r.flavorCache[testFlavorName]
+	r.flavorMu.RUnlock()
+	if stillCached {
+		t.Fatal("evictFlavor failed to remove cached entry")
+	}
+}
+
+func BenchmarkWorkspaceResolveNamespaceDefaults(b *testing.B) {
+	s := runtime.NewScheme()
+	s.AddKnownTypeWithName(WorkspaceGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(WorkspaceListGVK, &unstructured.UnstructuredList{})
+
+	objs := make([]client.Object, 0, 100)
+	for i := range 100 {
+		objs = append(objs, workspaceObject(fmt.Sprintf("ws-%03d", i), map[string]any{
+			testNamespaceKey: fmt.Sprintf("team-%03d", i),
+			testComputeKey:   map[string]any{testDefaultITKey: testCPU2C4G},
+		}, map[string]any{testNamespaceKey: fmt.Sprintf("team-%03d", i)}))
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
+	ctx := context.Background()
+
+	b.Run("UnindexedFallback/100WS", func(b *testing.B) {
+		r := &Resolver{Client: c}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := r.ResolveNamespaceDefaults(ctx, "plain-non-ws-ns", nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("IndexedO1/100WS", func(b *testing.B) {
+		r := &Resolver{Client: c, wsSynced: func() bool { return true }}
+		for _, o := range objs {
+			r.upsertWorkspaceIndex(o.(*unstructured.Unstructured))
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := r.ResolveNamespaceDefaults(ctx, "plain-non-ws-ns", nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkWorkspaceResolveFlavor(b *testing.B) {
+	s := runtime.NewScheme()
+	s.AddKnownTypeWithName(InstanceTypeGVK, &unstructured.Unstructured{})
+	flavor := flavorObject(map[string]any{
+		testCPUKey: "125", testMemKey: testFlavorMemory, testGPUKey: int64(8),
+		"gpuModel": testGPUModel,
+		testRDMAKey: map[string]any{
+			testModeKey:      core.RDMAModeHostNetwork,
+			testResourcesKey: map[string]any{testRDMAResKey: "1"},
+		},
+		"nodeSelector": map[string]any{testPoolKey: testFlavorPool},
+	})
+	flavor.SetResourceVersion("42")
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(flavor).Build()
+	ctx := context.Background()
+
+	b.Run("UncachedClientGetAndParse", func(b *testing.B) {
+		r := &Resolver{Client: c}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			r.evictFlavor(testFlavorName)
+			if _, err := r.Resolve(ctx, testFlavorName); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("InformerCachedResolve", func(b *testing.B) {
+		r := &Resolver{Client: c, flavorSynced: func() bool { return true }}
+		r.upsertFlavorFromObject(flavor)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := r.Resolve(ctx, testFlavorName); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

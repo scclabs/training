@@ -186,6 +186,7 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 
 	truePositives := []string{
 		"NVRM: Xid 79: GPU has fallen off the bus",
+		"NVRM: Xid (PCI:0000:1b:00): 79, GPU has fallen off the bus",
 		"NCCL watchdog timeout waiting for collective",
 		"CUDA error: uncorrectable ECC error encountered",
 		"ibv_poll_cq failed with status transport retry exceeded",

@@ -2,7 +2,7 @@
 # 期望：
 #   - head (1 replica) 暴露 8080，leaderOnly sidecar 暴露 8081；worker (2 replicas) 不带 sidecar 且一直 sleep
 #   - 控制器自动创建 ClusterIP Service 并回填 status.endpoints[]
-#   - head 15s 后以 0 退出，completionPolicy=Leader 触发整个任务 Succeeded（worker 与 sidecar 同步退出）
+#   - head 20s 后以 0 退出，completionPolicy=Leader 触发整个任务 Succeeded（worker 与 sidecar 同步退出）
 apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:

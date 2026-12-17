@@ -254,3 +254,83 @@ func TestDebugRetainValidationAndCheckpointRequiresWritablePVC(t *testing.T) {
 		t.Fatalf("checkpoint under writable PVC rejected: %v", errs)
 	}
 }
+
+func TestValidationBoundsEnumsAndImageCommandHardening(t *testing.T) {
+	modeInvalid := int32(0o1000)
+
+	cases := []struct {
+		name   string
+		mutate func(*trainingv1alpha1.TrainTask)
+	}{
+		{
+			name:   "image with whitespace/newline injection",
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Image = "busybox:1.36\nmalicious" },
+		},
+		{
+			name:   "command with NUL byte",
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Command = []string{"echo\x00bad"} },
+		},
+		{
+			name:   "workers exceeds 256",
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Workers = 257 },
+		},
+		{
+			name:   "runID negative",
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.RunID = -1 },
+		},
+		{
+			name:   "gpusPerWorker negative",
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Resources.GPUsPerWorker = -1 },
+		},
+		{
+			name:   "invalid capacityType enum",
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.CapacityType = "preemptible" },
+		},
+		{
+			name:   "invalid completionPolicy enum",
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.CompletionPolicy = "LeaderOnly" },
+		},
+		{
+			name: "invalid role DNS-1123 name",
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.Roles = []trainingv1alpha1.RoleSpec{{Name: "Bad_Role", Replicas: 1, Command: []string{"echo"}}}
+			},
+		},
+		{
+			name:   "maxRuntimeSeconds below 60",
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.FaultTolerance.MaxRuntimeSeconds = 30 },
+		},
+		{
+			name:   "queueTimeoutSeconds below 60",
+			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.FaultTolerance.QueueTimeoutSeconds = 10 },
+		},
+		{
+			name: "secret item invalid mode > 0777",
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+					Name: "sec", MountPath: "/etc/sec",
+					Secret: &corev1.SecretVolumeSource{
+						SecretName: "s",
+						Items:      []corev1.KeyToPath{{Key: "k", Path: "p", Mode: &modeInvalid}},
+					},
+				}}
+			},
+		},
+		{
+			name: "modelMount /proc forbidden",
+			mutate: func(tk *trainingv1alpha1.TrainTask) {
+				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: "m", MountPath: "/proc/models"}}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := baseTask()
+			tc.mutate(tk)
+			if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
+				t.Fatalf("case %q must be rejected", tc.name)
+			}
+		})
+	}
+}

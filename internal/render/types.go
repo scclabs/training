@@ -231,11 +231,6 @@ func Names(taskName string, r Round) string {
 	return naming.QualifiedName(taskName, suffix)
 }
 
-// MasterAddr is the rendezvous address of worker 0 for a single-role JobSet.
-func MasterAddr(jobSetName string) string {
-	return RoleHostAddr(jobSetName, DefaultRoleName, 0)
-}
-
 // RoleHostAddr returns the deterministic JobSet headless DNS address for role index i.
 func RoleHostAddr(jobSetName, roleName string, index int32) string {
 	return fmt.Sprintf("%s-%s-0-%d.%s", jobSetName, roleName, index, jobSetName)
@@ -264,23 +259,6 @@ func EffectiveWorkers(task *trainingv1alpha1.TrainTask, r Round) int32 {
 		return task.Spec.Workers
 	}
 	return 1
-}
-
-// RDMAEnabled reports whether a standalone (no-flavor) spec enables RDMA.
-func RDMAEnabled(spec *trainingv1alpha1.TrainTaskSpec) bool {
-	if spec.RDMA != nil {
-		return *spec.RDMA
-	}
-	return spec.DesiredTotalWorkers() > 1 && spec.Resources.GPUsPerWorker >= 8
-}
-
-// RDMAEnabledForTask reports whether RDMA should be wired into worker pods using
-// a single clear precedence: explicit spec.rdma > flavor.RDMA capability > auto heuristic.
-func RDMAEnabledForTask(task *trainingv1alpha1.TrainTask, r Round) bool {
-	if task == nil {
-		return false
-	}
-	return rdmaEnabledFor(task.Spec.RDMA, r.Flavor, EffectiveWorkers(task, r), task.Spec.Resources.GPUsPerWorker)
 }
 
 func rdmaEnabledFor(explicit *bool, flavor *FlavorShape, totalWorkers, gpusPerWorker int32) bool {

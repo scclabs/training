@@ -34,7 +34,6 @@ import (
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/render"
-	"github.com/scclabs/training/pkg/naming"
 )
 
 // NodeConditionRule matches a NodeCondition that marks a node unhealthy.
@@ -255,6 +254,6 @@ func (r *TrainTaskReconciler) reportSuspectedNode(
 		NodeName:      nodeName,
 		Source:        source,
 		Reason:        reason,
-		Evidence:      naming.RedactSecrets(truncateSummary(evidence)),
+		Evidence:      redactAndTruncate(evidence),
 	})
 }

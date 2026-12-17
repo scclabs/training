@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -46,8 +48,9 @@ const (
 	// InstanceTypeLabel is the workspace workload label carrying an explicit InstanceType override.
 	InstanceTypeLabel = "workspace.scclabs.dev/instance-type"
 
-	workspaceGroup   = "workspace.scclabs.dev"
-	workspaceVersion = "v1alpha1"
+	workspaceGroup        = "workspace.scclabs.dev"
+	workspaceVersion      = "v1alpha1"
+	maxFlavorCacheEntries = 512
 )
 
 // InstanceTypeGVK identifies the cluster-scoped workspace flavor resource.
@@ -67,10 +70,32 @@ var WorkspaceListGVK = schema.GroupVersionKind{
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes;workspaces,verbs=get;list;watch
 
+type cachedFlavor struct {
+	resourceVersion string
+	flavor          core.ComputeFlavor
+}
+
+type wsIndexEntry struct {
+	namespace string
+	defaults  core.NamespaceDefaults
+}
+
 // Resolver reads cluster-scoped workspace.scclabs.dev/v1alpha1 InstanceType and
-// Workspace objects without mutating user specs.
+// Workspace objects without mutating user specs. When SetupWatch /
+// SetupNamespaceDefaultsWatch are attached to a controller-runtime Manager,
+// Resolver serves O(1) indexed namespace defaults and RV-keyed parsed flavors
+// without full-cluster Workspace Lists or repeated reflection decoding.
 type Resolver struct {
 	Client client.Reader
+
+	flavorMu     sync.RWMutex
+	flavorCache  map[string]cachedFlavor
+	flavorSynced func() bool
+
+	wsMu       sync.RWMutex
+	wsByName   map[string]wsIndexEntry
+	nsDefaults map[string]core.NamespaceDefaults
+	wsSynced   func() bool
 }
 
 var (
@@ -82,6 +107,9 @@ var (
 func (r *Resolver) Resolve(ctx context.Context, ref string) (core.ComputeFlavor, error) {
 	if r == nil || r.Client == nil {
 		return core.ComputeFlavor{}, fmt.Errorf("workspace InstanceType resolver is not configured")
+	}
+	if flavor, hit := r.lookupSyncedFlavor(ref); hit {
+		return flavor, nil
 	}
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(InstanceTypeGVK)
@@ -95,7 +123,61 @@ func (r *Resolver) Resolve(ctx context.Context, ref string) (core.ComputeFlavor,
 	if err != nil {
 		return core.ComputeFlavor{}, fmt.Errorf("read InstanceType %s: %w", ref, err)
 	}
-	return ParseInstanceType(obj)
+	rv := obj.GetResourceVersion()
+	if rv != "" {
+		r.flavorMu.RLock()
+		cached, hit := r.flavorCache[ref]
+		r.flavorMu.RUnlock()
+		if hit && cached.resourceVersion == rv {
+			return cached.flavor, nil
+		}
+	}
+	parsed, err := ParseInstanceType(obj)
+	if err != nil {
+		return core.ComputeFlavor{}, err
+	}
+	if rv != "" {
+		r.storeFlavor(ref, rv, parsed)
+	}
+	return parsed, nil
+}
+
+func (r *Resolver) lookupSyncedFlavor(ref string) (core.ComputeFlavor, bool) {
+	r.flavorMu.RLock()
+	synced := r.flavorSynced
+	if synced == nil || !synced() {
+		r.flavorMu.RUnlock()
+		return core.ComputeFlavor{}, false
+	}
+	cached, hit := r.flavorCache[ref]
+	r.flavorMu.RUnlock()
+	return cached.flavor, hit
+}
+
+func (r *Resolver) storeFlavor(ref, rv string, parsed core.ComputeFlavor) {
+	r.flavorMu.Lock()
+	if r.flavorCache == nil {
+		r.flavorCache = make(map[string]cachedFlavor, 32)
+	} else if len(r.flavorCache) >= maxFlavorCacheEntries {
+		// Bounded cap prevents unbounded growth on churning cluster catalogs.
+		clear(r.flavorCache)
+	}
+	r.flavorCache[ref] = cachedFlavor{resourceVersion: rv, flavor: parsed}
+	r.flavorMu.Unlock()
+}
+
+func (r *Resolver) upsertFlavorFromObject(u *unstructured.Unstructured) {
+	if u == nil {
+		return
+	}
+	name := u.GetName()
+	parsed, err := ParseInstanceType(u)
+	if err != nil {
+		// Evict any stale valid entry so Resolve re-reads and surfaces the validation error.
+		r.evictFlavor(name)
+		return
+	}
+	r.storeFlavor(name, u.GetResourceVersion(), parsed)
 }
 
 // SetupWatch attaches an unstructured InstanceType watch when the CRD is present.
@@ -109,11 +191,43 @@ func (r *Resolver) SetupWatch(
 	}
 	flavor := &unstructured.Unstructured{}
 	flavor.SetGroupVersionKind(InstanceTypeGVK)
+	if inf, err := mgr.GetCache().GetInformer(context.Background(), flavor); err == nil {
+		if _, err := inf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+			AddFunc: func(obj any) {
+				if u, ok := extractUnstructured(obj); ok {
+					r.upsertFlavorFromObject(u)
+				}
+			},
+			UpdateFunc: func(_, newObj any) {
+				if u, ok := extractUnstructured(newObj); ok {
+					r.upsertFlavorFromObject(u)
+				}
+			},
+			DeleteFunc: func(obj any) {
+				if u, ok := extractUnstructured(obj); ok {
+					r.evictFlavor(u.GetName())
+				}
+			},
+		}); err == nil {
+			r.flavorMu.Lock()
+			r.flavorSynced = inf.HasSynced
+			r.flavorMu.Unlock()
+		}
+	}
 	return b.Watches(
 		flavor,
 		handler.EnqueueRequestsFromMapFunc(mapFn),
 		builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 	)
+}
+
+func (r *Resolver) evictFlavor(name string) {
+	if name == "" {
+		return
+	}
+	r.flavorMu.Lock()
+	delete(r.flavorCache, name)
+	r.flavorMu.Unlock()
 }
 
 // ResolveNamespaceDefaults reads namespace-level Workspace scheduling defaults
@@ -127,7 +241,18 @@ func (r *Resolver) ResolveNamespaceDefaults(
 	defaults := core.NamespaceDefaults{
 		DefaultFlavorRef: strings.TrimSpace(labels[InstanceTypeLabel]),
 	}
-	ws, err := r.findWorkspaceForNamespace(ctx, namespace)
+	ns := strings.TrimSpace(namespace)
+	if ns == "" || r == nil {
+		return defaults, nil
+	}
+	if wsDefaults, indexed := r.lookupIndexedNamespaceDefaults(ns); indexed {
+		defaults.QueuePriorityManaged = wsDefaults.QueuePriorityManaged
+		if defaults.DefaultFlavorRef == "" {
+			defaults.DefaultFlavorRef = wsDefaults.DefaultFlavorRef
+		}
+		return defaults, nil
+	}
+	ws, err := r.findWorkspaceForNamespace(ctx, ns)
 	if err != nil {
 		return core.NamespaceDefaults{}, err
 	}
@@ -141,9 +266,84 @@ func (r *Resolver) ResolveNamespaceDefaults(
 	return defaults, nil
 }
 
+func (r *Resolver) lookupIndexedNamespaceDefaults(namespace string) (core.NamespaceDefaults, bool) {
+	r.wsMu.RLock()
+	synced := r.wsSynced
+	if synced == nil || !synced() {
+		r.wsMu.RUnlock()
+		return core.NamespaceDefaults{}, false
+	}
+	d := r.nsDefaults[namespace]
+	r.wsMu.RUnlock()
+	return d, true
+}
+
+func (r *Resolver) upsertWorkspaceIndex(u *unstructured.Unstructured) {
+	if u == nil {
+		return
+	}
+	name := u.GetName()
+	nextNS := workspaceTargetNamespace(u)
+	nextDefaults := ParseWorkspaceDefaults(u)
+
+	r.wsMu.Lock()
+	defer r.wsMu.Unlock()
+	if r.wsByName == nil {
+		r.wsByName = make(map[string]wsIndexEntry, 32)
+		r.nsDefaults = make(map[string]core.NamespaceDefaults, 32)
+	}
+	prev, hadPrev := r.wsByName[name]
+	r.wsByName[name] = wsIndexEntry{namespace: nextNS, defaults: nextDefaults}
+	if hadPrev && prev.namespace != "" && prev.namespace != nextNS {
+		r.rebuildNamespaceEntryLocked(prev.namespace)
+	}
+	if nextNS != "" {
+		r.nsDefaults[nextNS] = nextDefaults
+	}
+}
+
+func (r *Resolver) deleteWorkspaceIndex(name string) {
+	if name == "" {
+		return
+	}
+	r.wsMu.Lock()
+	defer r.wsMu.Unlock()
+	prev, hadPrev := r.wsByName[name]
+	if !hadPrev {
+		return
+	}
+	delete(r.wsByName, name)
+	if prev.namespace != "" {
+		r.rebuildNamespaceEntryLocked(prev.namespace)
+	}
+}
+
+func (r *Resolver) rebuildNamespaceEntryLocked(ns string) {
+	for _, entry := range r.wsByName {
+		if entry.namespace == ns {
+			r.nsDefaults[ns] = entry.defaults
+			return
+		}
+	}
+	delete(r.nsDefaults, ns)
+}
+
+func extractUnstructured(obj any) (*unstructured.Unstructured, bool) {
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		return u, true
+	}
+	if d, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+		if u, ok := d.Obj.(*unstructured.Unstructured); ok {
+			return u, true
+		}
+	}
+	return nil, false
+}
+
 // SetupNamespaceDefaultsWatch attaches an unstructured Workspace watch when the
 // CRD is present, waking active tasks in the managed namespace only when default
-// instance type, managed-queue state, or target namespace changes.
+// instance type, managed-queue state, or target namespace changes, and maintains
+// an O(1) in-memory namespace defaults index to avoid cluster-wide Workspace Lists.
 func (r *Resolver) SetupNamespaceDefaultsWatch(
 	mgr ctrl.Manager,
 	b *builder.Builder,
@@ -157,6 +357,29 @@ func (r *Resolver) SetupNamespaceDefaultsWatch(
 	}
 	ws := &unstructured.Unstructured{}
 	ws.SetGroupVersionKind(WorkspaceGVK)
+	if inf, err := mgr.GetCache().GetInformer(context.Background(), ws); err == nil {
+		if _, err := inf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+			AddFunc: func(obj any) {
+				if u, ok := extractUnstructured(obj); ok {
+					r.upsertWorkspaceIndex(u)
+				}
+			},
+			UpdateFunc: func(_, newObj any) {
+				if u, ok := extractUnstructured(newObj); ok {
+					r.upsertWorkspaceIndex(u)
+				}
+			},
+			DeleteFunc: func(obj any) {
+				if u, ok := extractUnstructured(obj); ok {
+					r.deleteWorkspaceIndex(u.GetName())
+				}
+			},
+		}); err == nil {
+			r.wsMu.Lock()
+			r.wsSynced = inf.HasSynced
+			r.wsMu.Unlock()
+		}
+	}
 	return b.Watches(
 		ws,
 		handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {

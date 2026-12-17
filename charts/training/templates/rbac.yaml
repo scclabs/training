@@ -25,7 +25,6 @@ rules:
     - get
     - list
     - patch
-    - update
     - watch
   - apiGroups:
     - ""
@@ -52,8 +51,6 @@ rules:
     - delete
     - get
     - list
-    - patch
-    - update
     - watch
   {{- if .Values.controller.enableModelHubIntegration }}
   - apiGroups:
@@ -78,12 +75,9 @@ rules:
     resources:
     - traintasks
     verbs:
-    - create
     - delete
     - get
     - list
-    - patch
-    - update
     - watch
   - apiGroups:
     - training.scclabs.dev

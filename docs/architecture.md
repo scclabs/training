@@ -60,11 +60,13 @@ Queued → Starting → Running ────────────────
 ## Conditions 与 Prometheus 指标
 
 - `TrainTask` Conditions：`SpecValid`、`Queued`、`WorkersReady`、`Stopped`、`DebugHolding`、`InstanceTypeReady`、`ModelMountsReady`。
-- Prometheus 控制面指标（端口 `8443`，默认 HTTPS+TokenReview/SAR 鉴权，零高基数任务级序列）：
+- Prometheus 控制面指标（经 ClusterIP Metrics Service 暴露端口 `8443`，强制 TLS 1.2+ 与 TokenReview/SAR 鉴权，零高基数任务级序列）：
   - `training_round_terminations_total{reason}`
   - `training_task_terminal_total{phase,reason}`
+  - `training_admission_rejections_total{reason}`
+  - `training_node_reports_total{source,result}`
   - `training_queue_wait_seconds{queue}`
   - `training_startup_seconds{instance_type}`
   - `training_tasks{phase}`
   - `training_active_gpus`、`training_active_gpus_by_namespace{namespace,gpu_type}`
-  - `training_excluded_nodes`
+  - `training_excluded_nodes`（跨任务按唯一节点去重计数）

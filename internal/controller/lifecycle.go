@@ -54,7 +54,7 @@ func (r *TrainTaskReconciler) reconcile(
 			delta.terminalTransition(trainingv1alpha1.PhaseStopped, trainingv1alpha1.ReasonUserStopped)
 			delta.deferEvent(corev1.EventTypeNormal, "Stopped", "task stopped by user")
 		}
-		return r.maybeCleanupTTL(task, now, delta), nil
+		return r.maybeCleanupTTL(ctx, task, now, delta), nil
 	}
 
 	if task.Status.Phase == trainingv1alpha1.PhaseStopped {
@@ -78,13 +78,86 @@ func (r *TrainTaskReconciler) reconcile(
 	}
 
 	if task.Status.Phase.IsTerminal() {
-		return r.maybeCleanupTTL(task, now, delta), nil
+		return r.maybeCleanupTTL(ctx, task, now, delta), nil
 	}
 
 	if !r.validateDefenseInDepth(task) {
 		return ctrl.Result{}, nil
 	}
 
+	// Enforce MaxRuntimeSeconds before touching external SPI adapters so a transient
+	// InstanceType/ModelCache outage can never bypass runtime ceilings on active tasks.
+	liveSec := task.Status.LiveMeteredSeconds(now)
+	if limit := task.Spec.FaultTolerance.MaxRuntimeSeconds; limit > 0 && liveSec >= limit {
+		r.endRun(task, now, trainingv1alpha1.ReasonMaxRuntimeExceeded, delta)
+		return r.maybeCleanupTTL(ctx, task, now, delta), nil
+	}
+
+	if task.Status.Phase == trainingv1alpha1.PhaseRecovering && task.Status.NextRoundAfter != nil {
+		if remaining := task.Status.NextRoundAfter.Sub(now); remaining > 0 {
+			return ctrl.Result{RequeueAfter: remaining}, nil
+		}
+		task.Status.NextRoundAfter = nil
+	}
+
+	h, found, err := r.getRoundJobSet(ctx, task, round)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !found {
+		if task.Status.StartedRound == round.Round && round.Round > 0 {
+			existsDirect, directErr := r.roundJobSetExistsDirect(ctx, task, round)
+			if directErr != nil {
+				return ctrl.Result{}, directErr
+			}
+			if existsDirect {
+				log.FromContext(ctx).V(1).Info("Round workload pending informer cache sync",
+					"trainTask", task.Name, "round", round.Round)
+				return ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
+			}
+			log.FromContext(ctx).V(1).Info("Round workload vanished",
+				"trainTask", task.Name, "round", round.Round, "phase", task.Status.Phase)
+			return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonPreempted,
+				fmt.Sprintf("round %d was removed by the platform", round.Round), delta), nil
+		}
+		return r.prepareAndStartRound(ctx, task, round, now, delta)
+	}
+
+	if !h.controlledByTask {
+		task.Status.StartedRound = 0
+		if h.deleting {
+			log.FromContext(ctx).V(1).Info("Waiting for foreign round workload to terminate",
+				"trainTask", task.Name, "workload", h.name)
+			delta.deferTransientEvent(corev1.EventTypeNormal, "ForeignWorkloadTerminating",
+				fmt.Sprintf("waiting for leftover JobSet %s to go", h.name))
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		if delErr := r.Delete(ctx, h.obj); delErr != nil && !apierrors.IsNotFound(delErr) {
+			return ctrl.Result{}, fmt.Errorf("delete foreign JobSet: %w", delErr)
+		}
+		delta.deferTransientEvent(corev1.EventTypeNormal, "ForeignWorkloadDeleted",
+			fmt.Sprintf("deleted leftover JobSet %s owned by another TrainTask", h.name))
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+
+	task.Status.Round = round.Round
+	task.Status.RunID = task.Spec.RunID
+	// Self-heal StartedRound if a conflict lost the status patch immediately after CreateRound.
+	if task.Status.StartedRound != round.Round {
+		task.Status.StartedRound = round.Round
+	}
+	r.ensureObservedResources(ctx, task, round)
+
+	return r.observeRound(ctx, task, h, round, now, delta)
+}
+
+func (r *TrainTaskReconciler) prepareAndStartRound(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	round render.Round,
+	now time.Time,
+	delta *roundMetricDelta,
+) (ctrl.Result, error) {
 	flavorRes, err := r.resolveFlavor(ctx, task)
 	if err != nil {
 		r.markFlavorFailed(task, err)
@@ -105,70 +178,47 @@ func (r *TrainTaskReconciler) reconcile(
 	task.Status.RunID = task.Spec.RunID
 	task.Status.ResolvedTotalGPUs = render.TotalGPUsForRound(effective, round)
 
-	liveSec := task.Status.LiveMeteredSeconds(now)
-	if limit := task.Spec.FaultTolerance.MaxRuntimeSeconds; limit > 0 && liveSec >= limit {
-		r.endRun(task, now, trainingv1alpha1.ReasonMaxRuntimeExceeded, delta)
-		return r.maybeCleanupTTL(task, now, delta), nil
-	}
-
-	if task.Status.Phase == trainingv1alpha1.PhaseRecovering && task.Status.NextRoundAfter != nil {
-		if remaining := task.Status.NextRoundAfter.Sub(now); remaining > 0 {
-			return ctrl.Result{RequeueAfter: remaining}, nil
-		}
-		task.Status.NextRoundAfter = nil
-	}
-
-	backend := r.roundBackend()
-	h, found, err := backend.GetRound(ctx, task, round)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if !found {
-		if task.Status.StartedRound == round.Round && round.Round > 0 {
-			existsDirect, directErr := backend.RoundExistsDirect(ctx, task, round)
-			if directErr != nil {
-				return ctrl.Result{}, directErr
-			}
-			if existsDirect {
-				log.FromContext(ctx).V(1).Info("Round workload pending informer cache sync",
-					"trainTask", task.Name, "round", round.Round)
-				return ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
-			}
-			log.FromContext(ctx).V(1).Info("Round workload vanished",
-				"trainTask", task.Name, "round", round.Round, "phase", task.Status.Phase)
-			return r.finishRound(task, round, now, trainingv1alpha1.ReasonPreempted,
-				fmt.Sprintf("round %d was removed by the platform", round.Round), delta), nil
-		}
-		if free, freeErr := backend.RoundNameAvailable(ctx, task, round); freeErr != nil {
-			return ctrl.Result{}, freeErr
-		} else if !free {
-			log.FromContext(ctx).V(1).Info("Waiting for leftover round objects to go",
-				"trainTask", task.Name, "round", round.Round)
-			delta.deferEvent(corev1.EventTypeNormal, "RoundNameBusy",
-				fmt.Sprintf("round %d name still held by leftover objects", round.Round))
-			return ctrl.Result{RequeueAfter: time.Second}, nil
-		}
-		return r.startOrQueue(ctx, task, effective, round, flavorRes.namespaceDefaults, now, delta)
-	}
-
-	if !h.controlledByTask {
-		task.Status.StartedRound = 0
-		if h.deleting {
-			log.FromContext(ctx).V(1).Info("Waiting for foreign round workload to terminate",
-				"trainTask", task.Name, "kind", h.kind, "workload", h.name)
-			delta.deferEvent(corev1.EventTypeNormal, "ForeignWorkloadTerminating",
-				fmt.Sprintf("waiting for leftover %s %s to go", h.kind, h.name))
-			return ctrl.Result{RequeueAfter: time.Second}, nil
-		}
-		if delErr := backend.DeleteForeign(ctx, h); delErr != nil && !apierrors.IsNotFound(delErr) {
-			return ctrl.Result{}, fmt.Errorf("delete foreign %s: %w", h.kind, delErr)
-		}
-		delta.deferEvent(corev1.EventTypeNormal, "ForeignWorkloadDeleted",
-			fmt.Sprintf("deleted leftover %s %s owned by another TrainTask", h.kind, h.name))
+	if free, freeErr := r.roundNameAvailable(ctx, task, round); freeErr != nil {
+		return ctrl.Result{}, freeErr
+	} else if !free {
+		log.FromContext(ctx).V(1).Info("Waiting for leftover round objects to go",
+			"trainTask", task.Name, "round", round.Round)
+		delta.deferTransientEvent(corev1.EventTypeNormal, "RoundNameBusy",
+			fmt.Sprintf("round %d name still held by leftover objects", round.Round))
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
+	return r.startOrQueue(ctx, task, effective, round, flavorRes.namespaceDefaults, now, delta)
+}
 
-	return r.observeRound(ctx, task, effective, h, round, now, delta)
+// ensureObservedResources populates status.resources / status.resolvedTotalGPUs
+// for already-running rounds whose status was not seeded via prepareAndStartRound
+// without ever blocking observation on external SPI outages.
+func (r *TrainTaskReconciler) ensureObservedResources(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	round render.Round,
+) {
+	if task.Status.Resources != nil && task.Status.ResolvedTotalGPUs > 0 {
+		return
+	}
+	hasExplicitFlavor := task.Spec.InstanceTypeRef != "" || anyRoleHasFlavor(task.Spec.Roles)
+	if hasExplicitFlavor && r.FlavorResolver != nil {
+		if flavorRes, err := r.resolveFlavor(ctx, task); err == nil {
+			round.Flavor = flavorRes.topFlavor
+			round.RoleFlavors = flavorRes.roleFlavors
+			task.Status.ResolvedTotalGPUs = render.TotalGPUsForRound(flavorRes.effective, round)
+			return
+		}
+	}
+	if task.Status.Resources == nil {
+		task.Status.Resources = task.Spec.Resources.DeepCopy()
+		if task.Status.GPUType == "" {
+			task.Status.GPUType = task.Spec.GPUType
+		}
+	}
+	if task.Status.ResolvedTotalGPUs == 0 {
+		task.Status.ResolvedTotalGPUs = render.TotalGPUsForRound(task, round)
+	}
 }
 
 func (r *TrainTaskReconciler) startOrQueue(
@@ -183,7 +233,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 		task.Status.QueuedSince = timePtr(now)
 	}
 	if r.queueExpired(task, now, delta) {
-		return r.maybeCleanupTTL(task, now, delta), nil
+		return r.maybeCleanupTTL(ctx, task, now, delta), nil
 	}
 
 	h, err := r.startRound(ctx, task, effective, round, nsDefaults)
@@ -209,7 +259,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 	task.Status.Message = "Queued: waiting for Kueue admission"
 	r.setCondition(task, ConditionQueued, metav1.ConditionFalse, ConditionReasonNotAdmitted, "waiting for Kueue admission")
 	delta.deferEvent(corev1.EventTypeNormal, "Queued",
-		fmt.Sprintf("%s created suspended, waiting for Kueue admission", h.kind))
+		"JobSet created suspended, waiting for Kueue admission")
 	return queueRequeueResult(task, now), nil
 }
 
@@ -230,6 +280,7 @@ func (r *TrainTaskReconciler) recordAdmissionRejection(
 	task.Status.Message = "Admission rejected: " + msg
 	r.setCondition(task, ConditionQueued, metav1.ConditionFalse, ConditionReasonAdmissionRejected, msg)
 	if changed {
+		delta.admissionRejection(admissionErrorReason(err))
 		delta.deferEvent(corev1.EventTypeWarning, ConditionReasonAdmissionRejected, msg)
 	}
 	log.FromContext(ctx).Info("TrainTask round rejected by admission",
@@ -254,45 +305,76 @@ func (r *TrainTaskReconciler) startRound(
 	task, effective *trainingv1alpha1.TrainTask,
 	round render.Round,
 	nsDefaults core.NamespaceDefaults,
-) (roundHandle, error) {
+) (roundJobSet, error) {
 	opts := r.Options
 	if nsDefaults.QueuePriorityManaged {
 		opts.SkipDefaultPriorityClass = true
 	}
-	if err := r.ensureTaskServices(ctx, task, effective, round); err != nil {
-		return roundHandle{}, err
+	// Create JobSet before endpoint Services so admission rejections never leak orphan Services.
+	h, err := r.createRoundJobSet(ctx, task, effective, round, opts)
+	if err != nil {
+		return roundJobSet{}, err
 	}
-	return r.roundBackend().CreateRound(ctx, task, effective, round, opts)
+	if err := r.ensureTaskServices(ctx, task, round); err != nil {
+		return roundJobSet{}, err
+	}
+	return h, nil
+}
+
+func taskHasExposedPorts(task *trainingv1alpha1.TrainTask) bool {
+	for _, p := range task.Spec.Ports {
+		if p.Expose {
+			return true
+		}
+	}
+	for i := range task.Spec.Roles {
+		for _, p := range task.Spec.Roles[i].Ports {
+			if p.Expose {
+				return true
+			}
+		}
+	}
+	for i := range task.Spec.Sidecars {
+		for _, p := range task.Spec.Sidecars[i].Ports {
+			if p.Expose {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *TrainTaskReconciler) observeRound(
 	ctx context.Context,
-	task, effective *trainingv1alpha1.TrainTask,
-	h roundHandle,
+	task *trainingv1alpha1.TrainTask,
+	h roundJobSet,
 	round render.Round,
 	now time.Time,
 	delta *roundMetricDelta,
 ) (ctrl.Result, error) {
-	jobSetUID, err := r.roundBackend().ResolveJobSetUID(ctx, task, h, round)
-	if err != nil {
-		return ctrl.Result{}, err
+	// Self-heal endpoint Services if a transient error occurred after JobSet creation.
+	if !h.done && len(task.Status.Endpoints) == 0 && taskHasExposedPorts(task) {
+		if err := r.ensureTaskServices(ctx, task, round); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
-	pods, err := r.roundPods(ctx, task, jobSetUID, round)
+
+	pods, err := r.roundPods(ctx, task, h.uid, round)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	if res, handled := r.observeQueuedRound(task, h, now, delta); handled {
+	if res, handled := r.observeQueuedRound(ctx, task, h, now, delta); handled {
 		return res, nil
 	}
 
 	if h.suspended {
-		return r.finishRound(task, round, now, trainingv1alpha1.ReasonPreempted,
-			fmt.Sprintf("Kueue suspended the %s to reclaim its quota", h.kind), delta), nil
+		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonPreempted,
+			"Kueue suspended the JobSet to reclaim its quota", delta), nil
 	}
 
 	r.refreshWorkers(task, pods)
-	wantWorkers := int(render.TotalWorkersForRound(effective, round))
+	wantWorkers := int(render.TotalWorkersForRound(task, round))
 
 	if task.Status.Phase == trainingv1alpha1.PhaseStarting || task.Status.Phase == trainingv1alpha1.PhaseRecovering {
 		return r.observeStartingRound(ctx, task, h, round, pods, wantWorkers, now, delta), nil
@@ -304,8 +386,9 @@ func (r *TrainTaskReconciler) observeRound(
 }
 
 func (r *TrainTaskReconciler) observeQueuedRound(
+	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
-	h roundHandle,
+	h roundJobSet,
 	now time.Time,
 	delta *roundMetricDelta,
 ) (ctrl.Result, bool) {
@@ -318,7 +401,7 @@ func (r *TrainTaskReconciler) observeQueuedRound(
 			task.Status.QueuedSince = timePtr(now)
 		}
 		if r.queueExpired(task, now, delta) {
-			return r.maybeCleanupTTL(task, now, delta), true
+			return r.maybeCleanupTTL(ctx, task, now, delta), true
 		}
 		task.Status.Phase = trainingv1alpha1.PhaseQueued
 		task.Status.Message = "Queued: waiting for Kueue admission"
@@ -338,7 +421,7 @@ func (r *TrainTaskReconciler) observeQueuedRound(
 		task.Status.StartingSince = timePtr(now)
 	}
 	r.setCondition(task, ConditionQueued, metav1.ConditionTrue, ConditionReasonAdmitted, "admitted by Kueue")
-	delta.deferEvent(corev1.EventTypeNormal, "Admitted", fmt.Sprintf("Kueue admitted the %s", h.kind))
+	delta.deferEvent(corev1.EventTypeNormal, "Admitted", "Kueue admitted the JobSet")
 	return ctrl.Result{}, false
 }
 
@@ -357,7 +440,7 @@ func queueRequeueResult(task *trainingv1alpha1.TrainTask, now time.Time) ctrl.Re
 func (r *TrainTaskReconciler) observeStartingRound(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
-	h roundHandle,
+	h roundJobSet,
 	round render.Round,
 	pods []corev1.Pod,
 	wantWorkers int,
@@ -367,7 +450,7 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	if h.done {
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
 		r.openSegmentFromPods(task, pods, now)
-		return r.concludeRound(task, round, now, reason, delta)
+		return r.concludeRound(ctx, task, round, now, reason, delta)
 	}
 	if allRunning(pods, wantWorkers) {
 		if task.Status.StartingSince != nil {
@@ -381,17 +464,20 @@ func (r *TrainTaskReconciler) observeStartingRound(
 		delta.deferEvent(corev1.EventTypeNormal, "Running", "all workers are running")
 		return r.runningRequeueResult(task, now)
 	}
-	if holdPod, wait := detectDebugHoldPod(task, pods, now); holdPod != nil {
+	holdPod, holdWait := detectDebugHoldPod(task, pods, now)
+	if holdPod != nil {
 		r.openSegmentFromPods(task, pods, now)
 		return r.enterDebugHolding(task, holdPod, now, delta)
-	} else if wait > 0 {
-		return ctrl.Result{RequeueAfter: wait}
 	}
 	r.updateStartingStep(task, pods)
 	if stepFailed := r.detectStartupFailure(ctx, task, round, pods, now, delta); stepFailed != "" {
-		return r.finishRound(task, round, now, stepFailed, "", delta)
+		return r.finishRound(ctx, task, round, now, stepFailed, "", delta)
 	}
-	return startingRequeueResult(task, pods, now)
+	res := startingRequeueResult(task, pods, now)
+	if holdWait > 0 && (res.RequeueAfter == 0 || holdWait < res.RequeueAfter) {
+		res.RequeueAfter = holdWait
+	}
+	return res
 }
 
 func startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now time.Time) ctrl.Result {

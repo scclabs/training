@@ -43,10 +43,7 @@ import (
 	"github.com/scclabs/training/internal/render"
 )
 
-const (
-	testBenchNS      = "bench-ns"
-	testRunningPhase = "Running"
-)
+const testBenchNS = "bench-ns"
 
 func benchScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
@@ -210,14 +207,71 @@ func buildBenchTaskClient(s *runtime.Scheme, tasks, pods []client.Object) *index
 	base := fake.NewClientBuilder().WithScheme(s).Build()
 	ic := newIndexedCacheClient(base)
 	ic.addIndexer(&trainingv1alpha1.TrainTask{}, toolscache.Indexers{
-		InstanceTypeIndexField: wrapWithIndex(ExtractInstanceTypeRef),
-		ModelCacheIndexField:   wrapWithIndex(ExtractModelCacheRefs),
+		InstanceTypeIndexField:    wrapWithIndex(ExtractInstanceTypeRef),
+		ModelCacheIndexField:      wrapWithIndex(ExtractModelCacheRefs),
+		ActiveNamespaceIndexField: wrapWithIndex(ExtractActiveNamespace),
 	}, tasks)
 	ic.addIndexer(&corev1.Pod{}, toolscache.Indexers{
 		PodNodeNameIndexField:  wrapWithIndex(ExtractPodNodeName),
 		PodTaskRoundIndexField: wrapWithIndex(ExtractPodTaskRound),
 	}, pods)
 	return ic
+}
+
+func makeMixedFleetTasks(total, active int) []client.Object {
+	tasks, _ := makeScaleTasks(total)
+	for i := active; i < len(tasks); i++ {
+		tasks[i].(*trainingv1alpha1.TrainTask).Status.Phase = trainingv1alpha1.PhaseSucceeded
+	}
+	return tasks
+}
+
+func BenchmarkSparseActiveIndexesMixedFleet(b *testing.B) {
+	s := benchScheme()
+	tasks := makeMixedFleetTasks(10000, 50)
+	cl := buildBenchTaskClient(s, tasks, nil)
+	r := &TrainTaskReconciler{Client: cl, Scheme: s}
+	ctx := context.Background()
+
+	flavor := &unstructured.Unstructured{}
+	flavor.SetGroupVersionKind(workspace.InstanceTypeGVK)
+	flavor.SetName("flavor-07")
+
+	cache := &unstructured.Unstructured{}
+	cache.SetGroupVersionKind(modelhub.ModelCacheGVK)
+	cache.SetNamespace("modelhub-public")
+	cache.SetName("model-007")
+
+	b.Run("InstanceType/10k_50active", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			reqs := r.tasksForFlavor(ctx, flavor)
+			if len(reqs) != 1 {
+				b.Fatalf("expected 1 active task, got %d", len(reqs))
+			}
+		}
+	})
+	b.Run("ModelCache/10k_50active", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			reqs := r.tasksForModelCache(ctx, cache)
+			if len(reqs) != 1 {
+				b.Fatalf("expected 1 active task, got %d", len(reqs))
+			}
+		}
+	})
+	b.Run("ActiveNamespace/10k_50active", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			reqs := r.listActiveTasksInNamespace(ctx, testBenchNS)
+			if len(reqs) != 50 {
+				b.Fatalf("expected 50 active tasks, got %d", len(reqs))
+			}
+		}
+	})
 }
 
 func BenchmarkMapNodeToTasks(b *testing.B) {

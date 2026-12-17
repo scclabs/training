@@ -17,6 +17,7 @@ limitations under the License.
 package metrics
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -35,26 +36,28 @@ type taskEntry struct {
 	phase         trainingv1alpha1.TrainTaskPhase
 	activeGPUs    int64
 	gpuType       string
-	excludedNodes int64
+	excludedNodes []string
 }
 
 // Store maintains exact int64 O(1) incrementally updated control-plane metrics
 // from Informer events so Prometheus scrapes never perform O(N) cache Lists.
 type Store struct {
-	mu             sync.RWMutex
-	tasks          map[string]taskEntry
-	phaseCounts    map[trainingv1alpha1.TrainTaskPhase]int64
-	activeGPUs     int64
-	activeGPUsByNS map[nsGPUKey]int64
-	excludedNodes  int64
+	mu               sync.RWMutex
+	tasks            map[string]taskEntry
+	phaseCounts      map[trainingv1alpha1.TrainTaskPhase]int64
+	activeGPUs       int64
+	activeGPUsByNS   map[nsGPUKey]int64
+	excludedNodeRefs map[string]int
+	excludedNodes    int64
 }
 
 // NewStore constructs an incremental control-plane metrics store.
 func NewStore() *Store {
 	return &Store{
-		tasks:          make(map[string]taskEntry, 128),
-		phaseCounts:    make(map[trainingv1alpha1.TrainTaskPhase]int64, len(allPhases)),
-		activeGPUsByNS: make(map[nsGPUKey]int64, 16),
+		tasks:            make(map[string]taskEntry, 128),
+		phaseCounts:      make(map[trainingv1alpha1.TrainTaskPhase]int64, len(allPhases)),
+		activeGPUsByNS:   make(map[nsGPUKey]int64, 16),
+		excludedNodeRefs: make(map[string]int, 16),
 	}
 }
 
@@ -133,9 +136,9 @@ func buildTaskEntry(t *trainingv1alpha1.TrainTask) taskEntry {
 	if phase == trainingv1alpha1.PhaseRunning || phase == trainingv1alpha1.PhaseDebugHolding {
 		activeGPUs = taskActiveGPUs(t)
 	}
-	var excl int64
-	if !phase.IsTerminal() {
-		excl = int64(len(t.Status.ExcludedNodes))
+	var excl []string
+	if !phase.IsTerminal() && len(t.Status.ExcludedNodes) > 0 {
+		excl = dedupNonEmpty(t.Status.ExcludedNodes)
 	}
 
 	return taskEntry{
@@ -147,13 +150,27 @@ func buildTaskEntry(t *trainingv1alpha1.TrainTask) taskEntry {
 	}
 }
 
+func dedupNonEmpty(nodes []string) []string {
+	out := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if n == "" || slices.Contains(out, n) {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
 func (s *Store) addLocked(e taskEntry) {
 	s.phaseCounts[e.phase]++
 	s.activeGPUs += e.activeGPUs
 	if e.activeGPUs > 0 {
 		s.activeGPUsByNS[nsGPUKey{ns: e.namespace, gpuType: e.gpuType}] += e.activeGPUs
 	}
-	s.excludedNodes += e.excludedNodes
+	for _, node := range e.excludedNodes {
+		s.excludedNodeRefs[node]++
+	}
+	s.excludedNodes = int64(len(s.excludedNodeRefs))
 }
 
 func (s *Store) subtractLocked(e taskEntry) {
@@ -166,7 +183,14 @@ func (s *Store) subtractLocked(e taskEntry) {
 			delete(s.activeGPUsByNS, k)
 		}
 	}
-	s.excludedNodes -= e.excludedNodes
+	for _, node := range e.excludedNodes {
+		if c := s.excludedNodeRefs[node] - 1; c <= 0 {
+			delete(s.excludedNodeRefs, node)
+		} else {
+			s.excludedNodeRefs[node] = c
+		}
+	}
+	s.excludedNodes = int64(len(s.excludedNodeRefs))
 }
 
 // Describe implements prometheus.Collector.

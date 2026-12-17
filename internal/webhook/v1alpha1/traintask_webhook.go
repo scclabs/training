@@ -40,11 +40,6 @@ var _ admission.Validator[*trainingv1alpha1.TrainTask] = &TrainTaskWebhook{}
 
 var traintasklog = logf.Log.WithName("traintask-webhook")
 
-// SetupTrainTaskWebhookWithManager registers the TrainTask webhook with defaults.
-func SetupTrainTaskWebhookWithManager(mgr ctrl.Manager) error {
-	return SetupTrainTaskWebhookWithValidator(mgr, &TrainTaskWebhook{})
-}
-
 // SetupTrainTaskWebhookWithValidator registers a configured TrainTaskWebhook.
 func SetupTrainTaskWebhookWithValidator(mgr ctrl.Manager, validator *TrainTaskWebhook) error {
 	if validator == nil {

@@ -94,6 +94,36 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 	if !strings.Contains(jsText, "jobset.x-k8s.io") || !strings.Contains(jsText, "- create") {
 		t.Fatalf("RBAC must grant write verbs on jobsets:\n%s", jsText)
 	}
+	// Phase 2 least-privilege RBAC tightening: leader-election role must not request configmaps.
+	if strings.Contains(jsText, "- configmaps") {
+		t.Fatalf("RBAC must not request configmaps:\n%s", jsText)
+	}
+
+	// Metrics Service renders with matching ServiceMonitor labels/port,
+	// POD_NAMESPACE, 0444 read-only webhook secret (nonroot 65532 readable), and /tmp sizeLimit.
+	metricsOut, err := exec.Command(helmBin, "template", "tj", chartDir,
+		"--set", "metrics.serviceMonitor.enabled=true",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template metrics/serviceMonitor failed: %v\n%s", err, metricsOut)
+	}
+	metricsText := string(metricsOut)
+	if strings.Contains(metricsText, "defaultMode: 256") {
+		t.Fatal("webhook-certs must not use 0400 (256) with runAsNonRoot (root:root Secret volume causes EACCES)")
+	}
+	for _, want := range []string{
+		"name: tj-training-metrics",
+		"app.kubernetes.io/component: metrics",
+		"name: metrics",
+		"name: POD_NAMESPACE",
+		"defaultMode: 292",
+		"sizeLimit: 64Mi",
+		"terminationGracePeriodSeconds: 30",
+	} {
+		if !strings.Contains(metricsText, want) {
+			t.Fatalf("rendered chart missing %q", want)
+		}
+	}
 
 	// PDB + extraVolumes/extraVolumeMounts render cleanly.
 	out, err := exec.Command(helmBin, "template", "tj", chartDir,

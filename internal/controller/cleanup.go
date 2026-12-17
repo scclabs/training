@@ -21,14 +21,17 @@ import (
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
 )
 
 func (r *TrainTaskReconciler) maybeCleanupTTL(
+	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	now time.Time,
 	delta *roundMetricDelta,
@@ -60,6 +63,10 @@ func (r *TrainTaskReconciler) maybeCleanupTTL(
 		}
 	}
 
+	// Self-heal any leftover Services or JobSets whose earlier delete hit a transient API error.
+	// Both lookups read exclusively from O(1) TaskLabelIndexField in-memory informer caches.
+	r.sweepTerminalOrphans(ctx, task, delta)
+
 	if r.DeleteFinishedTasksAfterSeconds != nil && *r.DeleteFinishedTasksAfterSeconds >= 0 {
 		gcAt := task.Status.CompletionTime.Add(time.Duration(*r.DeleteFinishedTasksAfterSeconds) * time.Second)
 		if remaining := gcAt.Sub(now); remaining > 0 {
@@ -78,24 +85,64 @@ func (r *TrainTaskReconciler) maybeCleanupTTL(
 	return ctrl.Result{}
 }
 
+func (r *TrainTaskReconciler) sweepTerminalOrphans(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	delta *roundMetricDelta,
+) {
+	if !delta.cleanupNetwork {
+		if svcs, err := r.listTaskServices(ctx, task); err == nil && hasOwnedServices(svcs, task) {
+			delta.deferNetworkCleanup()
+		}
+	}
+	// Preserve Succeeded round JobSet until TTL clears StartedRound; for all other terminal
+	// phases or post-TTL Succeeded (StartedRound == 0), sweep any lingering owned JobSets.
+	if task.Status.StartedRound == 0 && !delta.deleteAllJobSets && len(delta.deletions) == 0 {
+		if jss, err := r.listTaskJobSets(ctx, task); err == nil {
+			for i := range jss {
+				if metav1.IsControlledBy(&jss[i], task) && jss[i].DeletionTimestamp.IsZero() {
+					delta.deferDeleteAllJobSets()
+					break
+				}
+			}
+		}
+	}
+}
+
+func hasOwnedServices(items []corev1.Service, owner metav1.Object) bool {
+	for i := range items {
+		if metav1.IsControlledBy(&items[i], owner) && items[i].DeletionTimestamp.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *TrainTaskReconciler) deleteRound(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
-) {
+) error {
 	task.Status.StartedRound = 0
-	r.roundBackend().DeleteRound(ctx, task, round)
+	return r.deleteRoundJobSet(ctx, task, round)
 }
 
 func (r *TrainTaskReconciler) cleanupTaskNetworkResources(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
-) {
-	if svcs, err := r.listTaskServices(ctx, task); err == nil {
-		for i := range svcs {
-			if metav1.IsControlledBy(&svcs[i], task) {
-				_ = r.Delete(ctx, &svcs[i])
-			}
+) error {
+	svcs, err := r.listTaskServices(ctx, task)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for i := range svcs {
+		if !metav1.IsControlledBy(&svcs[i], task) {
+			continue
+		}
+		if err := client.IgnoreNotFound(r.Delete(ctx, &svcs[i])); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
+	return firstErr
 }

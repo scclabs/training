@@ -46,7 +46,7 @@ func ReservedEnvNames() []string {
 	return slices.Sorted(maps.Keys(reservedEnvNames))
 }
 
-// IsReservedEnv reports whether name is injected by the platform or Trainer
+// IsReservedEnv reports whether name is injected by the platform
 // and must not be overridden by user env specs.
 func IsReservedEnv(name string) bool {
 	return reservedEnvNames[name] || strings.HasPrefix(name, "PET_")
@@ -87,7 +87,8 @@ func HasParentSegment(p string) bool {
 	return false
 }
 
-func hasControlOrNUL(s string) bool {
+// HasControlOrNUL reports whether s contains ASCII control characters (0x00-0x1f or 0x7f).
+func HasControlOrNUL(s string) bool {
 	for i := range len(s) {
 		if s[i] < 0x20 || s[i] == 0x7f {
 			return true
@@ -104,7 +105,7 @@ func ValidateMountPath(p string) error {
 		return fmt.Errorf("mount path is required")
 	case !strings.HasPrefix(p, "/"):
 		return fmt.Errorf("must be absolute (start with /)")
-	case hasControlOrNUL(p):
+	case HasControlOrNUL(p):
 		return fmt.Errorf("must not contain control characters")
 	case strings.ContainsAny(p, " \t\n\r"):
 		return fmt.Errorf("must not contain whitespace")
@@ -126,7 +127,7 @@ func ValidateSubPath(subPath string) error {
 	if strings.HasPrefix(subPath, "/") {
 		return fmt.Errorf("subPath %q must be relative (cannot start with /)", subPath)
 	}
-	if hasControlOrNUL(subPath) || strings.ContainsAny(subPath, " \t\n\r") {
+	if HasControlOrNUL(subPath) || strings.ContainsAny(subPath, " \t\n\r") {
 		return fmt.Errorf("subPath %q must not contain whitespace or control characters", subPath)
 	}
 	if HasParentSegment(subPath) {
@@ -143,7 +144,7 @@ func ValidateRelativeKeyPath(p string) error {
 	if strings.HasPrefix(p, "/") {
 		return fmt.Errorf("item path %q must be relative", p)
 	}
-	if hasControlOrNUL(p) || strings.ContainsAny(p, " \t\n\r\\") {
+	if HasControlOrNUL(p) || strings.ContainsAny(p, " \t\n\r\\") {
 		return fmt.Errorf("item path %q contains invalid characters", p)
 	}
 	if HasParentSegment(p) {
@@ -160,7 +161,7 @@ func ValidateWorkingDir(workingDir string) error {
 	if !strings.HasPrefix(workingDir, "/") {
 		return fmt.Errorf("workingDir %q must be absolute (start with /)", workingDir)
 	}
-	if hasControlOrNUL(workingDir) || strings.ContainsAny(workingDir, " \t\n\r") {
+	if HasControlOrNUL(workingDir) || strings.ContainsAny(workingDir, " \t\n\r") {
 		return fmt.Errorf("workingDir %q must not contain whitespace or control characters", workingDir)
 	}
 	if HasParentSegment(workingDir) {
@@ -176,7 +177,7 @@ func ValidateResourceName(name string) error {
 	if trimmed == "" || trimmed != name {
 		return fmt.Errorf("resource name %q must be non-empty without surrounding whitespace", name)
 	}
-	if hasControlOrNUL(name) || strings.ContainsAny(name, "/\\ \t\n\r") || HasParentSegment(name) {
+	if HasControlOrNUL(name) || strings.ContainsAny(name, "/\\ \t\n\r") || HasParentSegment(name) {
 		return fmt.Errorf("resource name %q contains invalid characters", name)
 	}
 	return nil
@@ -204,7 +205,7 @@ func ValidateTopologyKey(key string) error {
 	if len(key) > 253 {
 		return fmt.Errorf("topology key %q exceeds 253 characters", key)
 	}
-	if hasControlOrNUL(key) || strings.ContainsAny(key, " \t\n\r") || HasParentSegment(key) {
+	if HasControlOrNUL(key) || strings.ContainsAny(key, " \t\n\r") || HasParentSegment(key) {
 		return fmt.Errorf("topology key %q contains invalid characters", key)
 	}
 	if strings.Count(key, "/") > 1 {

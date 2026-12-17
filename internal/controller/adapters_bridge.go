@@ -43,10 +43,11 @@ const (
 	defaultModelMountRoot = "/models/"
 )
 
-// ExtractInstanceTypeRef returns all referenced flavor names for field indexing.
+// ExtractInstanceTypeRef returns all referenced flavor names on non-terminal TrainTasks
+// for O(active) field indexing.
 func ExtractInstanceTypeRef(rawObj client.Object) []string {
 	task, ok := rawObj.(*trainingv1alpha1.TrainTask)
-	if !ok {
+	if !ok || task.Status.Phase.IsTerminal() {
 		return nil
 	}
 	seen := map[string]bool{}
@@ -138,7 +139,6 @@ func (r *TrainTaskReconciler) resolveFlavor(
 	}
 
 	res := flavorResolution{
-		effective:         task.DeepCopy(),
 		namespaceDefaults: nsDefaults,
 		usedDefaultFlavor: usedDefault,
 	}
@@ -159,6 +159,7 @@ func (r *TrainTaskReconciler) resolveFlavor(
 		task.Status.Resources = effective.Spec.Resources.DeepCopy()
 		task.Status.GPUType = effective.Spec.GPUType
 	} else {
+		res.effective = task.DeepCopy()
 		task.Status.InstanceType = ""
 		task.Status.Resources = task.Spec.Resources.DeepCopy()
 		task.Status.GPUType = task.Spec.GPUType

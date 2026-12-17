@@ -21,6 +21,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/metrics"
@@ -49,18 +50,25 @@ type terminalKey struct {
 }
 
 type roundMetricDelta struct {
-	roundTerminations map[string]int
-	taskTerminal      map[terminalKey]int
-	deletions         []render.Round
-	cleanupNetwork    bool
-	deleteTask        bool
-	events            []deferredEvent
-	queueWaits        []queueWaitObs
-	startups          []startupObs
+	roundTerminations   map[string]int
+	taskTerminal        map[terminalKey]int
+	admissionRejections map[string]int
+	deletions           []render.Round
+	deleteAllJobSets    bool
+	cleanupNetwork      bool
+	deleteTask          bool
+	events              []deferredEvent
+	transientEvents     []deferredEvent
+	queueWaits          []queueWaitObs
+	startups            []startupObs
 }
 
 func (d *roundMetricDelta) deferDelete(round render.Round) {
 	d.deletions = append(d.deletions, round)
+}
+
+func (d *roundMetricDelta) deferDeleteAllJobSets() {
+	d.deleteAllJobSets = true
 }
 
 func (d *roundMetricDelta) deferNetworkCleanup() {
@@ -71,8 +79,15 @@ func (d *roundMetricDelta) deferDeleteTask() {
 	d.deleteTask = true
 }
 
+// deferEvent queues a status-bound Kubernetes Event emitted only after a status patch commits.
 func (d *roundMetricDelta) deferEvent(eventType, reason, message string) {
 	d.events = append(d.events, deferredEvent{eventType: eventType, reason: reason, message: message})
+}
+
+// deferTransientEvent queues an informational Event emitted even when status does not change
+// (e.g. waiting for leftover foreign objects to clear).
+func (d *roundMetricDelta) deferTransientEvent(eventType, reason, message string) {
+	d.transientEvents = append(d.transientEvents, deferredEvent{eventType: eventType, reason: reason, message: message})
 }
 
 func (d *roundMetricDelta) observeQueueWait(queue string, seconds float64) {
@@ -97,12 +112,22 @@ func (d *roundMetricDelta) terminalTransition(phase trainingv1alpha1.TrainTaskPh
 	d.taskTerminal[terminalKey{phase: string(phase), reason: reason}]++
 }
 
+func (d *roundMetricDelta) admissionRejection(reason string) {
+	if d.admissionRejections == nil {
+		d.admissionRejections = map[string]int{}
+	}
+	d.admissionRejections[reason]++
+}
+
 func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainingv1alpha1.TrainTask) {
 	for reason, n := range d.roundTerminations {
 		metrics.RoundTerminationsTotal.WithLabelValues(reason).Add(float64(n))
 	}
 	for key, n := range d.taskTerminal {
 		metrics.TaskTerminalTotal.WithLabelValues(key.phase, key.reason).Add(float64(n))
+	}
+	for reason, n := range d.admissionRejections {
+		metrics.AdmissionRejectionsTotal.WithLabelValues(reason).Add(float64(n))
 	}
 	for _, obs := range d.queueWaits {
 		metrics.QueueWaitSeconds.WithLabelValues(obs.queue).Observe(obs.seconds)
@@ -115,28 +140,50 @@ func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainingv1alpha1.
 	}
 	clear(d.roundTerminations)
 	clear(d.taskTerminal)
+	clear(d.admissionRejections)
 	d.events = nil
 	d.queueWaits = nil
 	d.startups = nil
+}
+
+func (d *roundMetricDelta) applyTransientEvents(r *TrainTaskReconciler, task *trainingv1alpha1.TrainTask) {
+	for _, ev := range d.transientEvents {
+		r.event(task, ev.eventType, ev.reason, ev.message)
+	}
+	d.transientEvents = nil
 }
 
 func (r *TrainTaskReconciler) runDeferredDeletes(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	delta *roundMetricDelta,
-) {
+) error {
+	var firstErr error
 	for _, round := range delta.deletions {
-		r.deleteRound(ctx, task, round)
+		if err := r.deleteRound(ctx, task, round); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	delta.deletions = nil
+	if delta.deleteAllJobSets {
+		delta.deleteAllJobSets = false
+		if err := r.deleteAllOwnedJobSets(ctx, task); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if delta.cleanupNetwork {
-		r.cleanupTaskNetworkResources(ctx, task)
 		delta.cleanupNetwork = false
+		if err := r.cleanupTaskNetworkResources(ctx, task); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	if delta.deleteTask {
 		delta.deleteTask = false
-		_ = r.Delete(ctx, task)
+		if err := client.IgnoreNotFound(r.Delete(ctx, task)); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
 }
 
 func (r *TrainTaskReconciler) setCondition(

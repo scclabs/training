@@ -51,6 +51,10 @@ control-plane: controller-manager
 {{- printf "%s-webhook" (include "training.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "training.metricsServiceName" -}}
+{{- printf "%s-metrics" (include "training.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- define "training.webhookCertName" -}}
 {{- printf "%s-webhook-cert" (include "training.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}

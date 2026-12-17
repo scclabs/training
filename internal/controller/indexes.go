@@ -33,8 +33,11 @@ import (
 )
 
 const (
-	// ModelCacheIndexField indexes TrainTask objects by "<namespace>/<modelCache>".
+	// ModelCacheIndexField indexes non-terminal TrainTask objects by "<namespace>/<modelCache>".
 	ModelCacheIndexField = "spec.modelMounts.key"
+
+	// ActiveNamespaceIndexField indexes non-terminal TrainTask objects by namespace for O(active) Workspace fan-out.
+	ActiveNamespaceIndexField = "status.activeNamespace"
 
 	// PodNodeNameIndexField indexes managed Pods by spec.nodeName for O(1) node-failure fan-out.
 	PodNodeNameIndexField = "spec.nodeName"
@@ -49,10 +52,20 @@ const (
 	JobSetNameIndexField = "metadata.labels.jobset-name"
 )
 
-// ExtractModelCacheRefs returns "<namespace>/<modelCache>" keys for every modelMount.
+// ExtractActiveNamespace returns the namespace of non-terminal TrainTasks for O(active) watch fan-out.
+func ExtractActiveNamespace(rawObj client.Object) []string {
+	task, ok := rawObj.(*trainingv1alpha1.TrainTask)
+	if !ok || task.Status.Phase.IsTerminal() || task.Namespace == "" {
+		return nil
+	}
+	return []string{task.Namespace}
+}
+
+// ExtractModelCacheRefs returns "<namespace>/<modelCache>" keys for every modelMount
+// on non-terminal TrainTasks, keeping index lookups O(active) instead of O(total).
 func ExtractModelCacheRefs(rawObj client.Object) []string {
 	task, ok := rawObj.(*trainingv1alpha1.TrainTask)
-	if !ok || len(task.Spec.ModelMounts) == 0 {
+	if !ok || task.Status.Phase.IsTerminal() || len(task.Spec.ModelMounts) == 0 {
 		return nil
 	}
 	keys := make([]string, 0, len(task.Spec.ModelMounts))
@@ -124,11 +137,18 @@ func RegisterTrainTaskFieldIndexes(
 		{&batchv1.Job{}, JobSetNameIndexField, ExtractJobSetName},
 	}
 	if enableFlavorIndex {
-		entries = append(entries, struct {
-			obj   client.Object
-			field string
-			fn    client.IndexerFunc
-		}{&trainingv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef})
+		entries = append(entries,
+			struct {
+				obj   client.Object
+				field string
+				fn    client.IndexerFunc
+			}{&trainingv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef},
+			struct {
+				obj   client.Object
+				field string
+				fn    client.IndexerFunc
+			}{&trainingv1alpha1.TrainTask{}, ActiveNamespaceIndexField, ExtractActiveNamespace},
+		)
 	}
 	if enableModelIndex {
 		entries = append(entries, struct {
