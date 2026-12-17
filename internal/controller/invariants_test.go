@@ -40,7 +40,7 @@ func TestDecoupledIntegrationSwitchesAndSharding(t *testing.T) {
 			ModelMounts:     []trainingv1alpha1.ModelMountSpec{{ModelCache: "qwen"}},
 		},
 	}
-	if _, _, _, err := r.resolveFlavor(context.Background(), task); err == nil {
+	if _, err := r.resolveFlavor(context.Background(), task); err == nil {
 		t.Fatalf("expected error when flavor resolver is nil")
 	}
 	if ok := r.resolveModelMounts(context.Background(), task, task.DeepCopy()); ok {

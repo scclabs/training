@@ -27,7 +27,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | --- | --- | --- |
 | `replicaCount` / `leaderElection` | `2` / `true` | 控制器副本与选主 |
 | `controller.gpuNodeLabel` / `gpuResourceName` / `gpuTolerationKeys` | `nvidia.com/gpu.product` / `nvidia.com/gpu` / `nvidia.com/gpu` | GPU 型号标签、扩展资源名与容忍污点 |
-| `controller.spotTolerationKeys` / `spotPriorityClass` / `guaranteedPriorityClass` | `""` | Spot 算力额外容忍污点及 Kueue `WorkloadPriorityClass` 映射 |
+| `controller.spotTolerationKeys` / `spotPriorityClass` / `guaranteedPriorityClass` | `""` | Spot 算力额外容忍污点及 Kueue `WorkloadPriorityClass`（写入标准 `kueue.x-k8s.io/priority-class`；在开启 `enableWorkspaceIntegration` 的 Workspace 队列托管命名空间自动让位给 Workspace 按队列分配） |
 | `controller.sharedMemoryRatio` | `0.5` | `/dev/shm` 占内存上限比例 |
 | `controller.workerServiceAccount` / `allowCustomServiceAccount` | `""` / `false` | worker Pod ServiceAccount 与任务级自定义开关 |
 | `controller.defaultQueueName` / `enforceDefaultQueue` | `""` / `false` | 全局默认 LocalQueue 及是否禁止 `queue-name=none` 跳过 |

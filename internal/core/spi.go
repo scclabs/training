@@ -25,6 +25,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
@@ -85,6 +86,31 @@ type SuspectedNodeEvent struct {
 type FlavorResolver interface {
 	Resolve(ctx context.Context, ref string) (ComputeFlavor, error)
 	SetupWatch(mgr ctrl.Manager, b *builder.Builder, mapFn handler.MapFunc) *builder.Builder
+}
+
+// NamespaceDefaults carries optional namespace-scoped scheduling defaults
+// supplied by an external tenancy adapter without coupling the kernel to any
+// third-party CRD.
+type NamespaceDefaults struct {
+	// DefaultFlavorRef names the fallback compute flavor when a TrainTask omits
+	// spec.instanceTypeRef (or a role omits role.instanceTypeRef).
+	DefaultFlavorRef string
+	// QueuePriorityManaged reports that the namespace's tenancy admission layer
+	// assigns and enforces Kueue WorkloadPriorityClass per queue, so the kernel
+	// should omit default SpotPriorityClass/GuaranteedPriorityClass injection.
+	QueuePriorityManaged bool
+}
+
+// NamespaceDefaultsResolver is an optional extension of FlavorResolver that
+// supplies namespace-scoped flavor and queue-priority defaults and watches
+// tenant configuration updates.
+type NamespaceDefaultsResolver interface {
+	ResolveNamespaceDefaults(ctx context.Context, namespace string, labels map[string]string) (NamespaceDefaults, error)
+	SetupNamespaceDefaultsWatch(
+		mgr ctrl.Manager,
+		b *builder.Builder,
+		mapNamespaceFn func(ctx context.Context, namespace string) []reconcile.Request,
+	) *builder.Builder
 }
 
 // ModelMountResolver optionally resolves spec.modelMounts from an external model

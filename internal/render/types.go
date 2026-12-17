@@ -120,8 +120,12 @@ const (
 	// QueueNameLabel is the label Kueue reads to place a workload in a LocalQueue.
 	QueueNameLabel = validation.QueueNameLabel
 
-	// KueueWorkloadPriorityClassLabel selects a Kueue WorkloadPriorityClass.
-	KueueWorkloadPriorityClassLabel = "kueue.x-k8s.io/workload-priority-class"
+	// KueueWorkloadPriorityClassLabel is the standard Kueue label selecting a WorkloadPriorityClass.
+	KueueWorkloadPriorityClassLabel = "kueue.x-k8s.io/priority-class"
+
+	// LegacyKueueWorkloadPriorityClassLabel is recognized when supplied by users on a TrainTask
+	// so operator default priority classes do not overwrite explicit legacy settings.
+	LegacyKueueWorkloadPriorityClassLabel = "kueue.x-k8s.io/workload-priority-class"
 
 	// NoQueue opts a single task out of Kueue queueing even when --default-queue-name is configured.
 	NoQueue = validation.NoQueue
@@ -165,6 +169,7 @@ type Options struct {
 	SpotTolerationKeys            []string
 	SpotPriorityClass             string
 	GuaranteedPriorityClass       string
+	SkipDefaultPriorityClass      bool
 	SharedMemoryRatio             float64
 	ServiceAccountName            string
 	AllowCustomServiceAccount     bool

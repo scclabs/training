@@ -18,6 +18,9 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -45,6 +48,8 @@ const (
 
 	kindTrainJob = "TrainJob"
 	kindJobSet   = "JobSet"
+
+	runtimeSpecHashAnnotation = "training.scclabs.dev/runtime-hash"
 )
 
 // ValidateExecutionBackend ensures the configured execution backend name is supported.
@@ -214,6 +219,12 @@ func (b trainerBackend) CreateRound(
 	if err := controllerutil.SetControllerReference(task, rt, b.r.Scheme); err != nil {
 		return roundHandle{}, err
 	}
+	desiredHash := runtimeSpecHash(rt)
+	if rt.Annotations == nil {
+		rt.Annotations = map[string]string{}
+	}
+	rt.Annotations[runtimeSpecHashAnnotation] = desiredHash
+
 	if err := b.r.Create(ctx, rt); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			return roundHandle{}, fmt.Errorf("create training runtime: %w", err)
@@ -225,6 +236,14 @@ func (b trainerBackend) CreateRound(
 		if !metav1.IsControlledBy(&existing, task) {
 			return roundHandle{}, fmt.Errorf("training runtime %s already exists and is not owned by TrainTask %s",
 				rt.Name, task.Name)
+		}
+		if existing.Annotations[runtimeSpecHashAnnotation] != desiredHash {
+			if delErr := b.r.Delete(ctx, &existing); delErr != nil && !apierrors.IsNotFound(delErr) {
+				return roundHandle{}, fmt.Errorf("delete stale training runtime: %w", delErr)
+			}
+			if createErr := b.r.Create(ctx, rt); createErr != nil {
+				return roundHandle{}, fmt.Errorf("recreate training runtime: %w", createErr)
+			}
 		}
 	}
 
@@ -466,6 +485,26 @@ func (b jobSetBackend) ResolveJobSetUID(
 
 func (b jobSetBackend) RegisterWatches(bld *builder.Builder) *builder.Builder {
 	return bld.Owns(&jobsetv1alpha2.JobSet{}, builder.WithPredicates(jobSetEventPredicate()))
+}
+
+func isAdmissionRejection(err error) bool {
+	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) ||
+		apierrors.IsBadRequest(err) || apierrors.IsUnauthorized(err)
+}
+
+func runtimeSpecHash(rt *trainerv1alpha1.TrainingRuntime) string {
+	payload, err := json.Marshal(struct {
+		Labels map[string]string                   `json:"labels,omitempty"`
+		Spec   trainerv1alpha1.TrainingRuntimeSpec `json:"spec"`
+	}{
+		Labels: rt.Labels,
+		Spec:   rt.Spec,
+	})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:8])
 }
 
 func jobSetSpecUsesHostNetwork(spec *jobsetv1alpha2.JobSetSpec) bool {

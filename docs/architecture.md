@@ -22,7 +22,7 @@ Operator 为每一轮运行渲染独立的 `TrainingRuntime`（不复用外部�
 | 能力 | 实现机制 |
 | --- | --- |
 | 多角色异构与多框架 | 支持 `spec.roles[]`、`spec.framework`（`PyTorch`/`Ray`/`MPI`/`Plain`）与 `spec.completionPolicy`（`All`/`Leader`），自动注入 `ROLE_NAME`/`ROLE_INDEX`/`LEADER_ADDR`/`RAY_HEAD_ADDR`/`MPI_HOSTLIST` 与各角色 `*_HOST`/`*_REPLICAS`，按角色独立配置 `PodAntiAffinity` 打散 |
-| 排队与拓扑感知调度 | `TrainJob` 打 `kueue.x-k8s.io/queue-name` 并以 `spec.suspend: true` 创建；支持 `spec.topology`（Kueue TAS 注解，无队列降级为 `podAffinity`）与精确事件驱动排队超时（`queueTimeoutSeconds`，无轮询风暴） |
+| 排队与拓扑感知调度 | `TrainJob` 打 `kueue.x-k8s.io/queue-name` 与标准 `kueue.x-k8s.io/priority-class`（在 Workspace 队列托管命名空间自动交由 Workspace Webhook 注入）并以 `spec.suspend: true` 创建；支持 `spec.topology`（Kueue TAS 注解，无队列降级为 `podAffinity`）、确定性准入拒绝透出至 `Queued(AdmissionRejected)` 与精确事件驱动排队超时（`queueTimeoutSeconds`，无轮询风暴） |
 | 弹性伸缩与 Spot 分层 | `spec.elastic`（`minWorkers..maxWorkers`）注入 `RDZV_BACKEND=c10d`，遇 `NodeFailure`/`PreflightFailed`/`Preempted` 自动降级缩容至 `>= minWorkers`；`spec.capacityType`（`Guaranteed`/`Spot`）映射 Kueue 优先级与 Spot 容忍并在 `RunSegment` 记录算力档位 |
 | 三本独立容错预算 | `maxRestarts`（默认 10，用户退出/启动失败/僵死）、`maxPreemptions`（默认 40，抢占/驱逐）、`maxNodeFailures`（默认 20，节点失健/预检失败/人工摘除）互不侵占，均支持 ±20% 随机抖动指数退避防惊群雪崩 |
 | 启动前预检（`preflightCheck`） | 注入 `training-preflight` initContainer 验证存储读写、GPU 可见数、RDMA 设备与自定义探针（POSIX 单引号转义、内置探针不继承 Secret `envFrom`）；失败归因 `PreflightFailed`（计入 `maxNodeFailures`、排除节点并可选上报 `NodeReport`） |
@@ -30,7 +30,7 @@ Operator 为每一轮运行渲染独立的 `TrainingRuntime`（不复用外部�
 | 异步批量硬件空转与僵死检测 | 后台 `TelemetryProber` 异步执行日志静默探测与单次批量 HTTP POST PromQL 查询（默认 `DCGM_FI_DEV_GPU_UTIL`，可通过 `--gpu-util-metric` 适配 AMD ROCm / Ascend NPU，CA/BearerToken 支持轮换热重载，不阻塞 Reconcile 热路径），支持 `Warn` / `Restart` / `Fail` 与 GPU 恢复自动清除 `GPUUtilizationLow` |
 | 节点故障隔离与异构灰故障上报 | `status.excludedNodes`（用户与自动独立池）+ 声明式 `spec.excludedNodes`；监听 `Node` 失健边沿；最先失败容器命中上下文精确匹配的 NVIDIA/AMD/Ascend 灰故障特征时自动排除节点并（开启适配器时）强制脱敏提交 `Suspected` `NodeReport` |
 | 端口暴露与原生 Sidecar | `spec.ports[]` / `role.ports[]` / `sidecars[].ports[]` 标记 `expose: true` 时创建指向 Rank-0 的 ClusterIP Service 并回写 `status.endpoints[]`（终态自动回收 Service/NetworkPolicy）；`sidecars[]` 渲染为 K8s 1.28+ 原生 Sidecar（`restartPolicy=Always` initContainer），主容器退出自动回收 |
-| 可选 SPI 外部适配器 | 核心零耦合外部项目；按需通过 `internal/adapters/*` 启用 `InstanceType`（只读展开与单轨 RDMA）、`ModelCache`（就绪后只读挂载）与 `NodeReport`（脱敏上报）；`datasetMounts` 支持管理员显式配置的 CSI 驱动（`--dataset-csi-driver`）或标准 PVC |
+| 可选 SPI 外部适配器 | 核心零耦合外部项目；按需通过 `internal/adapters/*` 启用 `InstanceType` / `Workspace`（只读展开显式与命名空间默认 `defaultInstanceType`、队列托管优先级协同与单轨 RDMA）、`ModelCache`（就绪后只读挂载）与 `NodeReport`（脱敏上报）；`datasetMounts` 支持管理员显式配置的 CSI 驱动（`--dataset-csi-driver`）或标准 PVC |
 | 声明式生命周期与高扩展纯内核 | 统一通过 `spec.suspend`、`spec.resumeToken`、`spec.runID`、`spec.excludedNodes`、`spec.debug.release` 驱动；采用 `Status().Patch` 乐观锁增量补丁、精确整数 `O(1)` `MetricsStore`、受管缓存裁剪与全栈分片，聚焦 CRD `status.segments[]`、Events 与鉴权 Prometheus 指标（`:8443`） |
 
 ## 状态机与阶段流转

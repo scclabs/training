@@ -32,7 +32,9 @@ import (
 	trainerv1alpha1 "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 const (
@@ -90,17 +92,21 @@ func (r *TrainTaskReconciler) reconcile(
 		return ctrl.Result{}, nil
 	}
 
-	effective, flavor, roleFlavors, err := r.resolveFlavor(ctx, task)
+	flavorRes, err := r.resolveFlavor(ctx, task)
 	if err != nil {
 		r.markFlavorFailed(task, err)
+		if flavorRes.usedDefaultFlavor {
+			return ctrl.Result{RequeueAfter: defaultFlavorRetryInterval}, nil
+		}
 		return ctrl.Result{}, nil
 	}
+	effective := flavorRes.effective
 	if !r.resolveModelMounts(ctx, task, effective) {
 		return ctrl.Result{}, nil
 	}
 
-	round.Flavor = flavor
-	round.RoleFlavors = roleFlavors
+	round.Flavor = flavorRes.topFlavor
+	round.RoleFlavors = flavorRes.roleFlavors
 	round.ExcludedNodes = task.Status.ExcludedNodes
 	task.Status.Round = round.Round
 	task.Status.RunID = task.Spec.RunID
@@ -149,7 +155,7 @@ func (r *TrainTaskReconciler) reconcile(
 				fmt.Sprintf("round %d name still held by leftover objects", round.Round))
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
-		return r.startOrQueue(ctx, task, effective, round, now, delta)
+		return r.startOrQueue(ctx, task, effective, round, flavorRes.namespaceDefaults, now, delta)
 	}
 
 	if !h.controlledByTask {
@@ -176,6 +182,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 	ctx context.Context,
 	task, effective *trainingv1alpha1.TrainTask,
 	round render.Round,
+	nsDefaults core.NamespaceDefaults,
 	now time.Time,
 	delta *roundMetricDelta,
 ) (ctrl.Result, error) {
@@ -186,8 +193,11 @@ func (r *TrainTaskReconciler) startOrQueue(
 		return r.maybeCleanupTTL(task, now, delta), nil
 	}
 
-	h, err := r.startRound(ctx, task, effective, round, delta)
+	h, err := r.startRound(ctx, task, effective, round, nsDefaults, delta)
 	if err != nil {
+		if isAdmissionRejection(err) {
+			return r.recordAdmissionRejection(ctx, task, round, now, err, delta), nil
+		}
 		return ctrl.Result{}, err
 	}
 	task.Status.StartedRound = round.Round
@@ -210,13 +220,53 @@ func (r *TrainTaskReconciler) startOrQueue(
 	return queueRequeueResult(task, now), nil
 }
 
+func (r *TrainTaskReconciler) recordAdmissionRejection(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	round render.Round,
+	now time.Time,
+	err error,
+	delta *roundMetricDelta,
+) ctrl.Result {
+	msg := truncateAdmissionMessage(naming.RedactSecrets(err.Error()))
+	prev := meta.FindStatusCondition(task.Status.Conditions, ConditionQueued)
+	changed := prev == nil || prev.Status != metav1.ConditionFalse ||
+		prev.Reason != ConditionReasonAdmissionRejected || prev.Message != msg
+
+	task.Status.Phase = trainingv1alpha1.PhaseQueued
+	task.Status.Message = "Admission rejected: " + msg
+	r.setCondition(task, ConditionQueued, metav1.ConditionFalse, ConditionReasonAdmissionRejected, msg)
+	if changed {
+		delta.deferEvent(corev1.EventTypeWarning, ConditionReasonAdmissionRejected, msg)
+	}
+	log.FromContext(ctx).Info("TrainTask round rejected by admission",
+		"trainTask", task.Name, "round", round.Round, "error", msg)
+
+	requeue := admissionRetryInterval
+	if qRes := queueRequeueResult(task, now); qRes.RequeueAfter > 0 && qRes.RequeueAfter < requeue {
+		requeue = qRes.RequeueAfter
+	}
+	return ctrl.Result{RequeueAfter: requeue}
+}
+
+func truncateAdmissionMessage(msg string) string {
+	if len(msg) <= maxAdmissionMessageBytes {
+		return msg
+	}
+	return msg[:maxAdmissionMessageBytes-3] + "..."
+}
+
 func (r *TrainTaskReconciler) startRound(
 	ctx context.Context,
 	task, effective *trainingv1alpha1.TrainTask,
 	round render.Round,
+	nsDefaults core.NamespaceDefaults,
 	delta *roundMetricDelta,
 ) (roundHandle, error) {
 	opts := r.Options
+	if nsDefaults.QueuePriorityManaged {
+		opts.SkipDefaultPriorityClass = true
+	}
 	if err := r.ensureTaskNetworkPolicy(ctx, task, opts); err != nil {
 		return roundHandle{}, err
 	}

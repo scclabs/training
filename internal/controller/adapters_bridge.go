@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/pkg/naming"
 	"github.com/scclabs/training/pkg/validation"
@@ -62,57 +63,96 @@ func ExtractInstanceTypeRef(rawObj client.Object) []string {
 	return refs
 }
 
-func taskUsesAnyFlavorOrModel(task *trainingv1alpha1.TrainTask) (hasFlavor, hasModel bool) {
-	if strings.TrimSpace(task.Spec.InstanceTypeRef) != "" {
-		hasFlavor = true
-	} else {
-		for i := range task.Spec.Roles {
-			if strings.TrimSpace(task.Spec.Roles[i].InstanceTypeRef) != "" {
-				hasFlavor = true
-				break
-			}
-		}
-	}
-	hasModel = len(task.Spec.ModelMounts) > 0
-	return hasFlavor, hasModel
+type flavorResolution struct {
+	effective         *trainingv1alpha1.TrainTask
+	topFlavor         *render.FlavorShape
+	roleFlavors       map[string]*render.FlavorShape
+	namespaceDefaults core.NamespaceDefaults
+	usedDefaultFlavor bool
 }
 
-// resolveFlavor resolves spec.instanceTypeRef (and per-role instanceTypeRefs) via
-// the optional FlavorResolver SPI without mutating task.Spec. When no flavor or
-// model mount is configured, it avoids allocating a DeepCopy on the hot path.
+func anyRoleHasFlavor(roles []trainingv1alpha1.RoleSpec) bool {
+	for i := range roles {
+		if strings.TrimSpace(roles[i].InstanceTypeRef) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func anyRoleMissingFlavor(roles []trainingv1alpha1.RoleSpec) bool {
+	for i := range roles {
+		if strings.TrimSpace(roles[i].InstanceTypeRef) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveFlavor resolves spec.instanceTypeRef (falling back to namespace defaults
+// when the optional adapter provides them) and per-role instanceTypeRefs without
+// mutating task.Spec. When no flavor or model mount is configured, it avoids
+// allocating a DeepCopy on the hot path.
 func (r *TrainTaskReconciler) resolveFlavor(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
-) (*trainingv1alpha1.TrainTask, *render.FlavorShape, map[string]*render.FlavorShape, error) {
-	hasFlavor, hasModel := taskUsesAnyFlavorOrModel(task)
-	if !hasFlavor {
+) (flavorResolution, error) {
+	var nsDefaults core.NamespaceDefaults
+	if r.FlavorResolver != nil {
+		if ndr, ok := r.FlavorResolver.(core.NamespaceDefaultsResolver); ok {
+			var err error
+			nsDefaults, err = ndr.ResolveNamespaceDefaults(ctx, task.Namespace, task.Labels)
+			if err != nil {
+				return flavorResolution{}, err
+			}
+		}
+	}
+
+	ref := strings.TrimSpace(task.Spec.InstanceTypeRef)
+	usedDefault := false
+	if ref == "" && nsDefaults.DefaultFlavorRef != "" &&
+		(len(task.Spec.Roles) == 0 || anyRoleMissingFlavor(task.Spec.Roles)) {
+		ref = nsDefaults.DefaultFlavorRef
+		usedDefault = true
+	}
+
+	hasRoleRef := anyRoleHasFlavor(task.Spec.Roles)
+	if ref == "" && !hasRoleRef {
 		task.Status.InstanceType = ""
 		task.Status.Resources = task.Spec.Resources.DeepCopy()
 		task.Status.GPUType = task.Spec.GPUType
 		meta.RemoveStatusCondition(&task.Status.Conditions, ConditionInstanceTypeReady)
-		if !hasModel {
-			return task, nil, nil, nil
+		eff := task
+		if len(task.Spec.ModelMounts) > 0 {
+			eff = task.DeepCopy()
 		}
-		return task.DeepCopy(), nil, nil, nil
+		return flavorResolution{
+			effective:         eff,
+			namespaceDefaults: nsDefaults,
+		}, nil
 	}
 	if r.FlavorResolver == nil {
-		return nil, nil, nil, fmt.Errorf("flavor integration is disabled by operator configuration")
+		return flavorResolution{}, fmt.Errorf("flavor integration is disabled by operator configuration")
 	}
 
-	ref := strings.TrimSpace(task.Spec.InstanceTypeRef)
-	var topFlavor *render.FlavorShape
-	effective := task.DeepCopy()
+	res := flavorResolution{
+		effective:         task.DeepCopy(),
+		namespaceDefaults: nsDefaults,
+		usedDefaultFlavor: usedDefault,
+	}
 
 	if ref != "" {
 		shape, err := r.FlavorResolver.Resolve(ctx, ref)
 		if err != nil {
-			return nil, nil, nil, err
+			return res, err
 		}
-		if err := render.ValidateFlavorRDMA(task, &shape); err != nil {
-			return nil, nil, nil, err
+		effective := render.ApplyFlavorShape(task, shape)
+		effective.Spec.InstanceTypeRef = ref
+		if err := render.ValidateFlavorRDMA(effective, &shape); err != nil {
+			return res, err
 		}
-		effective = render.ApplyFlavorShape(task, shape)
-		topFlavor = &shape
+		res.effective = effective
+		res.topFlavor = &shape
 		task.Status.InstanceType = ref
 		task.Status.Resources = effective.Spec.Resources.DeepCopy()
 		task.Status.GPUType = effective.Spec.GPUType
@@ -122,19 +162,50 @@ func (r *TrainTaskReconciler) resolveFlavor(
 		task.Status.GPUType = task.Spec.GPUType
 	}
 
+	roleFlavors, err := r.resolveRoleFlavors(ctx, task, res.effective, ref, res.topFlavor, usedDefault)
+	if err != nil {
+		return res, err
+	}
+	res.roleFlavors = roleFlavors
+
+	msg := "InstanceType " + ref + " applied"
+	if usedDefault {
+		msg = "default InstanceType " + ref + " applied"
+	} else if ref == "" {
+		msg = "role InstanceTypes applied"
+	}
+	r.setCondition(task, ConditionInstanceTypeReady, metav1.ConditionTrue, "InstanceTypeResolved", msg)
+	return res, nil
+}
+
+func (r *TrainTaskReconciler) resolveRoleFlavors(
+	ctx context.Context,
+	task, effective *trainingv1alpha1.TrainTask,
+	topRef string,
+	topFlavor *render.FlavorShape,
+	usedDefault bool,
+) (map[string]*render.FlavorShape, error) {
 	var roleFlavors map[string]*render.FlavorShape
 	for i := range effective.Spec.Roles {
 		role := &effective.Spec.Roles[i]
-		roleRef := strings.TrimSpace(role.InstanceTypeRef)
-		if roleRef == "" {
+		roleRef := strings.TrimSpace(task.Spec.Roles[i].InstanceTypeRef)
+		var shape render.FlavorShape
+		switch {
+		case roleRef != "":
+			var err error
+			shape, err = r.FlavorResolver.Resolve(ctx, roleRef)
+			if err != nil {
+				return nil, err
+			}
+		case usedDefault && topFlavor != nil:
+			roleRef = topRef
+			shape = *topFlavor
+			role.InstanceTypeRef = roleRef
+		default:
 			continue
 		}
-		shape, err := r.FlavorResolver.Resolve(ctx, roleRef)
-		if err != nil {
-			return nil, nil, nil, err
-		}
 		if err := render.ValidateRoleFlavorRDMA(role.Name, roleRef, role.RDMA, &shape); err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
 		render.ApplyFlavorToRole(role, shape)
 		if roleFlavors == nil {
@@ -143,13 +214,7 @@ func (r *TrainTaskReconciler) resolveFlavor(
 		shapeCopy := shape
 		roleFlavors[role.Name] = &shapeCopy
 	}
-
-	msg := "InstanceType " + ref + " applied"
-	if ref == "" {
-		msg = "role InstanceTypes applied"
-	}
-	r.setCondition(task, ConditionInstanceTypeReady, metav1.ConditionTrue, "InstanceTypeResolved", msg)
-	return effective, topFlavor, roleFlavors, nil
+	return roleFlavors, nil
 }
 
 func (r *TrainTaskReconciler) markFlavorFailed(task *trainingv1alpha1.TrainTask, err error) {

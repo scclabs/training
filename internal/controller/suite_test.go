@@ -55,6 +55,8 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	s.AddKnownTypeWithName(workspace.InstanceTypeGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(
 		workspace.InstanceTypeGVK.GroupVersion().WithKind("InstanceTypeList"), &unstructured.UnstructuredList{})
+	s.AddKnownTypeWithName(workspace.WorkspaceGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(workspace.WorkspaceListGVK, &unstructured.UnstructuredList{})
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
 	s.AddKnownTypeWithName(modelhub.ModelCacheGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(modelhub.ModelCacheGVK.GroupVersion().WithKind("ModelCacheList"), &unstructured.UnstructuredList{})
