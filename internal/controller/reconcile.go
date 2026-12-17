@@ -68,16 +68,20 @@ const (
 	// ConditionModelMountsReady reports whether spec.modelMounts resolved.
 	ConditionModelMountsReady = "ModelMountsReady"
 
-	// ConditionReasonAdmitted / NotAdmitted qualify ConditionQueued.
-	ConditionReasonAdmitted    = "Admitted"
-	ConditionReasonNotAdmitted = "NotAdmitted"
+	// ConditionReasonAdmitted / NotAdmitted / AdmissionRejected qualify ConditionQueued.
+	ConditionReasonAdmitted          = "Admitted"
+	ConditionReasonNotAdmitted       = "NotAdmitted"
+	ConditionReasonAdmissionRejected = "AdmissionRejected"
 
 	taskLabel  = render.TaskLabel
 	roundLabel = render.RoundLabel
 
-	startupTimeout       = 15 * time.Minute
-	nodeUnknownGrace     = time.Minute
-	maxAutoExcludedNodes = 16
+	startupTimeout             = 15 * time.Minute
+	nodeUnknownGrace           = time.Minute
+	admissionRetryInterval     = 30 * time.Second
+	defaultFlavorRetryInterval = 15 * time.Second
+	maxAdmissionMessageBytes   = 1024
+	maxAutoExcludedNodes       = 16
 )
 
 // TrainTaskReconciler reconciles a TrainTask object using zero-external-coupling
@@ -441,6 +445,9 @@ func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.FlavorResolver != nil {
 		b = r.FlavorResolver.SetupWatch(mgr, b, r.tasksForFlavor)
+		if ndr, ok := r.FlavorResolver.(core.NamespaceDefaultsResolver); ok {
+			b = ndr.SetupNamespaceDefaultsWatch(mgr, b, r.listActiveTasksInNamespace)
+		}
 	}
 	if r.ModelMountResolver != nil {
 		b = r.ModelMountResolver.SetupWatch(mgr, b, r.tasksForModelCache)

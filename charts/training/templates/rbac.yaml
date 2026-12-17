@@ -141,6 +141,7 @@ rules:
     - workspace.scclabs.dev
     resources:
     - instancetypes
+    - workspaces
     verbs:
     - get
     - list

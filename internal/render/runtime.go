@@ -379,7 +379,11 @@ func applyQueueMetadata(
 	if queue := QueueName(task, opts); queue != "" {
 		labels[QueueNameLabel] = queue
 		setSuspend(true)
-		if _, hasPC := labels[KueueWorkloadPriorityClassLabel]; !hasPC && annotations[KueueWorkloadPriorityClassLabel] == "" {
+		hasPC := labels[KueueWorkloadPriorityClassLabel] != "" ||
+			labels[LegacyKueueWorkloadPriorityClassLabel] != "" ||
+			annotations[KueueWorkloadPriorityClassLabel] != "" ||
+			annotations[LegacyKueueWorkloadPriorityClassLabel] != ""
+		if !opts.SkipDefaultPriorityClass && !hasPC {
 			switch task.Spec.EffectiveCapacityType() {
 			case trainingv1alpha1.CapacitySpot:
 				if opts.SpotPriorityClass != "" {

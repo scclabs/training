@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -33,23 +34,49 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/scclabs/training/internal/core"
 )
 
+const (
+	// InstanceTypeLabel is the workspace workload label carrying an explicit InstanceType override.
+	InstanceTypeLabel = "workspace.scclabs.dev/instance-type"
+
+	workspaceGroup   = "workspace.scclabs.dev"
+	workspaceVersion = "v1alpha1"
+)
+
 // InstanceTypeGVK identifies the cluster-scoped workspace flavor resource.
 var InstanceTypeGVK = schema.GroupVersionKind{
-	Group: "workspace.scclabs.dev", Version: "v1alpha1", Kind: "InstanceType",
+	Group: workspaceGroup, Version: workspaceVersion, Kind: "InstanceType",
 }
 
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch
+// WorkspaceGVK identifies the cluster-scoped workspace tenant resource.
+var WorkspaceGVK = schema.GroupVersionKind{
+	Group: workspaceGroup, Version: workspaceVersion, Kind: "Workspace",
+}
 
-// Resolver reads cluster-scoped workspace.scclabs.dev/v1alpha1 InstanceType objects.
+// WorkspaceListGVK identifies the list kind for cluster-scoped Workspace resources.
+var WorkspaceListGVK = schema.GroupVersionKind{
+	Group: workspaceGroup, Version: workspaceVersion, Kind: "WorkspaceList",
+}
+
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes;workspaces,verbs=get;list;watch
+
+// Resolver reads cluster-scoped workspace.scclabs.dev/v1alpha1 InstanceType and
+// Workspace objects without mutating user specs.
 type Resolver struct {
 	Client client.Reader
 }
+
+var (
+	_ core.FlavorResolver            = (*Resolver)(nil)
+	_ core.NamespaceDefaultsResolver = (*Resolver)(nil)
+)
 
 // Resolve fetches and parses the named InstanceType into a core.ComputeFlavor.
 func (r *Resolver) Resolve(ctx context.Context, ref string) (core.ComputeFlavor, error) {
@@ -87,6 +114,167 @@ func (r *Resolver) SetupWatch(
 		handler.EnqueueRequestsFromMapFunc(mapFn),
 		builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 	)
+}
+
+// ResolveNamespaceDefaults reads namespace-level Workspace scheduling defaults
+// (defaultInstanceType and queue-priority ownership) and honors an explicit
+// workspace.scclabs.dev/instance-type workload label when present.
+func (r *Resolver) ResolveNamespaceDefaults(
+	ctx context.Context,
+	namespace string,
+	labels map[string]string,
+) (core.NamespaceDefaults, error) {
+	defaults := core.NamespaceDefaults{
+		DefaultFlavorRef: strings.TrimSpace(labels[InstanceTypeLabel]),
+	}
+	ws, err := r.findWorkspaceForNamespace(ctx, namespace)
+	if err != nil {
+		return core.NamespaceDefaults{}, err
+	}
+	if ws != nil {
+		wsDefaults := ParseWorkspaceDefaults(ws)
+		defaults.QueuePriorityManaged = wsDefaults.QueuePriorityManaged
+		if defaults.DefaultFlavorRef == "" {
+			defaults.DefaultFlavorRef = wsDefaults.DefaultFlavorRef
+		}
+	}
+	return defaults, nil
+}
+
+// SetupNamespaceDefaultsWatch attaches an unstructured Workspace watch when the
+// CRD is present, waking active tasks in the managed namespace only when default
+// instance type, managed-queue state, or target namespace changes.
+func (r *Resolver) SetupNamespaceDefaultsWatch(
+	mgr ctrl.Manager,
+	b *builder.Builder,
+	mapNamespaceFn func(ctx context.Context, namespace string) []reconcile.Request,
+) *builder.Builder {
+	if mapNamespaceFn == nil {
+		return b
+	}
+	if _, err := mgr.GetRESTMapper().RESTMapping(WorkspaceGVK.GroupKind()); err != nil {
+		return b
+	}
+	ws := &unstructured.Unstructured{}
+	ws.SetGroupVersionKind(WorkspaceGVK)
+	return b.Watches(
+		ws,
+		handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok {
+				return nil
+			}
+			ns := workspaceTargetNamespace(u)
+			if ns == "" {
+				return nil
+			}
+			return mapNamespaceFn(ctx, ns)
+		}),
+		builder.WithPredicates(workspaceDefaultsPredicate()),
+	)
+}
+
+func (r *Resolver) findWorkspaceForNamespace(ctx context.Context, namespace string) (*unstructured.Unstructured, error) {
+	ns := strings.TrimSpace(namespace)
+	if r == nil || r.Client == nil || ns == "" {
+		return nil, nil
+	}
+	direct := &unstructured.Unstructured{}
+	direct.SetGroupVersionKind(WorkspaceGVK)
+	err := r.Client.Get(ctx, types.NamespacedName{Name: ns}, direct)
+	switch {
+	case err == nil:
+		if workspaceTargetNamespace(direct) == ns {
+			return direct, nil
+		}
+	case isWorkspaceAPIIgnorable(err):
+		return nil, nil
+	case !apierrors.IsNotFound(err):
+		return nil, fmt.Errorf("read Workspace %s: %w", ns, err)
+	}
+
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(WorkspaceListGVK)
+	if err := r.Client.List(ctx, list); err != nil {
+		if isWorkspaceAPIIgnorable(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list Workspaces for namespace %s: %w", ns, err)
+	}
+	for i := range list.Items {
+		item := &list.Items[i]
+		if workspaceTargetNamespace(item) == ns {
+			return item, nil
+		}
+	}
+	return nil, nil
+}
+
+func isWorkspaceAPIIgnorable(err error) bool {
+	return meta.IsNoMatchError(err) || runtime.IsNotRegisteredError(err) || apierrors.IsForbidden(err)
+}
+
+// ParseWorkspaceDefaults extracts scheduling defaults from a workspace.scclabs.dev/v1alpha1 Workspace.
+func ParseWorkspaceDefaults(obj *unstructured.Unstructured) core.NamespaceDefaults {
+	if obj == nil {
+		return core.NamespaceDefaults{}
+	}
+	var out core.NamespaceDefaults
+	compute, found, err := unstructured.NestedMap(obj.Object, "spec", "compute")
+	if err == nil && found && compute != nil {
+		out.QueuePriorityManaged = true
+		if raw, ok := compute["defaultInstanceType"].(string); ok {
+			out.DefaultFlavorRef = strings.TrimSpace(raw)
+		}
+	}
+	if !out.QueuePriorityManaged {
+		if queues, qFound, qErr := unstructured.NestedSlice(obj.Object, "status", "queues"); qErr == nil && qFound && len(queues) > 0 {
+			out.QueuePriorityManaged = true
+		}
+	}
+	return out
+}
+
+func workspaceTargetNamespace(obj *unstructured.Unstructured) string {
+	if obj == nil {
+		return ""
+	}
+	if ns, found, err := unstructured.NestedString(obj.Object, "status", "namespace"); err == nil && found && strings.TrimSpace(ns) != "" {
+		return strings.TrimSpace(ns)
+	}
+	if ns, found, err := unstructured.NestedString(obj.Object, "spec", "namespace"); err == nil && found && strings.TrimSpace(ns) != "" {
+		return strings.TrimSpace(ns)
+	}
+	return strings.TrimSpace(obj.GetName())
+}
+
+func workspaceDefaultsPredicate() predicate.Predicate {
+	extract := func(obj client.Object) (string, core.NamespaceDefaults, bool) {
+		u, ok := obj.(*unstructured.Unstructured)
+		if !ok || u == nil {
+			return "", core.NamespaceDefaults{}, false
+		}
+		return workspaceTargetNamespace(u), ParseWorkspaceDefaults(u), true
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			_, d, ok := extract(e.Object)
+			return ok && (d.DefaultFlavorRef != "" || d.QueuePriorityManaged)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNS, oldD, ok1 := extract(e.ObjectOld)
+			newNS, newD, ok2 := extract(e.ObjectNew)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return oldNS != newNS || oldD != newD
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			_, d, ok := extract(e.Object)
+			return ok && (d.DefaultFlavorRef != "" || d.QueuePriorityManaged)
+		},
+		GenericFunc: func(_ event.GenericEvent) bool { return false },
+	}
 }
 
 type rawInstanceType struct {

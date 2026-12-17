@@ -47,9 +47,10 @@ example-multi-node: ## Regenerate examples/nccl-multi-node.yaml from the embedde
 
 WORKSPACE_REPO ?= ../workspace
 .PHONY: sync-workspace-crd
-sync-workspace-crd: ## Copy the upstream workspace InstanceType CRD into test/contract/testdata/.
+sync-workspace-crd: ## Copy the upstream workspace InstanceType and Workspace CRDs into test/contract/testdata/.
 	mkdir -p test/contract/testdata
 	cp "$(WORKSPACE_REPO)/config/crd/bases/workspace.scclabs.dev_instancetypes.yaml" test/contract/testdata/workspace.scclabs.dev_instancetypes.yaml
+	cp "$(WORKSPACE_REPO)/config/crd/bases/workspace.scclabs.dev_workspaces.yaml" test/contract/testdata/workspace.scclabs.dev_workspaces.yaml
 
 NODEHEALTH_REPO ?= ../nodehealth
 .PHONY: sync-nodehealth-crd

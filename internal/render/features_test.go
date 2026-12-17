@@ -30,6 +30,8 @@ const (
 	testTopologyRack   = "cloud.provider.com/rack"
 	testCheckpointRoot = "/data"
 	testQueueGPU       = "gpu-q"
+	testQueueReserved  = "reserved"
+	testEchoOK         = "echo ok"
 	testRoleHead       = "head"
 	testRoleWorker     = "worker"
 )
@@ -40,7 +42,7 @@ func TestTopologyKueueAndFallback(t *testing.T) {
 		Namespace: "ml",
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureImage,
-			Command: []string{"echo ok"},
+			Command: []string{testEchoOK},
 			Workers: 2,
 			Topology: &trainingv1alpha1.TopologySpec{
 				Required: testTopologyRack,
@@ -352,5 +354,72 @@ func TestPreflightDebugElasticSpotAndDatasetMounts(t *testing.T) {
 	}
 	if !foundCSI || !foundPVC {
 		t.Fatalf("dataset volumes missing: foundCSI=%v foundPVC=%v volumes=%+v", foundCSI, foundPVC, pod.Volumes)
+	}
+}
+
+func TestKueuePriorityClassStandardLabelAndSkipDefault(t *testing.T) {
+	if KueueWorkloadPriorityClassLabel != "kueue.x-k8s.io/priority-class" {
+		t.Fatalf("KueueWorkloadPriorityClassLabel = %q, want standard kueue.x-k8s.io/priority-class",
+			KueueWorkloadPriorityClassLabel)
+	}
+
+	baseTask := func(capType trainingv1alpha1.CapacityType, labels map[string]string) *trainingv1alpha1.TrainTask {
+		tk := &trainingv1alpha1.TrainTask{
+			Spec: trainingv1alpha1.TrainTaskSpec{
+				Image:        testFeatureImage,
+				Command:      []string{testEchoOK},
+				Workers:      1,
+				CapacityType: capType,
+			},
+		}
+		tk.Name = "prio-task"
+		tk.Namespace = "ml"
+		tk.Labels = labels
+		return tk
+	}
+
+	opts := Options{
+		DefaultQueueName:        testQueueGPU,
+		GuaranteedPriorityClass: "ws-ondemand",
+		SpotPriorityClass:       "ws-spot",
+	}
+
+	// Standalone Kueue gets the standard kueue.x-k8s.io/priority-class label.
+	tjGuar := TrainJob(baseTask(trainingv1alpha1.CapacityGuaranteed, nil), Round{RunID: 1, Round: 1}, opts)
+	if tjGuar.Labels[KueueWorkloadPriorityClassLabel] != "ws-ondemand" {
+		t.Fatalf("guaranteed priority label = %+v, want ws-ondemand", tjGuar.Labels)
+	}
+
+	// Managed-queue namespace skips default priority injection to avoid conflicting with per-queue policies.
+	managedOpts := opts
+	managedOpts.SkipDefaultPriorityClass = true
+	tjManaged := TrainJob(baseTask(trainingv1alpha1.CapacityGuaranteed, map[string]string{
+		QueueNameLabel: testQueueReserved,
+	}), Round{RunID: 1, Round: 1}, managedOpts)
+	if _, exists := tjManaged.Labels[KueueWorkloadPriorityClassLabel]; exists {
+		t.Fatalf("SkipDefaultPriorityClass must omit default priority label: %+v", tjManaged.Labels)
+	}
+	jsManaged := JobSet(baseTask(trainingv1alpha1.CapacityGuaranteed, map[string]string{
+		QueueNameLabel: testQueueReserved,
+	}), Round{RunID: 1, Round: 1}, managedOpts)
+	if _, exists := jsManaged.Labels[KueueWorkloadPriorityClassLabel]; exists {
+		t.Fatalf("JobSet SkipDefaultPriorityClass must omit default priority label: %+v", jsManaged.Labels)
+	}
+
+	// Explicit user-supplied priority-class label is always preserved even when SkipDefaultPriorityClass is set.
+	tjExplicit := TrainJob(baseTask(trainingv1alpha1.CapacityGuaranteed, map[string]string{
+		QueueNameLabel:                  testQueueReserved,
+		KueueWorkloadPriorityClassLabel: "ws-reserved",
+	}), Round{RunID: 1, Round: 1}, managedOpts)
+	if tjExplicit.Labels[KueueWorkloadPriorityClassLabel] != "ws-reserved" {
+		t.Fatalf("explicit priority label lost: %+v", tjExplicit.Labels)
+	}
+
+	// Legacy label on user TrainTask suppresses duplicate default injection.
+	tjLegacy := TrainJob(baseTask(trainingv1alpha1.CapacityGuaranteed, map[string]string{
+		LegacyKueueWorkloadPriorityClassLabel: "legacy-prio",
+	}), Round{RunID: 1, Round: 1}, opts)
+	if _, exists := tjLegacy.Labels[KueueWorkloadPriorityClassLabel]; exists {
+		t.Fatalf("legacy priority label should suppress default injection: %+v", tjLegacy.Labels)
 	}
 }

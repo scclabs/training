@@ -428,6 +428,66 @@ func TestWorkspaceInstanceTypeContract(t *testing.T) {
 	}
 }
 
+// TestWorkspaceDefaultFlavorContract verifies that workspace.Resolver reads a real
+// workspace.scclabs.dev/v1alpha1 Workspace object from kube-apiserver, resolves its
+// spec.compute.defaultInstanceType and managed-queue flag, and renders Trainer objects
+// passing the real CRD schema without conflicting Kueue priority labels.
+func TestWorkspaceDefaultFlavorContract(t *testing.T) {
+	ws := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "workspace.scclabs.dev/v1alpha1",
+		"kind":       "Workspace",
+		"metadata":   map[string]any{"name": testNamespace},
+		"spec": map[string]any{
+			"compute": map[string]any{
+				"instanceTypePolicy":  "Strict",
+				"defaultInstanceType": "contract-cpu-16c61g",
+			},
+		},
+	}}
+	if err := k8sClient.Create(ctx(t), ws); err != nil {
+		t.Fatalf("create Workspace: %v", err)
+	}
+
+	resolver := &workspace.Resolver{Client: k8sClient}
+	defaults, err := resolver.ResolveNamespaceDefaults(ctx(t), testNamespace, nil)
+	if err != nil {
+		t.Fatalf("ResolveNamespaceDefaults: %v", err)
+	}
+	if defaults.DefaultFlavorRef != "contract-cpu-16c61g" || !defaults.QueuePriorityManaged {
+		t.Fatalf("defaults = %+v, want contract-cpu-16c61g + QueuePriorityManaged", defaults)
+	}
+
+	shape, err := resolver.Resolve(ctx(t), defaults.DefaultFlavorRef)
+	if err != nil {
+		t.Fatalf("Resolve(%s): %v", defaults.DefaultFlavorRef, err)
+	}
+	tk := renderedTask("ws-default-plain", 1, 0, func(tk *trainingv1alpha1.TrainTask) {
+		tk.Spec.Framework = trainingv1alpha1.FrameworkPlain
+		tk.Labels = map[string]string{render.QueueNameLabel: "reserved"}
+	})
+	eff := render.ApplyFlavorShape(tk, shape)
+	eff.Spec.InstanceTypeRef = defaults.DefaultFlavorRef
+	opts := render.Options{
+		GPULabel:                 "nvidia.com/gpu.product",
+		GPUTolerationKeys:        []string{"nvidia.com/gpu"},
+		SharedMemoryRatio:        0.5,
+		GuaranteedPriorityClass:  "ws-ondemand",
+		SkipDefaultPriorityClass: defaults.QueuePriorityManaged,
+	}
+	round := render.Round{RunID: 1, Round: 1, Flavor: &shape}
+	rt := render.TrainingRuntime(eff, round, opts)
+	if err := k8sClient.Create(ctx(t), rt); err != nil {
+		t.Fatalf("TrainingRuntime rejected: %v", err)
+	}
+	tj := render.TrainJob(eff, round, opts)
+	if err := k8sClient.Create(ctx(t), tj); err != nil {
+		t.Fatalf("TrainJob rejected: %v", err)
+	}
+	if _, exists := tj.Labels[render.KueueWorkloadPriorityClassLabel]; exists {
+		t.Fatalf("managed Workspace TrainJob should not set default priority-class label: %v", tj.Labels)
+	}
+}
+
 // TestTrainTaskCELValidation checks that CRD CEL rules enforce runID
 // monotonicity, frozen worker fields, reserved env names, and envFrom mutual
 // exclusion natively in kube-apiserver without any validating webhook.

@@ -1,0 +1,1332 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: workspaces.workspace.scclabs.dev
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+spec:
+  conversion:
+    strategy: None
+  group: workspace.scclabs.dev
+  names:
+    categories:
+    - workspace
+    kind: Workspace
+    listKind: WorkspaceList
+    plural: workspaces
+    shortNames:
+    - ws
+    singular: workspace
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.displayName
+      name: Display
+      type: string
+    - jsonPath: .status.namespace
+      name: Namespace
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: 'Workspace is a tenant boundary: a labelled namespace with on-demand
+          storage/freeze ResourceQuota,
+
+          network isolation, and Kueue queues.'
+        properties:
+          apiVersion:
+            description: 'APIVersion defines the versioned schema of this representation
+              of an object.
+
+              Servers should convert recognized schemas to the latest internal value,
+              and
+
+              may reject unrecognized values.
+
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources'
+            type: string
+          kind:
+            description: 'Kind is a string value representing the REST resource this
+              object represents.
+
+              Servers may infer this from the endpoint the client submits requests
+              to.
+
+              Cannot be updated.
+
+              In CamelCase.
+
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds'
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of Workspace
+            properties:
+              adoptExistingNamespace:
+                description: 'adoptExistingNamespace explicitly permits adopting a
+                  pre-existing Namespace
+
+                  that does not carry workspace.scclabs.dev/name. Adopted namespaces
+                  preserve
+
+                  their existing default ServiceAccount and PodSecurity labels, and
+                  are always
+
+                  retained when the Workspace is deleted (regardless of deletionPolicy).
+
+                  Immutable once set.'
+                type: boolean
+              compute:
+                description: 'compute optionally configures Kueue three-tier queues:
+                  reserved, ondemand, and spot.
+
+                  Nil disables Kueue queue projection for this workspace.'
+                properties:
+                  allowedPriorityClasses:
+                    description: 'allowedPriorityClasses optionally restricts which
+                      Kubernetes Pod PriorityClasses
+
+                      workloads in this workspace may select (subset of ws-serving,
+                      ws-interactive,
+
+                      ws-batch, ws-spot). Empty (default) allows all four platform
+                      PriorityClasses
+
+                      subject to queue rules (spot always requires ws-spot).'
+                    items:
+                      enum:
+                      - ws-serving
+                      - ws-interactive
+                      - ws-batch
+                      - ws-spot
+                      type: string
+                    maxItems: 4
+                    type: array
+                    x-kubernetes-list-type: set
+                  cohort:
+                    description: 'cohort optionally assigns this workspace''s ClusterQueues
+                      to an intermediate department
+
+                      Kueue Cohort (parented under root-gpu-pool) instead of directly
+                      under root-gpu-pool.'
+                    maxLength: 63
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: cohort must not be the reserved root cohort 'root-gpu-pool'
+                      rule: self != 'root-gpu-pool'
+                  defaultInstanceType:
+                    description: 'defaultInstanceType optionally names a fallback
+                      InstanceType injected when a
+
+                      workload omits workspace.scclabs.dev/instance-type. Empty (default)
+                      requires
+
+                      every workload to declare an InstanceType explicitly when instanceTypePolicy
+                      is Strict.'
+                    maxLength: 63
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  defaultJobTTLSecondsAfterFinished:
+                    description: 'defaultJobTTLSecondsAfterFinished sets the default
+                      batch/v1 Job
+
+                      spec.ttlSecondsAfterFinished injected by the mutating webhook
+                      from the cached
+
+                      Workspace object (minimum 60, maximum 2592000).'
+                    format: int32
+                    maximum: 2592000
+                    minimum: 60
+                    type: integer
+                  defaultQueue:
+                    description: 'defaultQueue selects the LocalQueue automatically
+                      injected onto workloads
+
+                      that omit kueue.x-k8s.io/queue-name ("reserved", "ondemand",
+                      or "spot").
+
+                      Empty inherits platform compute.defaultQueue (if enabled) or
+                      falls back to
+
+                      reserved -> ondemand -> spot.'
+                    enum:
+                    - reserved
+                    - ondemand
+                    - spot
+                    type: string
+                  fairSharingWeight:
+                    description: 'fairSharingWeight optionally sets the Kueue FairSharing
+                      weight for this workspace''s
+
+                      ClusterQueues within its cohort (higher weight receives proportionally
+                      more borrowed quota).'
+                    format: int32
+                    maximum: 10000
+                    minimum: 1
+                    type: integer
+                  instanceTypePolicy:
+                    description: 'instanceTypePolicy controls whether workloads in
+                      this workspace must resolve an
+
+                      InstanceType ("Strict") or may declare native Kubernetes resources
+                      ("Optional").
+
+                      Empty inherits platform config instanceTypes.defaultPolicy (which
+                      defaults to "Optional").'
+                    enum:
+                    - Strict
+                    - Optional
+                    type: string
+                  maxExecutionTime:
+                    description: 'maxExecutionTime optionally sets the fallback default
+                      and upper-bound maximum workload
+
+                      execution time for queues that do not declare their own maxExecutionTime.'
+                    type: string
+                  ondemand:
+                    description: ondemand configures the post-paid full-price elastic
+                      queue ("ondemand").
+                    properties:
+                      borrowLimitByFamily:
+                        additionalProperties:
+                          format: int32
+                          type: integer
+                        description: 'borrowLimitByFamily caps simultaneous borrowed
+                          GPUs per hardware family key (e.g. "h800-rdma": 16).
+
+                          Omitted families default to unlimited borrowing up to cohort
+                          capacity; 0 forbids borrowing.'
+                        type: object
+                        x-kubernetes-validations:
+                        - message: borrowLimitByFamily values must be non-negative
+                          rule: self.all(k, self[k] >= 0)
+                      enabled:
+                        description: 'enabled controls whether the namespace receives
+                          this managed elastic queue.
+
+                          When nil, inherits platform compute defaults (ondemand defaults
+                          to true; spot defaults to false
+
+                          unless ondemand is disabled on a tidal cluster or compute.spotEnabled
+                          is true).'
+                        type: boolean
+                      fairSharingWeight:
+                        description: 'fairSharingWeight optionally overrides the Kueue
+                          FairSharing weight for this elastic queue
+
+                          independently from spec.compute.fairSharingWeight.'
+                        format: int32
+                        maximum: 10000
+                        minimum: 1
+                        type: integer
+                      maxExecutionTime:
+                        description: 'maxExecutionTime optionally sets the default
+                          and upper-bound maximum workload
+
+                          execution time for this elastic queue.'
+                        type: string
+                      queueingStrategy:
+                        description: 'queueingStrategy selects the Kueue ClusterQueue
+                          queueing strategy for this elastic queue
+
+                          ("BestEffortFIFO" or "StrictFIFO"). Empty inherits platform
+                          defaults ("BestEffortFIFO").'
+                        enum:
+                        - BestEffortFIFO
+                        - StrictFIFO
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: elastic queue maxExecutionTime must be a positive duration
+                        of at least 1s
+                      rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                        >= duration(''1s'')'
+                  reserved:
+                    description: reserved configures the pre-paid guaranteed queue
+                      ("reserved").
+                    properties:
+                      enabled:
+                        description: 'enabled controls whether this workspace receives
+                          a managed "reserved" queue.
+
+                          When nil, defaults to true whenever quotas is non-empty,
+                          and false otherwise.'
+                        type: boolean
+                      maxExecutionTime:
+                        description: 'maxExecutionTime optionally sets the default
+                          and upper-bound maximum workload
+
+                          execution time for the reserved queue.'
+                        type: string
+                      queueingStrategy:
+                        description: 'queueingStrategy selects the Kueue ClusterQueue
+                          queueing strategy for the reserved queue
+
+                          ("BestEffortFIFO" or "StrictFIFO"). Empty inherits platform
+                          compute.reservedQueueingStrategy
+
+                          (default "BestEffortFIFO"). Set "StrictFIFO" to prevent
+                          multi-node gang jobs from starvation.'
+                        enum:
+                        - BestEffortFIFO
+                        - StrictFIFO
+                        type: string
+                      quotas:
+                        description: 'quotas declares per-accelerator pre-paid guaranteed
+                          GPUs and optional lending limits.
+
+                          Entries are keyed by (gpuModel, rdma); keep them unique.'
+                        items:
+                          description: 'WorkspaceReservedQuota declares pre-paid guaranteed
+                            GPU capacity for one
+
+                            accelerator family inside the shared compute cohort. Reserved
+                            queues always
+
+                            project borrowingLimit=0 so pre-paid workloads never spill
+                            into post-paid capacity.'
+                          properties:
+                            gpuModel:
+                              description: gpuModel is the normalized accelerator
+                                family slug (e.g. "h800", "5090", "cpu").
+                              maxLength: 63
+                              minLength: 1
+                              type: string
+                            gpus:
+                              description: gpus is the pre-paid nominalQuota protected
+                                from eviction.
+                              format: int32
+                              minimum: 0
+                              type: integer
+                            lendingLimitGPUs:
+                              description: lendingLimitGPUs caps how many idle reserved
+                                GPUs may be lent out (nil = full lending, 0 = exclusive).
+                              format: int32
+                              minimum: 0
+                              type: integer
+                            rdma:
+                              description: rdma distinguishes RDMA-capable fabric
+                                nodes from non-RDMA nodes.
+                              type: boolean
+                          required:
+                          - gpuModel
+                          - gpus
+                          type: object
+                        maxItems: 32
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
+                    x-kubernetes-validations:
+                    - message: reserved.maxExecutionTime must be a positive duration
+                        of at least 1s
+                      rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                        >= duration(''1s'')'
+                    - message: reserved.quotas cannot be configured when reserved.enabled
+                        is false
+                      rule: '!(has(self.enabled) && !self.enabled && has(self.quotas)
+                        && size(self.quotas) > 0)'
+                    - message: reserved.quotas must not contain duplicate (gpuModel,
+                        rdma) entries
+                      rule: '!has(self.quotas) || self.quotas.all(q, self.quotas.exists_one(x,
+                        x.gpuModel.lowerAscii() == q.gpuModel.lowerAscii() && (has(x.rdma)
+                        ? x.rdma : false) == (has(q.rdma) ? q.rdma : false)))'
+                  spot:
+                    description: spot configures the post-paid preemptible opportunistic
+                      queue ("spot").
+                    properties:
+                      borrowLimitByFamily:
+                        additionalProperties:
+                          format: int32
+                          type: integer
+                        description: 'borrowLimitByFamily caps simultaneous borrowed
+                          GPUs per hardware family key (e.g. "h800-rdma": 16).
+
+                          Omitted families default to unlimited borrowing up to cohort
+                          capacity; 0 forbids borrowing.'
+                        type: object
+                        x-kubernetes-validations:
+                        - message: borrowLimitByFamily values must be non-negative
+                          rule: self.all(k, self[k] >= 0)
+                      enabled:
+                        description: 'enabled controls whether the namespace receives
+                          this managed elastic queue.
+
+                          When nil, inherits platform compute defaults (ondemand defaults
+                          to true; spot defaults to false
+
+                          unless ondemand is disabled on a tidal cluster or compute.spotEnabled
+                          is true).'
+                        type: boolean
+                      fairSharingWeight:
+                        description: 'fairSharingWeight optionally overrides the Kueue
+                          FairSharing weight for this elastic queue
+
+                          independently from spec.compute.fairSharingWeight.'
+                        format: int32
+                        maximum: 10000
+                        minimum: 1
+                        type: integer
+                      maxExecutionTime:
+                        description: 'maxExecutionTime optionally sets the default
+                          and upper-bound maximum workload
+
+                          execution time for this elastic queue.'
+                        type: string
+                      queueingStrategy:
+                        description: 'queueingStrategy selects the Kueue ClusterQueue
+                          queueing strategy for this elastic queue
+
+                          ("BestEffortFIFO" or "StrictFIFO"). Empty inherits platform
+                          defaults ("BestEffortFIFO").'
+                        enum:
+                        - BestEffortFIFO
+                        - StrictFIFO
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: elastic queue maxExecutionTime must be a positive duration
+                        of at least 1s
+                      rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                        >= duration(''1s'')'
+                type: object
+                x-kubernetes-validations:
+                - message: at least one of reserved, ondemand, or spot queue must
+                    be enabled
+                  rule: '!(has(self.reserved) && has(self.reserved.enabled) && !self.reserved.enabled
+                    && has(self.ondemand) && has(self.ondemand.enabled) && !self.ondemand.enabled
+                    && has(self.spot) && has(self.spot.enabled) && !self.spot.enabled)'
+                - message: defaultQueue must not select an explicitly disabled queue
+                  rule: '!has(self.defaultQueue) || size(self.defaultQueue) == 0 ||
+                    (self.defaultQueue == ''reserved'' && (!has(self.reserved) ||
+                    !has(self.reserved.enabled) || self.reserved.enabled)) || (self.defaultQueue
+                    == ''ondemand'' && (!has(self.ondemand) || !has(self.ondemand.enabled)
+                    || self.ondemand.enabled)) || (self.defaultQueue == ''spot'' &&
+                    (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))'
+                - message: maxExecutionTime must be a positive duration of at least
+                    1s
+                  rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                    >= duration(''1s'')'
+              deletionPolicy:
+                default: Retain
+                description: deletionPolicy defaults to Retain.
+                enum:
+                - Retain
+                - Delete
+                type: string
+              deletionProtection:
+                description: 'deletionProtection refuses DELETE of this Workspace
+                  while true
+
+                  (enforced by the workspace-deletion-guard admission policy). Defaults
+                  to false.'
+                type: boolean
+              displayName:
+                description: displayName is shown in the UI.
+                type: string
+              enforceSecurityPolicy:
+                description: 'enforceSecurityPolicy controls whether workspace.scclabs.dev/security-policy=enforce
+
+                  is applied to this namespace. Nil defaults to true for managed workspaces
+                  and false for adopted namespaces.'
+                type: boolean
+              expiresAt:
+                description: 'expiresAt optionally sets an expiration timestamp after
+                  which the Workspace
+
+                  is automatically suspended and reports ConditionExpired=True.'
+                format: date-time
+                type: string
+              lifecycle:
+                description: lifecycle configures expiry-time access freeze and post-expiry
+                  retention grace period.
+                properties:
+                  freezeAccessOnExpiry:
+                    description: 'freezeAccessOnExpiry suspends every managed Tier
+                      2 RoleBinding
+
+                      (revoking external kubeconfig access) once spec.expiresAt
+
+                      passes, in addition to suspending the queues. Defaults to false.'
+                    type: boolean
+                  gracePeriodAfterExpiry:
+                    description: 'gracePeriodAfterExpiry keeps the workspace data
+                      untouched after spec.expiresAt while
+
+                      reporting RetentionExpired only once the grace period elapses.
+                      The namespace is never
+
+                      deleted automatically.'
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: lifecycle.gracePeriodAfterExpiry must be a duration of
+                    at least 1h
+                  rule: '!has(self.gracePeriodAfterExpiry) || duration(self.gracePeriodAfterExpiry)
+                    >= duration(''1h'')'
+              namespace:
+                description: 'namespace explicitly selects the target Kubernetes Namespace
+                  name.
+
+                  Empty defaults to platform namespacePrefix + workspace name (1:1
+                  by default).
+
+                  It is immutable: changing it would orphan the previous namespace
+                  and its resources.'
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+              namespaceMetadata:
+                description: 'namespaceMetadata optionally propagates custom labels
+                  and annotations to the
+
+                  Workspace''s managed Kubernetes Namespace.'
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: annotations are custom annotations merged onto the
+                      Workspace's managed Namespace.
+                    maxProperties: 32
+                    type: object
+                  labels:
+                    additionalProperties:
+                      type: string
+                    description: labels are custom labels merged onto the Workspace's
+                      managed Namespace.
+                    maxProperties: 32
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: namespaceMetadata.labels must not use reserved workspace,
+                    pod-security, kubernetes.io, or k8s.io keys
+                  rule: '!has(self.labels) || self.labels.all(k, !k.startsWith(''workspace.scclabs.dev/'')
+                    && !k.contains(''.workspace.scclabs.dev/'') && !k.contains(''kubernetes.io/'')
+                    && !k.contains(''k8s.io/''))'
+                - message: namespaceMetadata.annotations must not use reserved workspace,
+                    pod-security, kubernetes.io, or k8s.io keys
+                  rule: '!has(self.annotations) || self.annotations.all(k, !k.startsWith(''workspace.scclabs.dev/'')
+                    && !k.contains(''.workspace.scclabs.dev/'') && !k.contains(''kubernetes.io/'')
+                    && !k.contains(''k8s.io/''))'
+              network:
+                description: 'network optionally configures isolation, egress, and
+                  gateway access.
+
+                  Nil disables network policy projection for this workspace.'
+                properties:
+                  allowKubeAPIServer:
+                    description: 'allowKubeAPIServer permits workspace pods to reach
+                      the cluster Kubernetes API
+
+                      server (kube-apiserver entity on TCP 443 and 6443) when egressMode
+                      is not DenyAll.
+
+                      Defaults to platform network.defaultAllowKubeAPIServer (false)
+                      when omitted.'
+                    type: boolean
+                  egressAllowCIDRs:
+                    description: egressAllowCIDRs lists outbound IP/CIDR allowlist
+                      entries (applied when egressMode is Allowlist).
+                    items:
+                      type: string
+                    type: array
+                  egressAllowDomains:
+                    description: egressAllowDomains lists outbound DNS/wildcard patterns
+                      (enforced via CiliumNetworkPolicy toFQDNs).
+                    items:
+                      type: string
+                    type: array
+                  egressAllowNamespaces:
+                    description: 'egressAllowNamespaces lists additional Kubernetes
+                      Namespace names this namespace
+
+                      may initiate egress connections to.'
+                    items:
+                      type: string
+                    maxItems: 64
+                    type: array
+                  egressDenyCIDRs:
+                    description: egressDenyCIDRs lists outbound IP/CIDR blocklist
+                      entries (deny always overrides allow).
+                    items:
+                      type: string
+                    type: array
+                  egressMode:
+                    description: 'egressMode controls outbound traffic: AllowAll (default
+                      when unset), Allowlist, or DenyAll.
+
+                      It intentionally carries no OpenAPI default: an API-server default
+                      would be
+
+                      applied before template merging and would silently override
+
+                      WorkspaceTemplate.spec.defaults.network.egressMode. The reconcilers
+                      treat an
+
+                      empty value as AllowAll after merging.'
+                    enum:
+                    - AllowAll
+                    - Allowlist
+                    - DenyAll
+                    type: string
+                  egressProfiles:
+                    description: 'egressProfiles references platform-owned named egress
+                      allowlist groups defined
+
+                      in workspace-platform network.egressProfiles.'
+                    items:
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-type: set
+                  gatewayAccessMode:
+                    description: 'gatewayAccessMode controls whether this workspace
+                      accepts Shared gateways (default when unset)
+
+                      or Dedicated gateways. It intentionally carries no OpenAPI default
+                      so WorkspaceTemplate
+
+                      defaults are not overwritten before template merging.'
+                    enum:
+                    - Shared
+                    - Dedicated
+                    type: string
+                  ingressAllowNamespaces:
+                    description: 'ingressAllowNamespaces lists additional Kubernetes
+                      Namespace names allowed to
+
+                      initiate ingress connections into this namespace when isolateCrossWorkspace
+                      is true.'
+                    items:
+                      type: string
+                    maxItems: 64
+                    type: array
+                  injectProxy:
+                    description: 'injectProxy enables zero-CRD HTTP_PROXY/HTTPS_PROXY/NO_PROXY
+                      injection into Pods
+
+                      when a referenced egressProfile defines an httpProxy endpoint.'
+                    type: boolean
+                  isolateCrossWorkspace:
+                    description: isolateCrossWorkspace blocks east-west traffic between
+                      distinct Workspaces (defaults to true when nil).
+                    type: boolean
+                type: object
+                x-kubernetes-validations:
+                - message: egressAllowCIDRs, egressAllowDomains, and egressProfiles
+                    must be empty when egressMode is DenyAll
+                  rule: (!has(self.egressMode) || self.egressMode != 'DenyAll') ||
+                    ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) ==
+                    0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains)
+                    == 0) && (!has(self.egressProfiles) || size(self.egressProfiles)
+                    == 0))
+                - message: allowKubeAPIServer must not be true when egressMode is
+                    DenyAll
+                  rule: (!has(self.egressMode) || self.egressMode != 'DenyAll') ||
+                    !has(self.allowKubeAPIServer) || !self.allowKubeAPIServer
+                - message: egressAllowNamespaces must not include reserved system
+                    namespaces
+                  rule: '!has(self.egressAllowNamespaces) || self.egressAllowNamespaces.all(ns,
+                    !(ns in [''default'', ''kube-system'', ''kube-public'', ''kube-node-lease'',
+                    ''workspace-system'', ''workspace-accounts'', ''workspace-managers'',
+                    ''kueue-system'', ''cert-manager'', ''cilium-secrets'']) && !ns.startsWith(''kube-''))'
+                - message: ingressAllowNamespaces must not include reserved system
+                    namespaces
+                  rule: '!has(self.ingressAllowNamespaces) || self.ingressAllowNamespaces.all(ns,
+                    !(ns in [''default'', ''kube-system'', ''kube-public'', ''kube-node-lease'',
+                    ''workspace-system'', ''workspace-accounts'', ''workspace-managers'',
+                    ''kueue-system'', ''cert-manager'', ''cilium-secrets'']) && !ns.startsWith(''kube-''))'
+              quota:
+                description: 'quota optionally caps non-Kueue namespace resources
+                  (pods, storage, PVC count, LimitRange).
+
+                  Nil disables quota projection (unless suspend or storagePools requires
+                  a ResourceQuota).'
+                properties:
+                  limitRange:
+                    description: 'limitRange optionally projects a Kubernetes LimitRange
+                      with per-container
+
+                      CPU/memory defaults and upper bounds into the namespace.'
+                    properties:
+                      defaultCPU:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultCPU sets the default container CPU limit
+                          (LimitRange default.cpu).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      defaultMemory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultMemory sets the default container memory
+                          limit (LimitRange default.memory).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      defaultRequestCPU:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultRequestCPU sets the default container
+                          CPU request (LimitRange defaultRequest.cpu).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      defaultRequestMemory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultRequestMemory sets the default container
+                          memory request (LimitRange defaultRequest.memory).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      maxCPU:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: maxCPU caps per-container CPU requests and limits
+                          (LimitRange max.cpu).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      maxMemory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: maxMemory caps per-container memory requests
+                          and limits (LimitRange max.memory).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    type: object
+                    x-kubernetes-validations:
+                    - message: limitRange.defaultCPU must be greater than zero
+                      rule: '!has(self.defaultCPU) || quantity(string(self.defaultCPU)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultMemory must be greater than zero
+                      rule: '!has(self.defaultMemory) || quantity(string(self.defaultMemory)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultRequestCPU must be greater than zero
+                      rule: '!has(self.defaultRequestCPU) || quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultRequestMemory must be greater than
+                        zero
+                      rule: '!has(self.defaultRequestMemory) || quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.maxCPU must be greater than zero
+                      rule: '!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.maxMemory must be greater than zero
+                      rule: '!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultRequestCPU must not exceed limitRange.defaultCPU
+                      rule: '!has(self.defaultRequestCPU) || !has(self.defaultCPU)
+                        || !quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(string(self.defaultCPU)))'
+                    - message: limitRange.defaultRequestMemory must not exceed limitRange.defaultMemory
+                      rule: '!has(self.defaultRequestMemory) || !has(self.defaultMemory)
+                        || !quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(string(self.defaultMemory)))'
+                    - message: limitRange.defaultCPU must not exceed limitRange.maxCPU
+                      rule: '!has(self.defaultCPU) || !has(self.maxCPU) || !quantity(string(self.defaultCPU)).isGreaterThan(quantity(string(self.maxCPU)))'
+                    - message: limitRange.defaultMemory must not exceed limitRange.maxMemory
+                      rule: '!has(self.defaultMemory) || !has(self.maxMemory) || !quantity(string(self.defaultMemory)).isGreaterThan(quantity(string(self.maxMemory)))'
+                    - message: limitRange.defaultRequestCPU must not exceed limitRange.maxCPU
+                      rule: '!has(self.defaultRequestCPU) || !has(self.maxCPU) ||
+                        !quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(string(self.maxCPU)))'
+                    - message: limitRange.defaultRequestMemory must not exceed limitRange.maxMemory
+                      rule: '!has(self.defaultRequestMemory) || !has(self.maxMemory)
+                        || !quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(string(self.maxMemory)))'
+                  maxCPU:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: 'maxCPU optionally caps total CPU requests across
+                      the workspace namespace.
+
+                      Recommended when spec.compute.instanceTypePolicy is Optional
+                      or Kueue is disabled.'
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  maxGPUs:
+                    description: 'maxGPUs optionally caps total GPU requests across
+                      all configured accelerator
+
+                      resources (platform config gpu.resourceNames, defaulting to
+                      nvidia.com/gpu)
+
+                      via native ResourceQuota. Leave nil when Kueue manages GPU quotas;
+                      set 0 to
+
+                      forbid GPU requests or a positive integer to cap them.'
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxMemory:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: 'maxMemory optionally caps total memory requests
+                      across the workspace namespace.
+
+                      Recommended when spec.compute.instanceTypePolicy is Optional
+                      or Kueue is disabled.'
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  maxPods:
+                    description: maxPods caps simultaneously running pods in the workspace
+                      namespace (0 means unlimited).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxStorage:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: maxStorage caps persistent and shared storage combined
+                      (nil means unlimited).
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  storageClasses:
+                    description: storageClasses limits capacity and PVC count per
+                      StorageClass.
+                    items:
+                      description: StorageClassQuota limits storage capacity and PVC
+                        count for one StorageClass.
+                      properties:
+                        storage:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: storage is the total requested capacity for
+                            PVCs using this StorageClass.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        storageClassName:
+                          description: storageClassName is the Kubernetes StorageClass
+                            name.
+                          minLength: 1
+                          type: string
+                        volumes:
+                          description: volumes is the maximum number of PVCs using
+                            this StorageClass.
+                          format: int32
+                          minimum: 0
+                          type: integer
+                      required:
+                      - storageClassName
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - storageClassName
+                    x-kubernetes-list-type: map
+                type: object
+                x-kubernetes-validations:
+                - message: quota.maxCPU must be greater than zero
+                  rule: '!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity(''0''))'
+                - message: quota.maxMemory must be greater than zero
+                  rule: '!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity(''0''))'
+              registry:
+                description: 'registry optionally configures Harbor project lifecycle,
+                  policies, and
+
+                  tenant namespace read-only pull credential provisioning.'
+                properties:
+                  allowAdopt:
+                    description: 'allowAdopt permits binding to an existing unlabeled
+                      Harbor project.
+
+                      Projects owned by another tenant or cluster are never adopted.'
+                    type: boolean
+                  attachToDefaultSA:
+                    description: attachToDefaultSA attaches the managed pull Secret
+                      to ServiceAccount/default (defaults to true).
+                    type: boolean
+                  autoScan:
+                    description: autoScan optionally toggles automatic Harbor vulnerability
+                      scanning on image push.
+                    type: boolean
+                  deletionPolicy:
+                    description: 'deletionPolicy controls Harbor project behavior
+                      on Workspace deletion: Retain (default) | Delete.
+
+                      Delete only removes an empty project owned by this Workspace
+                      namespace.
+
+                      Intentionally carries no OpenAPI default so WorkspaceTemplate
+                      defaults are not
+
+                      overwritten before template merging; unset values default to
+                      Retain in the controller.'
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                  enabled:
+                    description: enabled toggles Harbor project and pull Secret provisioning
+                      for this workspace.
+                    type: boolean
+                  immutableTagPatterns:
+                    description: immutableTagPatterns optionally configures Harbor
+                      immutable tag patterns (e.g. "v*").
+                    items:
+                      type: string
+                    maxItems: 16
+                    type: array
+                  project:
+                    description: 'project optionally overrides the Harbor project
+                      name (defaults to projectPrefix + namespace).
+
+                      Immutable once provisioned.'
+                    maxLength: 255
+                    minLength: 2
+                    pattern: ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: spec.registry.project must not use a reserved Harbor
+                        project name
+                      rule: '!(self in [''library'', ''default'', ''kube-system'',
+                        ''kube-public'', ''kube-node-lease''])'
+                  storageQuota:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: 'storageQuota optionally caps Harbor project storage
+                      usage (e.g. "200Gi").
+
+                      Empty uses the operator default (--harbor-storage-quota-bytes).'
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  tagRetention:
+                    description: tagRetention optionally configures Harbor project
+                      tag retention cleanup rules.
+                    properties:
+                      excludeTagPattern:
+                        description: excludeTagPattern protects matching tags (e.g.
+                          "v*") from retention deletion.
+                        maxLength: 128
+                        type: string
+                      keepDays:
+                        description: keepDays retains tags pushed within the last
+                          N days.
+                        format: int32
+                        maximum: 3650
+                        minimum: 1
+                        type: integer
+                      keepLastCount:
+                        description: keepLastCount retains the most recently pushed
+                          N tags per repository.
+                        format: int32
+                        maximum: 1000
+                        minimum: 1
+                        type: integer
+                      schedule:
+                        description: schedule is the Harbor retention cron schedule
+                          (defaults to "0 0 2 * * *").
+                        maxLength: 64
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: tagRetention must specify at least one of keepLastCount
+                        or keepDays
+                      rule: has(self.keepLastCount) || has(self.keepDays)
+                    - message: tagRetention.schedule must be a 6-field Harbor cron
+                        expression (e.g. '0 0 2 * * *')
+                      rule: '!has(self.schedule) || size(self.schedule) == 0 || self.schedule.matches(''^[0-9A-Za-z*/?,-]+([
+                        ][0-9A-Za-z*/?,-]+){5}$'')'
+                type: object
+                x-kubernetes-validations:
+                - message: spec.registry.storageQuota must be greater than zero
+                  rule: '!has(self.storageQuota) || quantity(string(self.storageQuota)).isGreaterThan(quantity(''0''))'
+              resourcePools:
+                description: 'resourcePools lists physical ResourcePool names this
+                  workspace may explicitly target.
+
+                  When empty, the workspace may access all untainted shared pools
+                  (tainted isolated pools
+
+                  always require explicit listing here).'
+                items:
+                  type: string
+                maxItems: 64
+                type: array
+              storagePools:
+                description: 'storagePools lists Kubernetes StorageClassNames this
+                  workspace is allowed to use
+
+                  (empty allows all StorageClasses).'
+                items:
+                  type: string
+                maxItems: 64
+                type: array
+              suspend:
+                description: 'suspend freezes workloads in the workspace (pods=0 in
+                  ResourceQuota and stopPolicy
+
+                  on dedicated ClusterQueues or shared-queue LocalQueues) without
+                  deleting persistent storage.'
+                type: boolean
+              suspendPolicy:
+                default: Hold
+                description: 'suspendPolicy selects the Kueue ClusterQueue/LocalQueue
+                  stopPolicy when suspend is true:
+
+                  Hold (default, blocks new admissions) or HoldAndDrain (also evicts
+                  running workloads).'
+                enum:
+                - Hold
+                - HoldAndDrain
+                type: string
+              syncSharedResources:
+                description: 'syncSharedResources controls whether platform sharedResources
+                  are mirrored into
+
+                  this namespace. Nil defaults to true for managed workspaces and
+                  false for adopted namespaces.'
+                type: boolean
+              templateRef:
+                description: 'templateRef optionally references a WorkspaceTemplate
+                  whose defaults are merged
+
+                  into this Workspace. Explicit Workspace fields always take precedence.'
+                properties:
+                  name:
+                    description: name is the WorkspaceTemplate name (DNS-1123 subdomain).
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  syncPolicy:
+                    default: Once
+                    description: syncPolicy selects template sync semantics (Once).
+                    enum:
+                    - Once
+                    type: string
+                required:
+                - name
+                type: object
+              trashRetention:
+                description: 'trashRetention is how long deleted volumes are kept
+                  before they are
+
+                  purged, unless a volume sets its own expiry. Defaults to the platform
+                  setting.
+
+                  Deprecated: prefer spec.namespaceMetadata.annotations for external
+                  volume-retention policies;
+
+                  retained in v1alpha1 for backward compatibility.'
+                type: string
+            type: object
+            x-kubernetes-validations:
+            - message: spec.namespace is immutable
+              rule: has(oldSelf.__namespace__) == has(self.__namespace__) && (!has(self.__namespace__)
+                || oldSelf.__namespace__ == self.__namespace__)
+            - message: spec.adoptExistingNamespace is immutable
+              rule: '(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace)
+                == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)'
+            - message: spec.registry cannot be removed and spec.registry.project is
+                immutable once enabled (set enabled=false to disable)
+              rule: '(!has(oldSelf.registry) || !(has(oldSelf.registry.enabled) &&
+                oldSelf.registry.enabled)) ? (!has(oldSelf.registry) || !has(oldSelf.registry.project)
+                || !has(self.registry) || !has(self.registry.project) || oldSelf.registry.project
+                == self.registry.project) : (has(self.registry) && has(oldSelf.registry.project)
+                == has(self.registry.project) && (!has(self.registry.project) || oldSelf.registry.project
+                == self.registry.project))'
+            - message: defaultQueue 'reserved' requires an enabled reserved queue
+                (or a templateRef providing one)
+              rule: 'has(self.templateRef) || !has(self.compute) || !has(self.compute.defaultQueue)
+                || self.compute.defaultQueue != ''reserved'' || (has(self.compute.reserved)
+                && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas)
+                && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))'
+            - message: at least one of reserved, ondemand, or spot queue must be enabled
+              rule: 'has(self.templateRef) || !has(self.compute) || !((!has(self.compute.reserved)
+                || (has(self.compute.reserved.enabled) ? !self.compute.reserved.enabled
+                : (!has(self.compute.reserved.quotas) || size(self.compute.reserved.quotas)
+                == 0))) && has(self.compute.ondemand) && has(self.compute.ondemand.enabled)
+                && !self.compute.ondemand.enabled && has(self.compute.spot) && has(self.compute.spot.enabled)
+                && !self.compute.spot.enabled)'
+            - message: defaultQueue 'reserved' requires an enabled reserved queue
+              rule: '(!has(oldSelf.compute) || (has(self.compute) && oldSelf.compute
+                == self.compute)) || !has(self.compute) || !has(self.compute.defaultQueue)
+                || self.compute.defaultQueue != ''reserved'' || (has(self.compute.reserved)
+                && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas)
+                && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))'
+            - message: at least one of reserved, ondemand, or spot queue must be enabled
+              rule: '(!has(oldSelf.compute) || (has(self.compute) && oldSelf.compute
+                == self.compute)) || !has(self.compute) || !((!has(self.compute.reserved)
+                || (has(self.compute.reserved.enabled) ? !self.compute.reserved.enabled
+                : (!has(self.compute.reserved.quotas) || size(self.compute.reserved.quotas)
+                == 0))) && has(self.compute.ondemand) && has(self.compute.ondemand.enabled)
+                && !self.compute.ondemand.enabled && has(self.compute.spot) && has(self.compute.spot.enabled)
+                && !self.compute.spot.enabled)'
+          status:
+            description: status defines the observed state of Workspace
+            properties:
+              allocatedGPUs:
+                additionalProperties:
+                  format: int32
+                  type: integer
+                description: allocatedGPUs tracks active GPU allocations per hardware
+                  family key.
+                type: object
+              appliedTemplate:
+                description: appliedTemplate records the WorkspaceTemplate merged
+                  into this Workspace.
+                properties:
+                  appliedAt:
+                    description: appliedAt is when the template defaults were merged.
+                    format: date-time
+                    type: string
+                  generation:
+                    description: generation is the WorkspaceTemplate generation that
+                      was merged.
+                    format: int64
+                    type: integer
+                  name:
+                    description: name is the applied WorkspaceTemplate name.
+                    type: string
+                  syncPolicy:
+                    description: syncPolicy is the effective template sync policy
+                      (Once).
+                    type: string
+                required:
+                - name
+                type: object
+              clusterQueue:
+                description: 'clusterQueue is the backing Kueue ClusterQueue for the
+                  workspace''s default queue
+
+                  (e.g. "shared-<cohort>-ondemand" in shared elastic mode, or "<ns>-reserved"/"<ns>-ondemand").'
+                type: string
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: 'lastTransitionTime is the last time the condition
+                        transitioned from one status to another.
+
+                        This should be when the underlying condition changed.  If
+                        that is not known, then using the time when the API field
+                        changed is acceptable.'
+                      format: date-time
+                      type: string
+                    message:
+                      description: 'message is a human readable message indicating
+                        details about the transition.
+
+                        This may be an empty string.'
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: 'observedGeneration represents the .metadata.generation
+                        that the condition was set based upon.
+
+                        For instance, if .metadata.generation is currently 12, but
+                        the .status.conditions[x].observedGeneration is 9, the condition
+                        is out of date
+
+                        with respect to the current state of the instance.'
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: 'reason contains a programmatic identifier indicating
+                        the reason for the condition''s last transition.
+
+                        Producers of specific condition types may define expected
+                        values and meanings for this field,
+
+                        and whether the values are considered a guaranteed API.
+
+                        The value should be a CamelCase string.
+
+                        This field may not be empty.'
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - 'True'
+                      - 'False'
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              localQueue:
+                description: localQueue is the workspace's default LocalQueue name
+                  ("reserved", "ondemand", or "spot").
+                type: string
+              namespace:
+                description: namespace backing the workspace.
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: phase is Pending | Running | Suspended | Failed.
+                type: string
+              queues:
+                description: queues lists all Kueue LocalQueues provisioned for this
+                  workspace.
+                items:
+                  description: QueueStatus reports one Kueue LocalQueue available
+                    inside the workspace namespace.
+                  properties:
+                    clusterQueue:
+                      description: clusterQueue is the backing Kueue ClusterQueue
+                        name.
+                      type: string
+                    name:
+                      description: name is the LocalQueue name inside the workspace
+                        namespace.
+                      type: string
+                    queueClass:
+                      description: queueClass distinguishes "Reserved", "OnDemand",
+                        and "Spot".
+                      type: string
+                    state:
+                      description: state is Open or Suspended as projected from Kueue
+                        stopPolicy.
+                      type: string
+                  required:
+                  - clusterQueue
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              registry:
+                description: registry reports non-sensitive Harbor project connection
+                  details and state.
+                properties:
+                  activeRobotExpiresAt:
+                    description: activeRobotExpiresAt is the expiration timestamp
+                      of the active pull robot.
+                    format: date-time
+                    type: string
+                  activeRobotID:
+                    description: activeRobotID is the authoritative Harbor ID of the
+                      currently active pull robot (controller-only).
+                    format: int64
+                    type: integer
+                  activeRobotName:
+                    description: activeRobotName is the Harbor name of the currently
+                      active pull robot (controller-only).
+                    type: string
+                  activeRobotSlot:
+                    description: activeRobotSlot is the active rotation slot ("a"
+                      or "b").
+                    type: string
+                  consoleURL:
+                    description: consoleURL is the direct Harbor Web UI URL for this
+                      project.
+                    type: string
+                  lastRotatedNonce:
+                    description: lastRotatedNonce records the most recently honored
+                      workspace.scclabs.dev/rotate-registry-at annotation value.
+                    type: string
+                  message:
+                    description: message explains conflict, disabled, pending, or
+                      error states.
+                    type: string
+                  ociPrefix:
+                    description: ociPrefix is the full OCI image prefix for this workspace
+                      (e.g. "harbor.example.com/team-a").
+                    type: string
+                  phase:
+                    description: phase is Pending | Ready | Conflict | Error | Disabled.
+                    enum:
+                    - Pending
+                    - Ready
+                    - Conflict
+                    - Error
+                    - Disabled
+                    type: string
+                  policySpecHash:
+                    description: policySpecHash fingerprints the last successfully
+                      reconciled Harbor project policy spec.
+                    type: string
+                  prevRobotID:
+                    description: prevRobotID is the Harbor ID of the previous pull
+                      robot awaiting retirement after grace period.
+                    format: int64
+                    type: integer
+                  prevRobotName:
+                    description: prevRobotName is the Harbor name of the previous
+                      pull robot awaiting retirement.
+                    type: string
+                  prevRobotRetireAt:
+                    description: prevRobotRetireAt is when the previous pull robot
+                      becomes eligible for deletion.
+                    format: date-time
+                    type: string
+                  project:
+                    description: project is the Harbor project name backing this workspace.
+                    type: string
+                  projectID:
+                    description: projectID is Harbor's numeric project identifier.
+                    format: int64
+                    type: integer
+                  provisionedProject:
+                    description: 'provisionedProject records the immutable Harbor
+                      project name once provisioned,
+
+                      preventing two-step rebinding if spec.registry is temporarily
+                      cleared or disabled.'
+                    type: string
+                  publicOciPrefix:
+                    description: publicOciPrefix is the OCI image prefix for shared
+                      platform public images (e.g. "harbor.example.com/public").
+                    type: string
+                  pullSecret:
+                    description: pullSecret is the read-only pull Secret name provisioned
+                      in the workspace namespace.
+                    type: string
+                  storageQuotaBytes:
+                    description: storageQuotaBytes is the effective Harbor storage
+                      quota in bytes (-1 means unlimited).
+                    format: int64
+                    type: integer
+                  storageUsedBytes:
+                    description: storageUsedBytes is the observed Harbor project storage
+                      usage in bytes, when reported by Harbor.
+                    format: int64
+                    type: integer
+                type: object
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: workspace name must be a DNS label of at most 40 characters
+          rule: self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name)
+            <= 40
+    served: true
+    storage: true
+    subresources:
+      status: {}

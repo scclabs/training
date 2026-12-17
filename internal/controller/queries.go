@@ -153,6 +153,25 @@ func (r *TrainTaskReconciler) listActiveTasksByFlavor(ctx context.Context, flavo
 	return out
 }
 
+func (r *TrainTaskReconciler) listActiveTasksInNamespace(ctx context.Context, namespace string) []reconcile.Request {
+	if namespace == "" {
+		return nil
+	}
+	var list trainingv1alpha1.TrainTaskList
+	if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return nil
+	}
+	out := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		tk := &list.Items[i]
+		if tk.Status.Phase.IsTerminal() || !OwnsShard(tk.Namespace, tk.Name, r.ShardCount, r.ShardID) {
+			continue
+		}
+		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tk)})
+	}
+	return out
+}
+
 func (r *TrainTaskReconciler) listActiveTasksByModelCache(ctx context.Context, namespace, name string) []reconcile.Request {
 	if name == "" {
 		return nil
