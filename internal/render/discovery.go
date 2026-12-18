@@ -193,9 +193,30 @@ func discoveryEnv(spec *trainingv1alpha1.TrainTaskSpec, roleName string, opts Op
 		env = append(env,
 			corev1.EnvVar{Name: "TRAINING_HOSTFILE", Value: runtimeHostfilePath},
 			corev1.EnvVar{Name: "TRAINING_TOPOLOGY_FILE", Value: runtimeTopologyJSONPath},
+			corev1.EnvVar{Name: "OMPI_MCA_orte_default_hostfile", Value: runtimeHostfilePath},
+			corev1.EnvVar{Name: "PRTE_MCA_prte_default_hostfile", Value: runtimeHostfilePath},
+		)
+		switch spec.Hostfile.Format {
+		case trainingv1alpha1.HostfileFormatPlain:
+			env = append(env,
+				corev1.EnvVar{Name: "HYDRA_HOST_FILE", Value: runtimeHostfilePath},
+				corev1.EnvVar{Name: "I_MPI_HYDRA_HOST_FILE", Value: runtimeHostfilePath},
+			)
+		case trainingv1alpha1.HostfileFormatBoth:
+			env = append(env,
+				corev1.EnvVar{Name: "HYDRA_HOST_FILE", Value: runtimeHostfilePlain},
+				corev1.EnvVar{Name: "I_MPI_HYDRA_HOST_FILE", Value: runtimeHostfilePlain},
+			)
+		}
+	}
+	isClient := isSSHClientRole(spec, roleName)
+	if (spec.Hostfile != nil || isClient) && !opts.RelaxedWorkerSecurity {
+		env = append(env,
+			corev1.EnvVar{Name: "OMPI_MCA_hwloc_base_binding_policy", Value: "none"},
+			corev1.EnvVar{Name: "PRTE_MCA_hwloc_default_binding_policy", Value: "none"},
 		)
 	}
-	if isSSHClientRole(spec, roleName) {
+	if isClient {
 		env = append(env,
 			corev1.EnvVar{Name: "TRAINING_SSH_CONFIG", Value: runtimeSSHConfigPath},
 			corev1.EnvVar{Name: "OMPI_MCA_plm_rsh_args", Value: "-F " + runtimeSSHConfigPath},

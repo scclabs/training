@@ -945,3 +945,78 @@ func assertBuiltinSSHClientLauncher(t *testing.T, launcherPod corev1.PodSpec) {
 		t.Fatalf("launcher script missing runtime bin PATH prepend: %v", launcherPod.Containers[0].Command)
 	}
 }
+
+func TestMPIDefaultHostfileAndBindingPolicyEnv(t *testing.T) {
+	makeTask := func(format trainingv1alpha1.HostfileFormat) *trainingv1alpha1.TrainTask {
+		return &trainingv1alpha1.TrainTask{
+			Name: "mpi-defaults", Namespace: "ml",
+			Spec: trainingv1alpha1.TrainTaskSpec{
+				Image:    testMPIImage,
+				Hostfile: &trainingv1alpha1.HostfileSpec{Format: format, Roles: []string{testRoleWorker}},
+				Roles: []trainingv1alpha1.RoleSpec{
+					{Name: testRoleWorker, Replicas: 2, Script: testSleepInfinity},
+					{
+						Name:            testRoleLauncher,
+						Replicas:        1,
+						RendezvousScope: trainingv1alpha1.RendezvousScopeNone,
+						Script:          "mpirun hostname",
+					},
+				},
+			},
+		}
+	}
+
+	// 1) OpenMPI format: sets OMPI/PRTE default hostfile + hwloc binding policy=none, omits Hydra hostfile.
+	jsOMPI := JobSet(makeTask(trainingv1alpha1.HostfileFormatOpenMPI), Round{RunID: 1, Round: 1}, Options{})
+	envOMPI := envMap(jsOMPI.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec.Containers[0].Env)
+	if envOMPI["OMPI_MCA_orte_default_hostfile"].Value != runtimeHostfilePath ||
+		envOMPI["PRTE_MCA_prte_default_hostfile"].Value != runtimeHostfilePath {
+		t.Fatalf("expected OpenMPI/PRTE default hostfile env, got %+v", envOMPI)
+	}
+	if _, has := envOMPI["HYDRA_HOST_FILE"]; has {
+		t.Fatalf("OpenMPI slots=N hostfile must not set HYDRA_HOST_FILE, got %+v", envOMPI["HYDRA_HOST_FILE"])
+	}
+	if _, has := envOMPI["I_MPI_HYDRA_HOST_FILE"]; has {
+		t.Fatalf("OpenMPI slots=N hostfile must not set I_MPI_HYDRA_HOST_FILE")
+	}
+	if envOMPI["OMPI_MCA_hwloc_base_binding_policy"].Value != "none" ||
+		envOMPI["PRTE_MCA_hwloc_default_binding_policy"].Value != "none" {
+		t.Fatalf("strict security must default hwloc binding policy to none, got %+v", envOMPI)
+	}
+
+	// 2) Plain format: Hydra & Intel MPI point to runtimeHostfilePath.
+	jsPlain := JobSet(makeTask(trainingv1alpha1.HostfileFormatPlain), Round{RunID: 1, Round: 1}, Options{})
+	envPlain := envMap(jsPlain.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec.Containers[0].Env)
+	if envPlain["HYDRA_HOST_FILE"].Value != runtimeHostfilePath ||
+		envPlain["I_MPI_HYDRA_HOST_FILE"].Value != runtimeHostfilePath {
+		t.Fatalf("Plain format must set Hydra hostfile to %s, got %+v", runtimeHostfilePath, envPlain)
+	}
+
+	// 3) Both format: OpenMPI/PRTE point to slots file; Hydra/Intel MPI point to .plain file.
+	jsBoth := JobSet(makeTask(trainingv1alpha1.HostfileFormatBoth), Round{RunID: 1, Round: 1}, Options{})
+	envBoth := envMap(jsBoth.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec.Containers[0].Env)
+	if envBoth["OMPI_MCA_orte_default_hostfile"].Value != runtimeHostfilePath ||
+		envBoth["HYDRA_HOST_FILE"].Value != runtimeHostfilePlain ||
+		envBoth["I_MPI_HYDRA_HOST_FILE"].Value != runtimeHostfilePlain {
+		t.Fatalf("Both format hostfile envs mismatch: %+v", envBoth)
+	}
+
+	// 4) RelaxedWorkerSecurity skips hwloc binding override; user spec.env overrides defaults.
+	tkOverride := makeTask(trainingv1alpha1.HostfileFormatOpenMPI)
+	tkOverride.Spec.Env = []corev1.EnvVar{
+		{Name: "OMPI_MCA_orte_default_hostfile", Value: "/custom/hosts"},
+		{Name: "OMPI_MCA_hwloc_base_binding_policy", Value: "core"},
+	}
+	jsOver := JobSet(tkOverride, Round{RunID: 1, Round: 1}, Options{})
+	envOver := envMap(jsOver.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec.Containers[0].Env)
+	if envOver["OMPI_MCA_orte_default_hostfile"].Value != "/custom/hosts" ||
+		envOver["OMPI_MCA_hwloc_base_binding_policy"].Value != "core" {
+		t.Fatalf("user spec.env must override default MPI discovery envs, got %+v", envOver)
+	}
+	jsRelaxed := JobSet(makeTask(trainingv1alpha1.HostfileFormatOpenMPI), Round{RunID: 1, Round: 1},
+		Options{RelaxedWorkerSecurity: true})
+	envRelaxed := envMap(jsRelaxed.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec.Containers[0].Env)
+	if _, has := envRelaxed["OMPI_MCA_hwloc_base_binding_policy"]; has {
+		t.Fatal("RelaxedWorkerSecurity should not force OMPI_MCA_hwloc_base_binding_policy=none")
+	}
+}
