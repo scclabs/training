@@ -31,7 +31,7 @@ import (
 // TaskServices returns ClusterIP Services and status ServiceEndpoints for any
 // exposed container/sidecar ports on the active round.
 func TaskServices(task *trainingv1alpha1.TrainTask, r Round) ([]*corev1.Service, []trainingv1alpha1.ServiceEndpoint) {
-	roles := resolveRoles(task, r)
+	roles := resolveRoles(task)
 	var svcs []*corev1.Service
 	var endpoints []trainingv1alpha1.ServiceEndpoint
 
@@ -78,12 +78,9 @@ func TaskServices(task *trainingv1alpha1.TrainTask, r Round) ([]*corev1.Service,
 			if len(ports) == 0 {
 				return
 			}
-			suffix := "svc"
+			suffix := rr.name + "-svc"
 			if target == trainingv1alpha1.PortExposeTargetAll {
-				suffix = "all-svc"
-			}
-			if len(task.Spec.Roles) > 0 {
-				suffix = rr.name + "-" + suffix
+				suffix = rr.name + "-all-svc"
 			}
 			svcName := naming.QualifiedName(task.Name, suffix)
 			selector := map[string]string{

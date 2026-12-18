@@ -24,7 +24,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -34,29 +33,34 @@ import (
 	"github.com/scclabs/training/internal/render"
 )
 
-// B01: CompletionPolicy: Leader follower deletion while leader completes must NOT be classified as Preempted.
+// B01: Under SuccessPolicy targeting head, follower deletion while head completes must NOT be classified as Preempted.
 func TestB01LeaderCompletionFollowerDeletionNotPreempted(t *testing.T) {
 	tk := task("leader-done", 1, 0)
-	tk.Spec.CompletionPolicy = trainingv1alpha1.CompletionPolicyLeader
+	tk.Spec.SuccessPolicy = &trainingv1alpha1.SuccessPolicySpec{
+		Operator:    trainingv1alpha1.SuccessPolicyOperatorAll,
+		TargetRoles: []string{testRoleHead},
+	}
 	tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
-		{Name: testRoleHead, Replicas: 1, Command: []string{"ray start --head"}},
-		{Name: testRoleWorker, Replicas: 1, Command: []string{"ray start"}},
+		{Name: testRoleHead, Replicas: 1, Script: "ray start --head"},
+		{Name: testRoleWorker, Replicas: 1, Script: "ray start"},
 	}
 	tk.Status.Phase = trainingv1alpha1.PhaseRunning
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	round := render.Round{RunID: 1, Round: 1}
-	js := &jobsetv1alpha2.JobSet{Name: render.Names(tk.Name, round), Namespace: tk.Namespace}
+	js := &jobsetv1alpha2.JobSet{
+		Name: render.JobSetName(tk, round), Namespace: tk.Namespace,
+	}
 
 	headPod := workerPod(tk.Name, 1, "gn-1")
 	headPod.Name = tk.Name + "-head-0-0"
-	headPod.Labels[render.RoleLabel] = "head"
+	headPod.Labels[render.RoleLabel] = testRoleHead
 	headPod.Status.Phase = corev1.PodSucceeded
 
 	delNow := metav1.NewTime(fixedNow)
 	followerPod := workerPod(tk.Name, 1, "gn-2")
 	followerPod.Name = tk.Name + "-worker-0-0"
-	followerPod.Labels[render.RoleLabel] = "worker"
+	followerPod.Labels[render.RoleLabel] = testRoleWorker
 	followerPod.DeletionTimestamp = &delNow
 	followerPod.Finalizers = []string{testHoldFinalizer}
 	followerPod.Status.Phase = corev1.PodRunning
@@ -66,7 +70,7 @@ func TestB01LeaderCompletionFollowerDeletionNotPreempted(t *testing.T) {
 
 	got := getTask(t, c, tk.Name)
 	if got.Status.PreemptionCount != 0 {
-		t.Fatalf("B01: follower deletion under CompletionPolicy=Leader wrongly charged preemptionCount=%d", got.Status.PreemptionCount)
+		t.Fatalf("B01: follower deletion after targetRole completion wrongly charged preemptionCount=%d", got.Status.PreemptionCount)
 	}
 	if got.Status.Phase == trainingv1alpha1.PhaseRecovering {
 		t.Fatalf("B01: task wrongly entered Recovering instead of waiting for JobSetCompleted")
@@ -76,7 +80,7 @@ func TestB01LeaderCompletionFollowerDeletionNotPreempted(t *testing.T) {
 // B02: Task Service must be cleaned up when task enters Stopped/Terminal.
 func TestB02ServiceCleanupOnStop(t *testing.T) {
 	tk := freshTask("net-cleanup", 1, 0)
-	tk.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}}
+	tk.Spec.Roles[0].Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}}
 	r, c := newReconciler(t, tk)
 
 	// Initial reconcile creates Service.
@@ -149,7 +153,7 @@ func TestB03InitContainerAndSidecarFastFailWithoutExcludingNode(t *testing.T) {
 			tk.Status.Round = 2
 			tk.Status.StartedRound = 2
 			js := &jobsetv1alpha2.JobSet{
-				Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+				Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 			}
 			pod := workerPod(tk.Name, 2, "gn-ok")
 			tc.mutate(pod)
@@ -172,6 +176,7 @@ func TestB03InitContainerAndSidecarFastFailWithoutExcludingNode(t *testing.T) {
 // B08: Contextual grey-fault matching rejects false positives like "maxid" or "nccl_utils.py",
 // and extractFirstFailure preserves hosting node even when termination-log is empty.
 func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
+	r := &TrainTaskReconciler{}
 	falsePositives := []string{
 		"ValueError: maxid exceeds vocabulary size",
 		"File \"/app/nccl_utils.py\", line 42, in init_group: KeyError 'world_size'",
@@ -179,7 +184,7 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 		"RuntimeError: CUDA error: out of memory",
 	}
 	for _, msg := range falsePositives {
-		if isSuspectedHardwareOrCommFault(msg) {
+		if r.isSuspectedHardwareOrCommFault(msg) {
 			t.Fatalf("B08 false positive on ordinary error: %q", msg)
 		}
 	}
@@ -193,7 +198,7 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 		"HCCL error: communication timeout",
 	}
 	for _, msg := range truePositives {
-		if !isSuspectedHardwareOrCommFault(msg) {
+		if !r.isSuspectedHardwareOrCommFault(msg) {
 			t.Fatalf("B08 missed real hardware/comm fault: %q", msg)
 		}
 	}
@@ -210,75 +215,9 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 			}},
 		},
 	}}
-	summary, node := extractFirstFailure(pods)
-	if node != "gn-empty-log" || !strings.Contains(summary, "OOMKilled") {
-		t.Fatalf("B08 extractFirstFailure = (%q, %q), want node gn-empty-log and OOMKilled summary", summary, node)
-	}
-}
-
-// B10: resolveModelMounts must reject exact duplicate paths with volumes (PVC, ConfigMap, EmptyDir),
-// while allowing valid nested sub-mounts such as /datasets/ds1 + /datasets/ds1/sub.
-func TestB10ModelMountConflictAgainstVolumes(t *testing.T) {
-	cases := []struct {
-		name   string
-		mutate func(*trainingv1alpha1.TrainTask)
-	}{
-		{
-			name: "duplicates PVC volume mountPath",
-			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
-					Name: "ds1", MountPath: "/datasets/ds1",
-					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ds-pvc"},
-				}}
-				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/datasets/ds1"}}
-			},
-		},
-		{
-			name: "duplicates configMap volume mountPath",
-			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
-					Name: "cfg", MountPath: "/etc/train",
-					ConfigMap: &corev1.ConfigMapVolumeSource{Name: "cm"},
-				}}
-				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/etc/train"}}
-			},
-		},
-		{
-			name: "duplicates emptyDir volume mountPath",
-			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
-					Name: "scratch", MountPath: "/tmp/scratch",
-					EmptyDir: &corev1.EmptyDirVolumeSource{},
-				}}
-				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/tmp/scratch"}}
-			},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tk := freshTask("b10-overlap", 1, 1)
-			tc.mutate(tk)
-			r, c := newReconciler(t, tk, modelCache(testCacheName, "Ready", testClaimName, ""))
-			reconcileOnce(t, r, tk.Name)
-			cond := meta.FindStatusCondition(getTask(t, c, tk.Name).Status.Conditions, ConditionModelMountsReady)
-			if cond == nil || cond.Reason != reasonMountPathConflict {
-				t.Fatalf("B10 %s: condition = %+v, want MountPathConflict", tc.name, cond)
-			}
-		})
-	}
-
-	// Nested sub-mount under a PVC (/workspace + /workspace/models/qwen) is allowed.
-	nested := freshTask("b10-nested-ok", 1, 1)
-	nested.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
-		Name: "ws", MountPath: "/workspace",
-		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ws-pvc"},
-	}}
-	nested.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testCacheName, MountPath: "/workspace/models/qwen"}}
-	r, c := newReconciler(t, nested, modelCache(testCacheName, "Ready", testClaimName, ""))
-	reconcileOnce(t, r, nested.Name)
-	cond := meta.FindStatusCondition(getTask(t, c, nested.Name).Status.Conditions, ConditionModelMountsReady)
-	if cond == nil || cond.Status != metav1.ConditionTrue {
-		t.Fatalf("nested modelMount under PVC should succeed, got condition=%+v", cond)
+	summary, node, code, hasCode := extractFirstFailure(pods, nil)
+	if node != "gn-empty-log" || !strings.Contains(summary, "OOMKilled") || !hasCode || code != 137 {
+		t.Fatalf("B08 extractFirstFailure = (%q, %q, %d, %v), want node gn-empty-log, OOMKilled, 137", summary, node, code, hasCode)
 	}
 }
 
@@ -329,8 +268,8 @@ func TestB13BeginRunWithSuspendTrueNoGhostTermination(t *testing.T) {
 		Name: "b13-initial-suspended", Namespace: testNamespace, UID: "uid-b13",
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
-			Command: []string{testFeatureEchoCmd},
-			Workers: new(int32(1)),
+			Script:  testFeatureEchoCmd,
+			Roles:   []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
 			RunID:   1,
 			Suspend: true,
 		},
@@ -369,13 +308,13 @@ func TestB14PredicateTriggersOnAllowlistedKueueAnnotations(t *testing.T) {
 func TestNativeSidecarSIGTERMNotMisclassifiedAsStartupFailure(t *testing.T) {
 	tk := task("sidecar-teardown", 2, 0)
 	tk.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
-		Name: "metrics-sidecar", Image: testFeatureBusybox, Command: []string{testFeatureEchoCmd}, LeaderOnly: true,
+		Name: "metrics-sidecar", Image: testFeatureBusybox, Script: testFeatureEchoCmd, LeaderOnly: true,
 	}}
 	tk.Status.Phase = trainingv1alpha1.PhaseStarting
 	tk.Status.Round = 2
 	tk.Status.StartedRound = 2
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	headPod := workerPod(tk.Name, 2, "gn-ok")
 	headPod.Status.Phase = corev1.PodRunning
@@ -388,7 +327,8 @@ func TestNativeSidecarSIGTERMNotMisclassifiedAsStartupFailure(t *testing.T) {
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"}},
 	}}
 	pendingFollower := workerPod(tk.Name, 2, "")
-	pendingFollower.Name = tk.Name + "-node-0-1"
+	pendingFollower.Name = tk.Name + "-worker-0-1"
+	pendingFollower.Annotations["batch.kubernetes.io/job-completion-index"] = "1"
 	pendingFollower.Status.Phase = corev1.PodPending
 
 	r, c := newReconciler(t, tk, js, headPod, pendingFollower, gpuNode("gn-ok", 8))
@@ -410,7 +350,7 @@ func TestStartingRoundPrioritizesDoneOverAllRunning(t *testing.T) {
 	tk.Status.StartingSince = timePtr(fixedNow.Add(-5 * time.Second))
 
 	js := &jobsetv1alpha2.JobSet{
-		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
+		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 2}),
 		Namespace: tk.Namespace,
 		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{
@@ -451,7 +391,7 @@ func TestBudgetExhaustedTerminalSchedulesAutoGC(t *testing.T) {
 	tk.Status.StartedRound = 2
 
 	js := &jobsetv1alpha2.JobSet{
-		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
+		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 2}),
 		Namespace: tk.Namespace,
 		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{
@@ -477,12 +417,13 @@ func TestBudgetExhaustedTerminalSchedulesAutoGC(t *testing.T) {
 
 // FuzzIsSuspectedGreyFault ensures arbitrary log snippets never panic or blow up regex matching.
 func FuzzIsSuspectedGreyFault(f *testing.F) {
+	r := &TrainTaskReconciler{}
 	f.Add("NVRM: Xid 79: GPU has fallen off the bus")
 	f.Add("NCCL watchdog timeout")
 	f.Add("maxid=100 nccl_utils.py")
 	f.Add(strings.Repeat("nccl ", 2000))
 	f.Fuzz(func(_ *testing.T, s string) {
-		_ = isSuspectedHardwareOrCommFault(s)
+		_ = r.isSuspectedHardwareOrCommFault(s)
 	})
 }
 

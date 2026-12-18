@@ -22,6 +22,7 @@ import (
 	"math/rand/v2"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -59,7 +60,7 @@ func (r *TrainTaskReconciler) observeDebugHoldingRound(
 	if failed := r.detectWorkerFailure(ctx, task, round, pods, now, delta); failed != "" {
 		return r.finishRound(ctx, task, round, now, failed, "", delta)
 	}
-	res := r.runningRequeueResult(task, now)
+	res := r.runningRequeueResult(ctx, task, h, pods, now)
 	if task.Status.DebugHoldUntil != nil {
 		holdRem := max(task.Status.DebugHoldUntil.Sub(now), time.Second)
 		if res.RequeueAfter == 0 || holdRem < res.RequeueAfter {
@@ -88,7 +89,12 @@ func (r *TrainTaskReconciler) observeRunningRound(
 	if failed := r.detectWorkerFailure(ctx, task, round, pods, now, delta); failed != "" {
 		return r.finishRound(ctx, task, round, now, failed, "", delta)
 	}
-	return r.runningRequeueResult(task, now)
+	if hasRoleDependencies(task) {
+		if dsFailed := r.detectDownstreamStartupFailure(ctx, task, h, round, pods, now, delta); dsFailed != "" {
+			return r.finishRound(ctx, task, round, now, dsFailed, "", delta)
+		}
+	}
+	return r.runningRequeueResult(ctx, task, h, pods, now)
 }
 
 func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now time.Time) (*corev1.Pod, time.Duration) {
@@ -98,7 +104,7 @@ func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now
 	var minWait time.Duration
 	for i := range pods {
 		p := &pods[i]
-		if p.Status.Phase != corev1.PodRunning {
+		if p.Status.Phase != corev1.PodRunning || isPodRestartRole(task, p) {
 			continue
 		}
 		if v, has := p.Annotations[render.DebugHoldAnnotation]; has && v != "true" {
@@ -106,6 +112,10 @@ func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now
 		}
 		for _, cs := range p.Status.ContainerStatuses {
 			if cs.Name != render.NodeContainerName || cs.State.Running == nil || cs.Ready {
+				continue
+			}
+			// Never mistake an in-progress startupProbe (readyCheck) for a debug-held failure.
+			if cs.Started != nil && !*cs.Started {
 				continue
 			}
 			if task.Status.Phase == trainingv1alpha1.PhaseRunning {
@@ -146,9 +156,12 @@ func (r *TrainTaskReconciler) enterDebugHolding(
 	r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, "DebugHolding", "worker container held on failure")
 	delta.deferEvent(corev1.EventTypeWarning, "DebugHolding",
 		fmt.Sprintf("worker pod %s exited non-zero and is retained for %s", holdPod.Name, retain))
-	res := r.runningRequeueResult(task, now)
-	if res.RequeueAfter == 0 || retain < res.RequeueAfter {
-		res.RequeueAfter = retain
+	res := ctrl.Result{RequeueAfter: retain}
+	if limit := task.Spec.EffectiveMaxRuntimeSeconds(); limit > 0 {
+		rem := time.Duration(max(limit-task.Status.LiveMeteredSeconds(now), 1)) * time.Second
+		if rem < res.RequeueAfter {
+			res.RequeueAfter = rem
+		}
 	}
 	return res
 }
@@ -177,6 +190,19 @@ func (r *TrainTaskReconciler) finishRound(
 		delta.deferNetworkCleanup()
 		delta.terminalTransition(trainingv1alpha1.PhaseSucceeded, reason)
 		delta.deferEvent(corev1.EventTypeNormal, "Succeeded", "all target workers exited successfully")
+		return r.maybeCleanupTTL(ctx, task, now, delta)
+	}
+
+	if reason == trainingv1alpha1.ReasonFastFailExitCode {
+		msg := "Failed: worker exited with fast-fail exit code"
+		if task.Status.LastFailureSummary != "" {
+			msg = "Failed: fast-fail exit code: " + task.Status.LastFailureSummary
+		}
+		r.terminal(task, now, trainingv1alpha1.PhaseFailed, reason, msg, delta)
+		task.Status.StartedRound = 0
+		delta.deferDelete(round)
+		delta.deferEvent(corev1.EventTypeWarning, "RoundFailed", fmt.Sprintf("round %d ended: %s", round.Round, reason))
+		delta.deferEvent(corev1.EventTypeWarning, reason, msg)
 		return r.maybeCleanupTTL(ctx, task, now, delta)
 	}
 
@@ -367,24 +393,138 @@ func (r *TrainTaskReconciler) concludeRound(
 
 func (r *TrainTaskReconciler) refreshWorkers(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) {
 	summary := &trainingv1alpha1.WorkerSummary{Total: int32(len(pods))}
+	for i := range task.Status.Roles {
+		task.Status.Roles[i].Pending = 0
+		task.Status.Roles[i].Running = 0
+		task.Status.Roles[i].Ready = 0
+		task.Status.Roles[i].Succeeded = 0
+		task.Status.Roles[i].Failed = 0
+	}
 	for i := range pods {
 		p := &pods[i]
 		ready := podReady(p)
+		rs := findRoleStatus(task, p)
 		switch p.Status.Phase {
 		case corev1.PodPending:
 			summary.Pending++
+			if rs != nil {
+				rs.Pending++
+			}
 		case corev1.PodRunning:
 			summary.Running++
+			if rs != nil {
+				rs.Running++
+			}
 			if ready {
 				summary.Ready++
+				if rs != nil {
+					rs.Ready++
+				}
 			}
 		case corev1.PodSucceeded:
 			summary.Succeeded++
+			if rs != nil {
+				rs.Succeeded++
+			}
 		case corev1.PodFailed:
 			summary.Failed++
+			if rs != nil {
+				rs.Failed++
+			}
 		}
 	}
 	task.Status.WorkerSummary = summary
+}
+
+func findRoleStatus(task *trainingv1alpha1.TrainTask, p *corev1.Pod) *trainingv1alpha1.RoleStatus {
+	roleName := p.Labels[render.RoleLabel]
+	for i := range task.Status.Roles {
+		if task.Status.Roles[i].Name == roleName {
+			return &task.Status.Roles[i]
+		}
+	}
+	if roleName == "" && len(task.Status.Roles) == 1 {
+		return &task.Status.Roles[0]
+	}
+	return nil
+}
+
+type podIndexKey struct {
+	role  string
+	index string
+}
+
+func podKeyFor(p *corev1.Pod) podIndexKey {
+	idx := p.Labels[batchv1.JobCompletionIndexAnnotation]
+	if idx == "" {
+		idx = p.Annotations[batchv1.JobCompletionIndexAnnotation]
+	}
+	if idx == "" {
+		// Pods without a completion index label (e.g., synthetic tests) stay distinct by Name.
+		idx = "name:" + p.Name
+	}
+	return podIndexKey{role: p.Labels[render.RoleLabel], index: idx}
+}
+
+func podIsNewer(candidate, existing *corev1.Pod) bool {
+	if !candidate.CreationTimestamp.Equal(&existing.CreationTimestamp) {
+		return candidate.CreationTimestamp.After(existing.CreationTimestamp.Time)
+	}
+	if candidate.UID != existing.UID {
+		return candidate.UID > existing.UID
+	}
+	return candidate.Name > existing.Name
+}
+
+// latestPodsPerIndex deduplicates pods belonging to the same (role, completion-index)
+// by keeping the newest attempt (used when a role has restartPolicy: Pod).
+// The common case without duplicates returns pods unchanged with zero slice copies.
+func latestPodsPerIndex(pods []corev1.Pod) []corev1.Pod {
+	n := len(pods)
+	if n <= 1 {
+		return pods
+	}
+	if n <= 16 {
+		hasDup := false
+		for i := range n {
+			ki := podKeyFor(&pods[i])
+			for j := i + 1; j < n; j++ {
+				if ki == podKeyFor(&pods[j]) {
+					hasDup = true
+					break
+				}
+			}
+			if hasDup {
+				break
+			}
+		}
+		if !hasDup {
+			return pods
+		}
+	}
+	bestIdx := make(map[podIndexKey]int, n)
+	hasDup := false
+	for i := range n {
+		k := podKeyFor(&pods[i])
+		if prev, ok := bestIdx[k]; ok {
+			hasDup = true
+			if podIsNewer(&pods[i], &pods[prev]) {
+				bestIdx[k] = i
+			}
+		} else {
+			bestIdx[k] = i
+		}
+	}
+	if !hasDup {
+		return pods
+	}
+	out := make([]corev1.Pod, 0, len(bestIdx))
+	for i := range n {
+		if bestIdx[podKeyFor(&pods[i])] == i {
+			out = append(out, pods[i])
+		}
+	}
+	return out
 }
 
 func allRunning(pods []corev1.Pod, want int) bool {
@@ -403,6 +543,11 @@ func podReady(p *corev1.Pod) bool {
 	for _, c := range p.Status.Conditions {
 		if c.Type == corev1.PodReady {
 			return c.Status == corev1.ConditionTrue
+		}
+	}
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.Name == render.NodeContainerName && (!cs.Ready || (cs.Started != nil && !*cs.Started)) {
+			return false
 		}
 	}
 	return p.Status.Phase == corev1.PodRunning

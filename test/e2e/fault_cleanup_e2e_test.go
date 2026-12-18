@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,8 +41,8 @@ import (
 
 // TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth verifies:
 //  1. Live HTTPS ValidatingWebhookConfiguration (failurePolicy=Fail) rejects invalid specs,
-//     reserved env overrides, spoofed labels, path traversal, DevBox volume rules, policy opt-outs,
-//     and frozen field mutations.
+//     reserved env overrides, spoofed labels, path traversal, volume rules, command/script conflict,
+//     negative resource quantities, dependsOn cycles, policy opt-outs, and frozen field mutations.
 //  2. Without webhook (--enable-webhook=false), controller defense-in-depth sets SpecValid=False
 //     and creates zero child resources.
 func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
@@ -59,11 +60,7 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 		return &trainingv1alpha1.TrainTask{
 			Name:      name,
 			Namespace: ns,
-			Spec: trainingv1alpha1.TrainTaskSpec{
-				Image:   e2eTestImage,
-				Command: []string{e2eTestCmd},
-				Workers: new(int32(1)),
-			},
+			Spec:      e2eSingleRoleSpec(1, e2eTestCmd, nil),
 		}
 	}
 
@@ -83,8 +80,8 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 		{"spoofed-kueue-label", func(tk *trainingv1alpha1.TrainTask) {
 			tk.Labels = map[string]string{"kueue.x-k8s.io/prebuilt-workload-name": "evil"}
 		}},
-		{"spoofed-instance-type-label", func(tk *trainingv1alpha1.TrainTask) {
-			tk.Labels = map[string]string{render.LabelInstanceType: "fake-flavor"}
+		{"spoofed-training-pod-label", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.PodLabels = map[string]string{render.TaskLabel: "spoofed"}
 		}},
 		{"queue-opt-out-when-enforced", func(tk *trainingv1alpha1.TrainTask) {
 			tk.Labels = map[string]string{render.QueueNameLabel: render.NoQueue}
@@ -112,6 +109,13 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc"},
 			}}
 		}},
+		{"mount-over-runtime-dir", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+				Name:                  "rt",
+				MountPath:             "/var/run/training/sub",
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc"},
+			}}
+		}},
 		{"subpath-traversal", func(tk *trainingv1alpha1.TrainTask) {
 			tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
 				Name:                  "data",
@@ -126,17 +130,35 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 		{"reserved-pod-annotation-training", func(tk *trainingv1alpha1.TrainTask) {
 			tk.Spec.PodAnnotations = map[string]string{"training.scclabs.dev/debug-hold": e2eValTrue}
 		}},
-		{"checkpoint-outside-writable-storage", func(tk *trainingv1alpha1.TrainTask) {
-			tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
-				Name:                  "ckpt",
-				MountPath:             "/ckpt",
-				ReadOnly:              true,
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ro-pvc"},
-			}}
-			tk.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: "/ckpt/run1"}
+		{"checkpoint-under-reserved-path", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: "/var/run/training/ckpt"}
 		}},
 		{"working-dir-traversal", func(tk *trainingv1alpha1.TrainTask) {
 			tk.Spec.WorkingDir = "/workspace/../../etc"
+		}},
+		{"command-and-script-exclusive", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.Roles[0].Command = []string{"python", "train.py"}
+		}},
+		{"negative-resource-quantity", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.Roles[0].Resources = map[corev1.ResourceName]resource.Quantity{
+				corev1.ResourceCPU: resource.MustParse("-1"),
+			}
+		}},
+		{"depends-on-cycle", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
+				{
+					Name:      "a",
+					Replicas:  1,
+					Script:    e2eTestCmd,
+					DependsOn: []trainingv1alpha1.RoleDependencySpec{{Role: "b", Status: trainingv1alpha1.RoleDependencyReady}},
+				},
+				{
+					Name:      "b",
+					Replicas:  1,
+					Script:    e2eTestCmd,
+					DependsOn: []trainingv1alpha1.RoleDependencySpec{{Role: "a", Status: trainingv1alpha1.RoleDependencyReady}},
+				},
+			}
 		}},
 	}
 
@@ -187,7 +209,6 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 	if err := e2eClient.Patch(testCtx(t), curGood, client.MergeFrom(origGood)); err == nil {
 		t.Fatal("expected decreasing spec.runID from 2 to 1 to be rejected")
 	}
-	// Clean up valid task.
 	_ = e2eClient.Delete(testCtx(t), good)
 
 	// Verify kubectl-training CLI negative paths return non-zero errors cleanly.
@@ -216,8 +237,8 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 		Namespace: noWhNS,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:              e2eTestImage,
-			Command:            []string{e2eTestCmd},
 			ServiceAccountName: "forbidden-sa",
+			Roles:              []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), bypass); err != nil {
@@ -252,18 +273,16 @@ func TestE2E_ConcurrentConflicts_And_BurstScale(t *testing.T) {
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:                   e2eTestImage,
-			Command:                 []string{e2eTestCmd},
-			Workers:                 new(int32(1)),
+			Roles:                   []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			TTLSecondsAfterFinished: &zeroTTL,
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), tk); err != nil {
 		t.Fatalf("create conflict task: %v", err)
 	}
-	r1 := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+	r1 := roundName(tk, 1, 1)
 	js := waitJobSet(t, ns, r1)
 
-	// Hammer mutable spec.description from 6 concurrent goroutines throughout lifecycle transitions.
 	stopHammer := make(chan struct{})
 	var wg sync.WaitGroup
 	var patchSuccesses atomic.Int64
@@ -314,37 +333,33 @@ func TestE2E_ConcurrentConflicts_And_BurstScale(t *testing.T) {
 	if patchSuccesses.Load() == 0 {
 		t.Fatal("expected concurrent user patches to succeed during stress window")
 	}
-	// Because ttlSecondsAfterFinished=0, round JobSet must be cleaned up automatically.
 	assertNoTaskJobSets(t, ns, tk.Name)
 	assertNoTaskServices(t, ns, tk.Name)
 
 	// --- B. 16-task concurrent burst ---
 	const burstN = 16
+	tasks := make([]*trainingv1alpha1.TrainTask, burstN)
 	var burstWG sync.WaitGroup
 	for i := range burstN {
+		name := fmt.Sprintf("burst-%02d", i)
+		tasks[i] = &trainingv1alpha1.TrainTask{
+			Name:      name,
+			Namespace: ns,
+			Spec:      e2eSingleRoleSpec(1, e2eTestCmd, nil),
+		}
 		burstWG.Add(1)
-		go func(idx int) {
+		go func(item *trainingv1alpha1.TrainTask) {
 			defer burstWG.Done()
-			name := fmt.Sprintf("burst-%02d", idx)
-			item := &trainingv1alpha1.TrainTask{
-				Name:      name,
-				Namespace: ns,
-				Spec: trainingv1alpha1.TrainTaskSpec{
-					Image:   e2eTestImage,
-					Command: []string{e2eTestCmd},
-					Workers: new(int32(1)),
-				},
-			}
 			if err := e2eClient.Create(testCtx(t), item); err != nil {
-				t.Errorf("create %s: %v", name, err)
+				t.Errorf("create %s: %v", item.Name, err)
 			}
-		}(i)
+		}(tasks[i])
 	}
 	burstWG.Wait()
 
 	for i := range burstN {
-		name := fmt.Sprintf("burst-%02d", i)
-		rn := render.Names(name, render.Round{RunID: 1, Round: 1})
+		name := tasks[i].Name
+		rn := roundName(tasks[i], 1, 1)
 		bjs := waitJobSet(t, ns, rn)
 		if i%2 == 0 {
 			upsertWorkerPod(t, podSpecInput{
@@ -364,7 +379,7 @@ func TestE2E_ConcurrentConflicts_And_BurstScale(t *testing.T) {
 	}
 
 	for i := range burstN {
-		name := fmt.Sprintf("burst-%02d", i)
+		name := tasks[i].Name
 		want := trainingv1alpha1.PhaseSucceeded
 		if i%2 != 0 {
 			want = trainingv1alpha1.PhaseStopped
@@ -373,7 +388,6 @@ func TestE2E_ConcurrentConflicts_And_BurstScale(t *testing.T) {
 		assertNoTaskServices(t, ns, name)
 	}
 
-	// Verify Prometheus terminal counters match 1 + burstN/2 Succeeded and burstN/2 Stopped.
 	waitFor(t, "Prometheus burst counts", func() (bool, error) {
 		body := mgr.scrapeMetrics(t)
 		succ, _ := extractMetricValue(body, `training_tasks{phase="Succeeded"}`)
@@ -387,138 +401,193 @@ func TestE2E_ConcurrentConflicts_And_BurstScale(t *testing.T) {
 	})
 }
 
-// TestE2E_DependencyOutage_And_Recovery covers:
-//  1. Missing InstanceType & NotReady ModelCache -> graceful degraded conditions, then auto-recovery
-//     via Watch once external dependencies appear/become Ready.
-//  2. Kueue preemption (re-suspend JobSet) -> Preempted budget recovery.
-//  3. Controller defense-in-depth MountPathConflict without Webhook.
-func TestE2E_DependencyOutage_And_Recovery(t *testing.T) {
-	ns := newTestNamespace(t, "depoutage")
+// TestE2E_KueuePreemption_FastFail_And_ComposableTopology covers:
+//  1. Kueue preemption (re-suspend running JobSet) -> Preempted budget recovery to round 2.
+//  2. faultTolerance.fastFailExitCodes -> immediate Failed (FastFailExitCode) without retries.
+//  3. Composable dependsOn(Complete/Ready) + readyCheck(startupProbe) + restartPolicy: Pod +
+//     successPolicy.operator: Any -> Pod failure in Pod-restarted role does not abort round.
+func TestE2E_KueuePreemption_FastFail_And_ComposableTopology(t *testing.T) {
+	ns := newTestNamespace(t, "mechanisms")
 	startManager(t, managerOpts{
-		watchNamespaces: []string{ns},
-		enableWebhook:   false,
-		enableWorkspace: true,
-		enableModelHub:  true,
+		watchNamespaces:  []string{ns},
+		enableWebhook:    true,
+		webhookNamespace: ns,
 	})
 
-	// --- A. Missing InstanceType & NotReady ModelCache -> watch-driven auto recovery ---
-	itName := fmt.Sprintf("delayed-it-%d", e2eNSSeq.Add(1))
-	mcName := fmt.Sprintf("delayed-mc-%d", e2eNSSeq.Add(1))
-
-	mc := makeModelCache(ns, mcName, "models-pvc")
-	if err := e2eClient.Create(testCtx(t), mc); err != nil {
-		t.Fatalf("create pending ModelCache: %v", err)
-	}
-	mc.Object["status"] = map[string]any{e2eKeyPhase: "Syncing"}
-	if err := e2eClient.Status().Update(testCtx(t), mc); err != nil {
-		t.Fatalf("set ModelCache Syncing: %v", err)
-	}
-
-	depTask := &trainingv1alpha1.TrainTask{
-		Name:      "dep-recovery-job",
+	// --- A. Kueue Preemption (re-suspend running JobSet) -> Preempted recovery to round 2 ---
+	preemptTask := &trainingv1alpha1.TrainTask{
+		Name:      "preempt-recover-job",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:           e2eTestImage,
-			Command:         []string{e2eTestCmd},
-			Workers:         new(int32(1)),
-			InstanceTypeRef: itName,
-			ModelMounts:     []trainingv1alpha1.ModelMountSpec{{ModelCache: mcName, MountPath: "/models/m"}},
-			FaultTolerance:  trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
+			Image:          e2eTestImage,
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
-	if err := e2eClient.Create(testCtx(t), depTask); err != nil {
-		t.Fatalf("create depTask: %v", err)
+	if err := e2eClient.Create(testCtx(t), preemptTask); err != nil {
+		t.Fatalf("create preemptTask: %v", err)
 	}
-	waitFor(t, "InstanceTypeReady=False while missing", func() (bool, error) {
-		cur := getTask(t, ns, depTask.Name)
-		cond := meta.FindStatusCondition(cur.Status.Conditions, controller.ConditionInstanceTypeReady)
-		return cond != nil && cond.Status == metav1.ConditionFalse, nil
-	})
-	assertNoTaskJobSets(t, ns, depTask.Name)
-
-	// Supply missing InstanceType -> now waits on ModelCacheNotReady.
-	instType := makeInstanceType(itName, map[string]any{
-		e2eKeyCPU:      "8",
-		e2eKeyMemory:   "32Gi",
-		e2eKeyGPU:      int64(1),
-		e2eKeyGPUModel: e2eGPUModel,
-	})
-	if err := e2eClient.Create(testCtx(t), instType); err != nil {
-		t.Fatalf("create delayed InstanceType: %v", err)
-	}
-	t.Cleanup(func() { _ = e2eClient.Delete(testCtx(t), instType) })
-
-	waitFor(t, "ModelMountsReady=False while ModelCache Syncing", func() (bool, error) {
-		cur := getTask(t, ns, depTask.Name)
-		cond := meta.FindStatusCondition(cur.Status.Conditions, controller.ConditionModelMountsReady)
-		return cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "ModelCacheNotReady", nil
-	})
-
-	// Transition ModelCache to Ready -> watch wakes task and creates round 1 JobSet.
-	if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: mcName}, mc); err != nil {
-		t.Fatalf("get ModelCache: %v", err)
-	}
-	mc.Object["status"] = map[string]any{
-		e2eKeyPhase: "Ready",
-		"mountSpec": map[string]any{"claimName": "models-pvc", "subPath": "weights"},
-	}
-	if err := e2eClient.Status().Update(testCtx(t), mc); err != nil {
-		t.Fatalf("set ModelCache Ready: %v", err)
-	}
-	dr1 := render.Names(depTask.Name, render.Round{RunID: 1, Round: 1})
-	djs := waitJobSet(t, ns, dr1)
+	pr1 := roundName(preemptTask, 1, 1)
+	pjs := waitJobSet(t, ns, pr1)
 	upsertWorkerPod(t, podSpecInput{
-		ns: ns, taskName: depTask.Name, roundName: dr1, runID: 1, round: 1,
-		index: 0, nodeName: e2eNode0, jobSetUID: djs.UID,
+		ns: ns, taskName: preemptTask.Name, roundName: pr1, runID: 1, round: 1,
+		index: 0, nodeName: e2eNode0, jobSetUID: pjs.UID,
 		status: runningReadyPodStatus(time.Now().Add(-2 * time.Second)),
 	})
-	waitTaskPhase(t, ns, depTask.Name, trainingv1alpha1.PhaseRunning)
+	waitTaskPhase(t, ns, preemptTask.Name, trainingv1alpha1.PhaseRunning)
 
-	// --- B. Kueue Preemption (re-suspend running JobSet) -> Preempted recovery to round 2 ---
-	setJobSetSuspend(t, ns, dr1, true)
-	waitTaskPhase(t, ns, depTask.Name, trainingv1alpha1.PhaseRecovering)
-	rec := getTask(t, ns, depTask.Name)
+	setJobSetSuspend(t, ns, pr1, true)
+	waitTaskPhase(t, ns, preemptTask.Name, trainingv1alpha1.PhaseRecovering)
+	rec := getTask(t, ns, preemptTask.Name)
 	if rec.Status.PreemptionCount != 1 || rec.Status.RestartCount != 0 {
 		t.Fatalf("expected PreemptionCount=1 RestartCount=0, got p=%d r=%d",
 			rec.Status.PreemptionCount, rec.Status.RestartCount)
 	}
-	dr2 := render.Names(depTask.Name, render.Round{RunID: 1, Round: 2})
-	djs2 := waitJobSet(t, ns, dr2)
+	pr2 := roundName(preemptTask, 1, 2)
+	pjs2 := waitJobSet(t, ns, pr2)
 	upsertWorkerPod(t, podSpecInput{
-		ns: ns, taskName: depTask.Name, roundName: dr2, runID: 1, round: 2,
-		index: 0, nodeName: e2eNode0, jobSetUID: djs2.UID,
+		ns: ns, taskName: preemptTask.Name, roundName: pr2, runID: 1, round: 2,
+		index: 0, nodeName: e2eNode0, jobSetUID: pjs2.UID,
 		status: runningReadyPodStatus(time.Now().Add(-2 * time.Second)),
 	})
-	waitTaskPhase(t, ns, depTask.Name, trainingv1alpha1.PhaseRunning)
-	completeJobSet(t, ns, dr2, true)
-	waitTaskPhase(t, ns, depTask.Name, trainingv1alpha1.PhaseSucceeded)
+	waitTaskPhase(t, ns, preemptTask.Name, trainingv1alpha1.PhaseRunning)
+	completeJobSet(t, ns, pr2, true)
+	waitTaskPhase(t, ns, preemptTask.Name, trainingv1alpha1.PhaseSucceeded)
 
-	// --- C. Controller defense-in-depth MountPathConflict without Webhook ---
-	clashTask := &trainingv1alpha1.TrainTask{
-		Name:      "mc-mount-clash",
+	// --- B. FastFailExitCodes skips retries immediately ---
+	ffTask := &trainingv1alpha1.TrainTask{
+		Name:      "fast-fail-exit2",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   e2eTestImage,
-			Command: []string{e2eTestCmd},
-			Volumes: []trainingv1alpha1.TrainTaskVolume{{
-				Name:                  "models",
-				MountPath:             "/models/clash",
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-pvc"},
-			}},
-			ModelMounts: []trainingv1alpha1.ModelMountSpec{{
-				ModelCache: mcName, MountPath: "/models/clash",
-			}},
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: "exit 2"}},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{
+				AutoRestart:       new(true),
+				MaxRestarts:       new(int32(3)),
+				FastFailExitCodes: []int32{2},
+			},
 		},
 	}
-	if err := e2eClient.Create(testCtx(t), clashTask); err != nil {
-		t.Fatalf("create clashTask without webhook: %v", err)
+	if err := e2eClient.Create(testCtx(t), ffTask); err != nil {
+		t.Fatalf("create ffTask: %v", err)
 	}
-	waitFor(t, "controller MountPathConflict condition", func() (bool, error) {
-		cur := getTask(t, ns, clashTask.Name)
-		cond := meta.FindStatusCondition(cur.Status.Conditions, controller.ConditionModelMountsReady)
-		return cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "MountPathConflict", nil
+	ffR1 := roundName(ffTask, 1, 1)
+	ffJS := waitJobSet(t, ns, ffR1)
+	upsertWorkerPod(t, podSpecInput{
+		ns: ns, taskName: ffTask.Name, roundName: ffR1, runID: 1, round: 1,
+		index: 0, nodeName: e2eNode0, jobSetUID: ffJS.UID,
+		status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: render.NodeContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 2,
+					Reason:   "Error",
+					Message:  "invalid argument",
+				}},
+			}},
+		},
 	})
-	assertNoTaskJobSets(t, ns, clashTask.Name)
+	completeJobSet(t, ns, ffR1, false)
+	ffDone := waitTaskPhase(t, ns, ffTask.Name, trainingv1alpha1.PhaseFailed)
+	if ffDone.Status.Reason != trainingv1alpha1.ReasonFastFailExitCode || ffDone.Status.RestartCount != 0 {
+		t.Fatalf("expected FastFailExitCode with 0 restarts, got reason=%s restarts=%d",
+			ffDone.Status.Reason, ffDone.Status.RestartCount)
+	}
+	assertNoTaskJobSets(t, ns, ffTask.Name)
+
+	// --- C. Composable dependsOn + readyCheck(startupProbe) + restartPolicy:Pod + successPolicy:Any ---
+	compTask := &trainingv1alpha1.TrainTask{
+		Name:      "composable-topology",
+		Namespace: ns,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: e2eTestImage,
+			SuccessPolicy: &trainingv1alpha1.SuccessPolicySpec{
+				Operator:    trainingv1alpha1.SuccessPolicyOperatorAny,
+				TargetRoles: []string{"driver"},
+			},
+			Roles: []trainingv1alpha1.RoleSpec{
+				{
+					Name:     "prep",
+					Replicas: 1,
+					Command:  []string{"/bin/echo", "prepared"},
+				},
+				{
+					Name:           "sandbox",
+					Replicas:       1,
+					Script:         "serve-env",
+					RestartPolicy:  trainingv1alpha1.RoleRestartPolicyPod,
+					MaxPodFailures: new(int32(5)),
+					DependsOn:      []trainingv1alpha1.RoleDependencySpec{{Role: "prep", Status: trainingv1alpha1.RoleDependencyComplete}},
+					ReadyCheck:     &trainingv1alpha1.ReadyCheckSpec{TCPSocket: &trainingv1alpha1.TCPSocketProbeSpec{Port: 6379}},
+				},
+				{
+					Name:      "driver",
+					Replicas:  1,
+					Script:    "run-driver",
+					DependsOn: []trainingv1alpha1.RoleDependencySpec{{Role: "sandbox", Status: trainingv1alpha1.RoleDependencyReady}},
+				},
+			},
+		},
+	}
+	if err := e2eClient.Create(testCtx(t), compTask); err != nil {
+		t.Fatalf("create compTask: %v", err)
+	}
+	cR1 := roundName(compTask, 1, 1)
+	cJS := waitJobSet(t, ns, cR1)
+	if cJS.Spec.SuccessPolicy == nil || cJS.Spec.SuccessPolicy.Operator != jobsetv1alpha2.OperatorAny {
+		t.Fatalf("expected JobSet SuccessPolicy OperatorAny, got %+v", cJS.Spec.SuccessPolicy)
+	}
+	sandboxRJ := cJS.Spec.ReplicatedJobs[1]
+	if sandboxRJ.Template.Spec.BackoffLimit == nil || *sandboxRJ.Template.Spec.BackoffLimit != 5 {
+		t.Fatalf("expected sandbox backoffLimit=5, got %v", sandboxRJ.Template.Spec.BackoffLimit)
+	}
+	if len(sandboxRJ.DependsOn) != 1 || sandboxRJ.DependsOn[0].Name != "prep" || sandboxRJ.DependsOn[0].Status != jobsetv1alpha2.DependencyComplete {
+		t.Fatalf("unexpected sandbox dependsOn: %+v", sandboxRJ.DependsOn)
+	}
+	if sandboxRJ.Template.Spec.Template.Spec.Containers[0].StartupProbe == nil ||
+		sandboxRJ.Template.Spec.Template.Spec.Containers[0].StartupProbe.TCPSocket == nil {
+		t.Fatalf("expected sandbox StartupProbe from readyCheck")
+	}
+
+	// Simulate prep Succeeded + sandbox & driver Running -> PhaseRunning.
+	now := time.Now().Add(-2 * time.Second)
+	upsertWorkerPod(t, podSpecInput{
+		ns: ns, taskName: compTask.Name, roundName: cR1, runID: 1, round: 1,
+		role: "prep", index: 0, nodeName: e2eNode0, jobSetUID: cJS.UID,
+		status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	})
+	upsertWorkerPod(t, podSpecInput{
+		ns: ns, taskName: compTask.Name, roundName: cR1, runID: 1, round: 1,
+		role: "sandbox", index: 0, nodeName: e2eNode1, jobSetUID: cJS.UID,
+		status: runningReadyPodStatus(now),
+	})
+	upsertWorkerPod(t, podSpecInput{
+		ns: ns, taskName: compTask.Name, roundName: cR1, runID: 1, round: 1,
+		role: "driver", index: 0, nodeName: e2eNode2, jobSetUID: cJS.UID,
+		status: runningReadyPodStatus(now),
+	})
+	waitTaskPhase(t, ns, compTask.Name, trainingv1alpha1.PhaseRunning)
+
+	// Sandbox Pod fails transiently while restartPolicy=Pod -> round must NOT abort!
+	upsertWorkerPod(t, podSpecInput{
+		ns: ns, taskName: compTask.Name, roundName: cR1, runID: 1, round: 1,
+		role: "sandbox", index: 0, nodeName: e2eNode1, jobSetUID: cJS.UID,
+		status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  render.NodeContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
+			}},
+		},
+	})
+	// Driver finishes cleanly and JobSet completes -> PhaseSucceeded with 0 restarts!
+	completeJobSet(t, ns, cR1, true)
+	cDone := waitTaskPhase(t, ns, compTask.Name, trainingv1alpha1.PhaseSucceeded)
+	if cDone.Status.RestartCount != 0 || cDone.Status.Round != 1 {
+		t.Fatalf("Pod-restarted sandbox failure should not restart whole round: round=%d restarts=%d",
+			cDone.Status.Round, cDone.Status.RestartCount)
+	}
 }
 
 // TestE2E_ProcessRestartRecovery_HardKill verifies true process crash recovery:
@@ -548,17 +617,14 @@ func TestE2E_ProcessRestartRecovery_HardKill(t *testing.T) {
 	})
 
 	mkTask := func(name string, exposed bool) *trainingv1alpha1.TrainTask {
+		role := trainingv1alpha1.RoleSpec{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}
+		if exposed {
+			role.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}}
+		}
 		tk := &trainingv1alpha1.TrainTask{
 			Name:      name,
 			Namespace: ns,
-			Spec: trainingv1alpha1.TrainTaskSpec{
-				Image:   e2eTestImage,
-				Command: []string{e2eTestCmd},
-				Workers: new(int32(1)),
-			},
-		}
-		if exposed {
-			tk.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}}
+			Spec:      trainingv1alpha1.TrainTaskSpec{Image: e2eTestImage, Roles: []trainingv1alpha1.RoleSpec{role}},
 		}
 		if err := e2eClient.Create(testCtx(t), tk); err != nil {
 			t.Fatalf("create %s: %v", name, err)
@@ -570,10 +636,9 @@ func TestE2E_ProcessRestartRecovery_HardKill(t *testing.T) {
 	taskB := mkTask("recover-queued", false) // Queued  -> admitted while manager is dead
 	taskC := mkTask("recover-stop", true)    // Running -> user suspends while manager is dead
 
-	// Bring Task A and Task C to Running; keep Task B in Queued.
-	rA := render.Names(taskA.Name, render.Round{RunID: 1, Round: 1})
-	rB := render.Names(taskB.Name, render.Round{RunID: 1, Round: 1})
-	rC := render.Names(taskC.Name, render.Round{RunID: 1, Round: 1})
+	rA := roundName(taskA, 1, 1)
+	rB := roundName(taskB, 1, 1)
+	rC := roundName(taskC, 1, 1)
 	waitJobSet(t, ns, rB)
 	waitTaskPhase(t, ns, taskB.Name, trainingv1alpha1.PhaseQueued)
 
@@ -630,7 +695,6 @@ func TestE2E_ProcessRestartRecovery_HardKill(t *testing.T) {
 	assertNoTaskJobSets(t, ns, taskC.Name)
 	assertNoTaskServices(t, ns, taskC.Name)
 
-	// Verify fresh manager's MetricsStore reconstructed exact aggregate counts from Informer cache.
 	waitFor(t, "restarted manager metrics reconstruction", func() (bool, error) {
 		body := mgr2.scrapeMetrics(t)
 		succ, _ := extractMetricValue(body, `training_tasks{phase="Succeeded"}`)
@@ -659,7 +723,11 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 	})
 
 	// --- A. Foreign leftover JobSet collision cleanup ---
-	foreignName := render.Names("foreign-job", render.Round{RunID: 1, Round: 1})
+	tkForeign := &trainingv1alpha1.TrainTask{
+		Name: "foreign-job", Namespace: ns,
+		Spec: e2eSingleRoleSpec(1, e2eTestCmd, nil),
+	}
+	foreignName := roundName(tkForeign, 1, 1)
 	foreignJS := &jobsetv1alpha2.JobSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      foreignName,
@@ -672,18 +740,9 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 	}
 	foreignUID := foreignJS.UID
 
-	tkForeign := &trainingv1alpha1.TrainTask{
-		Name: "foreign-job", Namespace: ns,
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   e2eTestImage,
-			Command: []string{e2eTestCmd},
-			Workers: new(int32(1)),
-		},
-	}
 	if err := e2eClient.Create(testCtx(t), tkForeign); err != nil {
 		t.Fatalf("create foreign-job TrainTask: %v", err)
 	}
-	// Controller must replace foreign JobSet with its own owned JobSet (different UID).
 	waitFor(t, "foreign JobSet replaced by owned JobSet", func() (bool, error) {
 		var cur jobsetv1alpha2.JobSet
 		if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: foreignName}, &cur); err != nil {
@@ -692,7 +751,6 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		return cur.UID != foreignUID && metav1.IsControlledBy(&cur, tkForeign), nil
 	})
 	completeJobSet(t, ns, foreignName, true)
-	// TTL=1s cleans up round objects, then deleteFinishedTasksAfterSeconds=2s GCs the CR itself!
 	waitFor(t, "Succeeded CR auto-GCed with zero residue", func() (bool, error) {
 		var cur trainingv1alpha1.TrainTask
 		err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: tkForeign.Name}, &cur)
@@ -706,20 +764,22 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		Name:      "fail-gc-job",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:          e2eTestImage,
-			Command:        []string{"exit 1"},
-			Workers:        new(int32(1)),
-			Ports:          []trainingv1alpha1.ContainerPortSpec{{Name: "web", ContainerPort: 8080, Expose: true}},
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     e2eRoleWorker,
+				Replicas: 1,
+				Script:   "exit 1",
+				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: "web", ContainerPort: 8080, Expose: true}},
+			}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), failTask); err != nil {
 		t.Fatalf("create fail-gc task: %v", err)
 	}
-	fr1 := render.Names(failTask.Name, render.Round{RunID: 1, Round: 1})
+	fr1 := roundName(failTask, 1, 1)
 	waitJobSet(t, ns, fr1)
 	completeJobSet(t, ns, fr1, false)
-	// Must auto-GC the Failed CR as well as all round JobSets and Services.
 	waitFor(t, "Failed CR auto-GCed with zero residue", func() (bool, error) {
 		var cur trainingv1alpha1.TrainTask
 		err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: failTask.Name}, &cur)
@@ -733,16 +793,19 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		Name:      "abrupt-delete",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   e2eTestImage,
-			Command: []string{e2eTestCmd},
-			Workers: new(int32(1)),
-			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     e2eRoleWorker,
+				Replicas: 1,
+				Script:   e2eTestCmd,
+				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			}},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), abrupt); err != nil {
 		t.Fatalf("create abrupt task: %v", err)
 	}
-	ar1 := render.Names(abrupt.Name, render.Round{RunID: 1, Round: 1})
+	ar1 := roundName(abrupt, 1, 1)
 	ajs := waitJobSet(t, ns, ar1)
 	var asvcs corev1.ServiceList
 	waitFor(t, "abrupt Service", func() (bool, error) {
@@ -752,7 +815,6 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		}
 		return len(asvcs.Items) == 1, nil
 	})
-	// Every managed child must carry a Controller OwnerReference to the TrainTask UID.
 	for desc, obj := range map[string]metav1.Object{
 		"JobSet":  ajs,
 		"Service": &asvcs.Items[0],
@@ -765,7 +827,6 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 	if err := e2eClient.Delete(testCtx(t), abrupt); err != nil {
 		t.Fatalf("delete abrupt task: %v", err)
 	}
-	// Verify MetricsStore immediately drops active task counts to 0 (no metric leak).
 	waitFor(t, "zero leaked metrics after abrupt delete", func() (bool, error) {
 		body := mgr.scrapeMetrics(t)
 		activeGPUs, _ := extractMetricValue(body, `training_active_gpus `)
@@ -782,17 +843,20 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		Name:      "suspend-in-debughold",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   e2eTestImage,
-			Command: []string{"exit 1"},
-			Workers: new(int32(1)),
-			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
-			Debug:   &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     e2eRoleWorker,
+				Replicas: 1,
+				Script:   "exit 1",
+				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			}},
+			Debug: &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), holdStop); err != nil {
 		t.Fatalf("create holdStop task: %v", err)
 	}
-	hR1 := render.Names(holdStop.Name, render.Round{RunID: 1, Round: 1})
+	hR1 := roundName(holdStop, 1, 1)
 	hJS := waitJobSet(t, ns, hR1)
 	st := time.Now().Add(-10 * time.Second)
 	upsertWorkerPod(t, podSpecInput{
@@ -812,9 +876,10 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 				Type: corev1.PodReady, Status: corev1.ConditionFalse,
 			}},
 			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  render.NodeContainerName,
-				Ready: false,
-				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: mt}},
+				Name:    render.NodeContainerName,
+				Ready:   false,
+				Started: new(true),
+				State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: mt}},
 			}},
 		},
 	})

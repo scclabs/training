@@ -144,9 +144,10 @@ func trimContainerStatuses(statuses []corev1.ContainerStatus) {
 	for i := range statuses {
 		s := &statuses[i]
 		statuses[i] = corev1.ContainerStatus{
-			Name:  s.Name,
-			Ready: s.Ready,
-			State: s.State,
+			Name:    s.Name,
+			Ready:   s.Ready,
+			Started: s.Started,
+			State:   s.State,
 		}
 	}
 }
@@ -186,7 +187,51 @@ func transformJobSet(obj any) (any, error) {
 	}
 	js.ManagedFields = nil
 	js.Annotations = nil
-	js.Spec = jobsetv1alpha2.JobSetSpec{Suspend: js.Spec.Suspend}
-	js.Status = jobsetv1alpha2.JobSetStatus{Conditions: js.Status.Conditions}
+	var trimmedJobs []jobsetv1alpha2.ReplicatedJob
+	if len(js.Spec.ReplicatedJobs) > 0 {
+		trimmedJobs = make([]jobsetv1alpha2.ReplicatedJob, 0, len(js.Spec.ReplicatedJobs))
+		for i := range js.Spec.ReplicatedJobs {
+			src := &js.Spec.ReplicatedJobs[i]
+			var mainContainers []corev1.Container
+			srcContainers := src.Template.Spec.Template.Spec.Containers
+			for j := range srcContainers {
+				if srcContainers[j].Name == render.NodeContainerName {
+					mainContainers = []corev1.Container{{
+						Name:      srcContainers[j].Name,
+						Resources: srcContainers[j].Resources,
+					}}
+					break
+				}
+			}
+			if len(mainContainers) == 0 && len(srcContainers) > 0 {
+				mainContainers = []corev1.Container{{
+					Name:      srcContainers[0].Name,
+					Resources: srcContainers[0].Resources,
+				}}
+			}
+			trimmedJobs = append(trimmedJobs, jobsetv1alpha2.ReplicatedJob{
+				Name: src.Name,
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Completions: src.Template.Spec.Completions,
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								NodeSelector: src.Template.Spec.Template.Spec.NodeSelector,
+								Containers:   mainContainers,
+							},
+						},
+					},
+				},
+			})
+		}
+	}
+	js.Spec = jobsetv1alpha2.JobSetSpec{
+		Suspend:        js.Spec.Suspend,
+		ReplicatedJobs: trimmedJobs,
+	}
+	js.Status = jobsetv1alpha2.JobSetStatus{
+		Conditions:           js.Status.Conditions,
+		ReplicatedJobsStatus: js.Status.ReplicatedJobsStatus,
+	}
 	return js, nil
 }

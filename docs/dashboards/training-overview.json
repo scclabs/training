@@ -59,7 +59,7 @@
       "type": "timeseries",
       "title": "Startup Duration P95 (seconds)",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
-      "targets": [{ "expr": "histogram_quantile(0.95, sum by (le, instance_type) (rate(training_startup_seconds_bucket[15m])))", "legendFormat": "{{instance_type}}", "refId": "A" }]
+      "targets": [{ "expr": "histogram_quantile(0.95, sum by (le, gpu_type) (rate(training_startup_seconds_bucket[15m])))", "legendFormat": "{{gpu_type}}", "refId": "A" }]
     }
   ]
 }

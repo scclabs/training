@@ -85,7 +85,7 @@ func TestRestartsExhaustedFails(t *testing.T) {
 	tk.Status.StartedRound = 2
 	tk.Status.RestartCount = 1
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{Type: string(jobsetv1alpha2.JobSetFailed), Status: metav1.ConditionTrue}},
 		},
@@ -111,7 +111,7 @@ func TestCompletedJobSetSucceeds(t *testing.T) {
 	tk := task("done", 1, 0)
 	tk.Status.StartedRound = 2
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{Type: string(jobsetv1alpha2.JobSetCompleted), Status: metav1.ConditionTrue}},
 		},
@@ -141,7 +141,7 @@ func TestCompletedJobSetSucceedsFromStarting(t *testing.T) {
 	round := render.Round{RunID: 1, Round: 2}
 
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, round), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, round), Namespace: tk.Namespace,
 		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{Type: string(jobsetv1alpha2.JobSetCompleted), Status: metav1.ConditionTrue}},
 		},
@@ -172,7 +172,7 @@ func TestMaxRuntimeIsEnforcedOnMeteredTime(t *testing.T) {
 	tk.Status.StartedRound = 2
 	tk.Status.SegmentStartedAt = timePtr(fixedNow.Add(-time.Hour))
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	r, c := newReconciler(t, tk, js)
 
@@ -229,7 +229,7 @@ func TestSuspendedJobSetKeepsTaskQueued(t *testing.T) {
 		QueuedSince: timePtr(fixedNow.Add(-10 * time.Minute)),
 	}
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
 		Spec: jobsetv1alpha2.JobSetSpec{Suspend: new(true)},
 	}
 	r, c := newReconciler(t, tk, js)
@@ -272,7 +272,7 @@ func TestSuspendedJobSetTimesOut(t *testing.T) {
 		QueuedSince: timePtr(fixedNow.Add(-2 * time.Hour)),
 	}
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
 		Spec: jobsetv1alpha2.JobSetSpec{Suspend: new(true)},
 	}
 	r, c := newReconciler(t, tk, js)
@@ -295,7 +295,7 @@ func TestKueueEvictionIsPreemption(t *testing.T) {
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
 		Spec: jobsetv1alpha2.JobSetSpec{Suspend: new(true)},
 	}
 	r, c := newReconciler(t, tk, js)
@@ -321,7 +321,7 @@ func TestAdmittedJobSetStartsTask(t *testing.T) {
 		QueuedSince: timePtr(fixedNow.Add(-10 * time.Minute)),
 	}
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
 	}
 	r, c := newReconciler(t, tk, js)
 
@@ -349,7 +349,7 @@ func TestNoQueueStartsWithoutKueue(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	var js jobsetv1alpha2.JobSet
-	name := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+	name := render.JobSetName(tk, render.Round{RunID: 1, Round: 1})
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &js); err != nil {
 		t.Fatalf("get jobset: %v", err)
 	}
@@ -374,7 +374,7 @@ func TestQueuedJobSetWaitsForKueue(t *testing.T) {
 	reconcileOnce(t, r, tk.Name)
 
 	var js jobsetv1alpha2.JobSet
-	name := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+	name := render.JobSetName(tk, render.Round{RunID: 1, Round: 1})
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &js); err != nil {
 		t.Fatalf("get jobset: %v", err)
 	}
@@ -395,7 +395,7 @@ func TestNodeFailureExcludesNode(t *testing.T) {
 	tk.Status.StartedRound = 2
 	pod := workerPod(tk.Name, 2, "gn-gone")
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	r, c := newReconciler(t, tk, pod, js, gpuNode("gn-a", 8))
 
@@ -446,7 +446,7 @@ func TestStopReleasesWorkers(t *testing.T) {
 	tk.Status.StartedRound = 2
 	tk.Status.SegmentStartedAt = timePtr(fixedNow.Add(-30 * time.Minute))
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	r, c := newReconciler(t, tk, js)
 
@@ -513,13 +513,13 @@ func TestContinueKeepsRunAndResetsBudgets(t *testing.T) {
 
 func workerPod(taskName string, round int32, node string) *corev1.Pod {
 	return &corev1.Pod{
-		Name:      taskName + "-node-0-0",
+		Name:      taskName + "-worker-0-0",
 		Namespace: testNamespace,
 		Labels: map[string]string{
 			"training.scclabs.dev/task": taskName,
 			render.RunIDLabel:           "1",
 			roundLabel:                  strconv.Itoa(int(round)),
-			render.RoleLabel:            render.DefaultRoleName,
+			render.RoleLabel:            testRoleWorker,
 		},
 		Annotations: map[string]string{"batch.kubernetes.io/job-completion-index": "0"},
 		Spec:        corev1.PodSpec{NodeName: node},
@@ -600,7 +600,7 @@ func TestRecoveringRespectsNextRoundAfterBackoff(t *testing.T) {
 		t.Fatalf("expected positive RequeueAfter while in backoff, got %v", res.RequeueAfter)
 	}
 	var js jobsetv1alpha2.JobSet
-	name := render.Names(tk.Name, render.Round{RunID: 1, Round: 2})
+	name := render.JobSetName(tk, render.Round{RunID: 1, Round: 2})
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &js); !apierrors.IsNotFound(err) {
 		t.Fatalf("JobSet must not be created before NextRoundAfter, err=%v", err)
 	}
@@ -628,7 +628,7 @@ func TestPodFailedWithDeletionTimestampIsNotPreempted(t *testing.T) {
 		}},
 	}
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	r, c := newReconciler(t, tk, pod, js, gpuNode("gn-a", 8))
 
@@ -661,7 +661,7 @@ func TestNodeUnknownRespectsGracePeriod(t *testing.T) {
 		},
 	}
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 3}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 3}), Namespace: tk.Namespace,
 	}
 	now := fixedNow
 	r, c := newReconciler(t, tk, pod, node, js)
@@ -696,7 +696,7 @@ func TestRound2OpenSegmentFromPodsAccumulatesMeteredSeconds(t *testing.T) {
 
 	round := render.Round{RunID: 1, Round: 2}
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, round), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, round), Namespace: tk.Namespace,
 		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{Type: string(jobsetv1alpha2.JobSetCompleted), Status: metav1.ConditionTrue}},
 		},
@@ -723,7 +723,7 @@ func TestTTLSecondsAfterFinishedDeletesRoundResources(t *testing.T) {
 	tk.Status.StartedRound = 2
 	tk.Status.CompletionTime = timePtr(fixedNow.Add(-2 * time.Minute))
 
-	name := render.Names(tk.Name, render.Round{RunID: 1, Round: 2})
+	name := render.JobSetName(tk, render.Round{RunID: 1, Round: 2})
 	js := &jobsetv1alpha2.JobSet{Name: name, Namespace: tk.Namespace}
 	r, c := newReconciler(t, tk, js)
 
@@ -779,12 +779,12 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 		Build()
 
 	r := &TrainTaskReconciler{
-		Client:            c,
-		Scheme:            s,
-		GPULabel:          "nvidia.com/gpu.product",
-		GPUTolerationKeys: []string{"nvidia.com/gpu"},
-		SharedMemoryRatio: 0.5,
-		Now:               func() time.Time { return fixedNow },
+		Client:               c,
+		Scheme:               s,
+		GPULabels:            []string{render.GPULabel},
+		TolerationByResource: map[string]string{string(render.GPUKey): string(render.GPUKey)},
+		SharedMemoryRatio:    0.5,
+		Now:                  func() time.Time { return fixedNow },
 	}
 
 	// Reconcile 1: JobSet created suspended by webhook -> must enter Queued (not Starting).
@@ -805,7 +805,7 @@ func TestStartOrQueueRespectsWebhookInjectedSuspend(t *testing.T) {
 
 	// Simulate Kueue admitting the JobSet by clearing Spec.Suspend.
 	var js jobsetv1alpha2.JobSet
-	key := types.NamespacedName{Namespace: tk.Namespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1})}
+	key := types.NamespacedName{Namespace: tk.Namespace, Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 1})}
 	if err := c.Get(context.Background(), key, &js); err != nil {
 		t.Fatal(err)
 	}
@@ -828,7 +828,7 @@ func TestJobSetDeadlineExceededEndsRun(t *testing.T) {
 	tk.Status.StartedRound = 2
 	tk.Status.Round = 2
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{
 				Type:   string(jobsetv1alpha2.JobSetFailed),
@@ -866,7 +866,7 @@ func TestJobSetDeadlineExceededEndsRunFromStarting(t *testing.T) {
 	started := metav1.NewTime(fixedNow.Add(-90 * time.Second))
 	tk.Status.StartingSince = &started
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{
 				Type:   string(jobsetv1alpha2.JobSetFailed),

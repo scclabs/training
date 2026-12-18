@@ -47,15 +47,16 @@ func TestDebugHoldingAndDeclarativeRelease(t *testing.T) {
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	js := &jobsetv1alpha2.JobSet{
-		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
+		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 1}),
 		Namespace: tk.Namespace,
 	}
 	pod := workerPod(tk.Name, 1, "gn-1")
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
-		Name:  render.NodeContainerName,
-		Ready: false,
-		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(fixedNow.Add(-time.Minute))}},
+		Name:    render.NodeContainerName,
+		Ready:   false,
+		Started: new(true),
+		State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(fixedNow.Add(-time.Minute))}},
 	}}
 	r, c := newReconciler(t, tk, js, pod, gpuNode("gn-1", 8))
 
@@ -87,11 +88,14 @@ func TestEndpointServicesCreatedAndReported(t *testing.T) {
 	tk := &trainingv1alpha1.TrainTask{
 		Name: testIsoJobName, Namespace: "ml", UID: "uid-iso",
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   testFeatureBusybox,
-			Command: []string{testFeatureEchoCmd},
-			Workers: new(int32(1)),
-			RunID:   1,
-			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+			Image:  testFeatureBusybox,
+			Script: testFeatureEchoCmd,
+			RunID:  1,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     testRoleWorker,
+				Replicas: 1,
+				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+			}},
 		},
 	}
 	c := withControllerIndexes(fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tk).WithObjects(tk)).Build()

@@ -94,7 +94,7 @@ func TestContainerExitOnUnhealthyConditionNodeClassifiesAsNodeFailure(t *testing
 		Status: corev1.ConditionFalse,
 	})
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	r, c := newReconciler(t, tk, pod, js, node)
 	r.UnhealthyNodeConditions = mustRules(ParseNodeConditionRules([]string{"GPUHealthy=False"}))
@@ -138,11 +138,11 @@ func TestJobSetFailedOnTaintedNodeUpgradesToNodeFailure(t *testing.T) {
 	node := gpuNode("gn-quarantine", 8)
 	node.Spec.Taints = []corev1.Taint{{
 		Key:    testUnhealthyTaintKey,
-		Value:  "true",
+		Value:  testBoolTrue,
 		Effect: corev1.TaintEffectNoSchedule,
 	}}
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 		Status: jobsetv1alpha2.JobSetStatus{
 			Conditions: []metav1.Condition{{
 				Type:   string(jobsetv1alpha2.JobSetFailed),
@@ -181,7 +181,7 @@ func TestNodeFailureBudgetExhaustionAndContinueReset(t *testing.T) {
 	tk.Status.StartedRound = 2
 	pod := workerPod(tk.Name, 2, "gn-dead")
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	r, c := newReconciler(t, tk, pod, js)
 
@@ -226,7 +226,7 @@ func TestFailureSummaryCapturedAndTruncatedOnHealthyNode(t *testing.T) {
 		}},
 	}
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	r, c := newReconciler(t, tk, pod, js, gpuNode("gn-ok", 8))
 
@@ -284,7 +284,7 @@ func TestFailureSummaryPrefersEarliestFailure(t *testing.T) {
 		mk("RuntimeError: CUDA error: an illegal memory access", 1, base),
 		mk("terminated", 137, time.Time{}),
 	}
-	if got, _ := extractFirstFailure(pods); got != "RuntimeError: CUDA error: an illegal memory access" {
+	if got, _, _, _ := extractFirstFailure(pods, nil); got != "RuntimeError: CUDA error: an illegal memory access" {
 		t.Fatalf("summary = %q, want the earliest failure", got)
 	}
 }
@@ -336,7 +336,7 @@ func TestGreyFaultFilesSuspectedNodeReportAndExcludesNode(t *testing.T) {
 		}},
 	}
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	r, c := newReconciler(t, tk, pod0, pod1, js, gpuNode("gn-suspect", 8), gpuNode("gn-peer", 8))
 
@@ -371,7 +371,7 @@ func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
 	pod1 := workerPod(tk.Name, 2, stragglerNode)
 	pod1.Name = tk.Name + "-node-0-1"
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
 	r, c := newReconciler(t, tk, js, pod0, pod1, gpuNode("gn-good", 8), gpuNode(stragglerNode, 8))
 

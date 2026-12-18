@@ -40,8 +40,9 @@ import (
 )
 
 // TestE2E_GreyFaults_And_NodeHealthTransitions verifies:
-//   - Grey-fault auto-isolation (Xid/NCCL) excludes the bad node and files redacted NodeReport,
-//     while false-positive guard ignores ordinary Python errors mentioning nccl_utils.py
+//   - Grey-fault auto-isolation (Xid/NCCL + custom extraNodeFaultPatterns) excludes the bad node
+//     and files redacted NodeReport, while false-positive guard ignores ordinary Python errors
+//     mentioning nccl_utils.py
 //   - Real Node watch transitions for custom --unhealthy-node-conditions and --unhealthy-node-taints
 //     using the Pod spec.nodeName index (PodNodeNameIndexField).
 func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
@@ -53,17 +54,17 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 		enableNodeReporting:     true,
 		unhealthyNodeConditions: []string{"GPUXidError=True"},
 		unhealthyNodeTaints:     []string{"scclabs.dev/gpu-broken=true"},
+		extraNodeFaultPatterns:  []string{"HBM_ECC_FATAL"},
 	})
 
-	// --- A. Grey-fault (Xid/NCCL) auto-isolation vs false-positive guard (ordinary Python error) ---
+	// --- A. Grey-fault (Xid/NCCL + extraNodeFaultPatterns) vs false-positive guard ---
 	xidNode := createTestNode(t, "xid-bad")
 	greyTask := &trainingv1alpha1.TrainTask{
 		Name:      "grey-fault-job",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(3))},
 		},
 	}
@@ -73,7 +74,7 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 	cleanupNodeReportsForTask(t, greyTask.Name)
 
 	// Round 1: real Xid 79 hardware fault -> excludes xidNode & files redacted NodeReport.
-	gR1 := render.Names(greyTask.Name, render.Round{RunID: 1, Round: 1})
+	gR1 := roundName(greyTask, 1, 1)
 	gJS1 := waitJobSet(t, ns, gR1)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: greyTask.Name, roundName: gR1, runID: 1, round: 1,
@@ -98,7 +99,7 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 	assertRedactedNodeReport(t, greyTask.Name, xidNode, "secret-xid-tok")
 
 	// Round 2: ordinary Python KeyError mentioning "nccl_utils.py" on healthy e2eNode1 -> MUST NOT exclude e2eNode1.
-	gR2 := render.Names(greyTask.Name, render.Round{RunID: 1, Round: 2})
+	gR2 := roundName(greyTask, 1, 2)
 	gJS2 := waitJobSet(t, ns, gR2)
 	assertNodeExcludedInAffinity(t, gJS2, xidNode)
 	upsertWorkerPod(t, podSpecInput{
@@ -122,7 +123,7 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 		},
 	})
 
-	gR3 := render.Names(greyTask.Name, render.Round{RunID: 1, Round: 3})
+	gR3 := roundName(greyTask, 1, 3)
 	gJS3 := waitJobSet(t, ns, gR3)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: greyTask.Name, roundName: gR3, runID: 1, round: 3,
@@ -147,8 +148,7 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
@@ -157,7 +157,7 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 	}
 
 	// Round 1 on condNode -> flip GPUXidError=True -> Node Watch immediately triggers NodeFailure.
-	nR1 := render.Names(nodeTask.Name, render.Round{RunID: 1, Round: 1})
+	nR1 := roundName(nodeTask, 1, 1)
 	nJS1 := waitJobSet(t, ns, nR1)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: nodeTask.Name, roundName: nR1, runID: 1, round: 1,
@@ -172,7 +172,7 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 	waitTaskPhase(t, ns, nodeTask.Name, trainingv1alpha1.PhaseRecovering)
 
 	// Round 2 on taintNode -> add custom unhealthy taint -> Node Watch immediately triggers NodeFailure.
-	nR2 := render.Names(nodeTask.Name, render.Round{RunID: 1, Round: 2})
+	nR2 := roundName(nodeTask, 1, 2)
 	nJS2 := waitJobSet(t, ns, nR2)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: nodeTask.Name, roundName: nR2, runID: 1, round: 2,
@@ -186,7 +186,7 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 	waitTaskPhase(t, ns, nodeTask.Name, trainingv1alpha1.PhaseRecovering)
 
 	// Round 3 on healthy e2eNode0 -> Succeeded with nodeFailureCount=2, restartCount=0.
-	nR3 := render.Names(nodeTask.Name, render.Round{RunID: 1, Round: 3})
+	nR3 := roundName(nodeTask, 1, 3)
 	nJS3 := waitJobSet(t, ns, nR3)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: nodeTask.Name, roundName: nR3, runID: 1, round: 3,
@@ -226,15 +226,14 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 		Labels:    map[string]string{render.QueueNameLabel: render.NoQueue},
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          "registry.local/missing:nope",
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), imgTask); err != nil {
 		t.Fatalf("create imgTask: %v", err)
 	}
-	iR1 := render.Names(imgTask.Name, render.Round{RunID: 1, Round: 1})
+	iR1 := roundName(imgTask, 1, 1)
 	iJS := waitJobSet(t, ns, iR1)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: imgTask.Name, roundName: iR1, runID: 1, round: 1,
@@ -265,17 +264,20 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 		Namespace: ns,
 		Labels:    map[string]string{render.QueueNameLabel: render.NoQueue},
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
-			Ports:          []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     e2eRoleWorker,
+				Replicas: 1,
+				Script:   e2eTestCmd,
+				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(5)), MaxRuntimeSeconds: new(int64(120))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), rtTask); err != nil {
 		t.Fatalf("create rtTask: %v", err)
 	}
-	rtR1 := render.Names(rtTask.Name, render.Round{RunID: 1, Round: 1})
+	rtR1 := roundName(rtTask, 1, 1)
 	rtJS := waitJobSet(t, ns, rtR1)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: rtTask.Name, roundName: rtR1, runID: 1, round: 1,
@@ -299,16 +301,14 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 		Labels:    map[string]string{render.QueueNameLabel: render.NoQueue},
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), evictTask); err != nil {
 		t.Fatalf("create evictTask: %v", err)
 	}
-	// Round 1: Evicted -> Preempted (does not consume MaxRestarts=0!).
-	eR1 := render.Names(evictTask.Name, render.Round{RunID: 1, Round: 1})
+	eR1 := roundName(evictTask, 1, 1)
 	eJS1 := waitJobSet(t, ns, eR1)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: evictTask.Name, roundName: eR1, runID: 1, round: 1,
@@ -323,8 +323,7 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 	})
 	waitTaskPhase(t, ns, evictTask.Name, trainingv1alpha1.PhaseRecovering)
 
-	// Round 2: NodeShutdown -> NodeFailure (excludes e2eNode2, does not consume MaxRestarts=0!).
-	eR2 := render.Names(evictTask.Name, render.Round{RunID: 1, Round: 2})
+	eR2 := roundName(evictTask, 1, 2)
 	eJS2 := waitJobSet(t, ns, eR2)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: evictTask.Name, roundName: eR2, runID: 1, round: 2,
@@ -339,8 +338,7 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 	})
 	waitTaskPhase(t, ns, evictTask.Name, trainingv1alpha1.PhaseRecovering)
 
-	// Round 3: Succeeded with preemptionCount=1, nodeFailureCount=1, restartCount=0.
-	eR3 := render.Names(evictTask.Name, render.Round{RunID: 1, Round: 3})
+	eR3 := roundName(evictTask, 1, 3)
 	eJS3 := waitJobSet(t, ns, eR3)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: evictTask.Name, roundName: eR3, runID: 1, round: 3,
@@ -364,8 +362,7 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{QueueTimeoutSeconds: new(int64(60))},
 		},
 	}
@@ -373,7 +370,6 @@ func TestE2E_StartupErrors_MaxRuntime_QueueTimeout_Eviction_And_Shutdown(t *test
 		t.Fatalf("create qTask: %v", err)
 	}
 	waitTaskPhase(t, ns, qTask.Name, trainingv1alpha1.PhaseQueued)
-	// Backdate status.queuedSince past 60s and bump spec.description to trigger immediate reconcile.
 	waitFor(t, "backdate queuedSince", func() (bool, error) {
 		cur := getTask(t, ns, qTask.Name)
 		orig := cur.DeepCopy()
@@ -412,18 +408,14 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 		return &trainingv1alpha1.TrainTask{
 			Name:      taskName,
 			Namespace: nsA,
-			Spec: trainingv1alpha1.TrainTaskSpec{
-				Image:   e2eTestImage,
-				Command: []string{e2eTestCmd},
-				Workers: new(int32(1)),
-			},
+			Spec:      e2eSingleRoleSpec(1, e2eTestCmd, nil),
 		}
 	}
 	first := mkTask()
 	if err := e2eClient.Create(testCtx(t), first); err != nil {
 		t.Fatalf("create first task: %v", err)
 	}
-	r1 := render.Names(taskName, render.Round{RunID: 1, Round: 1})
+	r1 := roundName(first, 1, 1)
 	js1 := waitJobSet(t, nsA, r1)
 	holdFinalizer := "e2e.test/hold-terminating"
 	stalePodName := upsertWorkerPod(t, podSpecInput{
@@ -445,7 +437,6 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 	})
 	waitTaskPhase(t, nsA, taskName, trainingv1alpha1.PhaseRunning)
 
-	// Delete first task & its JobSet, while leaving stalePod stuck in Terminating!
 	_ = e2eClient.Delete(testCtx(t), first)
 	_ = e2eClient.Delete(testCtx(t), js1)
 	_ = e2eClient.Delete(testCtx(t), &corev1.Pod{Name: stalePodName, Namespace: nsA})
@@ -461,7 +452,6 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 		return !p.DeletionTimestamp.IsZero(), nil
 	})
 
-	// Immediately recreate same-name TrainTask while stalePod is STILL Terminating!
 	second := mkTask()
 	if err := e2eClient.Create(testCtx(t), second); err != nil {
 		t.Fatalf("recreate same-name task: %v", err)
@@ -472,7 +462,6 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 		t.Fatalf("recreated task misclassified stale Terminating pod as Preempted: preempt=%d",
 			cur.Status.PreemptionCount)
 	}
-	// Release the stale pod finalizer and force-delete (envtest has no kubelet to expire 30s grace period).
 	var stalePod corev1.Pod
 	if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: nsA, Name: stalePodName}, &stalePod); err == nil {
 		orig := stalePod.DeepCopy()
@@ -508,7 +497,21 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 	})
 
 	jsTaskName := "jobset-full-cycle"
-	jsR1 := render.Names(jsTaskName, render.Round{RunID: 1, Round: 1})
+	jsTask := &trainingv1alpha1.TrainTask{
+		Name:      jsTaskName,
+		Namespace: nsB,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     e2eRoleWorker,
+				Replicas: 1,
+				Script:   e2eTestCmd,
+				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			}},
+			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
+		},
+	}
+	jsR1 := roundName(jsTask, 1, 1)
 	foreignJS := &jobsetv1alpha2.JobSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      jsR1,
@@ -521,22 +524,10 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 	}
 	foreignJSUID := foreignJS.UID
 
-	jsTask := &trainingv1alpha1.TrainTask{
-		Name:      jsTaskName,
-		Namespace: nsB,
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
-			Ports:          []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
-			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
-		},
-	}
 	if err := e2eClient.Create(testCtx(t), jsTask); err != nil {
 		t.Fatalf("create jobset task: %v", err)
 	}
 
-	// 1. Foreign JobSet replaced by owned JobSet.
 	var ownedJS jobsetv1alpha2.JobSet
 	waitFor(t, "foreign JobSet replaced by owned JobSet", func() (bool, error) {
 		if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: nsB, Name: jsR1}, &ownedJS); err != nil {
@@ -551,10 +542,9 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 	})
 	waitTaskPhase(t, nsB, jsTaskName, trainingv1alpha1.PhaseRunning)
 
-	// 2. Preemption (Kueue re-suspends JobSet) -> round 2 created after backoff.
 	setJobSetSuspend(t, nsB, jsR1, true)
 	waitTaskPhase(t, nsB, jsTaskName, trainingv1alpha1.PhaseRecovering)
-	jsR2 := render.Names(jsTaskName, render.Round{RunID: 1, Round: 2})
+	jsR2 := roundName(jsTask, 1, 2)
 	ownedJS2 := waitJobSet(t, nsB, jsR2)
 	upsertWorkerPod(t, podSpecInput{
 		ns: nsB, taskName: jsTaskName, roundName: jsR2, runID: 1, round: 2,
@@ -563,7 +553,6 @@ func TestE2E_StaleTerminatingPods_SameNameRecreate_And_JobSetLifecycleCleanup(t 
 	})
 	waitTaskPhase(t, nsB, jsTaskName, trainingv1alpha1.PhaseRunning)
 
-	// 3. Complete JobSet -> Succeeded -> TTL=0 cleans JobSet/Svc, deleteFinished=2s GCs TrainTask CR!
 	completeJobSet(t, nsB, jsR2, true)
 	waitFor(t, "jobset TrainTask CR auto-GCed with zero orphans", func() (bool, error) {
 		var cur trainingv1alpha1.TrainTask
@@ -594,17 +583,20 @@ func TestE2E_DownstreamJobCreationFailedSurfacing(t *testing.T) {
 		Name:      "vap-jobcreate-fail",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
-			Ports:          []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     e2eRoleWorker,
+				Replicas: 1,
+				Script:   e2eTestCmd,
+				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), vapTask); err != nil {
 		t.Fatalf("create vapTask: %v", err)
 	}
-	vapR1 := render.Names(vapTask.Name, render.Round{RunID: 1, Round: 1})
+	vapR1 := roundName(vapTask, 1, 1)
 	vapJS := waitJobSet(t, ns, vapR1)
 
 	vapEv := &corev1.Event{
@@ -613,8 +605,8 @@ func TestE2E_DownstreamJobCreationFailedSurfacing(t *testing.T) {
 		Type:      corev1.EventTypeWarning,
 		Reason:    "JobCreationFailed",
 		Message: fmt.Sprintf(
-			`job "%s-node-0" creation failed with error: jobs.batch "%s-node-0" is forbidden: `+
-				`ValidatingAdmissionPolicy 'workspace-workload-image-policy' denied request`,
+			`job "%s-worker-0" creation failed with error: jobs.batch "%s-worker-0" is forbidden: `+
+				`ValidatingAdmissionPolicy 'workload-image-policy' denied request`,
 			vapR1, vapR1,
 		),
 		InvolvedObject: corev1.ObjectReference{
@@ -650,15 +642,14 @@ func TestE2E_DownstreamJobCreationFailedSurfacing(t *testing.T) {
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), quotaTask); err != nil {
 		t.Fatalf("create quotaTask: %v", err)
 	}
-	qR1 := render.Names(quotaTask.Name, render.Round{RunID: 1, Round: 1})
+	qR1 := roundName(quotaTask, 1, 1)
 	qJS := waitJobSet(t, ns, qR1)
 
 	quotaEv := &corev1.Event{
@@ -667,7 +658,7 @@ func TestE2E_DownstreamJobCreationFailedSurfacing(t *testing.T) {
 		Type:      corev1.EventTypeWarning,
 		Reason:    "JobCreationFailed",
 		Message: fmt.Sprintf(
-			`job "%s-node-0" creation failed with error: jobs.batch "%s-node-0" is forbidden: `+
+			`job "%s-worker-0" creation failed with error: jobs.batch "%s-worker-0" is forbidden: `+
 				`exceeded quota: namespace-quota`,
 			qR1, qR1,
 		),
@@ -695,7 +686,6 @@ func TestE2E_DownstreamJobCreationFailedSurfacing(t *testing.T) {
 		return true, nil
 	})
 
-	// Once quota frees up and worker Pod starts, task transitions smoothly to Running -> Succeeded.
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: quotaTask.Name, roundName: qR1, runID: 1, round: 1,
 		index: 0, nodeName: e2eNode0, jobSetUID: qJS.UID,

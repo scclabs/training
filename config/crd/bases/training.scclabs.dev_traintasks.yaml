@@ -46,8 +46,8 @@ spec:
       openAPIV3Schema:
         description: |-
           TrainTask is the Schema for the traintasks API.
-          It orchestrates distributed GPU training on native JobSet with Kueue queueing,
-          heterogeneous multi-role topology, fault isolation, and failure inspection.
+          It orchestrates distributed training and RL workloads on native JobSet with
+          composable mechanisms, heterogeneous multi-role topology, fault isolation, and failure inspection.
         properties:
           apiVersion:
             description: |-
@@ -69,57 +69,44 @@ spec:
           spec:
             description: TrainTaskSpec defines the desired state of TrainTask.
             properties:
-              capacityType:
+              args:
                 description: |-
-                  CapacityType selects Guaranteed (default) or Spot/idle capacity tier,
-                  driving Kueue priority class mapping and capacity tier labels.
-                enum:
-                - Guaranteed
-                - Spot
-                type: string
+                  Args sets the default Kubernetes-native exec args inherited by roles without execution overrides.
+                  May be set alone to reuse the container image's ENTRYPOINT. Mutually exclusive with spec.script.
+                items:
+                  type: string
+                maxItems: 128
+                minItems: 1
+                type: array
               checkpoint:
-                description: Checkpoint configures CHECKPOINT_DIR injection and optional
-                  preStop flushing.
+                description: Checkpoint configures CHECKPOINT_DIR injection and extended
+                  graceful shutdown windows.
                 properties:
                   dir:
-                    description: |-
-                      Dir is the checkpoint directory inside the container (must fall under a
-                      writable persistentVolumeClaim entry in spec.volumes). Injected as CHECKPOINT_DIR env var.
+                    description: Dir is the checkpoint directory path or object storage
+                      URI injected as CHECKPOINT_DIR.
                     maxLength: 512
                     minLength: 1
-                    pattern: ^/[^ ]*$
-                    type: string
-                  preStopCommand:
-                    description: |-
-                      PreStopCommand is an optional shell command executed by kubelet's preStop
-                      lifecycle hook before SIGTERM.
-                    maxLength: 512
                     type: string
                 required:
                 - dir
                 type: object
                 x-kubernetes-validations:
-                - message: checkpoint.dir must be non-root, non-/dev/shm without '..'
-                  rule: self.dir != '/' && self.dir != '/dev/shm' && !self.dir.startsWith('/dev/shm/')
-                    && !self.dir.contains('..')
+                - message: checkpoint.dir must be a clean non-root local path outside
+                    reserved paths or an object storage URI (s3/oss/gs/cos/az://...)
+                  rule: (self.dir.startsWith('/') && self.dir != '/' && !self.dir.contains('..')
+                    && !['/dev/shm', '/var/run/training', '/proc', '/sys', '/dev'].exists(p,
+                    self.dir == p || self.dir.startsWith(p + '/'))) || self.dir.matches('^(s3|oss|gs|cos|az)://[^
+                    \t\n\r]+$')
               command:
                 description: |-
-                  Command is the default startup command lines joined with newlines and run via POSIX shell / bash -lc.
-                  Note: unlike corev1.Container.Command, array elements are shell lines, not argv tokens;
-                  prefer spec.script for multi-line shell scripts. Mutually exclusive with spec.script.
+                  Command sets the default Kubernetes-native exec argv inherited by roles without execution overrides.
+                  Mutually exclusive with spec.script.
                 items:
                   type: string
                 maxItems: 64
                 minItems: 1
                 type: array
-              completionPolicy:
-                description: |-
-                  CompletionPolicy controls whether all roles or only the leader role must
-                  exit 0 to mark the task Succeeded (defaults to All).
-                enum:
-                - All
-                - Leader
-                type: string
               debug:
                 description: Debug configures failure retention (hold-on-failure)
                   for live container inspection.
@@ -369,8 +356,7 @@ spec:
               excludedNodes:
                 description: |-
                   ExcludedNodes declares user-excluded node hostnames (mutable within a runID).
-                  Newly added nodes hosting active pods trigger a NodeFailure reschedule and optional
-                  user-sourced fault report.
+                  Newly added nodes hosting active pods trigger a NodeFailure reschedule and fault event.
                 items:
                   type: string
                 maxItems: 32
@@ -378,8 +364,8 @@ spec:
                 x-kubernetes-list-type: set
               faultTolerance:
                 default: {}
-                description: FaultTolerance configures automatic restarts and runtime/queue
-                  limits.
+                description: FaultTolerance configures automatic restarts, fast-fail
+                  codes, and runtime/queue/startup timeouts.
                 properties:
                   autoRestart:
                     default: true
@@ -387,6 +373,19 @@ spec:
                       AutoRestart restarts the task after process failures, startup check failures
                       and node failures (default true).
                     type: boolean
+                  fastFailExitCodes:
+                    description: |-
+                      FastFailExitCodes lists container exit codes (1-255, max 16) that immediately transition the task
+                      to Failed (FastFailExitCode) without consuming restart budgets.
+                    items:
+                      format: int32
+                      type: integer
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-type: set
+                    x-kubernetes-validations:
+                    - message: fastFailExitCodes entries must be between 1 and 255
+                      rule: self.all(c, c >= 1 && c <= 255)
                   maxNodeFailures:
                     default: 20
                     description: |-
@@ -437,11 +436,37 @@ spec:
                     x-kubernetes-validations:
                     - message: queueTimeoutSeconds must be 0 (unlimited) or >= 60
                       rule: self == 0 || self >= 60
+                  startupTimeoutSeconds:
+                    default: 900
+                    description: |-
+                      StartupTimeoutSeconds bounds how long a role waits to become Ready before failing the round
+                      (60-7200s, default 900s; automatically extended to accommodate readyCheck probe windows).
+                    format: int64
+                    maximum: 7200
+                    minimum: 60
+                    type: integer
                 type: object
-              gpuType:
-                description: GPUType pins workers to nodes exposing this GPU type,
-                  matched against --gpu-node-label.
-                type: string
+              hostfile:
+                description: Hostfile enables zero-ConfigMap deterministic hostfile
+                  & topology.json generation into /var/run/training/.
+                properties:
+                  format:
+                    default: OpenMPI
+                    description: Format selects OpenMPI (default), Plain, or Both.
+                    enum:
+                    - OpenMPI
+                    - Plain
+                    - Both
+                    type: string
+                  roles:
+                    description: Roles limits which roles are written into hostfile;
+                      empty includes all roles in spec.roles[].
+                    items:
+                      type: string
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-type: set
+                type: object
               image:
                 description: Image is the default training container image (required
                   unless every role specifies its own).
@@ -478,14 +503,22 @@ spec:
                 type: array
               initContainers:
                 description: InitContainers defines restricted pre-start containers
-                  sharing the worker's volumes.
+                  sharing the role's volumes.
                 items:
                   description: InitContainerSpec defines a restricted pre-start container
-                    that shares the worker's volumes.
+                    that shares the role's volumes.
                   properties:
+                    args:
+                      description: Args sets Kubernetes-native exec args for the init
+                        container. Mutually exclusive with Script.
+                      items:
+                        type: string
+                      maxItems: 128
+                      minItems: 1
+                      type: array
                     command:
-                      description: Command is the startup command lines executed via
-                        the image's POSIX shell.
+                      description: Command sets Kubernetes-native exec argv for the
+                        init container. Mutually exclusive with Script.
                       items:
                         type: string
                       maxItems: 64
@@ -710,32 +743,87 @@ spec:
                       description: Image is the container image for the init container.
                       minLength: 1
                       type: string
+                    leaderOnly:
+                      description: LeaderOnly runs this init container only on the
+                        effective leader role. Mutually exclusive with Roles.
+                      type: boolean
                     name:
                       description: Name identifies the init container within the pod.
                       maxLength: 63
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
+                    resources:
+                      additionalProperties:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      description: Resources sets symmetric Requests == Limits (Guaranteed
+                        QoS) for the init container (defaults to 1 CPU, 2Gi memory).
+                      maxProperties: 6
+                      type: object
+                    roles:
+                      description: Roles restricts this init container to the listed
+                        role names in spec.roles[]. Mutually exclusive with LeaderOnly.
+                      items:
+                        type: string
+                      maxItems: 8
+                      type: array
+                      x-kubernetes-list-type: set
+                    script:
+                      description: Script runs a non-login POSIX shell script for
+                        the init container. Mutually exclusive with Command and Args.
+                      maxLength: 65536
+                      minLength: 1
+                      type: string
                   required:
-                  - command
                   - image
                   - name
                   type: object
                   x-kubernetes-validations:
+                  - message: initContainer.name collides with a reserved operator
+                      container name
+                    rule: '!(self.name in [''node'', ''training-bootstrap'', ''training-sshd''])'
+                  - message: initContainer.leaderOnly and initContainer.roles are
+                      mutually exclusive
+                    rule: '!(has(self.leaderOnly) && self.leaderOnly && has(self.roles)
+                      && size(self.roles) > 0)'
+                  - message: initContainer.script is mutually exclusive with initContainer.command
+                      and initContainer.args
+                    rule: '!(has(self.script) && size(self.script) > 0 && ((has(self.command)
+                      && size(self.command) > 0) || (has(self.args) && size(self.args)
+                      > 0)))'
+                  - message: initContainer requires at least one of command, args,
+                      or script
+                    rule: (has(self.command) && size(self.command) > 0) || (has(self.args)
+                      && size(self.args) > 0) || (has(self.script) && size(self.script)
+                      > 0)
+                  - message: initContainer.resources entries must be > 0 and cannot
+                      request hugepages-*
+                    rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
+                      && (type(self.resources[k]) == int ? self.resources[k] > 0 :
+                      (!self.resources[k].startsWith(''-'') && !(self.resources[k]
+                      in [''0'',''+0'',''0.0'',''0m'',''0k'',''0M'',''0G'',''0Ki'',''0Mi'',''0Gi'',''0Ti'']))))'
                   - message: initContainer.env cannot override reserved platform variables
                       or PET_* variables
-                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
+                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG''])
                       && !e.name.startsWith(''PET_''))'
+                  - message: each initContainer.envFrom entry must set exactly one
+                      of configMapRef or secretRef
+                    rule: '!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef)
+                      != has(s.secretRef))'
                 maxItems: 4
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
-              instanceTypeRef:
+              leaderRole:
                 description: |-
-                  InstanceTypeRef names an optional cluster-scoped compute flavor resolved via the
-                  pluggable flavor adapter in memory without mutating spec.
-                maxLength: 63
+                  LeaderRole explicitly selects the coordinator role (<=24 chars, must exist in spec.roles[]).
+                  Defaults to spec.roles[0].name when unset.
+                maxLength: 24
                 type: string
               masterPort:
                 description: MasterPort overrides the rendezvous port injected as
@@ -744,167 +832,54 @@ spec:
                 maximum: 65535
                 minimum: 1024
                 type: integer
-              modelMounts:
-                description: ModelMounts mounts external cached models read-only via
-                  the optional model catalog adapter.
-                items:
-                  description: |-
-                    ModelMountSpec references an external model cache to mount read-only when the optional
-                    model catalog adapter is enabled.
-                  properties:
-                    modelCache:
-                      description: ModelCache is the model cache resource name to
-                        mount.
-                      maxLength: 253
-                      minLength: 1
-                      type: string
-                    mountPath:
-                      description: MountPath is where the cache is mounted; defaults
-                        to /models/<modelCache>.
-                      maxLength: 512
-                      pattern: ^/[^ ]*$
-                      type: string
-                    namespace:
-                      description: Namespace of the model cache; defaults to the TrainTask
-                        namespace.
-                      maxLength: 63
-                      type: string
-                  required:
-                  - modelCache
-                  type: object
-                  x-kubernetes-validations:
-                  - message: mountPath must be non-root, without '..', and outside
-                      /dev/shm, /proc, /sys, /dev
-                    rule: '!has(self.mountPath) || (self.mountPath != ''/'' && !self.mountPath.contains(''..'')
-                      && ![''/dev/shm'', ''/proc'', ''/sys'', ''/dev''].exists(p,
-                      self.mountPath == p || self.mountPath.startsWith(p + ''/'')))'
-                maxItems: 32
-                type: array
               nodeSelector:
                 additionalProperties:
                   type: string
-                description: NodeSelector is merged into the worker node selector.
+                description: NodeSelector is merged into every role's pod nodeSelector.
                 type: object
               podAnnotations:
                 additionalProperties:
                   type: string
                 description: |-
-                  PodAnnotations adds custom annotations to rendered worker pods.
+                  PodAnnotations adds shared custom annotations to all rendered worker pods.
                   Reserved prefixes (kueue.x-k8s.io/, training.scclabs.dev/) are forbidden.
                 maxProperties: 32
                 type: object
-              ports:
+              podLabels:
+                additionalProperties:
+                  type: string
                 description: |-
-                  Ports exposes container ports on single-role workers and optionally creates a Service.
-                  Cannot be set when Roles is configured (declare ports per role in spec.roles[].ports).
-                items:
-                  description: |-
-                    ContainerPortSpec exposes a container port on workers and optionally creates a Service
-                    targeting the leader / rank-0 pod (or all role pods) for TensorBoard, Ray Dashboard, or profiling.
-                  properties:
-                    appProtocol:
-                      description: |-
-                        AppProtocol optionally names the application protocol (e.g. "http", "https", "grpc", "tcp", "ssh"),
-                        propagated to ServicePort.appProtocol and used as the URL scheme in status.endpoints[].
-                      maxLength: 63
-                      pattern: ^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$
-                      type: string
-                    containerPort:
-                      description: ContainerPort is the TCP/UDP port number inside
-                        the container (1-65535).
-                      format: int32
-                      maximum: 65535
-                      minimum: 1
-                      type: integer
-                    expose:
-                      description: Expose creates a ClusterIP Service exposing this
-                        port.
-                      type: boolean
-                    exposeTarget:
-                      description: |-
-                        ExposeTarget selects whether the created Service targets only the rank-0 / leader pod ("Leader", default)
-                        or load-balances across all replicas of the role ("All"). Only valid when Expose is true.
-                      enum:
-                      - Leader
-                      - All
-                      type: string
-                    name:
-                      description: Name uniquely identifies the port within the task
-                        (RFC-1123 label, <=15 chars).
-                      maxLength: 15
-                      minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                      type: string
-                    protocol:
-                      description: Protocol defaults to TCP.
-                      enum:
-                      - TCP
-                      - UDP
-                      type: string
-                  required:
-                  - containerPort
-                  - name
-                  type: object
-                  x-kubernetes-validations:
-                  - message: exposeTarget requires expose=true
-                    rule: '!has(self.exposeTarget) || (has(self.expose) && self.expose)'
-                maxItems: 16
-                type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
+                  PodLabels adds shared custom labels to all rendered worker pods
+                  (e.g. external mutating webhook selectors). Reserved prefixes are forbidden.
+                maxProperties: 32
+                type: object
+              preStopCommand:
+                description: PreStopCommand sets the default shell command executed
+                  by kubelet's preStop lifecycle hook before SIGTERM.
+                maxLength: 512
+                type: string
+              priorityClassName:
+                description: PriorityClassName sets the native Kubernetes Pod PriorityClassName
+                  (for standalone preemption without Kueue).
+                maxLength: 253
+                type: string
               rdma:
                 description: |-
-                  RDMA explicitly enables or disables RDMA devices and networking.
-                  Nil inherits from flavor RDMA (or auto-enables for standalone workers > 1 && gpusPerWorker >= 8).
+                  RDMA explicitly enables or disables RDMA devices and networking for roles (unless overridden per role).
+                  When nil, RDMA is enabled only when a role explicitly declares RDMA extended resources in resources.
                 type: boolean
               resources:
-                description: Resources is the default per-worker compute shape.
-                properties:
-                  cpu:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: |-
-                      CPU is the CPU request/limit per worker, e.g. "16" or 16.
-                      Defaults to "8" when unset and no InstanceType is applied.
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                  ephemeralStorage:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: |-
-                      EphemeralStorage optionally sets the local ephemeral storage request/limit per worker, e.g. "50Gi".
-                      Overrides any flavor default when explicitly set.
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                  gpusPerWorker:
-                    description: |-
-                      GPUsPerWorker is the number of GPUs attached to every worker.
-                      Defaults to 1 when unset and no InstanceType is applied; set explicitly to 0 for CPU-only workers.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  memory:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: |-
-                      Memory is the memory request/limit per worker, e.g. "64Gi".
-                      Defaults to "32Gi" when unset and no InstanceType is applied.
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
+                additionalProperties:
+                  anyOf:
+                  - type: integer
+                  - type: string
+                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                  x-kubernetes-int-or-string: true
+                description: |-
+                  Resources defines default Kubernetes-native ResourceList keys inherited and merged per role
+                  (rendered symmetrically as Requests == Limits for Guaranteed QoS).
+                maxProperties: 12
                 type: object
-                x-kubernetes-validations:
-                - message: resources.cpu must be a valid quantity greater than zero
-                  rule: '!has(self.cpu) || quantity(string(self.cpu)).isGreaterThan(quantity(''0''))'
-                - message: resources.memory must be a valid quantity greater than
-                    zero
-                  rule: '!has(self.memory) || quantity(string(self.memory)).isGreaterThan(quantity(''0''))'
-                - message: resources.ephemeralStorage must be a valid quantity greater
-                    than zero
-                  rule: '!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity(''0''))'
               resumeToken:
                 description: |-
                   ResumeToken declaratively continues a terminal task (Failed/Interrupted/Succeeded)
@@ -913,29 +888,59 @@ spec:
                 maxLength: 64
                 type: string
               roles:
-                description: |-
-                  Roles defines a heterogeneous multi-role distributed job (e.g. Ray head+worker,
-                  RLHF actor+rollout+ref, MPI launcher+worker).
+                description: Roles defines the workload topology (1-8 roles, each
+                  rendered as an Indexed JobSet ReplicatedJob).
                 items:
-                  description: |-
-                    RoleSpec defines one heterogeneous role inside a multi-role TrainTask (e.g. head/worker,
-                    actor/rollout/reference, launcher/worker, ps/worker).
+                  description: RoleSpec defines one role inside a TrainTask (single-role
+                    or heterogeneous multi-role).
                   properties:
+                    args:
+                      description: |-
+                        Args sets Kubernetes-native exec args for this role (replaces top-level command/args/script atomically;
+                        may be set alone to reuse the container image's ENTRYPOINT). Mutually exclusive with role.script.
+                      items:
+                        type: string
+                      maxItems: 128
+                      minItems: 1
+                      type: array
                     command:
                       description: |-
-                        Command overrides spec.command / spec.script for this role (joined with newlines and run via POSIX shell).
+                        Command sets Kubernetes-native exec argv for this role (replaces top-level command/args/script atomically).
                         Mutually exclusive with role.script.
                       items:
                         type: string
                       maxItems: 64
                       minItems: 1
                       type: array
-                    completionRequired:
-                      description: |-
-                        CompletionRequired explicitly marks whether this role must exit 0 for the round to succeed.
-                        When set on any role, only roles with completionRequired=true determine round completion
-                        (cannot be combined with spec.completionPolicy=Leader).
-                      type: boolean
+                    dependsOn:
+                      description: DependsOn declares startup ordering gates on other
+                        roles (AND semantics, max 5).
+                      items:
+                        description: RoleDependencySpec declares a startup ordering
+                          dependency on another role in spec.roles[].
+                        properties:
+                          role:
+                            description: Role names the upstream role in spec.roles[].
+                            maxLength: 24
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          status:
+                            description: Status selects Ready or Complete as the startup
+                              gate.
+                            enum:
+                            - Ready
+                            - Complete
+                            type: string
+                        required:
+                        - role
+                        - status
+                        type: object
+                      maxItems: 5
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - role
+                      x-kubernetes-list-type: map
                     env:
                       description: Env appends/overrides role-specific environment
                         variables.
@@ -1151,22 +1156,21 @@ spec:
                         type: object
                       maxItems: 32
                       type: array
-                    gpuType:
-                      description: GPUType overrides spec.gpuType for this role.
-                      type: string
                     image:
                       description: Image overrides spec.image for this role.
                       minLength: 1
                       type: string
-                    instanceTypeRef:
-                      description: InstanceTypeRef overrides spec.instanceTypeRef
-                        for this role.
-                      maxLength: 63
-                      type: string
+                    maxPodFailures:
+                      description: MaxPodFailures sets the per-role child Job backoffLimit
+                        when RestartPolicy is Pod (1-100, default 10).
+                      format: int32
+                      maximum: 100
+                      minimum: 1
+                      type: integer
                     name:
-                      description: Name uniquely identifies the role (e.g. "head",
-                        "worker", "actor", "rollout").
-                      maxLength: 32
+                      description: Name uniquely identifies the role (DNS-1123 label,
+                        <=24 chars to fit JobSet's 63-char DNS-1035 pod name budget).
+                      maxLength: 24
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
@@ -1174,7 +1178,23 @@ spec:
                       additionalProperties:
                         type: string
                       description: NodeSelector merges role-specific node selector
-                        constraints.
+                        constraints (e.g. nvidia.com/gpu.product).
+                      type: object
+                    podAnnotations:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        PodAnnotations merges role-specific custom annotations into this role's PodTemplate
+                        (e.g. Multus network annotations).
+                      maxProperties: 32
+                      type: object
+                    podLabels:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        PodLabels merges role-specific custom labels into this role's PodTemplate
+                        (e.g. external mutating webhook selectors such as workspace.scclabs.dev/instance-type).
+                      maxProperties: 32
                       type: object
                     ports:
                       description: Ports exposes ports on this role's containers.
@@ -1234,9 +1254,105 @@ spec:
                       x-kubernetes-list-map-keys:
                       - name
                       x-kubernetes-list-type: map
+                    preStopCommand:
+                      description: PreStopCommand overrides spec.preStopCommand for
+                        this role's container preStop lifecycle hook.
+                      maxLength: 512
+                      type: string
                     rdma:
-                      description: RDMA overrides spec.rdma for this role.
+                      description: RDMA explicitly enables or disables RDMA devices/networking
+                        for this role, overriding spec.rdma.
                       type: boolean
+                    readyCheck:
+                      description: 'ReadyCheck renders as the main container''s startupProbe
+                        so dependsOn: Ready waits for real service readiness.'
+                      properties:
+                        exec:
+                          description: ExecProbeSpec checks readiness by executing
+                            Command directly as argv (not via shell).
+                          properties:
+                            command:
+                              items:
+                                type: string
+                              maxItems: 16
+                              minItems: 1
+                              type: array
+                          required:
+                          - command
+                          type: object
+                        failureThreshold:
+                          default: 30
+                          format: int32
+                          maximum: 360
+                          minimum: 1
+                          type: integer
+                        httpGet:
+                          description: HTTPGetProbeSpec checks readiness by issuing
+                            an HTTP(S) GET request.
+                          properties:
+                            path:
+                              default: /
+                              maxLength: 256
+                              pattern: ^/[^ ]*$
+                              type: string
+                            port:
+                              format: int32
+                              maximum: 65535
+                              minimum: 1
+                              type: integer
+                            scheme:
+                              description: URIScheme identifies the scheme used for
+                                connection to a host for Get actions
+                              enum:
+                              - HTTP
+                              - HTTPS
+                              type: string
+                          required:
+                          - port
+                          type: object
+                        initialDelaySeconds:
+                          format: int32
+                          maximum: 600
+                          minimum: 0
+                          type: integer
+                        periodSeconds:
+                          default: 5
+                          format: int32
+                          maximum: 60
+                          minimum: 1
+                          type: integer
+                        tcpSocket:
+                          description: TCPSocketProbeSpec checks readiness by opening
+                            a TCP connection on Port.
+                          properties:
+                            port:
+                              format: int32
+                              maximum: 65535
+                              minimum: 1
+                              type: integer
+                          required:
+                          - port
+                          type: object
+                        timeoutSeconds:
+                          default: 5
+                          format: int32
+                          maximum: 30
+                          minimum: 1
+                          type: integer
+                      type: object
+                      x-kubernetes-validations:
+                      - message: readyCheck must specify exactly one of tcpSocket,
+                          httpGet, or exec
+                        rule: '(has(self.tcpSocket) ? 1 : 0) + (has(self.httpGet)
+                          ? 1 : 0) + (has(self.exec) ? 1 : 0) == 1'
+                    rendezvousScope:
+                      description: RendezvousScope controls MASTER_ADDR / PET_* injection
+                        (Task, Role, or None).
+                      enum:
+                      - Task
+                      - Role
+                      - None
+                      type: string
                     replicas:
                       description: Replicas is the number of pods for this role (1-256).
                       format: int32
@@ -1244,60 +1360,44 @@ spec:
                       minimum: 1
                       type: integer
                     resources:
-                      description: Resources overrides spec.resources for this role
-                        (unset sub-fields inherit from spec.resources).
-                      properties:
-                        cpu:
-                          anyOf:
-                          - type: integer
-                          - type: string
-                          description: |-
-                            CPU is the CPU request/limit per worker, e.g. "16" or 16.
-                            Defaults to "8" when unset and no InstanceType is applied.
-                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                          x-kubernetes-int-or-string: true
-                        ephemeralStorage:
-                          anyOf:
-                          - type: integer
-                          - type: string
-                          description: |-
-                            EphemeralStorage optionally sets the local ephemeral storage request/limit per worker, e.g. "50Gi".
-                            Overrides any flavor default when explicitly set.
-                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                          x-kubernetes-int-or-string: true
-                        gpusPerWorker:
-                          description: |-
-                            GPUsPerWorker is the number of GPUs attached to every worker.
-                            Defaults to 1 when unset and no InstanceType is applied; set explicitly to 0 for CPU-only workers.
-                          format: int32
-                          minimum: 0
-                          type: integer
-                        memory:
-                          anyOf:
-                          - type: integer
-                          - type: string
-                          description: |-
-                            Memory is the memory request/limit per worker, e.g. "64Gi".
-                            Defaults to "32Gi" when unset and no InstanceType is applied.
-                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                          x-kubernetes-int-or-string: true
+                      additionalProperties:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      description: |-
+                        Resources merges per-role Kubernetes ResourceList keys over spec.resources and renders symmetrically
+                        into container Requests == Limits (Guaranteed QoS). Omitting GPU keys creates a CPU-only role.
+                      maxProperties: 8
                       type: object
-                      x-kubernetes-validations:
-                      - message: resources.cpu must be a valid quantity greater than
-                          zero
-                        rule: '!has(self.cpu) || quantity(string(self.cpu)).isGreaterThan(quantity(''0''))'
-                      - message: resources.memory must be a valid quantity greater
-                          than zero
-                        rule: '!has(self.memory) || quantity(string(self.memory)).isGreaterThan(quantity(''0''))'
-                      - message: resources.ephemeralStorage must be a valid quantity
-                          greater than zero
-                        rule: '!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity(''0''))'
+                    restartPolicy:
+                      description: RestartPolicy controls failure blast radius for
+                        this role (Round or Pod; defaults to Round).
+                      enum:
+                      - Round
+                      - Pod
+                      type: string
                     script:
                       description: |-
-                        Script overrides spec.command / spec.script for this role as a single POSIX shell script string.
-                        Mutually exclusive with role.command.
+                        Script runs a non-login POSIX shell script for this role (replaces top-level command/args/script atomically).
+                        Mutually exclusive with role.command and role.args.
                       maxLength: 65536
                       minLength: 1
+                      type: string
+                    slots:
+                      description: Slots explicitly overrides the per-pod process
+                        slot count written into spec.hostfile and topology.json.
+                      format: int32
+                      minimum: 1
+                      type: integer
+                    spreadPolicy:
+                      description: SpreadPolicy overrides spec.spreadPolicy for this
+                        role (Preferred, Required, or None).
+                      enum:
+                      - Preferred
+                      - Required
+                      - None
                       type: string
                     tolerations:
                       description: Tolerations appends role-specific tolerations.
@@ -1340,6 +1440,34 @@ spec:
                         type: object
                       maxItems: 32
                       type: array
+                    topology:
+                      description: 'Topology overrides spec.topology for this role
+                        (supports unconstrained: true to opt out of GPU topology domains).'
+                      properties:
+                        preferred:
+                          description: Preferred expresses a soft preference for co-location
+                            within a topology domain.
+                          maxLength: 253
+                          type: string
+                        required:
+                          description: |-
+                            Required enforces strict placement within a single topology domain label,
+                            e.g. "topology.kubernetes.io/zone" or "cloud.provider.com/topology-block".
+                          maxLength: 253
+                          type: string
+                        unconstrained:
+                          description: Unconstrained explicitly opts a role out of
+                            topology placement constraints (both Kueue TAS and standalone
+                            PodAffinity).
+                          type: boolean
+                      type: object
+                      x-kubernetes-validations:
+                      - message: topology.required, topology.preferred, and topology.unconstrained
+                          are mutually exclusive
+                        rule: '((has(self.required) && size(self.required) > 0) ?
+                          1 : 0) + ((has(self.preferred) && size(self.preferred) >
+                          0) ? 1 : 0) + ((has(self.unconstrained) && self.unconstrained)
+                          ? 1 : 0) <= 1'
                     workingDir:
                       description: WorkingDir overrides spec.workingDir for this role.
                       maxLength: 512
@@ -1352,21 +1480,50 @@ spec:
                   - message: role.name cannot collide with reserved platform environment
                       prefixes (role, pet, pet-*)
                     rule: self.name != 'role' && self.name != 'pet' && !self.name.startsWith('pet-')
-                  - message: role.command and role.script are mutually exclusive
-                    rule: '!(has(self.command) && size(self.command) > 0 && has(self.script)
-                      && size(self.script) > 0)'
+                  - message: role.script is mutually exclusive with role.command and
+                      role.args
+                    rule: '!(has(self.script) && size(self.script) > 0 && ((has(self.command)
+                      && size(self.command) > 0) || (has(self.args) && size(self.args)
+                      > 0)))'
                   - message: role.workingDir must be an absolute path without '..'
                     rule: '!has(self.workingDir) || size(self.workingDir) == 0 ||
                       (self.workingDir.startsWith(''/'') && !self.workingDir.contains(''..''))'
+                  - message: role.resources entries must be > 0 and cannot request
+                      hugepages-*
+                    rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
+                      && (type(self.resources[k]) == int ? self.resources[k] > 0 :
+                      (!self.resources[k].startsWith(''-'') && !(self.resources[k]
+                      in [''0'',''+0'',''0.0'',''0m'',''0k'',''0M'',''0G'',''0Ki'',''0Mi'',''0Gi'',''0Ti'']))))'
+                  - message: role.podLabels cannot use reserved kueue.x-k8s.io/, training.scclabs.dev/,
+                      app.kubernetes.io/, or jobset.sigs.k8s.io/ prefixes
+                    rule: '!has(self.podLabels) || self.podLabels.all(k, !k.startsWith(''kueue.x-k8s.io/'')
+                      && !k.startsWith(''training.scclabs.dev/'') && !k.startsWith(''app.kubernetes.io/'')
+                      && !k.startsWith(''jobset.sigs.k8s.io/''))'
+                  - message: role.podAnnotations cannot use reserved kueue.x-k8s.io/
+                      or training.scclabs.dev/ prefixes
+                    rule: '!has(self.podAnnotations) || self.podAnnotations.all(k,
+                      !k.startsWith(''kueue.x-k8s.io/'') && !k.startsWith(''training.scclabs.dev/''))'
+                  - message: role cannot depend on itself
+                    rule: '!has(self.dependsOn) || self.dependsOn.all(d, d.role !=
+                      self.name)'
+                  - message: role.maxPodFailures is only allowed when role.restartPolicy
+                      is Pod
+                    rule: '!has(self.maxPodFailures) || (has(self.restartPolicy) &&
+                      self.restartPolicy == ''Pod'')'
                   - message: role.env cannot override reserved platform variables
-                      or PET_* variables
-                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
-                      && !e.name.startsWith(''PET_''))'
+                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG'']))'
+                  - message: role.env cannot override rendezvous variables (NNODES,
+                      NODE_RANK, MASTER_ADDR, MASTER_PORT, PET_*) unless rendezvousScope
+                      is None
+                    rule: (has(self.rendezvousScope) && self.rendezvousScope == 'None')
+                      || !has(self.env) || self.env.all(e, !(e.name in ['NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT'])
+                      && !e.name.startsWith('PET_'))
                   - message: each role.envFrom entry must set exactly one of configMapRef
                       or secretRef
                     rule: '!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef)
                       != has(s.secretRef))'
                 maxItems: 8
+                minItems: 1
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
@@ -1384,13 +1541,44 @@ spec:
                   worker pods.
                 maxLength: 253
                 type: string
+              schedulerName:
+                description: SchedulerName selects an optional custom Kubernetes scheduler
+                  (e.g. volcano, yunikorn, kai-scheduler).
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
               script:
                 description: |-
-                  Script is the default startup shell script executed via POSIX shell / bash -lc.
-                  Mutually exclusive with spec.command.
+                  Script sets the default non-login POSIX shell script inherited by roles without execution overrides.
+                  Mutually exclusive with spec.command and spec.args.
                 maxLength: 65536
                 minLength: 1
                 type: string
+              securityContext:
+                description: SecurityContext sets safe pod-level UID/GID identity
+                  controls (runAsUser, runAsGroup, fsGroup, runAsNonRoot).
+                properties:
+                  fsGroup:
+                    description: FSGroup sets the supplemental filesystem group for
+                      mounted volumes.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  runAsGroup:
+                    description: RunAsGroup sets the primary GID for worker containers.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  runAsNonRoot:
+                    description: RunAsNonRoot requires containers to run as a non-root
+                      user.
+                    type: boolean
+                  runAsUser:
+                    description: RunAsUser sets the UID for worker containers.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                type: object
               serviceAccountName:
                 description: ServiceAccountName overrides the worker pod ServiceAccount
                   (requires operator opt-in).
@@ -1398,29 +1586,29 @@ spec:
                 type: string
               sidecars:
                 description: |-
-                  Sidecars defines restricted native Kubernetes sidecar containers (e.g. TensorBoard)
-                  sharing task volumes and automatically stopping when the main container exits.
+                  Sidecars defines restricted native Kubernetes sidecar containers (e.g. TensorBoard, Ray head)
+                  sharing role volumes and automatically stopping when the main container exits.
                 items:
                   description: |-
                     SidecarSpec defines a restricted native Kubernetes sidecar container (restartPolicy=Always
                     initContainer) that runs alongside the worker and terminates cleanly when the main container exits.
                   properties:
+                    args:
+                      description: Args sets Kubernetes-native exec args for the sidecar.
+                        Mutually exclusive with Script.
+                      items:
+                        type: string
+                      maxItems: 128
+                      minItems: 1
+                      type: array
                     command:
-                      description: Command is the startup command lines executed via
-                        the image's POSIX shell.
+                      description: Command sets Kubernetes-native exec argv for the
+                        sidecar. Mutually exclusive with Script.
                       items:
                         type: string
                       maxItems: 64
                       minItems: 1
                       type: array
-                    cpu:
-                      anyOf:
-                      - type: integer
-                      - type: string
-                      description: CPU optionally caps CPU limit (default "1", max
-                        "8").
-                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                      x-kubernetes-int-or-string: true
                     env:
                       description: Env injects extra environment variables into the
                         sidecar container.
@@ -1641,18 +1829,9 @@ spec:
                       minLength: 1
                       type: string
                     leaderOnly:
-                      description: |-
-                        LeaderOnly runs this sidecar only on the leader / rank-0 role when multi-role is configured.
-                        Mutually exclusive with Roles.
+                      description: LeaderOnly runs this sidecar only on the effective
+                        leader role. Mutually exclusive with Roles.
                       type: boolean
-                    memory:
-                      anyOf:
-                      - type: integer
-                      - type: string
-                      description: Memory optionally caps memory limit (default "2Gi",
-                        max "32Gi").
-                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                      x-kubernetes-int-or-string: true
                     name:
                       description: Name identifies the sidecar container within the
                         pod.
@@ -1662,7 +1841,7 @@ spec:
                       type: string
                     ports:
                       description: Ports optionally exposes ports served by the sidecar
-                        (e.g. TensorBoard :6006).
+                        (e.g. TensorBoard :6006, Ray :8265).
                       items:
                         description: |-
                           ContainerPortSpec exposes a container port on workers and optionally creates a Service
@@ -1719,39 +1898,244 @@ spec:
                       x-kubernetes-list-map-keys:
                       - name
                       x-kubernetes-list-type: map
+                    readyCheck:
+                      description: ReadyCheck renders as the native sidecar's startupProbe
+                        so the main container starts only after readiness.
+                      properties:
+                        exec:
+                          description: ExecProbeSpec checks readiness by executing
+                            Command directly as argv (not via shell).
+                          properties:
+                            command:
+                              items:
+                                type: string
+                              maxItems: 16
+                              minItems: 1
+                              type: array
+                          required:
+                          - command
+                          type: object
+                        failureThreshold:
+                          default: 30
+                          format: int32
+                          maximum: 360
+                          minimum: 1
+                          type: integer
+                        httpGet:
+                          description: HTTPGetProbeSpec checks readiness by issuing
+                            an HTTP(S) GET request.
+                          properties:
+                            path:
+                              default: /
+                              maxLength: 256
+                              pattern: ^/[^ ]*$
+                              type: string
+                            port:
+                              format: int32
+                              maximum: 65535
+                              minimum: 1
+                              type: integer
+                            scheme:
+                              description: URIScheme identifies the scheme used for
+                                connection to a host for Get actions
+                              enum:
+                              - HTTP
+                              - HTTPS
+                              type: string
+                          required:
+                          - port
+                          type: object
+                        initialDelaySeconds:
+                          format: int32
+                          maximum: 600
+                          minimum: 0
+                          type: integer
+                        periodSeconds:
+                          default: 5
+                          format: int32
+                          maximum: 60
+                          minimum: 1
+                          type: integer
+                        tcpSocket:
+                          description: TCPSocketProbeSpec checks readiness by opening
+                            a TCP connection on Port.
+                          properties:
+                            port:
+                              format: int32
+                              maximum: 65535
+                              minimum: 1
+                              type: integer
+                          required:
+                          - port
+                          type: object
+                        timeoutSeconds:
+                          default: 5
+                          format: int32
+                          maximum: 30
+                          minimum: 1
+                          type: integer
+                      type: object
+                      x-kubernetes-validations:
+                      - message: readyCheck must specify exactly one of tcpSocket,
+                          httpGet, or exec
+                        rule: '(has(self.tcpSocket) ? 1 : 0) + (has(self.httpGet)
+                          ? 1 : 0) + (has(self.exec) ? 1 : 0) == 1'
+                    resources:
+                      additionalProperties:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      description: Resources sets symmetric Requests == Limits (Guaranteed
+                        QoS) for the sidecar (defaults to 500m CPU, 1Gi memory).
+                      maxProperties: 6
+                      type: object
                     roles:
-                      description: |-
-                        Roles restricts this sidecar to the listed multi-role names in spec.roles[].
-                        Mutually exclusive with LeaderOnly.
+                      description: Roles restricts this sidecar to the listed role
+                        names in spec.roles[]. Mutually exclusive with LeaderOnly.
                       items:
                         type: string
                       maxItems: 8
                       type: array
                       x-kubernetes-list-type: set
+                    script:
+                      description: Script runs a non-login POSIX shell script for
+                        the sidecar. Mutually exclusive with Command and Args.
+                      maxLength: 65536
+                      minLength: 1
+                      type: string
                   required:
-                  - command
                   - image
                   - name
                   type: object
                   x-kubernetes-validations:
+                  - message: sidecar.name collides with a reserved operator container
+                      name
+                    rule: '!(self.name in [''node'', ''training-bootstrap'', ''training-sshd''])'
                   - message: sidecar.leaderOnly and sidecar.roles are mutually exclusive
                     rule: '!(has(self.leaderOnly) && self.leaderOnly && has(self.roles)
                       && size(self.roles) > 0)'
-                  - message: sidecar.cpu must be > 0 and <= 8
-                    rule: '!has(self.cpu) || (quantity(string(self.cpu)).isGreaterThan(quantity(''0''))
-                      && !quantity(string(self.cpu)).isGreaterThan(quantity(''8'')))'
-                  - message: sidecar.memory must be > 0 and <= 32Gi
-                    rule: '!has(self.memory) || (quantity(string(self.memory)).isGreaterThan(quantity(''0''))
-                      && !quantity(string(self.memory)).isGreaterThan(quantity(''32Gi'')))'
+                  - message: sidecar.script is mutually exclusive with sidecar.command
+                      and sidecar.args
+                    rule: '!(has(self.script) && size(self.script) > 0 && ((has(self.command)
+                      && size(self.command) > 0) || (has(self.args) && size(self.args)
+                      > 0)))'
+                  - message: sidecar requires at least one of command, args, or script
+                    rule: (has(self.command) && size(self.command) > 0) || (has(self.args)
+                      && size(self.args) > 0) || (has(self.script) && size(self.script)
+                      > 0)
+                  - message: sidecar.resources entries must be > 0 and cannot request
+                      hugepages-*
+                    rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
+                      && (type(self.resources[k]) == int ? self.resources[k] > 0 :
+                      (!self.resources[k].startsWith(''-'') && !(self.resources[k]
+                      in [''0'',''+0'',''0.0'',''0m'',''0k'',''0M'',''0G'',''0Ki'',''0Mi'',''0Gi'',''0Ti'']))))'
                   - message: sidecar.env cannot override reserved platform variables
                       or PET_* variables
-                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
+                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG''])
                       && !e.name.startsWith(''PET_''))'
+                  - message: each sidecar.envFrom entry must set exactly one of configMapRef
+                      or secretRef
+                    rule: '!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef)
+                      != has(s.secretRef))'
                 maxItems: 4
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              spreadPolicy:
+                description: SpreadPolicy configures default host anti-affinity across
+                  replicas of each role (defaults to Preferred).
+                enum:
+                - Preferred
+                - Required
+                - None
+                type: string
+              ssh:
+                description: SSH enables zero-Secret-RBAC SSH connectivity across
+                  roles via non-privileged sshd sidecars.
+                properties:
+                  authorizedKeysFile:
+                    default: authorized_keys
+                    description: AuthorizedKeysFile names the authorized_keys file
+                      inside SecretName (default "authorized_keys").
+                    maxLength: 128
+                    type: string
+                  clientRoles:
+                    description: |-
+                      ClientRoles lists roles receiving /var/run/training/ssh/config; empty defaults to all roles in spec.roles[]
+                      (supporting both launcher->worker and symmetric worker-0->worker-N MPI topologies).
+                    items:
+                      type: string
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-type: set
+                  hostKeyFile:
+                    description: |-
+                      HostKeyFile optionally names a pre-generated SSH host key inside SecretName;
+                      when omitted, training-bootstrap generates an ephemeral ed25519 host key.
+                    maxLength: 128
+                    type: string
+                  image:
+                    description: Image optionally overrides the sshd sidecar image
+                      (falls back to --sshd-image, then the role's own image).
+                    type: string
+                  port:
+                    default: 2222
+                    description: Port is the non-privileged sshd listening port (default
+                      2222).
+                    format: int32
+                    maximum: 65535
+                    minimum: 1024
+                    type: integer
+                  privateKeyFile:
+                    default: id_rsa
+                    description: PrivateKeyFile names the private key file inside
+                      SecretName (default "id_rsa").
+                    maxLength: 128
+                    type: string
+                  secretName:
+                    description: SecretName names an existing Secret in the same namespace
+                      containing SSH keys (mounted read-only 0400).
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  serverRoles:
+                    description: ServerRoles lists roles running the non-privileged
+                      sshd native sidecar.
+                    items:
+                      type: string
+                    maxItems: 8
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
+                required:
+                - secretName
+                - serverRoles
+                type: object
+              successPolicy:
+                description: |-
+                  SuccessPolicy controls round completion evaluation (All/Any across TargetRoles).
+                  Defaults to All roles in spec.roles[] when unset.
+                properties:
+                  operator:
+                    default: All
+                    description: Operator selects All (default) or Any evaluation
+                      across TargetRoles.
+                    enum:
+                    - All
+                    - Any
+                    type: string
+                  targetRoles:
+                    description: TargetRoles lists role names evaluated by Operator.
+                      Empty means all roles in spec.roles[].
+                    items:
+                      type: string
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-type: set
+                type: object
               suspend:
                 description: |-
                   Suspend stops the underlying JobSet and releases workers without deleting
@@ -1760,7 +2144,7 @@ spec:
               terminationGracePeriodSeconds:
                 description: |-
                   TerminationGracePeriodSeconds sets the pod graceful shutdown window
-                  (default 30s; 120s when checkpoint is set) to flush checkpoints on preemption or stop.
+                  (default 30s; 120s when checkpoint or preStopCommand is set) to flush checkpoints on preemption or stop.
                 format: int64
                 maximum: 3600
                 minimum: 0
@@ -1807,8 +2191,8 @@ spec:
                 maxItems: 32
                 type: array
               topology:
-                description: Topology configures rack/block/switch-level co-location
-                  for multi-worker jobs.
+                description: Topology configures default rack/block/switch-level co-location
+                  for roles.
                 properties:
                   preferred:
                     description: Preferred expresses a soft preference for co-location
@@ -1821,12 +2205,18 @@ spec:
                       e.g. "topology.kubernetes.io/zone" or "cloud.provider.com/topology-block".
                     maxLength: 253
                     type: string
+                  unconstrained:
+                    description: Unconstrained explicitly opts a role out of topology
+                      placement constraints (both Kueue TAS and standalone PodAffinity).
+                    type: boolean
                 type: object
                 x-kubernetes-validations:
-                - message: spec.topology.required and spec.topology.preferred are
-                    mutually exclusive
-                  rule: '!(has(self.required) && size(self.required) > 0 && has(self.preferred)
-                    && size(self.preferred) > 0)'
+                - message: topology.required, topology.preferred, and topology.unconstrained
+                    are mutually exclusive
+                  rule: '((has(self.required) && size(self.required) > 0) ? 1 : 0)
+                    + ((has(self.preferred) && size(self.preferred) > 0) ? 1 : 0)
+                    + ((has(self.unconstrained) && self.unconstrained) ? 1 : 0) <=
+                    1'
               ttlSecondsAfterFinished:
                 description: |-
                   TTLSecondsAfterFinished cleans up finished round resources (JobSet, Pods, Services)
@@ -1835,13 +2225,11 @@ spec:
                 minimum: 0
                 type: integer
               volumes:
-                description: |-
-                  Volumes mounts PVCs, Secrets, ConfigMaps, or EmptyDir scratch volumes into every worker,
-                  aligned 1:1 with devbox.scclabs.dev/v1alpha1 volumes.
+                description: Volumes mounts PVCs, Secrets, ConfigMaps, or EmptyDir
+                  scratch volumes into all or selected roles.
                 items:
-                  description: |-
-                    TrainTaskVolume defines a volume mount attached to every worker container,
-                    aligned 1:1 with devbox.scclabs.dev/v1alpha1 DevBoxVolume.
+                  description: TrainTaskVolume defines a controlled volume mount attached
+                    to all roles or scoped to specific roles.
                   properties:
                     configMap:
                       description: ConfigMap references an existing ConfigMap in the
@@ -1964,7 +2352,7 @@ spec:
                       type: object
                     mountPath:
                       description: |-
-                        MountPath is where the volume is mounted inside worker containers.
+                        MountPath is where the volume is mounted inside containers.
                         Must be absolute, normalized, and outside operator/kernel reserved paths.
                       maxLength: 512
                       minLength: 1
@@ -1999,6 +2387,14 @@ spec:
                         persistentVolumeClaim.readOnly mounts both the volume and mount read-only.
                         Secret and ConfigMap volumes are always mounted read-only.
                       type: boolean
+                    roles:
+                      description: Roles restricts this volume mount to the listed
+                        role names in spec.roles[]; empty mounts on all roles.
+                      items:
+                        type: string
+                      maxItems: 8
+                      type: array
+                      x-kubernetes-list-type: set
                     secret:
                       description: |-
                         Secret references an existing Secret in the same namespace mounted read-only
@@ -2089,7 +2485,8 @@ spec:
                   type: object
                   x-kubernetes-validations:
                   - message: volumes[].name uses a reserved operator volume name
-                    rule: '![''dshm'', ''shm''].exists(r, r == self.name)'
+                    rule: '![''dshm'', ''shm'', ''training-runtime'', ''training-ssh-key''].exists(r,
+                      r == self.name)'
                   - message: volumes[] must specify exactly one of persistentVolumeClaim,
                       secret, configMap, or emptyDir
                     rule: '(has(self.persistentVolumeClaim) ? 1 : 0) + (has(self.secret)
@@ -2125,171 +2522,97 @@ spec:
                     rule: '!self.mountPath.endsWith(''/'') && !self.mountPath.contains(''//'')
                       && !self.mountPath.split(''/'').exists(seg, seg == ''.'' ||
                       seg == ''..'')'
-                  - message: volumes[].mountPath must not shadow or mount inside /dev/shm
-                      or kernel pseudo-filesystem paths (/proc, /sys, /dev)
-                    rule: '![''/dev/shm'', ''/proc'', ''/sys'', ''/dev''].exists(p,
-                      self.mountPath == p || self.mountPath.startsWith(p + ''/''))'
+                  - message: volumes[].mountPath must not shadow or mount inside reserved
+                      operator or kernel pseudo-filesystem paths
+                    rule: '![''/dev/shm'', ''/var/run/training'', ''/proc'', ''/sys'',
+                      ''/dev''].exists(p, self.mountPath == p || self.mountPath.startsWith(p
+                      + ''/''))'
                 maxItems: 32
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
-                x-kubernetes-validations:
-                - message: volumes[].mountPath must be unique
-                  rule: self.all(v, self.filter(w, w.mountPath == v.mountPath).size()
-                    == 1)
-              workers:
-                description: |-
-                  Workers is the number of workers (1-256, defaults to 1 when unset) for single-role jobs.
-                  Cannot be set when Roles is configured.
-                format: int32
-                maximum: 256
-                minimum: 1
-                type: integer
               workingDir:
-                description: WorkingDir sets the container's working directory.
+                description: WorkingDir sets the default container working directory.
                 maxLength: 512
                 type: string
+            required:
+            - roles
             type: object
             x-kubernetes-validations:
             - message: spec.image is required (or set image on every role)
-              rule: '(has(self.roles) && size(self.roles) > 0) ? self.roles.all(r,
-                (has(r.image) && size(r.image) > 0) || (has(self.image) && size(self.image)
-                > 0)) : (has(self.image) && size(self.image) > 0)'
-            - message: spec.command and spec.script are mutually exclusive
-              rule: '!(has(self.command) && size(self.command) > 0 && has(self.script)
-                && size(self.script) > 0)'
-            - message: spec.command or spec.script is required (or set command/script
-                on every role)
-              rule: '(has(self.roles) && size(self.roles) > 0) ? self.roles.all(r,
-                (has(r.command) && size(r.command) > 0) || (has(r.script) && size(r.script)
-                > 0) || (has(self.command) && size(self.command) > 0) || (has(self.script)
-                && size(self.script) > 0)) : ((has(self.command) && size(self.command)
-                > 0) || (has(self.script) && size(self.script) > 0))'
-            - message: spec.workers cannot be set when spec.roles is configured; set
-                replicas on each role
-              rule: '!(has(self.roles) && size(self.roles) > 0 && has(self.workers))'
-            - message: spec.ports cannot be set when spec.roles is configured; declare
-                ports per role in spec.roles[].ports
-              rule: '!(has(self.roles) && size(self.roles) > 0 && has(self.ports)
-                && size(self.ports) > 0)'
-            - message: role.completionRequired cannot be combined with completionPolicy=Leader
-                and at least one role must set completionRequired=true
-              rule: '!(has(self.roles) && self.roles.exists(r, has(r.completionRequired)))
-                || ((!has(self.completionPolicy) || self.completionPolicy != ''Leader'')
-                && self.roles.exists(r, has(r.completionRequired) && r.completionRequired))'
+              rule: self.roles.all(r, (has(r.image) && size(r.image) > 0) || (has(self.image)
+                && size(self.image) > 0))
+            - message: spec.script is mutually exclusive with spec.command and spec.args
+              rule: '!(has(self.script) && size(self.script) > 0 && ((has(self.command)
+                && size(self.command) > 0) || (has(self.args) && size(self.args) >
+                0)))'
+            - message: every role must specify command, args, or script (directly
+                or inherited from spec)
+              rule: self.roles.all(r, (has(r.command) && size(r.command) > 0) || (has(r.args)
+                && size(r.args) > 0) || (has(r.script) && size(r.script) > 0) || (has(self.command)
+                && size(self.command) > 0) || (has(self.args) && size(self.args) >
+                0) || (has(self.script) && size(self.script) > 0))
+            - message: spec.leaderRole must reference a defined role in spec.roles[]
+              rule: '!has(self.leaderRole) || self.leaderRole == '''' || self.roles.exists(r,
+                r.name == self.leaderRole)'
+            - message: spec.successPolicy.targetRoles entries must reference defined
+                spec.roles[].name values
+              rule: '!has(self.successPolicy) || !has(self.successPolicy.targetRoles)
+                || self.successPolicy.targetRoles.all(rn, self.roles.exists(r, r.name
+                == rn))'
+            - message: roles[].dependsOn entries must reference defined spec.roles[].name
+                values
+              rule: self.roles.all(r, !has(r.dependsOn) || r.dependsOn.all(d, self.roles.exists(u,
+                u.name == d.role)))
+            - message: roles[].dependsOn cannot contain a 2-role dependency cycle
+              rule: self.roles.all(r, !has(r.dependsOn) || r.dependsOn.all(d, !self.roles.exists(u,
+                u.name == d.role && has(u.dependsOn) && u.dependsOn.exists(ud, ud.role
+                == r.name))))
+            - message: spec.resources entries must be > 0 and cannot request hugepages-*
+              rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
+                && (type(self.resources[k]) == int ? self.resources[k] > 0 : (!self.resources[k].startsWith(''-'')
+                && !(self.resources[k] in [''0'',''+0'',''0.0'',''0m'',''0k'',''0M'',''0G'',''0Ki'',''0Mi'',''0Gi'',''0Ti'']))))'
+            - message: volumes[].roles entries must reference defined spec.roles[].name
+                values
+              rule: '!has(self.volumes) || self.volumes.all(v, !has(v.roles) || v.roles.all(rn,
+                self.roles.exists(r, r.name == rn)))'
+            - message: volumes[].mountPath must be unique within any shared role scope
+              rule: '!has(self.volumes) || self.volumes.all(v, self.volumes.filter(w,
+                w.mountPath == v.mountPath && (!has(v.roles) || size(v.roles) == 0
+                || !has(w.roles) || size(w.roles) == 0 || v.roles.exists(rn, rn in
+                w.roles))).size() == 1)'
+            - message: initContainers[].roles entries must reference defined spec.roles[].name
+                values
+              rule: '!has(self.initContainers) || self.initContainers.all(c, !has(c.roles)
+                || size(c.roles) == 0 || c.roles.all(rn, self.roles.exists(r, r.name
+                == rn)))'
             - message: sidecars[].roles entries must reference defined spec.roles[].name
                 values
               rule: '!has(self.sidecars) || self.sidecars.all(s, !has(s.roles) ||
-                size(s.roles) == 0 || (has(self.roles) && size(self.roles) > 0 &&
-                s.roles.all(rn, self.roles.exists(r, r.name == rn))))'
-            - message: spec.checkpoint.dir must reside under a writable persistentVolumeClaim
-                in spec.volumes
-              rule: '!has(self.checkpoint) || (has(self.volumes) && self.volumes.exists(v,
-                has(v.persistentVolumeClaim) && (!has(v.readOnly) || !v.readOnly)
-                && (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly)
-                && (self.checkpoint.dir == v.mountPath || self.checkpoint.dir.startsWith(v.mountPath
-                + ''/''))))'
-            - message: spec.runID cannot decrease
-              rule: self.runID >= oldSelf.runID
-            - message: image, command, script, and workers can only change with a
-                re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (has(self.image) == has(oldSelf.image)
-                && (!has(self.image) || self.image == oldSelf.image) && has(self.command)
-                == has(oldSelf.command) && (!has(self.command) || self.command ==
-                oldSelf.command) && has(self.script) == has(oldSelf.script) && (!has(self.script)
-                || self.script == oldSelf.script) && has(self.workers) == has(oldSelf.workers)
-                && (!has(self.workers) || self.workers == oldSelf.workers))
-            - message: resources can only change with a re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (((has(self.resources) && has(self.resources.gpusPerWorker))
-                == (has(oldSelf.resources) && has(oldSelf.resources.gpusPerWorker))
-                && (!(has(self.resources) && has(self.resources.gpusPerWorker)) ||
-                self.resources.gpusPerWorker == oldSelf.resources.gpusPerWorker))
-                && ((has(self.resources) && has(self.resources.cpu)) == (has(oldSelf.resources)
-                && has(oldSelf.resources.cpu)) && (!(has(self.resources) && has(self.resources.cpu))
-                || quantity(string(self.resources.cpu)).compareTo(quantity(string(oldSelf.resources.cpu)))
-                == 0)) && ((has(self.resources) && has(self.resources.memory)) ==
-                (has(oldSelf.resources) && has(oldSelf.resources.memory)) && (!(has(self.resources)
-                && has(self.resources.memory)) || quantity(string(self.resources.memory)).compareTo(quantity(string(oldSelf.resources.memory)))
-                == 0)) && ((has(self.resources) && has(self.resources.ephemeralStorage))
-                == (has(oldSelf.resources) && has(oldSelf.resources.ephemeralStorage))
-                && (!(has(self.resources) && has(self.resources.ephemeralStorage))
-                || quantity(string(self.resources.ephemeralStorage)).compareTo(quantity(string(oldSelf.resources.ephemeralStorage)))
-                == 0)))
-            - message: gpuType, instanceTypeRef, workingDir, masterPort, and rdma
-                can only change with a re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (has(self.gpuType) == has(oldSelf.gpuType)
-                && (!has(self.gpuType) || self.gpuType == oldSelf.gpuType) && has(self.instanceTypeRef)
-                == has(oldSelf.instanceTypeRef) && (!has(self.instanceTypeRef) ||
-                self.instanceTypeRef == oldSelf.instanceTypeRef) && has(self.workingDir)
-                == has(oldSelf.workingDir) && (!has(self.workingDir) || self.workingDir
-                == oldSelf.workingDir) && has(self.masterPort) == has(oldSelf.masterPort)
-                && (!has(self.masterPort) || self.masterPort == oldSelf.masterPort)
-                && has(self.rdma) == has(oldSelf.rdma) && (!has(self.rdma) || self.rdma
-                == oldSelf.rdma))
-            - message: modelMounts, volumes, and imagePullSecrets can only change
-                with a re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (has(self.modelMounts) == has(oldSelf.modelMounts)
-                && (!has(self.modelMounts) || self.modelMounts == oldSelf.modelMounts)
-                && has(self.volumes) == has(oldSelf.volumes) && (!has(self.volumes)
-                || self.volumes == oldSelf.volumes) && has(self.imagePullSecrets)
-                == has(oldSelf.imagePullSecrets) && (!has(self.imagePullSecrets) ||
-                self.imagePullSecrets == oldSelf.imagePullSecrets))
-            - message: nodeSelector and tolerations can only change with a re-run
-                (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (has(self.nodeSelector) == has(oldSelf.nodeSelector)
-                && (!has(self.nodeSelector) || self.nodeSelector == oldSelf.nodeSelector)
-                && has(self.tolerations) == has(oldSelf.tolerations) && (!has(self.tolerations)
-                || self.tolerations == oldSelf.tolerations))
-            - message: env and envFrom can only change with a re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (has(self.env) == has(oldSelf.env)
-                && (!has(self.env) || self.env == oldSelf.env) && has(self.envFrom)
-                == has(oldSelf.envFrom) && (!has(self.envFrom) || self.envFrom ==
-                oldSelf.envFrom))
-            - message: initContainers, sidecars, and topology can only change with
-                a re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (has(self.initContainers) == has(oldSelf.initContainers)
-                && (!has(self.initContainers) || self.initContainers == oldSelf.initContainers)
-                && has(self.sidecars) == has(oldSelf.sidecars) && (!has(self.sidecars)
-                || self.sidecars == oldSelf.sidecars) && has(self.topology) == has(oldSelf.topology)
-                && (!has(self.topology) || self.topology == oldSelf.topology))
-            - message: checkpoint, serviceAccountName, and runtimeClassName can only
-                change with a re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (has(self.checkpoint) == has(oldSelf.checkpoint)
-                && (!has(self.checkpoint) || self.checkpoint == oldSelf.checkpoint)
-                && has(self.serviceAccountName) == has(oldSelf.serviceAccountName)
-                && (!has(self.serviceAccountName) || self.serviceAccountName == oldSelf.serviceAccountName)
-                && has(self.runtimeClassName) == has(oldSelf.runtimeClassName) &&
-                (!has(self.runtimeClassName) || self.runtimeClassName == oldSelf.runtimeClassName))
-            - message: completionPolicy, capacityType, roles, and ports can only change
-                with a re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (has(self.completionPolicy) ==
-                has(oldSelf.completionPolicy) && (!has(self.completionPolicy) || self.completionPolicy
-                == oldSelf.completionPolicy) && has(self.capacityType) == has(oldSelf.capacityType)
-                && (!has(self.capacityType) || self.capacityType == oldSelf.capacityType)
-                && has(self.roles) == has(oldSelf.roles) && (!has(self.roles) || self.roles
-                == oldSelf.roles) && has(self.ports) == has(oldSelf.ports) && (!has(self.ports)
-                || self.ports == oldSelf.ports))
-            - message: terminationGracePeriodSeconds, debug.retainOnFailureSeconds,
-                imagePullPolicy, and podAnnotations can only change with a re-run
-                (increment spec.runID)
-              rule: 'self.runID != oldSelf.runID || (has(self.terminationGracePeriodSeconds)
-                == has(oldSelf.terminationGracePeriodSeconds) && (!has(self.terminationGracePeriodSeconds)
-                || self.terminationGracePeriodSeconds == oldSelf.terminationGracePeriodSeconds)
-                && ((has(self.debug) && has(self.debug.retainOnFailureSeconds)) ?
-                self.debug.retainOnFailureSeconds : 0) == ((has(oldSelf.debug) &&
-                has(oldSelf.debug.retainOnFailureSeconds)) ? oldSelf.debug.retainOnFailureSeconds
-                : 0) && has(self.imagePullPolicy) == has(oldSelf.imagePullPolicy)
-                && (!has(self.imagePullPolicy) || self.imagePullPolicy == oldSelf.imagePullPolicy)
-                && has(self.podAnnotations) == has(oldSelf.podAnnotations) && (!has(self.podAnnotations)
-                || self.podAnnotations == oldSelf.podAnnotations))'
+                size(s.roles) == 0 || s.roles.all(rn, self.roles.exists(r, r.name
+                == rn)))'
+            - message: spec.hostfile.roles entries must reference defined spec.roles[].name
+                values
+              rule: '!has(self.hostfile) || !has(self.hostfile.roles) || self.hostfile.roles.all(rn,
+                self.roles.exists(r, r.name == rn))'
+            - message: spec.ssh serverRoles and clientRoles entries must reference
+                defined spec.roles[].name values
+              rule: '!has(self.ssh) || (self.ssh.serverRoles.all(rn, self.roles.exists(r,
+                r.name == rn)) && (!has(self.ssh.clientRoles) || self.ssh.clientRoles.all(rn,
+                self.roles.exists(r, r.name == rn))))'
+            - message: spec.podLabels cannot use reserved kueue.x-k8s.io/, training.scclabs.dev/,
+                app.kubernetes.io/, or jobset.sigs.k8s.io/ prefixes
+              rule: '!has(self.podLabels) || self.podLabels.all(k, !k.startsWith(''kueue.x-k8s.io/'')
+                && !k.startsWith(''training.scclabs.dev/'') && !k.startsWith(''app.kubernetes.io/'')
+                && !k.startsWith(''jobset.sigs.k8s.io/''))'
             - message: spec.podAnnotations cannot use reserved kueue.x-k8s.io/ or
                 training.scclabs.dev/ prefixes
               rule: '!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith(''kueue.x-k8s.io/'')
                 && !k.startsWith(''training.scclabs.dev/''))'
             - message: spec.env cannot override reserved platform variables or PET_*
                 variables
-              rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN''])
+              rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG''])
                 && !e.name.startsWith(''PET_''))'
             - message: each spec.envFrom entry must set exactly one of configMapRef
                 or secretRef
@@ -2298,9 +2621,398 @@ spec:
             - message: spec.workingDir must be an absolute path without '..'
               rule: '!has(self.workingDir) || self.workingDir == '''' || (self.workingDir.startsWith(''/'')
                 && !self.workingDir.contains(''..''))'
-            - message: spec.instanceTypeRef must be a valid resource name
-              rule: '!has(self.instanceTypeRef) || self.instanceTypeRef == '''' ||
-                (!self.instanceTypeRef.contains(''/'') && !self.instanceTypeRef.contains(''..''))'
+            - message: spec.runID cannot decrease
+              rule: self.runID >= oldSelf.runID
+            - message: image, command, args, and script can only change with a re-run
+                (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.image) == has(oldSelf.image)
+                && (!has(self.image) || self.image == oldSelf.image) && has(self.command)
+                == has(oldSelf.command) && (!has(self.command) || self.command ==
+                oldSelf.command) && has(self.args) == has(oldSelf.args) && (!has(self.args)
+                || self.args == oldSelf.args) && has(self.script) == has(oldSelf.script)
+                && (!has(self.script) || self.script == oldSelf.script))
+            - message: resources can only change with a re-run (increment spec.runID)
+              rule: 'self.runID != oldSelf.runID || (((!has(self.resources) || size(self.resources)
+                == 0) == (!has(oldSelf.resources) || size(oldSelf.resources) == 0))
+                && (!has(self.resources) || size(self.resources) == 0 || (size(self.resources)
+                == size(oldSelf.resources) && self.resources.all(k, k in oldSelf.resources
+                && (type(self.resources[k]) == int ? (type(oldSelf.resources[k]) ==
+                int ? self.resources[k] == oldSelf.resources[k] : (quantity(oldSelf.resources[k]).isInteger()
+                && quantity(oldSelf.resources[k]).asInteger() == self.resources[k]))
+                : (type(oldSelf.resources[k]) == int ? (quantity(self.resources[k]).isInteger()
+                && quantity(self.resources[k]).asInteger() == oldSelf.resources[k])
+                : quantity(self.resources[k]).compareTo(quantity(oldSelf.resources[k]))
+                == 0))))))'
+            - message: leaderRole, successPolicy, workingDir, masterPort, and rdma
+                can only change with a re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.leaderRole) == has(oldSelf.leaderRole)
+                && (!has(self.leaderRole) || self.leaderRole == oldSelf.leaderRole)
+                && has(self.successPolicy) == has(oldSelf.successPolicy) && (!has(self.successPolicy)
+                || self.successPolicy == oldSelf.successPolicy) && has(self.workingDir)
+                == has(oldSelf.workingDir) && (!has(self.workingDir) || self.workingDir
+                == oldSelf.workingDir) && has(self.masterPort) == has(oldSelf.masterPort)
+                && (!has(self.masterPort) || self.masterPort == oldSelf.masterPort)
+                && has(self.rdma) == has(oldSelf.rdma) && (!has(self.rdma) || self.rdma
+                == oldSelf.rdma))
+            - message: volumes, imagePullSecrets, and imagePullPolicy can only change
+                with a re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.volumes) == has(oldSelf.volumes)
+                && (!has(self.volumes) || self.volumes == oldSelf.volumes) && has(self.imagePullSecrets)
+                == has(oldSelf.imagePullSecrets) && (!has(self.imagePullSecrets) ||
+                self.imagePullSecrets == oldSelf.imagePullSecrets) && has(self.imagePullPolicy)
+                == has(oldSelf.imagePullPolicy) && (!has(self.imagePullPolicy) ||
+                self.imagePullPolicy == oldSelf.imagePullPolicy))
+            - message: nodeSelector, tolerations, podLabels, and podAnnotations can
+                only change with a re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.nodeSelector) == has(oldSelf.nodeSelector)
+                && (!has(self.nodeSelector) || self.nodeSelector == oldSelf.nodeSelector)
+                && has(self.tolerations) == has(oldSelf.tolerations) && (!has(self.tolerations)
+                || self.tolerations == oldSelf.tolerations) && has(self.podLabels)
+                == has(oldSelf.podLabels) && (!has(self.podLabels) || self.podLabels
+                == oldSelf.podLabels) && has(self.podAnnotations) == has(oldSelf.podAnnotations)
+                && (!has(self.podAnnotations) || self.podAnnotations == oldSelf.podAnnotations))
+            - message: env and envFrom can only change with a re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.env) == has(oldSelf.env)
+                && (!has(self.env) || self.env == oldSelf.env) && has(self.envFrom)
+                == has(oldSelf.envFrom) && (!has(self.envFrom) || self.envFrom ==
+                oldSelf.envFrom))
+            - message: topology, spreadPolicy, checkpoint, and preStopCommand can
+                only change with a re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.topology) == has(oldSelf.topology)
+                && (!has(self.topology) || self.topology == oldSelf.topology) && has(self.spreadPolicy)
+                == has(oldSelf.spreadPolicy) && (!has(self.spreadPolicy) || self.spreadPolicy
+                == oldSelf.spreadPolicy) && has(self.checkpoint) == has(oldSelf.checkpoint)
+                && (!has(self.checkpoint) || self.checkpoint == oldSelf.checkpoint)
+                && has(self.preStopCommand) == has(oldSelf.preStopCommand) && (!has(self.preStopCommand)
+                || self.preStopCommand == oldSelf.preStopCommand))
+            - message: schedulerName, priorityClassName, securityContext, serviceAccountName,
+                and runtimeClassName can only change with a re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.schedulerName) == has(oldSelf.schedulerName)
+                && (!has(self.schedulerName) || self.schedulerName == oldSelf.schedulerName)
+                && has(self.priorityClassName) == has(oldSelf.priorityClassName) &&
+                (!has(self.priorityClassName) || self.priorityClassName == oldSelf.priorityClassName)
+                && has(self.securityContext) == has(oldSelf.securityContext) && (!has(self.securityContext)
+                || self.securityContext == oldSelf.securityContext) && has(self.serviceAccountName)
+                == has(oldSelf.serviceAccountName) && (!has(self.serviceAccountName)
+                || self.serviceAccountName == oldSelf.serviceAccountName) && has(self.runtimeClassName)
+                == has(oldSelf.runtimeClassName) && (!has(self.runtimeClassName) ||
+                self.runtimeClassName == oldSelf.runtimeClassName))
+            - message: hostfile, ssh, terminationGracePeriodSeconds, and debug.retainOnFailureSeconds
+                can only change with a re-run (increment spec.runID)
+              rule: 'self.runID != oldSelf.runID || (has(self.hostfile) == has(oldSelf.hostfile)
+                && (!has(self.hostfile) || self.hostfile == oldSelf.hostfile) && has(self.ssh)
+                == has(oldSelf.ssh) && (!has(self.ssh) || self.ssh == oldSelf.ssh)
+                && has(self.terminationGracePeriodSeconds) == has(oldSelf.terminationGracePeriodSeconds)
+                && (!has(self.terminationGracePeriodSeconds) || self.terminationGracePeriodSeconds
+                == oldSelf.terminationGracePeriodSeconds) && ((has(self.debug) &&
+                has(self.debug.retainOnFailureSeconds)) ? self.debug.retainOnFailureSeconds
+                : 0) == ((has(oldSelf.debug) && has(oldSelf.debug.retainOnFailureSeconds))
+                ? oldSelf.debug.retainOnFailureSeconds : 0))'
+            - message: initContainers can only change with a re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.initContainers) == has(oldSelf.initContainers)
+                && (!has(self.initContainers) || (size(self.initContainers) == size(oldSelf.initContainers)
+                && [0,1,2,3].all(i, i >= size(self.initContainers) || (self.initContainers[i].name
+                == oldSelf.initContainers[i].name && self.initContainers[i].image
+                == oldSelf.initContainers[i].image && has(self.initContainers[i].command)
+                == has(oldSelf.initContainers[i].command) && (!has(self.initContainers[i].command)
+                || self.initContainers[i].command == oldSelf.initContainers[i].command)
+                && has(self.initContainers[i].args) == has(oldSelf.initContainers[i].args)
+                && (!has(self.initContainers[i].args) || self.initContainers[i].args
+                == oldSelf.initContainers[i].args) && has(self.initContainers[i].script)
+                == has(oldSelf.initContainers[i].script) && (!has(self.initContainers[i].script)
+                || self.initContainers[i].script == oldSelf.initContainers[i].script)
+                && has(self.initContainers[i].env) == has(oldSelf.initContainers[i].env)
+                && (!has(self.initContainers[i].env) || self.initContainers[i].env
+                == oldSelf.initContainers[i].env) && has(self.initContainers[i].envFrom)
+                == has(oldSelf.initContainers[i].envFrom) && (!has(self.initContainers[i].envFrom)
+                || self.initContainers[i].envFrom == oldSelf.initContainers[i].envFrom)
+                && has(self.initContainers[i].leaderOnly) == has(oldSelf.initContainers[i].leaderOnly)
+                && (!has(self.initContainers[i].leaderOnly) || self.initContainers[i].leaderOnly
+                == oldSelf.initContainers[i].leaderOnly) && has(self.initContainers[i].roles)
+                == has(oldSelf.initContainers[i].roles) && (!has(self.initContainers[i].roles)
+                || self.initContainers[i].roles == oldSelf.initContainers[i].roles))))))
+            - message: initContainers[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (has(self.initContainers) == has(oldSelf.initContainers)
+                && (!has(self.initContainers) || (size(self.initContainers) == size(oldSelf.initContainers)
+                && [0,1].all(i, i >= size(self.initContainers) || (((!has(self.initContainers[i].resources)
+                || size(self.initContainers[i].resources) == 0) == (!has(oldSelf.initContainers[i].resources)
+                || size(oldSelf.initContainers[i].resources) == 0)) && (!has(self.initContainers[i].resources)
+                || size(self.initContainers[i].resources) == 0 || (size(self.initContainers[i].resources)
+                == size(oldSelf.initContainers[i].resources) && self.initContainers[i].resources.all(k,
+                k in oldSelf.initContainers[i].resources && (type(self.initContainers[i].resources[k])
+                == int ? (type(oldSelf.initContainers[i].resources[k]) == int ? self.initContainers[i].resources[k]
+                == oldSelf.initContainers[i].resources[k] : (quantity(oldSelf.initContainers[i].resources[k]).isInteger()
+                && quantity(oldSelf.initContainers[i].resources[k]).asInteger() ==
+                self.initContainers[i].resources[k])) : (type(oldSelf.initContainers[i].resources[k])
+                == int ? (quantity(self.initContainers[i].resources[k]).isInteger()
+                && quantity(self.initContainers[i].resources[k]).asInteger() == oldSelf.initContainers[i].resources[k])
+                : quantity(self.initContainers[i].resources[k]).compareTo(quantity(oldSelf.initContainers[i].resources[k]))
+                == 0))))))))))'
+            - message: initContainers[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (has(self.initContainers) == has(oldSelf.initContainers)
+                && (!has(self.initContainers) || (size(self.initContainers) == size(oldSelf.initContainers)
+                && [2,3].all(i, i >= size(self.initContainers) || (((!has(self.initContainers[i].resources)
+                || size(self.initContainers[i].resources) == 0) == (!has(oldSelf.initContainers[i].resources)
+                || size(oldSelf.initContainers[i].resources) == 0)) && (!has(self.initContainers[i].resources)
+                || size(self.initContainers[i].resources) == 0 || (size(self.initContainers[i].resources)
+                == size(oldSelf.initContainers[i].resources) && self.initContainers[i].resources.all(k,
+                k in oldSelf.initContainers[i].resources && (type(self.initContainers[i].resources[k])
+                == int ? (type(oldSelf.initContainers[i].resources[k]) == int ? self.initContainers[i].resources[k]
+                == oldSelf.initContainers[i].resources[k] : (quantity(oldSelf.initContainers[i].resources[k]).isInteger()
+                && quantity(oldSelf.initContainers[i].resources[k]).asInteger() ==
+                self.initContainers[i].resources[k])) : (type(oldSelf.initContainers[i].resources[k])
+                == int ? (quantity(self.initContainers[i].resources[k]).isInteger()
+                && quantity(self.initContainers[i].resources[k]).asInteger() == oldSelf.initContainers[i].resources[k])
+                : quantity(self.initContainers[i].resources[k]).compareTo(quantity(oldSelf.initContainers[i].resources[k]))
+                == 0))))))))))'
+            - message: sidecars can only change with a re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (has(self.sidecars) == has(oldSelf.sidecars)
+                && (!has(self.sidecars) || (size(self.sidecars) == size(oldSelf.sidecars)
+                && [0,1,2,3].all(i, i >= size(self.sidecars) || (self.sidecars[i].name
+                == oldSelf.sidecars[i].name && self.sidecars[i].image == oldSelf.sidecars[i].image
+                && has(self.sidecars[i].command) == has(oldSelf.sidecars[i].command)
+                && (!has(self.sidecars[i].command) || self.sidecars[i].command ==
+                oldSelf.sidecars[i].command) && has(self.sidecars[i].args) == has(oldSelf.sidecars[i].args)
+                && (!has(self.sidecars[i].args) || self.sidecars[i].args == oldSelf.sidecars[i].args)
+                && has(self.sidecars[i].script) == has(oldSelf.sidecars[i].script)
+                && (!has(self.sidecars[i].script) || self.sidecars[i].script == oldSelf.sidecars[i].script)
+                && has(self.sidecars[i].ports) == has(oldSelf.sidecars[i].ports) &&
+                (!has(self.sidecars[i].ports) || self.sidecars[i].ports == oldSelf.sidecars[i].ports)
+                && has(self.sidecars[i].env) == has(oldSelf.sidecars[i].env) && (!has(self.sidecars[i].env)
+                || self.sidecars[i].env == oldSelf.sidecars[i].env) && has(self.sidecars[i].envFrom)
+                == has(oldSelf.sidecars[i].envFrom) && (!has(self.sidecars[i].envFrom)
+                || self.sidecars[i].envFrom == oldSelf.sidecars[i].envFrom) && has(self.sidecars[i].readyCheck)
+                == has(oldSelf.sidecars[i].readyCheck) && (!has(self.sidecars[i].readyCheck)
+                || self.sidecars[i].readyCheck == oldSelf.sidecars[i].readyCheck)
+                && has(self.sidecars[i].leaderOnly) == has(oldSelf.sidecars[i].leaderOnly)
+                && (!has(self.sidecars[i].leaderOnly) || self.sidecars[i].leaderOnly
+                == oldSelf.sidecars[i].leaderOnly) && has(self.sidecars[i].roles)
+                == has(oldSelf.sidecars[i].roles) && (!has(self.sidecars[i].roles)
+                || self.sidecars[i].roles == oldSelf.sidecars[i].roles))))))
+            - message: sidecars[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (has(self.sidecars) == has(oldSelf.sidecars)
+                && (!has(self.sidecars) || (size(self.sidecars) == size(oldSelf.sidecars)
+                && [0,1].all(i, i >= size(self.sidecars) || (((!has(self.sidecars[i].resources)
+                || size(self.sidecars[i].resources) == 0) == (!has(oldSelf.sidecars[i].resources)
+                || size(oldSelf.sidecars[i].resources) == 0)) && (!has(self.sidecars[i].resources)
+                || size(self.sidecars[i].resources) == 0 || (size(self.sidecars[i].resources)
+                == size(oldSelf.sidecars[i].resources) && self.sidecars[i].resources.all(k,
+                k in oldSelf.sidecars[i].resources && (type(self.sidecars[i].resources[k])
+                == int ? (type(oldSelf.sidecars[i].resources[k]) == int ? self.sidecars[i].resources[k]
+                == oldSelf.sidecars[i].resources[k] : (quantity(oldSelf.sidecars[i].resources[k]).isInteger()
+                && quantity(oldSelf.sidecars[i].resources[k]).asInteger() == self.sidecars[i].resources[k]))
+                : (type(oldSelf.sidecars[i].resources[k]) == int ? (quantity(self.sidecars[i].resources[k]).isInteger()
+                && quantity(self.sidecars[i].resources[k]).asInteger() == oldSelf.sidecars[i].resources[k])
+                : quantity(self.sidecars[i].resources[k]).compareTo(quantity(oldSelf.sidecars[i].resources[k]))
+                == 0))))))))))'
+            - message: sidecars[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (has(self.sidecars) == has(oldSelf.sidecars)
+                && (!has(self.sidecars) || (size(self.sidecars) == size(oldSelf.sidecars)
+                && [2,3].all(i, i >= size(self.sidecars) || (((!has(self.sidecars[i].resources)
+                || size(self.sidecars[i].resources) == 0) == (!has(oldSelf.sidecars[i].resources)
+                || size(oldSelf.sidecars[i].resources) == 0)) && (!has(self.sidecars[i].resources)
+                || size(self.sidecars[i].resources) == 0 || (size(self.sidecars[i].resources)
+                == size(oldSelf.sidecars[i].resources) && self.sidecars[i].resources.all(k,
+                k in oldSelf.sidecars[i].resources && (type(self.sidecars[i].resources[k])
+                == int ? (type(oldSelf.sidecars[i].resources[k]) == int ? self.sidecars[i].resources[k]
+                == oldSelf.sidecars[i].resources[k] : (quantity(oldSelf.sidecars[i].resources[k]).isInteger()
+                && quantity(oldSelf.sidecars[i].resources[k]).asInteger() == self.sidecars[i].resources[k]))
+                : (type(oldSelf.sidecars[i].resources[k]) == int ? (quantity(self.sidecars[i].resources[k]).isInteger()
+                && quantity(self.sidecars[i].resources[k]).asInteger() == oldSelf.sidecars[i].resources[k])
+                : quantity(self.sidecars[i].resources[k]).compareTo(quantity(oldSelf.sidecars[i].resources[k]))
+                == 0))))))))))'
+            - message: roles execution fields can only change with a re-run (increment
+                spec.runID)
+              rule: self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [0,1,2,3,4,5,6,7].all(i, i >= size(self.roles) || (self.roles[i].name
+                == oldSelf.roles[i].name && self.roles[i].replicas == oldSelf.roles[i].replicas
+                && has(self.roles[i].image) == has(oldSelf.roles[i].image) && (!has(self.roles[i].image)
+                || self.roles[i].image == oldSelf.roles[i].image) && has(self.roles[i].command)
+                == has(oldSelf.roles[i].command) && (!has(self.roles[i].command) ||
+                self.roles[i].command == oldSelf.roles[i].command) && has(self.roles[i].args)
+                == has(oldSelf.roles[i].args) && (!has(self.roles[i].args) || self.roles[i].args
+                == oldSelf.roles[i].args) && has(self.roles[i].script) == has(oldSelf.roles[i].script)
+                && (!has(self.roles[i].script) || self.roles[i].script == oldSelf.roles[i].script)
+                && has(self.roles[i].workingDir) == has(oldSelf.roles[i].workingDir)
+                && (!has(self.roles[i].workingDir) || self.roles[i].workingDir ==
+                oldSelf.roles[i].workingDir) && has(self.roles[i].rdma) == has(oldSelf.roles[i].rdma)
+                && (!has(self.roles[i].rdma) || self.roles[i].rdma == oldSelf.roles[i].rdma)
+                && has(self.roles[i].ports) == has(oldSelf.roles[i].ports) && (!has(self.roles[i].ports)
+                || self.roles[i].ports == oldSelf.roles[i].ports))))
+            - message: roles env and scheduling fields can only change with a re-run
+                (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [0,1,2,3,4,5,6,7].all(i, i >= size(self.roles) || (has(self.roles[i].env)
+                == has(oldSelf.roles[i].env) && (!has(self.roles[i].env) || self.roles[i].env
+                == oldSelf.roles[i].env) && has(self.roles[i].envFrom) == has(oldSelf.roles[i].envFrom)
+                && (!has(self.roles[i].envFrom) || self.roles[i].envFrom == oldSelf.roles[i].envFrom)
+                && has(self.roles[i].podLabels) == has(oldSelf.roles[i].podLabels)
+                && (!has(self.roles[i].podLabels) || self.roles[i].podLabels == oldSelf.roles[i].podLabels)
+                && has(self.roles[i].podAnnotations) == has(oldSelf.roles[i].podAnnotations)
+                && (!has(self.roles[i].podAnnotations) || self.roles[i].podAnnotations
+                == oldSelf.roles[i].podAnnotations) && has(self.roles[i].nodeSelector)
+                == has(oldSelf.roles[i].nodeSelector) && (!has(self.roles[i].nodeSelector)
+                || self.roles[i].nodeSelector == oldSelf.roles[i].nodeSelector) &&
+                has(self.roles[i].tolerations) == has(oldSelf.roles[i].tolerations)
+                && (!has(self.roles[i].tolerations) || self.roles[i].tolerations ==
+                oldSelf.roles[i].tolerations))))
+            - message: roles topology and mechanism fields can only change with a
+                re-run (increment spec.runID)
+              rule: self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [0,1,2,3,4,5,6,7].all(i, i >= size(self.roles) || (has(self.roles[i].topology)
+                == has(oldSelf.roles[i].topology) && (!has(self.roles[i].topology)
+                || self.roles[i].topology == oldSelf.roles[i].topology) && has(self.roles[i].spreadPolicy)
+                == has(oldSelf.roles[i].spreadPolicy) && (!has(self.roles[i].spreadPolicy)
+                || self.roles[i].spreadPolicy == oldSelf.roles[i].spreadPolicy) &&
+                has(self.roles[i].dependsOn) == has(oldSelf.roles[i].dependsOn) &&
+                (!has(self.roles[i].dependsOn) || self.roles[i].dependsOn == oldSelf.roles[i].dependsOn)
+                && has(self.roles[i].readyCheck) == has(oldSelf.roles[i].readyCheck)
+                && (!has(self.roles[i].readyCheck) || self.roles[i].readyCheck ==
+                oldSelf.roles[i].readyCheck) && has(self.roles[i].rendezvousScope)
+                == has(oldSelf.roles[i].rendezvousScope) && (!has(self.roles[i].rendezvousScope)
+                || self.roles[i].rendezvousScope == oldSelf.roles[i].rendezvousScope)
+                && has(self.roles[i].restartPolicy) == has(oldSelf.roles[i].restartPolicy)
+                && (!has(self.roles[i].restartPolicy) || self.roles[i].restartPolicy
+                == oldSelf.roles[i].restartPolicy) && has(self.roles[i].maxPodFailures)
+                == has(oldSelf.roles[i].maxPodFailures) && (!has(self.roles[i].maxPodFailures)
+                || self.roles[i].maxPodFailures == oldSelf.roles[i].maxPodFailures)
+                && has(self.roles[i].preStopCommand) == has(oldSelf.roles[i].preStopCommand)
+                && (!has(self.roles[i].preStopCommand) || self.roles[i].preStopCommand
+                == oldSelf.roles[i].preStopCommand) && has(self.roles[i].slots) ==
+                has(oldSelf.roles[i].slots) && (!has(self.roles[i].slots) || self.roles[i].slots
+                == oldSelf.roles[i].slots))))
+            - message: roles[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [0].all(i, i >= size(self.roles) || (((!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0) == (!has(oldSelf.roles[i].resources)
+                || size(oldSelf.roles[i].resources) == 0)) && (!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0 || (size(self.roles[i].resources)
+                == size(oldSelf.roles[i].resources) && self.roles[i].resources.all(k,
+                k in oldSelf.roles[i].resources && (type(self.roles[i].resources[k])
+                == int ? (type(oldSelf.roles[i].resources[k]) == int ? self.roles[i].resources[k]
+                == oldSelf.roles[i].resources[k] : (quantity(oldSelf.roles[i].resources[k]).isInteger()
+                && quantity(oldSelf.roles[i].resources[k]).asInteger() == self.roles[i].resources[k]))
+                : (type(oldSelf.roles[i].resources[k]) == int ? (quantity(self.roles[i].resources[k]).isInteger()
+                && quantity(self.roles[i].resources[k]).asInteger() == oldSelf.roles[i].resources[k])
+                : quantity(self.roles[i].resources[k]).compareTo(quantity(oldSelf.roles[i].resources[k]))
+                == 0))))))))'
+            - message: roles[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [1].all(i, i >= size(self.roles) || (((!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0) == (!has(oldSelf.roles[i].resources)
+                || size(oldSelf.roles[i].resources) == 0)) && (!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0 || (size(self.roles[i].resources)
+                == size(oldSelf.roles[i].resources) && self.roles[i].resources.all(k,
+                k in oldSelf.roles[i].resources && (type(self.roles[i].resources[k])
+                == int ? (type(oldSelf.roles[i].resources[k]) == int ? self.roles[i].resources[k]
+                == oldSelf.roles[i].resources[k] : (quantity(oldSelf.roles[i].resources[k]).isInteger()
+                && quantity(oldSelf.roles[i].resources[k]).asInteger() == self.roles[i].resources[k]))
+                : (type(oldSelf.roles[i].resources[k]) == int ? (quantity(self.roles[i].resources[k]).isInteger()
+                && quantity(self.roles[i].resources[k]).asInteger() == oldSelf.roles[i].resources[k])
+                : quantity(self.roles[i].resources[k]).compareTo(quantity(oldSelf.roles[i].resources[k]))
+                == 0))))))))'
+            - message: roles[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [2].all(i, i >= size(self.roles) || (((!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0) == (!has(oldSelf.roles[i].resources)
+                || size(oldSelf.roles[i].resources) == 0)) && (!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0 || (size(self.roles[i].resources)
+                == size(oldSelf.roles[i].resources) && self.roles[i].resources.all(k,
+                k in oldSelf.roles[i].resources && (type(self.roles[i].resources[k])
+                == int ? (type(oldSelf.roles[i].resources[k]) == int ? self.roles[i].resources[k]
+                == oldSelf.roles[i].resources[k] : (quantity(oldSelf.roles[i].resources[k]).isInteger()
+                && quantity(oldSelf.roles[i].resources[k]).asInteger() == self.roles[i].resources[k]))
+                : (type(oldSelf.roles[i].resources[k]) == int ? (quantity(self.roles[i].resources[k]).isInteger()
+                && quantity(self.roles[i].resources[k]).asInteger() == oldSelf.roles[i].resources[k])
+                : quantity(self.roles[i].resources[k]).compareTo(quantity(oldSelf.roles[i].resources[k]))
+                == 0))))))))'
+            - message: roles[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [3].all(i, i >= size(self.roles) || (((!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0) == (!has(oldSelf.roles[i].resources)
+                || size(oldSelf.roles[i].resources) == 0)) && (!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0 || (size(self.roles[i].resources)
+                == size(oldSelf.roles[i].resources) && self.roles[i].resources.all(k,
+                k in oldSelf.roles[i].resources && (type(self.roles[i].resources[k])
+                == int ? (type(oldSelf.roles[i].resources[k]) == int ? self.roles[i].resources[k]
+                == oldSelf.roles[i].resources[k] : (quantity(oldSelf.roles[i].resources[k]).isInteger()
+                && quantity(oldSelf.roles[i].resources[k]).asInteger() == self.roles[i].resources[k]))
+                : (type(oldSelf.roles[i].resources[k]) == int ? (quantity(self.roles[i].resources[k]).isInteger()
+                && quantity(self.roles[i].resources[k]).asInteger() == oldSelf.roles[i].resources[k])
+                : quantity(self.roles[i].resources[k]).compareTo(quantity(oldSelf.roles[i].resources[k]))
+                == 0))))))))'
+            - message: roles[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [4].all(i, i >= size(self.roles) || (((!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0) == (!has(oldSelf.roles[i].resources)
+                || size(oldSelf.roles[i].resources) == 0)) && (!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0 || (size(self.roles[i].resources)
+                == size(oldSelf.roles[i].resources) && self.roles[i].resources.all(k,
+                k in oldSelf.roles[i].resources && (type(self.roles[i].resources[k])
+                == int ? (type(oldSelf.roles[i].resources[k]) == int ? self.roles[i].resources[k]
+                == oldSelf.roles[i].resources[k] : (quantity(oldSelf.roles[i].resources[k]).isInteger()
+                && quantity(oldSelf.roles[i].resources[k]).asInteger() == self.roles[i].resources[k]))
+                : (type(oldSelf.roles[i].resources[k]) == int ? (quantity(self.roles[i].resources[k]).isInteger()
+                && quantity(self.roles[i].resources[k]).asInteger() == oldSelf.roles[i].resources[k])
+                : quantity(self.roles[i].resources[k]).compareTo(quantity(oldSelf.roles[i].resources[k]))
+                == 0))))))))'
+            - message: roles[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [5].all(i, i >= size(self.roles) || (((!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0) == (!has(oldSelf.roles[i].resources)
+                || size(oldSelf.roles[i].resources) == 0)) && (!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0 || (size(self.roles[i].resources)
+                == size(oldSelf.roles[i].resources) && self.roles[i].resources.all(k,
+                k in oldSelf.roles[i].resources && (type(self.roles[i].resources[k])
+                == int ? (type(oldSelf.roles[i].resources[k]) == int ? self.roles[i].resources[k]
+                == oldSelf.roles[i].resources[k] : (quantity(oldSelf.roles[i].resources[k]).isInteger()
+                && quantity(oldSelf.roles[i].resources[k]).asInteger() == self.roles[i].resources[k]))
+                : (type(oldSelf.roles[i].resources[k]) == int ? (quantity(self.roles[i].resources[k]).isInteger()
+                && quantity(self.roles[i].resources[k]).asInteger() == oldSelf.roles[i].resources[k])
+                : quantity(self.roles[i].resources[k]).compareTo(quantity(oldSelf.roles[i].resources[k]))
+                == 0))))))))'
+            - message: roles[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [6].all(i, i >= size(self.roles) || (((!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0) == (!has(oldSelf.roles[i].resources)
+                || size(oldSelf.roles[i].resources) == 0)) && (!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0 || (size(self.roles[i].resources)
+                == size(oldSelf.roles[i].resources) && self.roles[i].resources.all(k,
+                k in oldSelf.roles[i].resources && (type(self.roles[i].resources[k])
+                == int ? (type(oldSelf.roles[i].resources[k]) == int ? self.roles[i].resources[k]
+                == oldSelf.roles[i].resources[k] : (quantity(oldSelf.roles[i].resources[k]).isInteger()
+                && quantity(oldSelf.roles[i].resources[k]).asInteger() == self.roles[i].resources[k]))
+                : (type(oldSelf.roles[i].resources[k]) == int ? (quantity(self.roles[i].resources[k]).isInteger()
+                && quantity(self.roles[i].resources[k]).asInteger() == oldSelf.roles[i].resources[k])
+                : quantity(self.roles[i].resources[k]).compareTo(quantity(oldSelf.roles[i].resources[k]))
+                == 0))))))))'
+            - message: roles[].resources can only change with a re-run (increment
+                spec.runID)
+              rule: 'self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
+                && [7].all(i, i >= size(self.roles) || (((!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0) == (!has(oldSelf.roles[i].resources)
+                || size(oldSelf.roles[i].resources) == 0)) && (!has(self.roles[i].resources)
+                || size(self.roles[i].resources) == 0 || (size(self.roles[i].resources)
+                == size(oldSelf.roles[i].resources) && self.roles[i].resources.all(k,
+                k in oldSelf.roles[i].resources && (type(self.roles[i].resources[k])
+                == int ? (type(oldSelf.roles[i].resources[k]) == int ? self.roles[i].resources[k]
+                == oldSelf.roles[i].resources[k] : (quantity(oldSelf.roles[i].resources[k]).isInteger()
+                && quantity(oldSelf.roles[i].resources[k]).asInteger() == self.roles[i].resources[k]))
+                : (type(oldSelf.roles[i].resources[k]) == int ? (quantity(self.roles[i].resources[k]).isInteger()
+                && quantity(self.roles[i].resources[k]).asInteger() == oldSelf.roles[i].resources[k])
+                : quantity(self.roles[i].resources[k]).compareTo(quantity(oldSelf.roles[i].resources[k]))
+                == 0))))))))'
           status:
             description: |-
               TrainTaskStatus defines the O(1) control-plane observed state of TrainTask.
@@ -2409,10 +3121,6 @@ spec:
                   type: string
                 type: array
                 x-kubernetes-list-type: set
-              gpuType:
-                type: string
-              instanceType:
-                type: string
               lastFailureSummary:
                 type: string
               maxNodeFailures:
@@ -2429,25 +3137,6 @@ spec:
               meteredSeconds:
                 format: int64
                 type: integer
-              modelMounts:
-                items:
-                  description: ResolvedModelMount records the mount coordinates a
-                    model cache resolved to.
-                  properties:
-                    claimName:
-                      type: string
-                    modelCache:
-                      type: string
-                    mountPath:
-                      type: string
-                    subPath:
-                      type: string
-                  required:
-                  - claimName
-                  - modelCache
-                  - mountPath
-                  type: object
-                type: array
               nextRoundAfter:
                 format: date-time
                 type: string
@@ -2477,125 +3166,50 @@ spec:
               resolvedTotalGPUs:
                 format: int32
                 type: integer
-              resources:
-                description: |-
-                  WorkerResources describes the per-worker compute shape.
-                  Unset fields fall back to InstanceType (when instanceTypeRef is set) or operator defaults
-                  (gpusPerWorker=1, cpu="8", memory="32Gi") at render time without mutating spec.
-                properties:
-                  cpu:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: |-
-                      CPU is the CPU request/limit per worker, e.g. "16" or 16.
-                      Defaults to "8" when unset and no InstanceType is applied.
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                  ephemeralStorage:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: |-
-                      EphemeralStorage optionally sets the local ephemeral storage request/limit per worker, e.g. "50Gi".
-                      Overrides any flavor default when explicitly set.
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                  gpusPerWorker:
-                    description: |-
-                      GPUsPerWorker is the number of GPUs attached to every worker.
-                      Defaults to 1 when unset and no InstanceType is applied; set explicitly to 0 for CPU-only workers.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  memory:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: |-
-                      Memory is the memory request/limit per worker, e.g. "64Gi".
-                      Defaults to "32Gi" when unset and no InstanceType is applied.
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                type: object
-                x-kubernetes-validations:
-                - message: resources.cpu must be a valid quantity greater than zero
-                  rule: '!has(self.cpu) || quantity(string(self.cpu)).isGreaterThan(quantity(''0''))'
-                - message: resources.memory must be a valid quantity greater than
-                    zero
-                  rule: '!has(self.memory) || quantity(string(self.memory)).isGreaterThan(quantity(''0''))'
-                - message: resources.ephemeralStorage must be a valid quantity greater
-                    than zero
-                  rule: '!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity(''0''))'
               restartCount:
                 format: int32
                 type: integer
               roles:
                 items:
                   description: |-
-                    RoleResourceSummary records the effective resolved compute shape of one role
-                    in a multi-role TrainTask (bounded by the 8-role CRD limit, preserving O(1) status).
+                    RoleStatus records the effective compute shape (observed from the persisted JobSet)
+                    and live replica counts of one role (bounded by the 8-role CRD limit, preserving O(1) status).
                   properties:
+                    failed:
+                      format: int32
+                      type: integer
                     gpuType:
                       type: string
-                    instanceType:
-                      type: string
+                    gpus:
+                      format: int32
+                      type: integer
                     name:
                       type: string
+                    pending:
+                      format: int32
+                      type: integer
+                    ready:
+                      format: int32
+                      type: integer
                     replicas:
                       format: int32
                       type: integer
                     resources:
-                      description: |-
-                        WorkerResources describes the per-worker compute shape.
-                        Unset fields fall back to InstanceType (when instanceTypeRef is set) or operator defaults
-                        (gpusPerWorker=1, cpu="8", memory="32Gi") at render time without mutating spec.
-                      properties:
-                        cpu:
-                          anyOf:
-                          - type: integer
-                          - type: string
-                          description: |-
-                            CPU is the CPU request/limit per worker, e.g. "16" or 16.
-                            Defaults to "8" when unset and no InstanceType is applied.
-                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                          x-kubernetes-int-or-string: true
-                        ephemeralStorage:
-                          anyOf:
-                          - type: integer
-                          - type: string
-                          description: |-
-                            EphemeralStorage optionally sets the local ephemeral storage request/limit per worker, e.g. "50Gi".
-                            Overrides any flavor default when explicitly set.
-                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                          x-kubernetes-int-or-string: true
-                        gpusPerWorker:
-                          description: |-
-                            GPUsPerWorker is the number of GPUs attached to every worker.
-                            Defaults to 1 when unset and no InstanceType is applied; set explicitly to 0 for CPU-only workers.
-                          format: int32
-                          minimum: 0
-                          type: integer
-                        memory:
-                          anyOf:
-                          - type: integer
-                          - type: string
-                          description: |-
-                            Memory is the memory request/limit per worker, e.g. "64Gi".
-                            Defaults to "32Gi" when unset and no InstanceType is applied.
-                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                          x-kubernetes-int-or-string: true
+                      additionalProperties:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      description: ResourceList is a set of (resource name, quantity)
+                        pairs.
                       type: object
-                      x-kubernetes-validations:
-                      - message: resources.cpu must be a valid quantity greater than
-                          zero
-                        rule: '!has(self.cpu) || quantity(string(self.cpu)).isGreaterThan(quantity(''0''))'
-                      - message: resources.memory must be a valid quantity greater
-                          than zero
-                        rule: '!has(self.memory) || quantity(string(self.memory)).isGreaterThan(quantity(''0''))'
-                      - message: resources.ephemeralStorage must be a valid quantity
-                          greater than zero
-                        rule: '!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity(''0''))'
+                    running:
+                      format: int32
+                      type: integer
+                    succeeded:
+                      format: int32
+                      type: integer
                   required:
                   - name
                   - replicas
@@ -2624,7 +3238,7 @@ spec:
                 type: string
               workerSummary:
                 description: WorkerSummary provides a compact count summary of worker
-                  pod states.
+                  pod states across all roles.
                 properties:
                   failed:
                     format: int32
@@ -2649,6 +3263,10 @@ spec:
                 type: object
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: metadata.name must start with a lowercase letter [a-z] to satisfy
+            Kubernetes JobSet DNS-1035 hostname requirements
+          rule: '!has(self.metadata.name) || self.metadata.name == '''' || self.metadata.name.matches(''^[a-z].*'')'
     served: true
     storage: true
     subresources:

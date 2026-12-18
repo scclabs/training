@@ -59,14 +59,6 @@ rules:
   - list
   - watch
 - apiGroups:
-  - modelhub.scclabs.dev
-  resources:
-  - modelcaches
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
   - nodehealth.scclabs.dev
   resources:
   - nodereports
@@ -89,12 +81,3 @@ rules:
   - get
   - patch
   - update
-- apiGroups:
-  - workspace.scclabs.dev
-  resources:
-  - instancetypes
-  - workspaces
-  verbs:
-  - get
-  - list
-  - watch

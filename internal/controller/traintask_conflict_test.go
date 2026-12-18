@@ -138,7 +138,7 @@ func crashedWorkerTask(name string, restartCount int32) (*trainingv1alpha1.Train
 		}},
 	}
 	js := &jobsetv1alpha2.JobSet{
-		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
+		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 2}),
 		Namespace: tk.Namespace,
 	}
 	return tk, js, pod
@@ -156,7 +156,7 @@ func TestSuspendedRoundWhileRecoveringQueuesWithoutPreemption(t *testing.T) {
 	tk.Status.RestartCount = 1
 	tk.Status.StartedRound = 1
 	js := &jobsetv1alpha2.JobSet{
-		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
+		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 2}),
 		Namespace: tk.Namespace,
 		Spec:      jobsetv1alpha2.JobSetSpec{Suspend: new(true)},
 	}
@@ -197,7 +197,7 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 		}},
 	}
 	js := &jobsetv1alpha2.JobSet{
-		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 2}),
+		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 2}),
 		Namespace: tk.Namespace,
 	}
 
@@ -454,7 +454,7 @@ func TestMaxRuntimeConflictKeepsRoundUntilPersisted(t *testing.T) {
 	tk.Status.StartedRound = 1
 	tk.Status.MeteredSeconds = 120
 	js := &jobsetv1alpha2.JobSet{
-		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
+		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 1}),
 		Namespace: tk.Namespace,
 	}
 	s := testScheme(t)
@@ -494,7 +494,7 @@ func TestStopConflictKeepsRoundUntilPersisted(t *testing.T) {
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 1
 	js := &jobsetv1alpha2.JobSet{
-		Name:      render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
+		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 1}),
 		Namespace: tk.Namespace,
 	}
 	s := testScheme(t)

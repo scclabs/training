@@ -29,7 +29,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -47,7 +47,7 @@ import (
 const testEchoOKCmd = "echo ok"
 
 // TestEqualStatusCoversAllFields enforces by reflection that every field on
-// TrainTaskStatus is compared by equalStatus so hand-written zero-alloc
+// TrainTaskStatus and RoleStatus is compared by equalStatus so hand-written
 // comparisons can never silently drift when new status fields are added.
 func TestEqualStatusCoversAllFields(t *testing.T) {
 	base := trainingv1alpha1.TrainTaskStatus{}
@@ -74,8 +74,6 @@ func TestEqualStatusCoversAllFields(t *testing.T) {
 				fv.Set(reflect.ValueOf(&sampleTime))
 			case reflect.TypeFor[*trainingv1alpha1.WorkerSummary]():
 				fv.Set(reflect.ValueOf(&trainingv1alpha1.WorkerSummary{Total: 1, Succeeded: 1}))
-			case reflect.TypeFor[*trainingv1alpha1.WorkerResources]():
-				fv.Set(reflect.ValueOf(&trainingv1alpha1.WorkerResources{CPU: qtyPtr("4")}))
 			default:
 				t.Fatalf("unhandled pointer field %s (%s) in TrainTaskStatus", f.Name, fv.Type())
 			}
@@ -85,10 +83,8 @@ func TestEqualStatusCoversAllFields(t *testing.T) {
 				fv.Set(reflect.ValueOf([]string{"node-a"}))
 			case reflect.TypeFor[[]trainingv1alpha1.ServiceEndpoint]():
 				fv.Set(reflect.ValueOf([]trainingv1alpha1.ServiceEndpoint{{Name: "ui", Port: 6006}}))
-			case reflect.TypeFor[[]trainingv1alpha1.RoleResourceSummary]():
-				fv.Set(reflect.ValueOf([]trainingv1alpha1.RoleResourceSummary{{Name: testRoleHead, Replicas: 1}}))
-			case reflect.TypeFor[[]trainingv1alpha1.ResolvedModelMount]():
-				fv.Set(reflect.ValueOf([]trainingv1alpha1.ResolvedModelMount{{ModelCache: "llama"}}))
+			case reflect.TypeFor[[]trainingv1alpha1.RoleStatus]():
+				fv.Set(reflect.ValueOf([]trainingv1alpha1.RoleStatus{{Name: testRoleHead, Replicas: 1}}))
 			case reflect.TypeFor[[]metav1.Condition]():
 				fv.Set(reflect.ValueOf([]metav1.Condition{{Type: ConditionAdmitted, Status: metav1.ConditionTrue}}))
 			default:
@@ -103,91 +99,46 @@ func TestEqualStatusCoversAllFields(t *testing.T) {
 		}
 	}
 
-	// Sub-field checks for WorkerSummary and WorkerResources.
+	// Sub-field checks for WorkerSummary and every field of RoleStatus.
 	wsBase := trainingv1alpha1.TrainTaskStatus{WorkerSummary: &trainingv1alpha1.WorkerSummary{Total: 2}}
 	wsDiff := *wsBase.DeepCopy()
 	wsDiff.WorkerSummary.Succeeded = 1
 	if equalStatus(&wsBase, &wsDiff) {
 		t.Error("equalStatus failed to detect WorkerSummary.Succeeded change")
 	}
-}
 
-func TestRunningRoundImmuneToExternalSPIOutage(t *testing.T) {
-	fl := flavorWithSpec("gpu-1x", map[string]any{
-		testCPUKey: "4", testMemKey: "16Gi", "gpu": int64(1), "gpuModel": "RTX-5090",
-	})
-	cache := modelCache("qwen-7b", "Ready", "models-pvc", "")
-
-	tk := &trainingv1alpha1.TrainTask{
-		Name:      "spi-immune",
-		Namespace: testNamespace,
-		UID:       types.UID("uid-spi-immune"),
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:           testFeatureBusybox,
-			Command:         []string{"train.sh"},
-			Workers:         new(int32(1)),
-			RunID:           1,
-			InstanceTypeRef: "gpu-1x",
-			ModelMounts:     []trainingv1alpha1.ModelMountSpec{{ModelCache: "qwen-7b"}},
-		},
-	}
-
-	r, c := newReconciler(t, tk, fl, cache, gpuNode("gn-1", 1))
-	reconcileOnce(t, r, tk.Name)
-
-	// Move JobSet to Running with a Ready pod.
-	roundName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
-	var js jobsetv1alpha2.JobSet
-	if err := c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &js); err != nil {
-		t.Fatalf("get created JobSet: %v", err)
-	}
-	js.UID = types.UID("js-uid-spi")
-	if err := c.Update(t.Context(), &js); err != nil {
-		t.Fatal(err)
-	}
-	pod := workerPod(tk.Name, 1, "gn-1")
-	pod.Labels[render.RoleLabel] = render.DefaultRoleName
-	pod.Labels[render.RunIDLabel] = "1"
-	pod.Labels[jobsetv1alpha2.JobSetUIDKey] = string(js.UID)
-	pod.Status.Phase = corev1.PodRunning
-	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-	if err := c.Create(t.Context(), pod); err != nil {
-		t.Fatal(err)
-	}
-	reconcileOnce(t, r, tk.Name)
-
-	// Delete BOTH external CRs while round is running.
-	if err := c.Delete(t.Context(), fl); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Delete(t.Context(), cache); err != nil {
-		t.Fatal(err)
+	roleType := reflect.TypeFor[trainingv1alpha1.RoleStatus]()
+	roleBase := trainingv1alpha1.TrainTaskStatus{Roles: []trainingv1alpha1.RoleStatus{{Name: testRoleWorker}}}
+	for i := range roleType.NumField() {
+		f := roleType.Field(i)
+		mutated := *roleBase.DeepCopy()
+		fv := reflect.ValueOf(&mutated.Roles[0]).Elem().Field(i)
+		switch fv.Kind() {
+		case reflect.String:
+			fv.SetString("diff")
+		case reflect.Int32:
+			fv.SetInt(3)
+		case reflect.Map:
+			fv.Set(reflect.ValueOf(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}))
+		default:
+			t.Fatalf("unhandled RoleStatus field %s (%s)", f.Name, fv.Kind())
+		}
+		if equalStatus(&roleBase, &mutated) {
+			t.Errorf("equalStatus failed to detect change in RoleStatus.%s", f.Name)
+		}
 	}
 
-	// Reconcile while running must NOT fail or regress due to deleted external CRs.
-	r.Now = func() time.Time { return fixedNow.Add(30 * time.Second) }
-	reconcileOnce(t, r, tk.Name)
-	got := getTask(t, c, tk.Name)
-	if got.Status.Phase != trainingv1alpha1.PhaseRunning {
-		t.Fatalf("running round regressed after external CR delete: phase=%s msg=%q", got.Status.Phase, got.Status.Message)
-	}
-
-	// Complete the JobSet -> transitions cleanly to Succeeded with WorkersReady=False.
-	js.Status.Conditions = []metav1.Condition{{
-		Type:   string(jobsetv1alpha2.JobSetCompleted),
-		Status: metav1.ConditionTrue,
-	}}
-	if err := c.Update(t.Context(), &js); err != nil {
-		t.Fatal(err)
-	}
-	reconcileOnce(t, r, tk.Name)
-	got = getTask(t, c, tk.Name)
-	if got.Status.Phase != trainingv1alpha1.PhaseSucceeded {
-		t.Fatalf("phase = %s, want Succeeded despite deleted external CRs", got.Status.Phase)
-	}
-	wr := meta.FindStatusCondition(got.Status.Conditions, ConditionWorkersReady)
-	if wr == nil || wr.Status != metav1.ConditionFalse {
-		t.Fatalf("WorkersReady on Succeeded = %+v, want False", wr)
+	// Semantic equality for RoleStatus.Resources ("1000m" == "1").
+	resA := trainingv1alpha1.TrainTaskStatus{Roles: []trainingv1alpha1.RoleStatus{{
+		Name:      testRoleWorker,
+		Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000m")},
+	}}}
+	resB := trainingv1alpha1.TrainTaskStatus{Roles: []trainingv1alpha1.RoleStatus{{
+		Name:      testRoleWorker,
+		Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+	}}}
+	if !equalStatus(&resA, &resB) {
+		t.Error("equalStatus should treat semantically equal RoleStatus.Resources as equal")
 	}
 }
 
@@ -197,10 +148,10 @@ func TestStartedRoundSelfHealsAfterCreateConflict(t *testing.T) {
 		Namespace: testNamespace,
 		UID:       types.UID("uid-heal-started"),
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   testFeatureBusybox,
-			Command: []string{testEchoOKCmd},
-			Workers: new(int32(1)),
-			RunID:   1,
+			Image:  testFeatureBusybox,
+			Script: testEchoOKCmd,
+			Roles:  []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
+			RunID:  1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:        trainingv1alpha1.PhaseQueued,
@@ -225,11 +176,14 @@ func TestAdmissionRejectionCreatesZeroOrphanServices(t *testing.T) {
 		Namespace: testNamespace,
 		UID:       types.UID("uid-quota-reject"),
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   testFeatureBusybox,
-			Command: []string{testEchoOKCmd},
-			Workers: new(int32(1)),
-			RunID:   1,
-			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}},
+			Image:  testFeatureBusybox,
+			Script: testEchoOKCmd,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     testRoleWorker,
+				Replicas: 1,
+				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}},
+			}},
+			RunID: 1,
 		},
 	}
 
@@ -278,13 +232,12 @@ func TestAdmissionRejectionCreatesZeroOrphanServices(t *testing.T) {
 
 func TestEnrichTerminalFailureClassifiesEvictedAndNodeShutdown(t *testing.T) {
 	cases := []struct {
-		name           string
-		podReason      string
-		wantPreempt    int32
-		wantNodeFail   int32
-		wantRestarts   int32
-		wantExcluded   bool
-		wantFailureSub string
+		name         string
+		podReason    string
+		wantPreempt  int32
+		wantNodeFail int32
+		wantRestarts int32
+		wantExcluded bool
 	}{
 		{
 			name:         "pod evicted classifies as preemption",
@@ -318,7 +271,7 @@ func TestEnrichTerminalFailureClassifiesEvictedAndNodeShutdown(t *testing.T) {
 			}}
 			pod := workerPod(tk.Name, 1, "gn-bad")
 			pod.Labels[render.RunIDLabel] = "1"
-			pod.Labels[render.RoleLabel] = render.DefaultRoleName
+			pod.Labels[render.RoleLabel] = testRoleWorker
 			pod.Labels[jobsetv1alpha2.JobSetUIDKey] = string(js.UID)
 			pod.Status.Phase = corev1.PodFailed
 			pod.Status.Reason = tc.podReason
@@ -350,8 +303,8 @@ func TestDebugHoldingCappedByMaxRuntime(t *testing.T) {
 		UID:       types.UID("uid-debug-maxrt"),
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          testFeatureBusybox,
-			Command:        []string{"exit 1"},
-			Workers:        new(int32(1)),
+			Script:         "exit 1",
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
 			RunID:          1,
 			FaultTolerance: trainingv1alpha1.FaultTolerance{MaxRuntimeSeconds: new(int64(120))},
 			Debug:          &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 600},
@@ -390,11 +343,14 @@ func TestTerminalOrphanSelfHealingOnTransientDeleteError(t *testing.T) {
 		Namespace: testNamespace,
 		UID:       types.UID("uid-orphan-heal"),
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   testFeatureBusybox,
-			Command: []string{testEchoOKCmd},
-			Workers: new(int32(1)),
-			RunID:   1,
-			Ports:   []trainingv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}},
+			Image:  testFeatureBusybox,
+			Script: testEchoOKCmd,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     testRoleWorker,
+				Replicas: 1,
+				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}},
+			}},
+			RunID: 1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:        trainingv1alpha1.PhaseRunning,
@@ -464,46 +420,28 @@ func TestTerminalOrphanSelfHealingOnTransientDeleteError(t *testing.T) {
 	}
 }
 
-func TestWorkerSummaryCountsSucceededAndSparseActiveIndexes(t *testing.T) {
+func TestWorkerSummaryAndRoleCountersUpdatedInSinglePass(t *testing.T) {
 	tk := task("summary-task", 2, 0)
-	tk.Spec.InstanceTypeRef = "cpu-4c"
-	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: "m1"}}
-	tk.Status.Round = 1
-	tk.Status.StartedRound = 1
+	tk.Status.Roles = []trainingv1alpha1.RoleStatus{{Name: testRoleWorker, Replicas: 2}}
 
-	// Active task must be indexed across all three sparse indexes.
-	if refs := ExtractInstanceTypeRef(tk); len(refs) != 1 || refs[0] != "cpu-4c" {
-		t.Fatalf("active ExtractInstanceTypeRef = %v", refs)
-	}
-	if refs := ExtractModelCacheRefs(tk); len(refs) != 1 || refs[0] != testNamespace+"/m1" {
-		t.Fatalf("active ExtractModelCacheRefs = %v", refs)
-	}
-	if ns := ExtractActiveNamespace(tk); len(ns) != 1 || ns[0] != testNamespace {
-		t.Fatalf("active ExtractActiveNamespace = %v", ns)
-	}
-
-	// Terminal task must be excluded from all sparse active indexes.
-	done := tk.DeepCopy()
-	done.Status.Phase = trainingv1alpha1.PhaseSucceeded
-	if refs := ExtractInstanceTypeRef(done); len(refs) != 0 {
-		t.Fatalf("terminal ExtractInstanceTypeRef = %v, want empty", refs)
-	}
-	if refs := ExtractModelCacheRefs(done); len(refs) != 0 {
-		t.Fatalf("terminal ExtractModelCacheRefs = %v, want empty", refs)
-	}
-	if ns := ExtractActiveNamespace(done); len(ns) != 0 {
-		t.Fatalf("terminal ExtractActiveNamespace = %v, want empty", ns)
-	}
-
-	// WorkerSummary counts Succeeded pods alongside Running/Ready.
 	pods := []corev1.Pod{
-		{Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
-		{Status: corev1.PodStatus{Phase: corev1.PodSucceeded}},
+		{
+			Labels: map[string]string{render.RoleLabel: testRoleWorker},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		},
+		{
+			Labels: map[string]string{render.RoleLabel: testRoleWorker},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		},
 	}
 	(&TrainTaskReconciler{}).refreshWorkers(tk, pods)
 	summary := tk.Status.WorkerSummary
 	if summary == nil || summary.Running != 1 || summary.Ready != 1 || summary.Succeeded != 1 || summary.Pending != 0 || summary.Failed != 0 {
-		t.Fatalf("refreshWorkers = %+v, want running=1 ready=1 succeeded=1", summary)
+		t.Fatalf("refreshWorkers summary = %+v, want running=1 ready=1 succeeded=1", summary)
+	}
+	rs := tk.Status.Roles[0]
+	if rs.Running != 1 || rs.Ready != 1 || rs.Succeeded != 1 || rs.Pending != 0 || rs.Failed != 0 {
+		t.Fatalf("refreshWorkers role status = %+v, want running=1 ready=1 succeeded=1", rs)
 	}
 }
 
@@ -532,7 +470,7 @@ func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T)
 		tk.Status.Phase = trainingv1alpha1.PhaseStarting
 		tk.Status.StartingSince = timePtr(fixedNow.Add(-10 * time.Second))
 
-		jsName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+		jsName := render.JobSetName(tk, render.Round{RunID: 1, Round: 1})
 		js := &jobsetv1alpha2.JobSet{
 			Name:      jsName,
 			Namespace: testNamespace,
@@ -540,12 +478,11 @@ func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T)
 			Labels:    render.ObjectLabels(tk.Name, render.Round{RunID: 1, Round: 1}),
 		}
 		ev := &corev1.Event{
-			Name:      "js-vap-ev",
-			Namespace: testNamespace,
-			Type:      corev1.EventTypeWarning,
-			Reason:    reasonJobCreationFailed,
-			Message: `job "` + jsName + `-node-0" creation failed with error: jobs.batch "` + jsName +
-				`-node-0" is forbidden: ValidatingAdmissionPolicy 'workspace-workload-image-policy' ` +
+			Name: "js-vap-ev", Namespace: testNamespace,
+			Type:   corev1.EventTypeWarning,
+			Reason: reasonJobCreationFailed,
+			Message: `job "` + jsName + `-worker-0" creation failed with error: jobs.batch "` + jsName +
+				`-worker-0" is forbidden: ValidatingAdmissionPolicy 'cluster-image-policy' ` +
 				`denied request Authorization: Bearer secret-vap-tok`,
 			InvolvedObject: corev1.ObjectReference{
 				Kind: "JobSet", Namespace: testNamespace, Name: jsName, UID: js.UID,
@@ -594,7 +531,7 @@ func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T)
 		tk.Status.Phase = trainingv1alpha1.PhaseStarting
 		tk.Status.StartingSince = timePtr(fixedNow.Add(-10 * time.Second))
 
-		jsName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+		jsName := render.JobSetName(tk, render.Round{RunID: 1, Round: 1})
 		js := &jobsetv1alpha2.JobSet{
 			Name:      jsName,
 			Namespace: testNamespace,
@@ -602,17 +539,16 @@ func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T)
 			Labels:    render.ObjectLabels(tk.Name, render.Round{RunID: 1, Round: 1}),
 		}
 		job := &batchv1.Job{
-			Name:      jsName + "-node-0",
+			Name:      jsName + "-worker-0",
 			Namespace: testNamespace,
 			UID:       types.UID("uid-job-psa"),
 			Labels:    map[string]string{jobsetv1alpha2.JobSetNameKey: jsName},
 		}
 		ev := &corev1.Event{
-			Name:      "job-psa-ev",
-			Namespace: testNamespace,
-			Type:      corev1.EventTypeWarning,
-			Reason:    reasonFailedCreate,
-			Message:   `Error creating: pods "psa-reject-r1-1-node-0-" is forbidden: violates PodSecurity "baseline:latest"`,
+			Name: "job-psa-ev", Namespace: testNamespace,
+			Type:    corev1.EventTypeWarning,
+			Reason:  reasonFailedCreate,
+			Message: `Error creating: pods "psa-reject-r1-1-worker-0-" is forbidden: violates PodSecurity "baseline:latest"`,
 			InvolvedObject: corev1.ObjectReference{
 				Kind: "Job", Namespace: testNamespace, Name: job.Name, UID: job.UID,
 			},
@@ -650,7 +586,7 @@ func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T)
 		tk.Status.Phase = trainingv1alpha1.PhaseStarting
 		tk.Status.StartingSince = timePtr(fixedNow.Add(-10 * time.Second))
 
-		jsName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+		jsName := render.JobSetName(tk, render.Round{RunID: 1, Round: 1})
 		js := &jobsetv1alpha2.JobSet{
 			Name:      jsName,
 			Namespace: testNamespace,
@@ -658,11 +594,10 @@ func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T)
 			Labels:    render.ObjectLabels(tk.Name, render.Round{RunID: 1, Round: 1}),
 		}
 		ev := &corev1.Event{
-			Name:      "js-quota-ev",
-			Namespace: testNamespace,
-			Type:      corev1.EventTypeWarning,
-			Reason:    reasonJobCreationFailed,
-			Message:   `job "` + jsName + `-node-0" creation failed with error: jobs.batch "` + jsName + `-node-0" is forbidden: exceeded quota: namespace-quota`,
+			Name: "js-quota-ev", Namespace: testNamespace,
+			Type:    corev1.EventTypeWarning,
+			Reason:  reasonJobCreationFailed,
+			Message: `job "` + jsName + `-worker-0" creation failed with error: jobs.batch "` + jsName + `-worker-0" is forbidden: exceeded quota: namespace-quota`,
 			InvolvedObject: corev1.ObjectReference{
 				Kind: "JobSet", Namespace: testNamespace, Name: jsName, UID: js.UID,
 			},
@@ -701,7 +636,7 @@ func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T)
 		tk.Status.Phase = trainingv1alpha1.PhaseStarting
 		tk.Status.StartingSince = timePtr(fixedNow.Add(-10 * time.Second))
 
-		jsName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+		jsName := render.JobSetName(tk, render.Round{RunID: 1, Round: 1})
 		js := &jobsetv1alpha2.JobSet{
 			Name:      jsName,
 			Namespace: testNamespace,

@@ -18,56 +18,7 @@ limitations under the License.
 // extension interfaces (SPI) used by the Training execution kernel.
 package core
 
-import (
-	"context"
-
-	corev1 "k8s.io/api/core/v1"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-
-	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-)
-
-const (
-	// RDMAModeHostNetwork injects RDMA resources and enables hostNetwork.
-	RDMAModeHostNetwork = "HostNetwork"
-	// RDMAModeMultus injects RDMA resources and Multus CNI pod annotations.
-	RDMAModeMultus = "Multus"
-	// RDMAModeIB injects RDMA resources only.
-	RDMAModeIB = "IB"
-)
-
-// RDMAProfile describes multi-NIC RDMA resources and optional fabric tuning env vars.
-type RDMAProfile struct {
-	Mode        string
-	Resources   corev1.ResourceList
-	Annotations map[string]string
-	Env         map[string]string
-}
-
-// ComputeFlavor is the project-agnostic compute shape resolved for a flavor reference.
-type ComputeFlavor struct {
-	CPU               string
-	Memory            string
-	GPUs              int32
-	GPUModel          string
-	GPUResourceName   string
-	AcceleratorVendor string
-	TopologyDomain    string
-	EphemeralStorage  string
-	RDMA              *RDMAProfile
-	NodeSelector      map[string]string
-	Tolerations       []corev1.Toleration
-}
-
-// ResolvedModelMount is the resolved PVC coordinate for an external model cache entry.
-type ResolvedModelMount struct {
-	ModelCache string
-	ClaimName  string
-	SubPath    string
-}
+import "context"
 
 // SuspectedNodeEvent captures a suspected node/fabric fault detected by the kernel.
 type SuspectedNodeEvent struct {
@@ -81,47 +32,9 @@ type SuspectedNodeEvent struct {
 	Evidence      string
 }
 
-// FlavorResolver optionally resolves spec.instanceTypeRef / role.instanceTypeRef
-// from an external catalog without coupling the kernel to any third-party CRD.
-type FlavorResolver interface {
-	Resolve(ctx context.Context, ref string) (ComputeFlavor, error)
-	SetupWatch(mgr ctrl.Manager, b *builder.Builder, mapFn handler.MapFunc) *builder.Builder
-}
-
-// NamespaceDefaults carries optional namespace-scoped scheduling defaults
-// supplied by an external tenancy adapter without coupling the kernel to any
-// third-party CRD.
-type NamespaceDefaults struct {
-	// DefaultFlavorRef names the fallback compute flavor when a TrainTask omits
-	// spec.instanceTypeRef (or a role omits role.instanceTypeRef).
-	DefaultFlavorRef string
-	// QueuePriorityManaged reports that the namespace's tenancy admission layer
-	// assigns and enforces Kueue WorkloadPriorityClass per queue, so the kernel
-	// should omit default SpotPriorityClass/GuaranteedPriorityClass injection.
-	QueuePriorityManaged bool
-}
-
-// NamespaceDefaultsResolver is an optional extension of FlavorResolver that
-// supplies namespace-scoped flavor and queue-priority defaults and watches
-// tenant configuration updates.
-type NamespaceDefaultsResolver interface {
-	ResolveNamespaceDefaults(ctx context.Context, namespace string, labels map[string]string) (NamespaceDefaults, error)
-	SetupNamespaceDefaultsWatch(
-		mgr ctrl.Manager,
-		b *builder.Builder,
-		mapNamespaceFn func(ctx context.Context, namespace string) []reconcile.Request,
-	) *builder.Builder
-}
-
-// ModelMountResolver optionally resolves spec.modelMounts from an external model
-// catalog into read-only PVC coordinates.
-type ModelMountResolver interface {
-	Resolve(ctx context.Context, taskNS string, mount trainingv1alpha1.ModelMountSpec) (ResolvedModelMount, error)
-	SetupWatch(mgr ctrl.Manager, b *builder.Builder, mapFn handler.MapFunc) *builder.Builder
-}
-
 // FaultSink optionally forwards suspected node/fabric fault events to an external
-// node health system. The default NoopFaultSink relies solely on K8s Events.
+// node health system. The default NoopFaultSink relies solely on standard K8s Events
+// (SuspectedNodeFault with Related: Node).
 type FaultSink interface {
 	ReportSuspectedNode(ctx context.Context, ev SuspectedNodeEvent) error
 }

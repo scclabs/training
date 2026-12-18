@@ -20,72 +20,12 @@ import (
 	"context"
 	"testing"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/types"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/adapters/modelhub"
 	"github.com/scclabs/training/internal/adapters/nodehealth"
 	"github.com/scclabs/training/internal/render"
 )
-
-func TestCrossNamespaceModelCacheBlockedUnlessAllowlisted(t *testing.T) {
-	foreignCache := modelCache("secret-weights", "Ready", "tenant-b-secret-pvc", "weights")
-	foreignCache.SetNamespace("tenant-b")
-
-	tk := freshTask("cross-ns-attack", 1, 1)
-	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{
-		ModelCache: "secret-weights",
-		Namespace:  "tenant-b",
-	}}
-	r, c := newReconciler(t, tk, foreignCache)
-
-	reconcileOnce(t, r, tk.Name)
-
-	got := getTask(t, c, tk.Name)
-	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionModelMountsReady)
-	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "CrossNamespaceModelMountForbidden" {
-		t.Fatalf("condition = %+v, want CrossNamespaceModelMountForbidden", cond)
-	}
-	if len(got.Status.ModelMounts) != 0 {
-		t.Fatalf("status.modelMounts leaked foreign claim: %+v", got.Status.ModelMounts)
-	}
-	var js jobsetv1alpha2.JobSet
-	err := c.Get(context.Background(), types.NamespacedName{
-		Namespace: testNamespace, Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 1}),
-	}, &js)
-	if !apierrors.IsNotFound(err) {
-		t.Fatalf("JobSet created for forbidden cross-ns cache (%v)", err)
-	}
-
-	// Explicitly allowlisting "tenant-b" permits the mount.
-	r.ModelMountResolver = &modelhub.Resolver{Client: c, AllowedNamespaces: []string{"tenant-b"}}
-	reconcileOnce(t, r, tk.Name)
-	got = getTask(t, c, tk.Name)
-	cond = meta.FindStatusCondition(got.Status.Conditions, ConditionModelMountsReady)
-	if cond == nil || cond.Status != metav1.ConditionTrue {
-		t.Fatalf("allowlisted cross-ns condition = %+v, want True", cond)
-	}
-}
-
-func TestModelCacheUnsafeSubPathRejected(t *testing.T) {
-	badCache := modelCache("bad-subpath", "Ready", "pvc", "../../etc/shadow")
-	tk := freshTask("bad-subpath-task", 1, 1)
-	tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: "bad-subpath"}}
-	r, c := newReconciler(t, tk, badCache)
-
-	reconcileOnce(t, r, tk.Name)
-
-	got := getTask(t, c, tk.Name)
-	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionModelMountsReady)
-	if cond == nil || cond.Reason != "InvalidModelCacheMount" {
-		t.Fatalf("condition = %+v, want InvalidModelCacheMount", cond)
-	}
-}
 
 func TestDeclarativeExcludedNodesDoesNotReportUnrelatedClusterNode(t *testing.T) {
 	tk := task("tenant-a-job", 1, 0)
@@ -93,7 +33,8 @@ func TestDeclarativeExcludedNodesDoesNotReportUnrelatedClusterNode(t *testing.T)
 	// Spec excludes an unrelated node: it must NOT file a NodeReport or kill the running round.
 	tk.Spec.ExcludedNodes = []string{"gn-tenant-b-healthy"}
 	js := &jobsetv1alpha2.JobSet{
-		Name: render.Names(tk.Name, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 2}),
+		Namespace: tk.Namespace,
 	}
 	pod := workerPod(tk.Name, 2, "gn-tenant-a")
 	r, c := newReconciler(t, tk, js, pod, gpuNode("gn-tenant-a", 8), gpuNode("gn-tenant-b-healthy", 8))
@@ -139,8 +80,13 @@ func TestNodeReportsDoNotCollideAcrossNamespaces(t *testing.T) {
 
 	r, c := newReconciler(t)
 	round := render.Round{RunID: 1, Round: 1}
-	r.reportSuspectedNode(context.Background(), tkA, round, "gn-1", "training", "NCCL", "err")
-	r.reportSuspectedNode(context.Background(), tkB, round, "gn-1", "training", "NCCL", "err")
+	deltaA := &roundMetricDelta{}
+	r.reportSuspectedNode(tkA, round, "gn-1", "training", "NCCL", "err", deltaA)
+	deltaA.apply(context.Background(), r, tkA)
+
+	deltaB := &roundMetricDelta{}
+	r.reportSuspectedNode(tkB, round, "gn-1", "training", "NCCL", "err", deltaB)
+	deltaB.apply(context.Background(), r, tkB)
 
 	var reports unstructured.UnstructuredList
 	reports.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))

@@ -50,17 +50,20 @@ spec:
             - --leader-elect
             {{- end }}
             - --health-probe-bind-address=:8081
-            - --gpu-node-label={{ .Values.controller.gpuNodeLabel }}
-            - --gpu-resource-name={{ .Values.controller.gpuResourceName | default "nvidia.com/gpu" }}
-            - --gpu-toleration-keys={{ .Values.controller.gpuTolerationKeys }}
-            {{- if .Values.controller.spotTolerationKeys }}
-            - {{ printf "--spot-toleration-keys=%s" .Values.controller.spotTolerationKeys | quote }}
+            - --gpu-node-labels={{ .Values.controller.gpuNodeLabels }}
+            - --gpu-resource-names={{ .Values.controller.gpuResourceNames | default "nvidia.com/gpu" }}
+            - --toleration-by-resource={{ .Values.controller.tolerationByResource }}
+            - {{ printf "--default-env-by-resource=%s" (toJson (.Values.controller.defaultEnvByResource | default dict)) | quote }}
+            - --default-worker-cpu={{ .Values.controller.defaultWorkerCPU }}
+            - --default-worker-memory={{ .Values.controller.defaultWorkerMemory }}
+            {{- if .Values.controller.defaultSchedulerName }}
+            - {{ printf "--default-scheduler-name=%s" .Values.controller.defaultSchedulerName | quote }}
             {{- end }}
-            {{- if .Values.controller.spotPriorityClass }}
-            - {{ printf "--spot-priority-class=%s" .Values.controller.spotPriorityClass | quote }}
+            {{- if .Values.controller.bootstrapImage }}
+            - {{ printf "--bootstrap-image=%s" .Values.controller.bootstrapImage | quote }}
             {{- end }}
-            {{- if .Values.controller.guaranteedPriorityClass }}
-            - {{ printf "--guaranteed-priority-class=%s" .Values.controller.guaranteedPriorityClass | quote }}
+            {{- if .Values.controller.sshdImage }}
+            - {{ printf "--sshd-image=%s" .Values.controller.sshdImage | quote }}
             {{- end }}
             - --shared-memory-ratio={{ .Values.controller.sharedMemoryRatio }}
             {{- if .Values.controller.workerServiceAccount }}
@@ -76,9 +79,6 @@ spec:
             - --strict-worker-security={{ if hasKey .Values.controller "strictWorkerSecurity" }}{{ .Values.controller.strictWorkerSecurity }}{{ else }}true{{ end }}
             {{- if .Values.controller.passthroughLabelPrefixes }}
             - {{ printf "--passthrough-label-prefixes=%s" .Values.controller.passthroughLabelPrefixes | quote }}
-            {{- end }}
-            {{- if .Values.controller.allowedModelNamespaces }}
-            - {{ printf "--allowed-model-namespaces=%s" .Values.controller.allowedModelNamespaces | quote }}
             {{- end }}
             - --rdma-resource-name={{ .Values.controller.rdmaResourceName }}
             - --rdma-per-worker={{ .Values.controller.rdmaPerWorker }}
@@ -96,9 +96,10 @@ spec:
             {{- if .Values.controller.unhealthyNodeTaints }}
             - {{ printf "--unhealthy-node-taints=%s" .Values.controller.unhealthyNodeTaints | quote }}
             {{- end }}
+            {{- if .Values.controller.extraNodeFaultPatterns }}
+            - {{ printf "--extra-node-fault-patterns=%s" (toJson .Values.controller.extraNodeFaultPatterns) | quote }}
+            {{- end }}
             - --enable-node-reporting={{ .Values.controller.enableNodeReporting | default false }}
-            - --enable-workspace-integration={{ .Values.controller.enableWorkspaceIntegration | default false }}
-            - --enable-modelhub-integration={{ .Values.controller.enableModelHubIntegration | default false }}
             {{- if .Values.controller.watchNamespaces }}
             - {{ printf "--watch-namespaces=%s" .Values.controller.watchNamespaces | quote }}
             {{- end }}

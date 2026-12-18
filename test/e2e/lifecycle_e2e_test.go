@@ -28,7 +28,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,16 +38,16 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/controller"
 	"github.com/scclabs/training/internal/render"
 )
 
 // TestE2E_CoreLifecycle_Kueue_StartingSteps_Metering_Metrics covers:
 //   - Removal of TrainTaskGroup CRD (verifies NoMatch on apiserver)
 //   - Default Kueue queueing on native JobSet (suspend=true stays Queued, never Preempted)
+//   - Allowed Kueue priority label + passthrough label forwarding
 //   - All Starting sub-steps (AllocatingResources -> MountingStorage ->
 //     PullingImage -> StartingContainers)
-//   - Running -> Succeeded transition, O(1) MeteredSeconds tracking, WorkerSummary
+//   - Running -> Succeeded transition, O(1) MeteredSeconds tracking, WorkerSummary, status.roles[]
 //   - Live Prometheus metrics scraping accuracy.
 func TestE2E_CoreLifecycle_Kueue_StartingSteps_Metering_Metrics(t *testing.T) {
 	ns := newTestNamespace(t, "core")
@@ -58,7 +57,6 @@ func TestE2E_CoreLifecycle_Kueue_StartingSteps_Metering_Metrics(t *testing.T) {
 		webhookNamespace:         ns,
 		defaultQueueName:         e2eDefaultQueue,
 		enforceDefaultQueue:      true,
-		guaranteedPriorityClass:  "prio-guaranteed",
 		passthroughLabelPrefixes: []string{"team.example.com/"},
 	})
 
@@ -72,28 +70,22 @@ func TestE2E_CoreLifecycle_Kueue_StartingSteps_Metering_Metrics(t *testing.T) {
 		t.Fatalf("expected NoMatchError for removed TrainTaskGroup CRD, got %v", err)
 	}
 
-	// 2. Create 2-worker GPU TrainTask with passthrough label.
+	// 2. Create 2-worker GPU TrainTask with allowed Kueue priority label + passthrough label.
 	tk := &trainingv1alpha1.TrainTask{
 		Name:      "core-job",
 		Namespace: ns,
-		Labels:    map[string]string{"team.example.com/owner": "ml-team"},
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   e2eTestImage,
-			Command: []string{e2eTestCmd},
-			Workers: new(int32(2)),
-			Resources: trainingv1alpha1.WorkerResources{
-				GPUsPerWorker: new(int32(2)),
-				CPU:           e2eQty("4"),
-				Memory:        e2eQty(e2eMem16Gi),
-			},
+		Labels: map[string]string{
+			render.KueueWorkloadPriorityClassLabel: "prio-guaranteed",
+			"team.example.com/owner":               "ml-team",
 		},
+		Spec: e2eSingleRoleSpec(2, e2eTestCmd, e2eRes("4", e2eMem16Gi, 2)),
 	}
 	if err := e2eClient.Create(testCtx(t), tk); err != nil {
 		t.Fatalf("create core TrainTask: %v", err)
 	}
 
 	// 3. Stays Queued while JobSet is created suspended with default queue & priority class.
-	round1 := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+	round1 := roundName(tk, 1, 1)
 	js := waitJobSet(t, ns, round1)
 	if js.Spec.Suspend == nil || !*js.Spec.Suspend {
 		t.Fatalf("expected JobSet created suspended for Kueue, got %v", js.Spec.Suspend)
@@ -181,6 +173,9 @@ func TestE2E_CoreLifecycle_Kueue_StartingSteps_Metering_Metrics(t *testing.T) {
 		t.Fatalf("unexpected running status: workerSummary=%+v gpus=%d",
 			running.Status.WorkerSummary, running.Status.ResolvedTotalGPUs)
 	}
+	if len(running.Status.Roles) != 1 || running.Status.Roles[0].Name != e2eRoleWorker || running.Status.Roles[0].GPUs != 2 {
+		t.Fatalf("unexpected status.roles: %+v", running.Status.Roles)
+	}
 	if running.Status.SegmentStartedAt == nil {
 		t.Fatal("expected segmentStartedAt to be open while Running")
 	}
@@ -210,12 +205,12 @@ func TestE2E_CoreLifecycle_Kueue_StartingSteps_Metering_Metrics(t *testing.T) {
 	assertNoTaskServices(t, ns, tk.Name)
 }
 
-// TestE2E_MultiRole_LeaderCompletion_Sidecar_Endpoints_Cleanup covers:
-// - Multi-role task (head + worker) with CompletionPolicy: Leader
-// - Native sidecar (leaderOnly) + exposed ports -> ClusterIP Service + status.endpoints[]
-// - Follower deletion after leader exit 0 NOT misclassified as Preempted
-// - Automatic Service cleanup on Succeeded.
-func TestE2E_MultiRole_LeaderCompletion_Sidecar_Endpoints_Cleanup(t *testing.T) {
+// TestE2E_MultiRole_TargetRoleSuccessPolicy_Sidecar_Endpoints_Cleanup covers:
+//   - Multi-role task (head + worker) with successPolicy.targetRoles=[head]
+//   - Native sidecar (targetRoles=[head]) + exposed ports -> ClusterIP Service + status.endpoints[]
+//   - Follower deletion after head exit 0 NOT misclassified as Preempted
+//   - Automatic Service cleanup on Succeeded.
+func TestE2E_MultiRole_TargetRoleSuccessPolicy_Sidecar_Endpoints_Cleanup(t *testing.T) {
 	ns := newTestNamespace(t, "multirole")
 	startManager(t, managerOpts{
 		watchNamespaces:  []string{ns},
@@ -226,29 +221,32 @@ func TestE2E_MultiRole_LeaderCompletion_Sidecar_Endpoints_Cleanup(t *testing.T) 
 	tk := &trainingv1alpha1.TrainTask{
 		Name: "ray-rlhf", Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			CompletionPolicy: trainingv1alpha1.CompletionPolicyLeader,
-			Image:            e2eTestImage,
+			SuccessPolicy: &trainingv1alpha1.SuccessPolicySpec{
+				Operator:    trainingv1alpha1.SuccessPolicyOperatorAll,
+				TargetRoles: []string{e2eRoleHead},
+			},
+			Image: e2eTestImage,
 			Roles: []trainingv1alpha1.RoleSpec{
 				{
 					Name:      e2eRoleHead,
 					Replicas:  1,
-					Command:   []string{"ray start --head && python train.py"},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: e2eQty("2"), Memory: e2eQty("4Gi")},
+					Script:    "ray start --head && python train.py",
+					Resources: e2eRes("2", "4Gi", 0),
 					Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: "dashboard", ContainerPort: 8265, Expose: true}},
 				},
 				{
 					Name:      e2eRoleWorker,
 					Replicas:  2,
-					Command:   []string{"ray start --address=${PET_MASTER_ADDR}:6379 --block"},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: e2eQty("4"), Memory: e2eQty(e2eMem16Gi)},
+					Script:    "ray start --address=${PET_MASTER_ADDR}:6379 --block",
+					Resources: e2eRes("4", e2eMem16Gi, 1),
 				},
 			},
 			Sidecars: []trainingv1alpha1.SidecarSpec{{
-				Name:       "tensorboard",
-				Image:      e2eTestImage,
-				Command:    []string{"tensorboard --logdir=/logs"},
-				LeaderOnly: true,
-				Ports:      []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
+				Name:   "tensorboard",
+				Image:  e2eTestImage,
+				Script: "tensorboard --logdir=/logs",
+				Roles:  []string{e2eRoleHead},
+				Ports:  []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 			}},
 		},
 	}
@@ -256,14 +254,14 @@ func TestE2E_MultiRole_LeaderCompletion_Sidecar_Endpoints_Cleanup(t *testing.T) 
 		t.Fatalf("create multi-role task: %v", err)
 	}
 
-	round1 := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+	round1 := roundName(tk, 1, 1)
 	js := waitJobSet(t, ns, round1)
 	if len(js.Spec.ReplicatedJobs) != 2 {
 		t.Fatalf("expected 2 ReplicatedJobs, got %d", len(js.Spec.ReplicatedJobs))
 	}
 	if sp := js.Spec.SuccessPolicy; sp == nil || len(sp.TargetReplicatedJobs) != 1 ||
 		sp.TargetReplicatedJobs[0] != e2eRoleHead {
-		t.Fatalf("unexpected Leader SuccessPolicy: %+v", sp)
+		t.Fatalf("unexpected target-role SuccessPolicy: %+v", sp)
 	}
 
 	// Verify ClusterIP Service exposes both 8265 and 6006 and status.endpoints[] is populated.
@@ -329,22 +327,21 @@ func TestE2E_DeclarativeLifecycle_And_KubectlTrainingCLI(t *testing.T) {
 		Name:      "cli-job",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   e2eTestImage,
-			Command: []string{e2eTestCmd},
-			Workers: new(int32(1)),
-			Resources: trainingv1alpha1.WorkerResources{
-				GPUsPerWorker: new(int32(0)),
-				CPU:           e2eQty("4"),
-				Memory:        e2eQty(e2eMem8Gi),
-			},
-			Ports: []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      e2eRoleWorker,
+				Replicas:  1,
+				Script:    e2eTestCmd,
+				Resources: e2eRes("4", e2eMem8Gi, 0),
+				Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			}},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), tk); err != nil {
 		t.Fatalf("create cli TrainTask: %v", err)
 	}
 
-	r1Name := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+	r1Name := roundName(tk, 1, 1)
 	js1 := waitJobSet(t, ns, r1Name)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: tk.Name, roundName: r1Name, runID: 1, round: 1,
@@ -353,9 +350,9 @@ func TestE2E_DeclarativeLifecycle_And_KubectlTrainingCLI(t *testing.T) {
 	})
 	waitTaskPhase(t, ns, tk.Name, trainingv1alpha1.PhaseRunning)
 
-	// 1. `kubectl-training list` shows Running task.
+	// 1. `kubectl-training list` shows QUEUE header and Running task.
 	listOut, err := runCLI(t, "list", "-n", ns)
-	if err != nil || !strings.Contains(listOut, "cli-job") || !strings.Contains(listOut, "Running") {
+	if err != nil || !strings.Contains(listOut, "QUEUE") || !strings.Contains(listOut, "cli-job") || !strings.Contains(listOut, "Running") {
 		t.Fatalf("kubectl-training list unexpected output (%v):\n%s", err, listOut)
 	}
 
@@ -371,7 +368,7 @@ func TestE2E_DeclarativeLifecycle_And_KubectlTrainingCLI(t *testing.T) {
 	if out, err := runCLI(t, "continue", tk.Name, "-n", ns); err != nil {
 		t.Fatalf("kubectl-training continue (resume) failed: %v\n%s", err, out)
 	}
-	r2Name := render.Names(tk.Name, render.Round{RunID: 1, Round: 2})
+	r2Name := roundName(tk, 1, 2)
 	js2 := waitJobSet(t, ns, r2Name)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: tk.Name, roundName: r2Name, runID: 1, round: 2,
@@ -389,7 +386,7 @@ func TestE2E_DeclarativeLifecycle_And_KubectlTrainingCLI(t *testing.T) {
 	if out, err := runCLI(t, "continue", tk.Name, "-n", ns); err != nil {
 		t.Fatalf("kubectl-training continue (terminal) failed: %v\n%s", err, out)
 	}
-	r3Name := render.Names(tk.Name, render.Round{RunID: 1, Round: 3})
+	r3Name := roundName(tk, 1, 3)
 	js3 := waitJobSet(t, ns, r3Name)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: tk.Name, roundName: r3Name, runID: 1, round: 3,
@@ -408,7 +405,7 @@ func TestE2E_DeclarativeLifecycle_And_KubectlTrainingCLI(t *testing.T) {
 	if out, err := runCLI(t, "rerun", tk.Name, "-n", ns); err != nil {
 		t.Fatalf("kubectl-training rerun failed: %v\n%s", err, out)
 	}
-	r21Name := render.Names(tk.Name, render.Round{RunID: 2, Round: 1})
+	r21Name := roundName(tk, 2, 1)
 	js21 := waitJobSet(t, ns, r21Name)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: tk.Name, roundName: r21Name, runID: 2, round: 1,
@@ -435,17 +432,16 @@ func TestE2E_DeclarativeLifecycle_And_KubectlTrainingCLI(t *testing.T) {
 	}
 }
 
-// TestE2E_DebugHold_Spot_And_ReportWorker covers:
-// - DebugHolding entry & early release via kubectl-training release-debug
-// - Spot capacityType + user report-worker exclusion & NodeReport filing.
-func TestE2E_DebugHold_Spot_And_ReportWorker(t *testing.T) {
+// TestE2E_DebugHold_And_ReportWorker covers:
+//   - DebugHolding entry & early release via kubectl-training release-debug
+//   - User report-worker exclusion, standard SuspectedNodeFault K8s Event, & optional NodeReport filing.
+func TestE2E_DebugHold_And_ReportWorker(t *testing.T) {
 	ns := newTestNamespace(t, "features")
 	startManager(t, managerOpts{
 		watchNamespaces:     []string{ns},
 		enableWebhook:       true,
 		webhookNamespace:    ns,
 		enableNodeReporting: true,
-		spotPriorityClass:   "prio-spot",
 	})
 
 	// --- A. DebugHolding + declarative release ---
@@ -453,8 +449,7 @@ func TestE2E_DebugHold_Spot_And_ReportWorker(t *testing.T) {
 		Name: "debug-hold-job", Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{"exit 42"},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: "exit 42"}},
 			Debug:          &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(false), MaxRestarts: new(int32(0))},
 		},
@@ -462,7 +457,7 @@ func TestE2E_DebugHold_Spot_And_ReportWorker(t *testing.T) {
 	if err := e2eClient.Create(testCtx(t), debugTask); err != nil {
 		t.Fatalf("create debug task: %v", err)
 	}
-	dRound := render.Names(debugTask.Name, render.Round{RunID: 1, Round: 1})
+	dRound := roundName(debugTask, 1, 1)
 	dJS := waitJobSet(t, ns, dRound)
 	start := time.Now().Add(-10 * time.Second)
 	upsertWorkerPod(t, podSpecInput{
@@ -484,9 +479,10 @@ func TestE2E_DebugHold_Spot_And_ReportWorker(t *testing.T) {
 				Type: corev1.PodReady, Status: corev1.ConditionFalse,
 			}},
 			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  render.NodeContainerName,
-				Ready: false,
-				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: mt}},
+				Name:    render.NodeContainerName,
+				Ready:   false,
+				Started: new(true),
+				State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: mt}},
 			}},
 		},
 	})
@@ -503,201 +499,185 @@ func TestE2E_DebugHold_Spot_And_ReportWorker(t *testing.T) {
 		t.Fatalf("reason = %q, want RestartsExhausted", failed.Status.Reason)
 	}
 
-	// --- B. Spot tier + user report-worker node exclusion + NodeReport ---
-	spotTask := &trainingv1alpha1.TrainTask{
-		Name: "spot-exclude-job", Namespace: ns,
+	// --- B. User report-worker node exclusion + standard SuspectedNodeFault Event + NodeReport ---
+	exclTask := &trainingv1alpha1.TrainTask{
+		Name: "node-exclude-job", Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(2)),
-			CapacityType:   trainingv1alpha1.CapacitySpot,
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 2, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
-	if err := e2eClient.Create(testCtx(t), spotTask); err != nil {
-		t.Fatalf("create spot task: %v", err)
+	if err := e2eClient.Create(testCtx(t), exclTask); err != nil {
+		t.Fatalf("create exclTask: %v", err)
 	}
-	cleanupNodeReportsForTask(t, spotTask.Name)
-	eR1 := render.Names(spotTask.Name, render.Round{RunID: 1, Round: 1})
+	cleanupNodeReportsForTask(t, exclTask.Name)
+	eR1 := roundName(exclTask, 1, 1)
 	eJS1 := waitJobSet(t, ns, eR1)
-	if eJS1.Labels[render.LabelCapacityType] != string(trainingv1alpha1.CapacitySpot) {
-		t.Fatalf("JobSet capacity-type label = %q, want Spot", eJS1.Labels[render.LabelCapacityType])
-	}
 	now := time.Now().Add(-2 * time.Second)
 	for i, node := range []string{e2eNode0, e2eNode2} {
 		upsertWorkerPod(t, podSpecInput{
-			ns: ns, taskName: spotTask.Name, roundName: eR1, runID: 1, round: 1,
+			ns: ns, taskName: exclTask.Name, roundName: eR1, runID: 1, round: 1,
 			index: i, nodeName: node, jobSetUID: eJS1.UID, status: runningReadyPodStatus(now),
 		})
 	}
-	waitTaskPhase(t, ns, spotTask.Name, trainingv1alpha1.PhaseRunning)
+	waitTaskPhase(t, ns, exclTask.Name, trainingv1alpha1.PhaseRunning)
 
-	// User excludes worker 1's node via `kubectl-training report-worker` (queries managed Pods directly).
-	if out, err := runCLI(t, "report-worker", spotTask.Name, "1", "-n", ns); err != nil {
+	// User excludes worker 1's node via `kubectl-training report-worker`.
+	if out, err := runCLI(t, "report-worker", exclTask.Name, "1", "-n", ns); err != nil {
 		t.Fatalf("report-worker failed: %v\n%s", err, out)
 	}
-	// Backoff is 4-6s; wait for round 2 with e2eNode2 excluded in JobSet affinity.
-	eR2 := render.Names(spotTask.Name, render.Round{RunID: 1, Round: 2})
+	eR2 := roundName(exclTask, 1, 2)
 	eJS2 := waitJobSet(t, ns, eR2)
 	assertNodeExcludedInAffinity(t, eJS2, e2eNode2)
 	for i, node := range []string{e2eNode0, e2eNode1} {
 		upsertWorkerPod(t, podSpecInput{
-			ns: ns, taskName: spotTask.Name, roundName: eR2, runID: 1, round: 2,
+			ns: ns, taskName: exclTask.Name, roundName: eR2, runID: 1, round: 2,
 			index: i, nodeName: node, jobSetUID: eJS2.UID, status: runningReadyPodStatus(time.Now().Add(-2 * time.Second)),
 		})
 	}
-	waitTaskPhase(t, ns, spotTask.Name, trainingv1alpha1.PhaseRunning)
+	waitTaskPhase(t, ns, exclTask.Name, trainingv1alpha1.PhaseRunning)
 	completeJobSet(t, ns, eR2, true)
 
-	eDone := waitTaskPhase(t, ns, spotTask.Name, trainingv1alpha1.PhaseSucceeded)
+	eDone := waitTaskPhase(t, ns, exclTask.Name, trainingv1alpha1.PhaseSucceeded)
 	if !slices.Contains(eDone.Status.ExcludedNodes, e2eNode2) || eDone.Status.NodeFailureCount != 1 || eDone.Status.RestartCount != 0 {
 		t.Fatalf("unexpected report-worker recovery: excluded=%v nf=%d restarts=%d",
 			eDone.Status.ExcludedNodes, eDone.Status.NodeFailureCount, eDone.Status.RestartCount)
 	}
-	assertRedactedNodeReport(t, spotTask.Name, e2eNode2, "")
+	assertRedactedNodeReport(t, exclTask.Name, e2eNode2, "")
 }
 
-// TestE2E_SPIAdapters_InstanceType_ModelCache_And_ConfigFile covers:
-// - Workspace InstanceType read-only expansion (user spec untouched, RDMA profile applied)
-// - ModelHub ModelCache allowlisted cross-namespace mount + forbidden cross-namespace rejection
-// - YAML --config file loading with native JobSet execution.
-func TestE2E_SPIAdapters_InstanceType_ModelCache_And_ConfigFile(t *testing.T) {
-	ns := newTestNamespace(t, "spi-js")
+// TestE2E_StandaloneConfig_ExternalWebhookReadback_And_ResourceDefaults covers:
+//   - Zero-external-CRD YAML --config loading (tolerationByResource, defaultEnvByResource,
+//     rdmaResourceName, defaultWorkerCPU/Memory)
+//   - External Mutating Webhook (e.g. Workspace) mutating JobSet container resources & nodeSelector
+//     via role.podLabels, with controller reading back effective resources into status.roles[]
+//     and status.resolvedTotalGPUs without mutating user spec.
+func TestE2E_StandaloneConfig_ExternalWebhookReadback_And_ResourceDefaults(t *testing.T) {
+	ns := newTestNamespace(t, "cfg-readback")
 
-	// Seed InstanceType (cluster-scoped) and ModelCache (in allowlisted e2eModelSharedNS).
-	itName := fmt.Sprintf("h100-rdma-%d", e2eNSSeq.Add(1))
-	instType := makeInstanceType(itName, map[string]any{
-		e2eKeyCPU:      "16",
-		e2eKeyMemory:   "64Gi",
-		e2eKeyGPU:      int64(4),
-		e2eKeyGPUModel: e2eGPUModel,
-		"rdma": map[string]any{
-			"mode":      "IB",
-			"resources": map[string]any{e2eRDMAResource: "2"},
-			"env":       map[string]any{"NCCL_IB_DISABLE": "0"},
-		},
-	})
-	if err := e2eClient.Create(testCtx(t), instType); err != nil {
-		t.Fatalf("create InstanceType: %v", err)
-	}
-	t.Cleanup(func() { _ = e2eClient.Delete(testCtx(t), instType) })
-
-	mcName := fmt.Sprintf("qwen-cache-%d", e2eNSSeq.Add(1))
-	mc := makeModelCache(e2eModelSharedNS, mcName, "shared-models-pvc")
-	if err := e2eClient.Create(testCtx(t), mc); err != nil {
-		t.Fatalf("create ModelCache: %v", err)
-	}
-	t.Cleanup(func() { _ = e2eClient.Delete(testCtx(t), mc) })
-	mc.Object["status"] = map[string]any{
-		e2eKeyPhase: "Ready",
-		"mountSpec": map[string]any{"claimName": "shared-models-pvc", "subPath": "qwen2-7b"},
-	}
-	if err := e2eClient.Status().Update(testCtx(t), mc); err != nil {
-		t.Fatalf("update ModelCache status: %v", err)
-	}
-
-	// Start manager via structured YAML --config.
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	cfgYAML := fmt.Sprintf(`
-enableWorkspaceIntegration: true
-enableModelHubIntegration: true
-allowedModelNamespaces: %s
-`, e2eModelSharedNS)
+rdmaResourceName: %s
+rdmaPerWorker: 2
+tolerationByResource: "nvidia.com/gpu=nvidia.com/gpu,amd.com/gpu=amd.com/gpu"
+defaultEnvByResource:
+  nvidia.com/gpu:
+    TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"
+    NCCL_IB_DISABLE: "0"
+defaultWorkerCPU: "2"
+defaultWorkerMemory: "4Gi"
+`, e2eRDMAResource)
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatalf("write config yaml: %v", err)
 	}
 	startManager(t, managerOpts{
 		configFile:       cfgPath,
-		watchNamespaces:  []string{ns, e2eModelSharedNS},
+		watchNamespaces:  []string{ns},
 		enableWebhook:    true,
 		webhookNamespace: ns,
 	})
 
-	// 1. Forbidden cross-namespace ModelCache must be rejected without creating JobSet.
-	badNS := newTestNamespace(t, "forbidden-mc")
-	badTask := &trainingv1alpha1.TrainTask{
-		Name: "bad-mc-task", Namespace: ns,
+	// 1. Standalone GPU task gets RDMA, tolerationByResource, and defaultEnvByResource automatically.
+	gpuTask := &trainingv1alpha1.TrainTask{
+		Name:      "standalone-gpu-defaults",
+		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   e2eTestImage,
-			Command: []string{e2eTestCmd},
-			ModelMounts: []trainingv1alpha1.ModelMountSpec{{
-				ModelCache: "secret-model", Namespace: badNS, MountPath: "/models/secret",
+			Image: e2eTestImage,
+			RDMA:  new(true),
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      e2eRoleWorker,
+				Replicas:  1,
+				Script:    e2eTestCmd,
+				Resources: e2eRes("8", "32Gi", 2),
 			}},
 		},
 	}
-	if err := e2eClient.Create(testCtx(t), badTask); err != nil {
-		t.Fatalf("create bad-mc task: %v", err)
+	if err := e2eClient.Create(testCtx(t), gpuTask); err != nil {
+		t.Fatalf("create gpuTask: %v", err)
 	}
-	waitFor(t, "CrossNamespaceModelMountForbidden condition", func() (bool, error) {
-		cur := getTask(t, ns, badTask.Name)
-		cond := meta.FindStatusCondition(cur.Status.Conditions, controller.ConditionModelMountsReady)
-		return cond != nil && cond.Status == metav1.ConditionFalse &&
-			cond.Reason == "CrossNamespaceModelMountForbidden", nil
+	gR1 := roundName(gpuTask, 1, 1)
+	gJS := waitJobSet(t, ns, gR1)
+	gPodSpec := gJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	if gPodSpec.Containers[0].Resources.Limits[e2eRDMAResource] != resource.MustParse("2") {
+		t.Fatalf("expected %s=2, got %+v", e2eRDMAResource, gPodSpec.Containers[0].Resources.Limits)
+	}
+	assertEnvEquals(t, gPodSpec.Containers[0].Env, "NCCL_IB_DISABLE", "0")
+	assertEnvEquals(t, gPodSpec.Containers[0].Env, "TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+	if !slices.ContainsFunc(gPodSpec.Tolerations, func(tol corev1.Toleration) bool {
+		return tol.Key == "nvidia.com/gpu" && tol.Operator == corev1.TolerationOpExists
+	}) {
+		t.Fatalf("expected nvidia.com/gpu toleration from tolerationByResource, got %+v", gPodSpec.Tolerations)
+	}
+
+	// 2. Role with podLabels for external webhook (e.g. Workspace) and empty user resources.
+	extTask := &trainingv1alpha1.TrainTask{
+		Name:      "external-webhook-readback",
+		Namespace: ns,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      e2eRoleWorker,
+				Replicas:  1,
+				Script:    e2eTestCmd,
+				PodLabels: map[string]string{"workspace.scclabs.dev/instance-type": "h100-4x"},
+			}},
+		},
+	}
+	if err := e2eClient.Create(testCtx(t), extTask); err != nil {
+		t.Fatalf("create extTask: %v", err)
+	}
+	eR1 := roundName(extTask, 1, 1)
+	eJS := waitJobSet(t, ns, eR1)
+	podMeta := eJS.Spec.ReplicatedJobs[0].Template.Spec.Template.ObjectMeta
+	if podMeta.Labels["workspace.scclabs.dev/instance-type"] != "h100-4x" {
+		t.Fatalf("role.podLabels missing on JobSet pod template: %+v", podMeta.Labels)
+	}
+
+	// Simulate an external Mutating Webhook injecting 4 GPUs + GPU product nodeSelector onto the JobSet.
+	waitFor(t, "simulate external webhook mutation on JobSet", func() (bool, error) {
+		var live jobsetv1alpha2.JobSet
+		if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: eR1}, &live); err != nil {
+			return false, err
+		}
+		orig := live.DeepCopy()
+		ps := &live.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+		ps.NodeSelector = map[string]string{render.GPULabel: e2eGPUModel}
+		mutRes := corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("16"),
+			corev1.ResourceMemory: resource.MustParse("64Gi"),
+			render.GPUKey:         resource.MustParse("4"),
+		}
+		ps.Containers[0].Resources.Requests = mutRes.DeepCopy()
+		ps.Containers[0].Resources.Limits = mutRes.DeepCopy()
+		return e2eClient.Patch(testCtx(t), &live, client.MergeFrom(orig)) == nil, nil
 	})
-	assertNoTaskJobSets(t, ns, badTask.Name)
-
-	// 1b. ModelCache mountPath conflicting with volumes must be rejected at admission by Webhook.
-	clashTask := &trainingv1alpha1.TrainTask{
-		Name: "clash-mc-task", Namespace: ns,
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   e2eTestImage,
-			Command: []string{e2eTestCmd},
-			Volumes: []trainingv1alpha1.TrainTaskVolume{{
-				Name:                  "models",
-				MountPath:             "/models/qwen",
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-pvc"},
-			}},
-			ModelMounts: []trainingv1alpha1.ModelMountSpec{{
-				ModelCache: mcName, Namespace: e2eModelSharedNS, MountPath: "/models/qwen",
-			}},
-		},
-	}
-	if err := e2eClient.Create(testCtx(t), clashTask); err == nil || !apierrors.IsInvalid(err) {
-		t.Fatalf("expected Webhook Invalid rejection for overlapping modelMount/volumes, got %v", err)
-	}
-	assertNoTaskJobSets(t, ns, clashTask.Name)
-
-	// 2. Valid SPI task runs directly on native JobSet.
-	tk := &trainingv1alpha1.TrainTask{
-		Name: "jobset-spi-job", Namespace: ns,
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:           e2eTestImage,
-			Command:         []string{e2eTestCmd},
-			Workers:         new(int32(1)),
-			InstanceTypeRef: itName,
-			ModelMounts: []trainingv1alpha1.ModelMountSpec{{
-				ModelCache: mcName, Namespace: e2eModelSharedNS, MountPath: "/models/qwen",
-			}},
-		},
-	}
-	if err := e2eClient.Create(testCtx(t), tk); err != nil {
-		t.Fatalf("create jobset SPI task: %v", err)
-	}
-
-	r1 := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
-	js := waitJobSet(t, ns, r1)
-	// Confirm RDMA resource & read-only ModelCache mount rendered into JobSet pod template.
-	podSpec := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
-	if podSpec.Containers[0].Resources.Limits["rdma/hca"] != resource.MustParse("2") {
-		t.Fatalf("expected rdma/hca=2 from InstanceType, got %+v", podSpec.Containers[0].Resources.Limits)
-	}
 
 	upsertWorkerPod(t, podSpecInput{
-		ns: ns, taskName: tk.Name, roundName: r1, runID: 1, round: 1,
-		index: 0, nodeName: e2eNode0, jobSetUID: js.UID,
+		ns: ns, taskName: extTask.Name, roundName: eR1, runID: 1, round: 1,
+		index: 0, nodeName: e2eNode0, jobSetUID: eJS.UID,
 		status: runningReadyPodStatus(time.Now().Add(-2 * time.Second)),
 	})
-	running := waitTaskPhase(t, ns, tk.Name, trainingv1alpha1.PhaseRunning)
-	if running.Status.InstanceType != itName || running.Status.ResolvedTotalGPUs != 4 {
-		t.Fatalf("unexpected SPI status: instanceType=%q gpus=%d",
-			running.Status.InstanceType, running.Status.ResolvedTotalGPUs)
-	}
-	// Verify user spec was NOT mutated by InstanceType expansion.
-	if running.Spec.GPUType != "" {
-		t.Fatalf("user spec.gpuType mutated by InstanceType expansion: %q", running.Spec.GPUType)
-	}
 
-	completeJobSet(t, ns, r1, true)
-	waitTaskPhase(t, ns, tk.Name, trainingv1alpha1.PhaseSucceeded)
-	assertNoTaskServices(t, ns, tk.Name)
+	// Controller must read back the mutated JobSet resources into status.resolvedTotalGPUs & status.roles[].
+	waitFor(t, "status readback reflects external webhook resources", func() (bool, error) {
+		cur := getTask(t, ns, extTask.Name)
+		if cur.Status.Phase != trainingv1alpha1.PhaseRunning {
+			return false, fmt.Errorf("phase=%s", cur.Status.Phase)
+		}
+		if cur.Status.ResolvedTotalGPUs != 4 {
+			return false, fmt.Errorf("resolvedTotalGPUs=%d want 4", cur.Status.ResolvedTotalGPUs)
+		}
+		if len(cur.Status.Roles) != 1 || cur.Status.Roles[0].GPUs != 4 || cur.Status.Roles[0].GPUType != e2eGPUModel {
+			return false, fmt.Errorf("status.roles=%+v", cur.Status.Roles)
+		}
+		if len(cur.Spec.Roles[0].Resources) != 0 {
+			return false, fmt.Errorf("user spec.roles[0].resources was mutated: %+v", cur.Spec.Roles[0].Resources)
+		}
+		return true, nil
+	})
+
+	completeJobSet(t, ns, eR1, true)
+	waitTaskPhase(t, ns, extTask.Name, trainingv1alpha1.PhaseSucceeded)
+	assertNoTaskServices(t, ns, extTask.Name)
 }

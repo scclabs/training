@@ -36,9 +36,7 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/adapters/modelhub"
 	"github.com/scclabs/training/internal/adapters/nodehealth"
-	"github.com/scclabs/training/internal/adapters/workspace"
 	"github.com/scclabs/training/internal/render"
 )
 
@@ -48,22 +46,23 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
-	// External adapter CRDs are registered as unstructured for unit tests.
-	s.AddKnownTypeWithName(workspace.InstanceTypeGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(
-		workspace.InstanceTypeGVK.GroupVersion().WithKind("InstanceTypeList"), &unstructured.UnstructuredList{})
-	s.AddKnownTypeWithName(workspace.WorkspaceGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(workspace.WorkspaceListGVK, &unstructured.UnstructuredList{})
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
-	s.AddKnownTypeWithName(modelhub.ModelCacheGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(modelhub.ModelCacheGVK.GroupVersion().WithKind("ModelCacheList"), &unstructured.UnstructuredList{})
 	s.AddKnownTypeWithName(nodehealth.NodeReportGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"), &unstructured.UnstructuredList{})
 	return s
 }
 
 // fixedNow keeps metering math deterministic.
-const testNamespace = "training"
+const (
+	testNamespace   = "training"
+	testTrainImage  = "example/train:v1"
+	testRoleActor   = "actor"
+	testRoleSandbox = "sandbox"
+	testRolePrep    = "prep"
+	testRoleDriverA = "driver-a"
+	testRoleDriverB = "driver-b"
+	testBoolTrue    = "true"
+)
 
 // trainTaskResource is the plural TrainTask resource name, as it appears in the
 // GroupResource of an injected API error.
@@ -91,7 +90,7 @@ func ownRoundJobs(objs []client.Object) {
 			continue
 		}
 		if js.Name == "" {
-			js.Name = render.Names(owner.Name, render.Round{RunID: owner.Status.RunID, Round: owner.Status.Round})
+			js.Name = render.JobSetName(owner, render.Round{RunID: owner.Status.RunID, Round: owner.Status.Round})
 		}
 		if js.Namespace == "" {
 			js.Namespace = owner.Namespace
@@ -108,9 +107,6 @@ func ownRoundJobs(objs []client.Object) {
 
 func withControllerIndexes(b *fake.ClientBuilder) *fake.ClientBuilder {
 	return b.
-		WithIndex(&trainingv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef).
-		WithIndex(&trainingv1alpha1.TrainTask{}, ActiveNamespaceIndexField, ExtractActiveNamespace).
-		WithIndex(&trainingv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs).
 		WithIndex(&corev1.Pod{}, PodTaskRoundIndexField, ExtractPodTaskRound).
 		WithIndex(&corev1.Pod{}, PodNodeNameIndexField, ExtractPodNodeName).
 		WithIndex(&corev1.Service{}, TaskLabelIndexField, ExtractTaskLabel).
@@ -128,16 +124,17 @@ func newReconciler(t *testing.T, objs ...client.Object) (*TrainTaskReconciler, c
 		WithObjects(objs...)).
 		Build()
 	return &TrainTaskReconciler{
-		Client:             c,
-		Scheme:             s,
-		GPULabel:           "nvidia.com/gpu.product",
-		GPUTolerationKeys:  []string{"nvidia.com/gpu"},
-		SharedMemoryRatio:  0.5,
-		FlavorResolver:     &workspace.Resolver{Client: c},
-		ModelMountResolver: &modelhub.Resolver{Client: c},
-		FaultSink:          &nodehealth.Sink{Client: c},
-		Now:                func() time.Time { return fixedNow },
-		BackoffJitter:      func(d time.Duration) time.Duration { return d },
+		Client:               c,
+		Scheme:               s,
+		GPULabels:            []string{render.GPULabel},
+		GPUResourceNames:     []string{string(render.GPUKey)},
+		TolerationByResource: map[string]string{string(render.GPUKey): string(render.GPUKey)},
+		SharedMemoryRatio:    0.5,
+		DefaultWorkerCPU:     "4",
+		DefaultWorkerMemory:  "8Gi",
+		FaultSink:            &nodehealth.Sink{Client: c},
+		Now:                  func() time.Time { return fixedNow },
+		BackoffJitter:        func(d time.Duration) time.Duration { return d },
 	}, c
 }
 
@@ -161,9 +158,15 @@ func getTask(t *testing.T, c client.Client, name string) *trainingv1alpha1.Train
 	return &task
 }
 
-func qtyPtr(s string) *resource.Quantity {
-	q := resource.MustParse(s)
-	return &q
+func workerResources(gpus int32) corev1.ResourceList {
+	res := corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("4"),
+		corev1.ResourceMemory: resource.MustParse("8Gi"),
+	}
+	if gpus > 0 {
+		res[render.GPUKey] = *resource.NewQuantity(int64(gpus), resource.DecimalSI)
+	}
+	return res
 }
 
 // task builds a TrainTask with a run already in progress at round 2.
@@ -175,9 +178,9 @@ func task(name string, workers, gpus int32) *trainingv1alpha1.TrainTask {
 		CreationTimestamp: metav1.NewTime(fixedNow.Add(-time.Hour)),
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          "busybox:latest",
-			Command:        []string{"echo hello"},
-			Workers:        new(workers),
-			Resources:      trainingv1alpha1.WorkerResources{GPUsPerWorker: new(gpus), CPU: qtyPtr("4"), Memory: qtyPtr("8Gi")},
+			Script:         "echo hello",
+			Resources:      workerResources(gpus),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: max(workers, 1)}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(3))},
 			RunID:          1,
 		},
@@ -187,6 +190,13 @@ func task(name string, workers, gpus int32) *trainingv1alpha1.TrainTask {
 			Phase: trainingv1alpha1.PhaseRunning,
 		},
 	}
+}
+
+// freshTask builds a brand-new TrainTask (empty status) ready for initial reconcile.
+func freshTask(name string, workers, gpus int32) *trainingv1alpha1.TrainTask {
+	tk := task(name, workers, gpus)
+	tk.Status = trainingv1alpha1.TrainTaskStatus{}
+	return tk
 }
 
 func gpuNode(name string, gpus int64) *corev1.Node {

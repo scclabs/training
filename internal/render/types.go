@@ -19,16 +19,17 @@ limitations under the License.
 package render
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/pkg/naming"
 	"github.com/scclabs/training/pkg/validation"
 )
@@ -40,10 +41,7 @@ const (
 	posixShell        = "/bin/sh"
 
 	// NodeContainerName is the container name rendered for training worker pods.
-	NodeContainerName = validation.ReservedContainerNode
-
-	// DefaultRoleName is the single-role ReplicatedJob name.
-	DefaultRoleName = "node"
+	NodeContainerName = naming.ReservedContainerNode
 
 	// SharedMemoryVolumeName is the /dev/shm volume injected into every worker.
 	SharedMemoryVolumeName = "dshm"
@@ -51,19 +49,16 @@ const (
 	// DefaultSharedMemoryRatio is the fraction of the memory limit used for /dev/shm.
 	DefaultSharedMemoryRatio = 0.5
 
-	// RDMAKey is the extended resource exposed by the RDMA device plugin.
-	RDMAKey corev1.ResourceName = "rdma/hca"
-
-	// GPUKey is the extended GPU resource name.
+	// GPUKey is the default extended GPU resource name.
 	GPUKey corev1.ResourceName = "nvidia.com/gpu"
 
-	// GPULabel is the default node label carrying the GPU type.
+	// GPULabel is the default node label carrying the GPU model (read-only observation).
 	GPULabel = "nvidia.com/gpu.product"
 
 	// HostnameLabel is the standard hostname label used for anti-affinity and exclusion.
 	HostnameLabel = "kubernetes.io/hostname"
 
-	// MASTERPort is the default torch rendezvous port.
+	// MASTERPort is the default rendezvous port.
 	MASTERPort = "29500"
 
 	// DebugHoldFlagPath is touched inside a worker container while holding on failure.
@@ -90,11 +85,8 @@ const (
 	// RoleLabel identifies the role name of a worker pod.
 	RoleLabel = "training.scclabs.dev/role"
 
-	// LabelInstanceType stamps the selected flavor onto rendered objects.
-	LabelInstanceType = validation.LabelInstanceType
-
-	// LabelCapacityType stamps Guaranteed or Spot onto rendered objects.
-	LabelCapacityType = "training.scclabs.dev/capacity-type"
+	// TopologyGroupLabel isolates standalone PodAffinity domains across constrained and unconstrained roles.
+	TopologyGroupLabel = "training.scclabs.dev/topology-group"
 
 	// ManagedByLabel identifies objects created by the Training controller.
 	ManagedByLabel = "training.scclabs.dev/managed-by"
@@ -107,10 +99,6 @@ const (
 
 	// KueueWorkloadPriorityClassLabel is the standard Kueue label selecting a WorkloadPriorityClass.
 	KueueWorkloadPriorityClassLabel = "kueue.x-k8s.io/priority-class"
-
-	// LegacyKueueWorkloadPriorityClassLabel is recognized when supplied by users on a TrainTask
-	// so operator default priority classes do not overwrite explicit legacy settings.
-	LegacyKueueWorkloadPriorityClassLabel = "kueue.x-k8s.io/workload-priority-class"
 
 	// NoQueue opts a single task out of Kueue queueing even when --default-queue-name is configured.
 	NoQueue = validation.NoQueue
@@ -126,32 +114,21 @@ const (
 	KueueUnconstrainedTopologyAnnotation = "kueue.x-k8s.io/podset-unconstrained-topology"
 
 	// DefaultCheckpointGraceSeconds is the default graceful shutdown window when
-	// spec.checkpoint is configured and terminationGracePeriodSeconds is unset.
+	// spec.checkpoint or preStopCommand is configured and terminationGracePeriodSeconds is unset.
 	DefaultCheckpointGraceSeconds int64 = 120
-
-	// RDMAModeHostNetwork re-exports core.RDMAModeHostNetwork for render callers.
-	RDMAModeHostNetwork = core.RDMAModeHostNetwork
-	// RDMAModeMultus re-exports core.RDMAModeMultus for render callers.
-	RDMAModeMultus = core.RDMAModeMultus
-	// RDMAModeIB re-exports core.RDMAModeIB for render callers.
-	RDMAModeIB = core.RDMAModeIB
 )
 
-// FlavorShape is an alias for core.ComputeFlavor.
-type FlavorShape = core.ComputeFlavor
-
-// RDMAProfile is an alias for core.RDMAProfile.
-type RDMAProfile = core.RDMAProfile
-
-// Options carries operator-wide defaults injected into every rendered worker.
+// Options carries operator-wide defaults injected into rendered workloads.
 type Options struct {
-	GPULabel                      string
-	GPUResourceName               string
-	GPUTolerationKeys             []string
-	SpotTolerationKeys            []string
-	SpotPriorityClass             string
-	GuaranteedPriorityClass       string
-	SkipDefaultPriorityClass      bool
+	GPULabels                     []string
+	GPUResourceNames              []string
+	TolerationByResource          map[string]string
+	DefaultEnvByResource          map[string]map[string]string
+	DefaultWorkerCPU              string
+	DefaultWorkerMemory           string
+	DefaultSchedulerName          string
+	BootstrapImage                string
+	SSHDImage                     string
 	SharedMemoryRatio             float64
 	ServiceAccountName            string
 	AllowCustomServiceAccount     bool
@@ -167,6 +144,22 @@ type Options struct {
 	PassthroughLabelPrefixes      []string
 }
 
+// EffectiveGPUResourceNames returns configured accelerator resource names or the default ["nvidia.com/gpu"].
+func (o Options) EffectiveGPUResourceNames() []string {
+	if len(o.GPUResourceNames) > 0 {
+		return o.GPUResourceNames
+	}
+	return []string{string(GPUKey)}
+}
+
+// EffectiveGPULabels returns configured GPU model node labels (read-only observation) or the default.
+func (o Options) EffectiveGPULabels() []string {
+	if len(o.GPULabels) > 0 {
+		return o.GPULabels
+	}
+	return []string{GPULabel}
+}
+
 // IsAllowedKueueLabel reports whether label key k may be supplied by users.
 func IsAllowedKueueLabel(k string) bool { return validation.IsAllowedKueueLabel(k) }
 
@@ -178,7 +171,7 @@ func IsAllowedPassthroughLabel(k string, prefixes []string) bool {
 	if strings.HasPrefix(k, KueuePrefix) {
 		return IsAllowedKueueLabel(k)
 	}
-	if strings.HasPrefix(k, "training.scclabs.dev/") {
+	if strings.HasPrefix(k, validation.TrainingPrefix) {
 		return false
 	}
 	for _, p := range prefixes {
@@ -213,28 +206,51 @@ func QueueName(task *trainingv1alpha1.TrainTask, opts Options) string {
 
 // Round carries the values that vary per attempt.
 type Round struct {
-	RunID            int32
-	Round            int32
-	RestartCount     int32
-	EffectiveWorkers int32
-	ExcludedNodes    []string
-	Flavor           *FlavorShape
-	RoleFlavors      map[string]*FlavorShape
+	RunID         int32
+	Round         int32
+	RestartCount  int32
+	ExcludedNodes []string
 }
 
-// Names returns the deterministic JobSet name for a round.
-func Names(taskName string, r Round) string {
+// JobSetName returns the deterministic DNS-1035-safe JobSet name for a round,
+// dynamically reserving character budget for the longest role pod name
+// (<jobSetName>-<roleName>-0-<maxPodIndex>-abcde <= 63).
+func JobSetName(task *trainingv1alpha1.TrainTask, r Round) string {
 	suffix := fmt.Sprintf("r%d-%d", r.RunID, r.Round)
-	full := taskName + "-" + suffix
-	if len(full) <= naming.MaxDNSLabelLen {
-		return full
+	maxRoleOverhead := 0
+	if task != nil {
+		for i := range task.Spec.Roles {
+			role := &task.Spec.Roles[i]
+			maxIdx := max(int(role.Replicas)-1, 0)
+			// "-" + roleName + "-0-" + maxPodIndex + "-abcde"
+			overhead := len(role.Name) + len(strconv.Itoa(maxIdx)) + 10
+			if overhead > maxRoleOverhead {
+				maxRoleOverhead = overhead
+			}
+		}
 	}
-	return naming.QualifiedName(taskName, suffix)
+	limit := naming.MaxDNSLabelLen
+	if maxRoleOverhead > 0 {
+		limit = max(naming.MaxDNSLabelLen-maxRoleOverhead, 16)
+	}
+	taskName := ""
+	if task != nil {
+		taskName = task.Name
+	}
+	return naming.QualifiedNameWithLimit(taskName, suffix, limit)
 }
 
 // RoleHostAddr returns the deterministic JobSet headless DNS address for role index i.
 func RoleHostAddr(jobSetName, roleName string, index int32) string {
 	return fmt.Sprintf("%s-%s-0-%d.%s", jobSetName, roleName, index, jobSetName)
+}
+
+// EffectiveLeaderRole returns spec.leaderRole if set, else spec.roles[0].name.
+func EffectiveLeaderRole(task *trainingv1alpha1.TrainTask) string {
+	if task == nil {
+		return ""
+	}
+	return task.Spec.EffectiveLeaderRole()
 }
 
 // MasterPort returns the effective rendezvous port for a task.
@@ -248,143 +264,72 @@ func MasterPort(spec *trainingv1alpha1.TrainTaskSpec, opts Options) string {
 	return MASTERPort
 }
 
-// EffectiveWorkers resolves the active worker count for a single-role task.
-func EffectiveWorkers(task *trainingv1alpha1.TrainTask, r Round) int32 {
-	if r.EffectiveWorkers > 0 {
-		return r.EffectiveWorkers
+// ExtractRoleGPUs returns the integer accelerator count found in res according to opts.
+func ExtractRoleGPUs(res corev1.ResourceList, opts Options) int32 {
+	if len(res) == 0 {
+		return 0
 	}
+	gpuNames := opts.EffectiveGPUResourceNames()
+	for _, name := range gpuNames {
+		if qty, ok := res[corev1.ResourceName(name)]; ok && qty.Sign() > 0 {
+			return int32(qty.Value())
+		}
+	}
+	for k, qty := range res {
+		if qty.Sign() > 0 && validation.IsAcceleratorResourceName(k, gpuNames) {
+			return int32(qty.Value())
+		}
+	}
+	return 0
+}
+
+// InferRoleGPUType derives a read-only GPU model label from nodeSelector when the role uses GPUs.
+func InferRoleGPUType(nodeSelector map[string]string, hasGPU bool, opts Options) string {
+	if !hasGPU || len(nodeSelector) == 0 {
+		return ""
+	}
+	for _, key := range opts.EffectiveGPULabels() {
+		if v := strings.TrimSpace(nodeSelector[key]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// TotalWorkersForRound sums exact worker pods across all roles.
+func TotalWorkersForRound(task *trainingv1alpha1.TrainTask) int32 {
 	if task == nil {
-		return 1
+		return 0
 	}
-	return task.Spec.EffectiveWorkers()
+	return task.Spec.DesiredTotalWorkers()
 }
 
-func rdmaEnabledFor(explicit *bool, flavor *FlavorShape, totalWorkers, gpusPerWorker int32) bool {
-	if explicit != nil {
-		return *explicit
-	}
-	if flavor != nil {
-		return flavor.RDMA != nil
-	}
-	return totalWorkers > 1 && gpusPerWorker >= 8
+func topologyGroupHash(topoKey string) string {
+	sum := sha256.Sum256([]byte(topoKey))
+	return hex.EncodeToString(sum[:4])
 }
 
-// ValidateFlavorRDMA verifies that an RDMA request on a flavor-backed task is compatible.
-func ValidateFlavorRDMA(task *trainingv1alpha1.TrainTask, flavor *FlavorShape) error {
-	if task == nil || flavor == nil {
+func mergeStringMaps(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
 		return nil
-	}
-	if task.Spec.RDMA != nil && *task.Spec.RDMA && flavor.RDMA == nil {
-		return fmt.Errorf("flavor %q does not support RDMA; only RDMA-capable flavors may enable RDMA", task.Spec.InstanceTypeRef)
-	}
-	return nil
-}
-
-// ValidateRoleFlavorRDMA verifies a role's explicit RDMA flag against its resolved flavor.
-func ValidateRoleFlavorRDMA(roleName, ref string, explicit *bool, flavor *FlavorShape) error {
-	if flavor == nil {
-		return nil
-	}
-	if explicit != nil && *explicit && flavor.RDMA == nil {
-		return fmt.Errorf("role %q flavor %q does not support RDMA", roleName, ref)
-	}
-	return nil
-}
-
-// ApplyFlavorShape returns a deep copy of task with the flavor applied
-// to its worker compute shape and scheduling fields. The input task is never mutated.
-func ApplyFlavorShape(task *trainingv1alpha1.TrainTask, shape FlavorShape) *trainingv1alpha1.TrainTask {
-	out := task.DeepCopy()
-	applyShapeToResources(&out.Spec.Resources, shape)
-	out.Spec.GPUType = shape.GPUModel
-	out.Spec.NodeSelector = mergeNodeSelectors(shape.NodeSelector, out.Spec.NodeSelector)
-	out.Spec.Tolerations = mergeTolerations(shape.Tolerations, out.Spec.Tolerations)
-	return out
-}
-
-// ApplyFlavorToRole mutates a cloned RoleSpec in memory with the resolved flavor shape.
-func ApplyFlavorToRole(role *trainingv1alpha1.RoleSpec, shape FlavorShape) {
-	if role.Resources == nil {
-		role.Resources = &trainingv1alpha1.WorkerResources{}
-	}
-	applyShapeToResources(role.Resources, shape)
-	role.GPUType = shape.GPUModel
-	role.NodeSelector = mergeNodeSelectors(shape.NodeSelector, role.NodeSelector)
-	role.Tolerations = mergeTolerations(shape.Tolerations, role.Tolerations)
-}
-
-func applyShapeToResources(res *trainingv1alpha1.WorkerResources, shape FlavorShape) {
-	if shape.CPU != "" {
-		if qty, err := resource.ParseQuantity(shape.CPU); err == nil {
-			res.CPU = &qty
-		}
-	}
-	if shape.Memory != "" {
-		if qty, err := resource.ParseQuantity(shape.Memory); err == nil {
-			res.Memory = &qty
-		}
-	}
-	res.GPUsPerWorker = new(shape.GPUs)
-}
-
-// MergeWorkerResources merges optional per-role overrides onto base resources.
-func MergeWorkerResources(
-	base trainingv1alpha1.WorkerResources,
-	override *trainingv1alpha1.WorkerResources,
-) trainingv1alpha1.WorkerResources {
-	out := *base.DeepCopy()
-	if override == nil {
-		return out
-	}
-	if override.GPUsPerWorker != nil {
-		out.GPUsPerWorker = new(*override.GPUsPerWorker)
-	}
-	if override.CPU != nil {
-		q := override.CPU.DeepCopy()
-		out.CPU = &q
-	}
-	if override.Memory != nil {
-		q := override.Memory.DeepCopy()
-		out.Memory = &q
-	}
-	if override.EphemeralStorage != nil {
-		q := override.EphemeralStorage.DeepCopy()
-		out.EphemeralStorage = &q
-	}
-	return out
-}
-
-// EffectiveWorkerResources materializes default CPU/Memory/GPUsPerWorker and optional
-// flavor EphemeralStorage so status reflects the exact compute shape rendered to pods.
-func EffectiveWorkerResources(
-	res trainingv1alpha1.WorkerResources,
-	flavor *FlavorShape,
-) *trainingv1alpha1.WorkerResources {
-	out := *res.DeepCopy()
-	gpus := out.EffectiveGPUsPerWorker()
-	if flavor != nil {
-		gpus = flavor.GPUs
-	}
-	out.GPUsPerWorker = new(gpus)
-	cpu := quantityOrDefault(out.CPU, defaultWorkerCPU)
-	out.CPU = &cpu
-	mem := quantityOrDefault(out.Memory, defaultWorkerMemory)
-	out.Memory = &mem
-	if out.EphemeralStorage == nil && flavor != nil && flavor.EphemeralStorage != "" {
-		if qty, err := resource.ParseQuantity(flavor.EphemeralStorage); err == nil && qty.Sign() > 0 {
-			out.EphemeralStorage = &qty
-		}
-	}
-	return &out
-}
-
-func mergeNodeSelectors(base, override map[string]string) map[string]string {
-	if len(base) == 0 {
-		return override
 	}
 	merged := make(map[string]string, len(base)+len(override))
 	maps.Copy(merged, base)
 	maps.Copy(merged, override)
+	return merged
+}
+
+func mergeResourceLists(base, override corev1.ResourceList) corev1.ResourceList {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	merged := make(corev1.ResourceList, len(base)+len(override))
+	for k, v := range base {
+		merged[k] = v.DeepCopy()
+	}
+	for k, v := range override {
+		merged[k] = v.DeepCopy()
+	}
 	return merged
 }
 
@@ -427,4 +372,8 @@ func ObjectLabels(taskName string, r Round) map[string]string {
 		RoundLabel:        strconv.Itoa(int(r.Round)),
 		ManagedByLabel:    ManagedByValue,
 	}
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	return slices.Sorted(maps.Keys(m))
 }

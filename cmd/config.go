@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -30,81 +31,156 @@ import (
 // managerFlags holds operator configuration loadable from either a structured
 // YAML file (--config) or CLI flags (explicit CLI flags override config values).
 type managerFlags struct {
-	ConfigFile                      string  `json:"-"`
-	MetricsAddr                     string  `json:"metricsBindAddress,omitempty"`
-	MetricsCertPath                 string  `json:"metricsCertPath,omitempty"`
-	MetricsCertName                 string  `json:"metricsCertName,omitempty"`
-	MetricsCertKey                  string  `json:"metricsCertKey,omitempty"`
-	WebhookCertPath                 string  `json:"webhookCertPath,omitempty"`
-	WebhookCertName                 string  `json:"webhookCertName,omitempty"`
-	WebhookCertKey                  string  `json:"webhookCertKey,omitempty"`
-	WebhookPort                     int     `json:"webhookPort,omitempty"`
-	EnableLeaderElection            bool    `json:"leaderElect,omitempty"`
-	ProbeAddr                       string  `json:"healthProbeBindAddress,omitempty"`
-	SecureMetrics                   bool    `json:"metricsSecure,omitempty"`
-	EnableHTTP2                     bool    `json:"enableHTTP2,omitempty"`
-	GPULabel                        string  `json:"gpuNodeLabel,omitempty"`
-	GPUResourceName                 string  `json:"gpuResourceName,omitempty"`
-	GPUTolerationKeys               string  `json:"gpuTolerationKeys,omitempty"`
-	SpotTolerationKeys              string  `json:"spotTolerationKeys,omitempty"`
-	SpotPriorityClass               string  `json:"spotPriorityClass,omitempty"`
-	GuaranteedPriorityClass         string  `json:"guaranteedPriorityClass,omitempty"`
-	SharedMemoryRatio               float64 `json:"sharedMemoryRatio,omitempty"`
-	WorkerServiceAccount            string  `json:"workerServiceAccount,omitempty"`
-	AllowCustomServiceAccount       bool    `json:"allowCustomServiceAccount,omitempty"`
-	DefaultQueueName                string  `json:"defaultQueueName,omitempty"`
-	EnforceDefaultQueue             bool    `json:"enforceDefaultQueue,omitempty"`
-	AllowHostNetwork                bool    `json:"allowHostNetwork,omitempty"`
-	AllowRDMAIPCLock                bool    `json:"allowRDMAIPCLock,omitempty"`
-	StrictWorkerSecurity            bool    `json:"strictWorkerSecurity,omitempty"`
-	PassthroughLabelPrefixes        string  `json:"passthroughLabelPrefixes,omitempty"`
-	AllowedModelNamespaces          string  `json:"allowedModelNamespaces,omitempty"`
-	RDMAResourceName                string  `json:"rdmaResourceName,omitempty"`
-	RDMAPerWorker                   int     `json:"rdmaPerWorker,omitempty"`
-	DefaultMasterPort               int     `json:"defaultMasterPort,omitempty"`
-	DefaultCheckpointGraceSeconds   int64   `json:"defaultCheckpointGraceSeconds,omitempty"`
-	DefaultTTLSeconds               int     `json:"defaultTTLSecondsAfterFinished,omitempty"`
-	DeleteFinishedTasksAfterSeconds int     `json:"deleteFinishedTasksAfterSeconds,omitempty"`
-	UnhealthyNodeConditions         string  `json:"unhealthyNodeConditions,omitempty"`
-	UnhealthyNodeTaints             string  `json:"unhealthyNodeTaints,omitempty"`
-	EnableNodeReporting             bool    `json:"enableNodeReporting,omitempty"`
-	EnableWorkspaceIntegration      bool    `json:"enableWorkspaceIntegration,omitempty"`
-	EnableModelHubIntegration       bool    `json:"enableModelHubIntegration,omitempty"`
-	WatchNamespaces                 string  `json:"watchNamespaces,omitempty"`
-	EnableWebhook                   bool    `json:"enableWebhook,omitempty"`
-	KubeAPIQPS                      float64 `json:"kubeAPIQPS,omitempty"`
-	KubeAPIBurst                    int     `json:"kubeAPIBurst,omitempty"`
-	ConcurrentTrainTaskReconciles   int     `json:"concurrentTrainTaskReconciles,omitempty"`
+	ConfigFile                      string                       `json:"-"`
+	MetricsAddr                     string                       `json:"metricsBindAddress,omitempty"`
+	MetricsCertPath                 string                       `json:"metricsCertPath,omitempty"`
+	MetricsCertName                 string                       `json:"metricsCertName,omitempty"`
+	MetricsCertKey                  string                       `json:"metricsCertKey,omitempty"`
+	WebhookCertPath                 string                       `json:"webhookCertPath,omitempty"`
+	WebhookCertName                 string                       `json:"webhookCertName,omitempty"`
+	WebhookCertKey                  string                       `json:"webhookCertKey,omitempty"`
+	WebhookPort                     int                          `json:"webhookPort,omitempty"`
+	EnableLeaderElection            bool                         `json:"leaderElect,omitempty"`
+	ProbeAddr                       string                       `json:"healthProbeBindAddress,omitempty"`
+	SecureMetrics                   bool                         `json:"metricsSecure,omitempty"`
+	EnableHTTP2                     bool                         `json:"enableHTTP2,omitempty"`
+	GPULabels                       string                       `json:"gpuNodeLabels,omitempty"`
+	GPUResourceNames                string                       `json:"gpuResourceNames,omitempty"`
+	TolerationByResource            string                       `json:"tolerationByResource,omitempty"`
+	DefaultEnvByResource            map[string]map[string]string `json:"defaultEnvByResource,omitempty"`
+	DefaultWorkerCPU                string                       `json:"defaultWorkerCPU,omitempty"`
+	DefaultWorkerMemory             string                       `json:"defaultWorkerMemory,omitempty"`
+	DefaultSchedulerName            string                       `json:"defaultSchedulerName,omitempty"`
+	BootstrapImage                  string                       `json:"bootstrapImage,omitempty"`
+	SSHDImage                       string                       `json:"sshdImage,omitempty"`
+	SharedMemoryRatio               float64                      `json:"sharedMemoryRatio,omitempty"`
+	WorkerServiceAccount            string                       `json:"workerServiceAccount,omitempty"`
+	AllowCustomServiceAccount       bool                         `json:"allowCustomServiceAccount,omitempty"`
+	DefaultQueueName                string                       `json:"defaultQueueName,omitempty"`
+	EnforceDefaultQueue             bool                         `json:"enforceDefaultQueue,omitempty"`
+	AllowHostNetwork                bool                         `json:"allowHostNetwork,omitempty"`
+	AllowRDMAIPCLock                bool                         `json:"allowRDMAIPCLock,omitempty"`
+	StrictWorkerSecurity            bool                         `json:"strictWorkerSecurity,omitempty"`
+	PassthroughLabelPrefixes        string                       `json:"passthroughLabelPrefixes,omitempty"`
+	RDMAResourceName                string                       `json:"rdmaResourceName,omitempty"`
+	RDMAPerWorker                   int                          `json:"rdmaPerWorker,omitempty"`
+	DefaultMasterPort               int                          `json:"defaultMasterPort,omitempty"`
+	DefaultCheckpointGraceSeconds   int64                        `json:"defaultCheckpointGraceSeconds,omitempty"`
+	DefaultTTLSeconds               int                          `json:"defaultTTLSecondsAfterFinished,omitempty"`
+	DeleteFinishedTasksAfterSeconds int                          `json:"deleteFinishedTasksAfterSeconds,omitempty"`
+	UnhealthyNodeConditions         string                       `json:"unhealthyNodeConditions,omitempty"`
+	UnhealthyNodeTaints             string                       `json:"unhealthyNodeTaints,omitempty"`
+	ExtraNodeFaultPatterns          []string                     `json:"extraNodeFaultPatterns,omitempty"`
+	EnableNodeReporting             bool                         `json:"enableNodeReporting,omitempty"`
+	WatchNamespaces                 string                       `json:"watchNamespaces,omitempty"`
+	EnableWebhook                   bool                         `json:"enableWebhook,omitempty"`
+	KubeAPIQPS                      float64                      `json:"kubeAPIQPS,omitempty"`
+	KubeAPIBurst                    int                          `json:"kubeAPIBurst,omitempty"`
+	ConcurrentTrainTaskReconciles   int                          `json:"concurrentTrainTaskReconciles,omitempty"`
 }
 
 func defaultManagerFlags() *managerFlags {
 	return &managerFlags{
-		MetricsAddr:                     "0",
-		ProbeAddr:                       ":8081",
-		SecureMetrics:                   true,
-		WebhookCertName:                 "tls.crt",
-		WebhookCertKey:                  "tls.key",
-		WebhookPort:                     9443,
-		MetricsCertName:                 "tls.crt",
-		MetricsCertKey:                  "tls.key",
-		GPULabel:                        render.GPULabel,
-		GPUResourceName:                 string(render.GPUKey),
-		GPUTolerationKeys:               "nvidia.com/gpu",
+		MetricsAddr:          "0",
+		ProbeAddr:            ":8081",
+		SecureMetrics:        false,
+		WebhookCertName:      "tls.crt",
+		WebhookCertKey:       "tls.key",
+		WebhookPort:          9443,
+		MetricsCertName:      "tls.crt",
+		MetricsCertKey:       "tls.key",
+		GPULabels:            render.GPULabel,
+		GPUResourceNames:     string(render.GPUKey),
+		TolerationByResource: "nvidia.com/gpu=nvidia.com/gpu",
+		DefaultEnvByResource: map[string]map[string]string{
+			"nvidia.com/gpu": {"TORCH_NCCL_ASYNC_ERROR_HANDLING": "1"},
+		},
+		DefaultWorkerCPU:                "4",
+		DefaultWorkerMemory:             "16Gi",
 		SharedMemoryRatio:               0.5,
 		AllowHostNetwork:                true,
 		AllowRDMAIPCLock:                true,
 		StrictWorkerSecurity:            true,
-		RDMAResourceName:                string(render.RDMAKey),
+		RDMAResourceName:                "",
 		RDMAPerWorker:                   1,
 		DefaultMasterPort:               29500,
 		DefaultCheckpointGraceSeconds:   render.DefaultCheckpointGraceSeconds,
 		DefaultTTLSeconds:               -1,
 		DeleteFinishedTasksAfterSeconds: -1,
-		EnableWebhook:                   true,
+		EnableWebhook:                   false,
 		KubeAPIQPS:                      50,
 		KubeAPIBurst:                    100,
 		ConcurrentTrainTaskReconciles:   16,
 	}
+}
+
+type envByResourceFlag struct {
+	target *map[string]map[string]string
+}
+
+func (e *envByResourceFlag) String() string {
+	if e.target == nil || len(*e.target) == 0 {
+		return "{}"
+	}
+	raw, err := json.Marshal(*e.target)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func (e *envByResourceFlag) Set(val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || trimmed == "{}" {
+		*e.target = nil
+		return nil
+	}
+	var parsed map[string]map[string]string
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return fmt.Errorf("parse JSON map: %w", err)
+	}
+	*e.target = parsed
+	return nil
+}
+
+type patternListFlag struct {
+	target *[]string
+	seen   bool
+}
+
+func (p *patternListFlag) String() string {
+	if p.target == nil || len(*p.target) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(*p.target)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func (p *patternListFlag) Set(val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || trimmed == "[]" {
+		*p.target = nil
+		p.seen = true
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var list []string
+		if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
+			return fmt.Errorf("parse JSON string array: %w", err)
+		}
+		*p.target = list
+		p.seen = true
+		return nil
+	}
+	if !p.seen {
+		*p.target = nil
+		p.seen = true
+	}
+	*p.target = append(*p.target, trimmed)
+	return nil
 }
 
 func bindFlags(fs *flag.FlagSet) *managerFlags {
@@ -115,7 +191,7 @@ func bindFlags(fs *flag.FlagSet) *managerFlags {
 
 func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 	fs.StringVar(&f.ConfigFile, "config", f.ConfigFile,
-		"Optional path to a structured YAML configuration file (explicit CLI flags take precedence).")
+		"Optional path to a structured YAML config file (explicit CLI flags take precedence).")
 	fs.StringVar(&f.MetricsAddr, "metrics-bind-address", f.MetricsAddr,
 		"The address the metrics endpoint binds to (:8443 HTTPS, :8080 HTTP, or 0 to disable).")
 	fs.StringVar(&f.ProbeAddr, "health-probe-bind-address", f.ProbeAddr, "The address the probe endpoint binds to.")
@@ -132,15 +208,24 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 	fs.StringVar(&f.MetricsCertName, "metrics-cert-name", f.MetricsCertName, "Metrics TLS certificate file name.")
 	fs.StringVar(&f.MetricsCertKey, "metrics-cert-key", f.MetricsCertKey, "Metrics TLS key file name.")
 	fs.BoolVar(&f.EnableHTTP2, "enable-http2", f.EnableHTTP2, "Enable HTTP/2 for the metrics and webhook servers.")
-	fs.StringVar(&f.GPULabel, "gpu-node-label", f.GPULabel, "Node label carrying the GPU model.")
-	fs.StringVar(&f.GPUResourceName, "gpu-resource-name", f.GPUResourceName, "Default GPU extended resource name.")
-	fs.StringVar(&f.GPUTolerationKeys, "gpu-toleration-keys", f.GPUTolerationKeys, "Comma-separated GPU taint keys.")
-	fs.StringVar(&f.SpotTolerationKeys, "spot-toleration-keys", f.SpotTolerationKeys,
-		"Comma-separated taint keys for Spot tasks.")
-	fs.StringVar(&f.SpotPriorityClass, "spot-priority-class", f.SpotPriorityClass,
-		"Kueue WorkloadPriorityClass for Spot tasks.")
-	fs.StringVar(&f.GuaranteedPriorityClass, "guaranteed-priority-class", f.GuaranteedPriorityClass,
-		"Kueue WorkloadPriorityClass for Guaranteed tasks.")
+	fs.StringVar(&f.GPULabels, "gpu-node-labels", f.GPULabels,
+		"Comma-separated nodeSelector label keys carrying GPU model names (read-only observation).")
+	fs.StringVar(&f.GPUResourceNames, "gpu-resource-names", f.GPUResourceNames,
+		"Comma-separated extended accelerator resource names.")
+	fs.StringVar(&f.TolerationByResource, "toleration-by-resource", f.TolerationByResource,
+		"Comma-separated resourceName=taintKey pairs injected only on roles requesting that resource.")
+	fs.Var(&envByResourceFlag{target: &f.DefaultEnvByResource}, "default-env-by-resource",
+		"JSON map of resourceName -> {ENV: value} defaults injected on roles requesting that resource.")
+	fs.StringVar(&f.DefaultWorkerCPU, "default-worker-cpu", f.DefaultWorkerCPU,
+		"Default CPU request/limit when role resources omit cpu (empty disables default injection).")
+	fs.StringVar(&f.DefaultWorkerMemory, "default-worker-memory", f.DefaultWorkerMemory,
+		"Default memory request/limit when role resources omit memory (empty disables default injection).")
+	fs.StringVar(&f.DefaultSchedulerName, "default-scheduler-name", f.DefaultSchedulerName,
+		"Optional default Kubernetes schedulerName applied when spec.schedulerName is unset.")
+	fs.StringVar(&f.BootstrapImage, "bootstrap-image", f.BootstrapImage,
+		"Optional image for the system training-bootstrap initContainer (empty reuses role image).")
+	fs.StringVar(&f.SSHDImage, "sshd-image", f.SSHDImage,
+		"Optional default image for the system training-sshd native sidecar (empty reuses role image).")
 	fs.Float64Var(&f.SharedMemoryRatio, "shared-memory-ratio", f.SharedMemoryRatio,
 		"Fraction of memory limit mounted as /dev/shm.")
 	fs.StringVar(&f.WorkerServiceAccount, "worker-service-account", f.WorkerServiceAccount,
@@ -154,32 +239,31 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 	fs.BoolVar(&f.AllowHostNetwork, "allow-host-network", f.AllowHostNetwork,
 		"Allow hostNetwork when RDMA mode is HostNetwork.")
 	fs.BoolVar(&f.AllowRDMAIPCLock, "allow-rdma-ipc-lock", f.AllowRDMAIPCLock,
-		"Add IPC_LOCK capability to RDMA worker containers (disable when PSA baseline enforces node RLIMIT_MEMLOCK).")
+		"Add IPC_LOCK capability to RDMA worker containers (disable under PSA baseline).")
 	fs.BoolVar(&f.StrictWorkerSecurity, "strict-worker-security", f.StrictWorkerSecurity,
 		"Drop all capabilities (keeping IPC_LOCK for RDMA when allowed) and disallow privilege escalation.")
 	fs.StringVar(&f.PassthroughLabelPrefixes, "passthrough-label-prefixes", f.PassthroughLabelPrefixes,
 		"Comma-separated non-Kueue label key prefixes propagated to rendered child objects.")
-	fs.StringVar(&f.AllowedModelNamespaces, "allowed-model-namespaces", f.AllowedModelNamespaces,
-		"Comma-separated namespaces permitted for cross-namespace model catalog mounts.")
-	fs.StringVar(&f.RDMAResourceName, "rdma-resource-name", f.RDMAResourceName, "Default RDMA extended resource name.")
+	fs.StringVar(&f.RDMAResourceName, "rdma-resource-name", f.RDMAResourceName,
+		"Optional RDMA extended resource name auto-filled when rdma: true (empty disables auto-fill).")
 	fs.IntVar(&f.RDMAPerWorker, "rdma-per-worker", f.RDMAPerWorker, "Default RDMA devices requested per worker.")
-	fs.IntVar(&f.DefaultMasterPort, "default-master-port", f.DefaultMasterPort, "Default rendezvous port for MASTER_PORT.")
+	fs.IntVar(&f.DefaultMasterPort, "default-master-port", f.DefaultMasterPort,
+		"Default rendezvous port for MASTER_PORT.")
 	fs.Int64Var(&f.DefaultCheckpointGraceSeconds, "default-checkpoint-grace-seconds", f.DefaultCheckpointGraceSeconds,
-		"Default terminationGracePeriodSeconds when checkpoint is set.")
+		"Default terminationGracePeriodSeconds when checkpoint or preStopCommand is set.")
 	fs.IntVar(&f.DefaultTTLSeconds, "default-ttl-seconds-after-finished", f.DefaultTTLSeconds,
 		"Default seconds after completion before round resources are cleaned up (-1 disables).")
-	fs.IntVar(&f.DeleteFinishedTasksAfterSeconds, "delete-finished-tasks-after-seconds", f.DeleteFinishedTasksAfterSeconds,
+	fs.IntVar(&f.DeleteFinishedTasksAfterSeconds, "delete-finished-tasks-after-seconds",
+		f.DeleteFinishedTasksAfterSeconds,
 		"Optional seconds after completion before terminal TrainTask CRs are garbage collected (-1 disables).")
 	fs.StringVar(&f.UnhealthyNodeConditions, "unhealthy-node-conditions", f.UnhealthyNodeConditions,
 		"Comma-separated NodeConditions marking a node unhealthy (e.g. 'GPUXidError,GPUHealthy=False').")
 	fs.StringVar(&f.UnhealthyNodeTaints, "unhealthy-node-taints", f.UnhealthyNodeTaints,
 		"Comma-separated Node taint keys or key=value pairs marking a node unhealthy.")
+	fs.Var(&patternListFlag{target: &f.ExtraNodeFaultPatterns}, "extra-node-fault-patterns",
+		"Extra regex patterns (repeatable or JSON array) triggering suspected node isolation.")
 	fs.BoolVar(&f.EnableNodeReporting, "enable-node-reporting", f.EnableNodeReporting,
 		"Enable optional external nodehealth.scclabs.dev NodeReport submission.")
-	fs.BoolVar(&f.EnableWorkspaceIntegration, "enable-workspace-integration", f.EnableWorkspaceIntegration,
-		"Enable optional external workspace.scclabs.dev InstanceType resolution and watch.")
-	fs.BoolVar(&f.EnableModelHubIntegration, "enable-modelhub-integration", f.EnableModelHubIntegration,
-		"Enable optional external modelhub.scclabs.dev ModelCache resolution and watch.")
 	fs.StringVar(&f.WatchNamespaces, "watch-namespaces", f.WatchNamespaces,
 		"Optional comma-separated namespace list restricting informer watches for unitized deployments.")
 	fs.BoolVar(&f.EnableWebhook, "enable-webhook", f.EnableWebhook,
@@ -234,4 +318,29 @@ func splitList(v string) []string {
 		}
 	}
 	return out
+}
+
+func parseResourceTolerationMap(v string) (map[string]string, error) {
+	entries := splitList(v)
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		resKey, taintKey, hasEq := strings.Cut(entry, "=")
+		resKey = strings.TrimSpace(resKey)
+		if resKey == "" {
+			return nil, fmt.Errorf("toleration mapping %q has empty resource key", entry)
+		}
+		if !hasEq {
+			out[resKey] = resKey
+			continue
+		}
+		taintKey = strings.TrimSpace(taintKey)
+		if taintKey == "" {
+			return nil, fmt.Errorf("toleration mapping %q has empty taint key", entry)
+		}
+		out[resKey] = taintKey
+	}
+	return out, nil
 }

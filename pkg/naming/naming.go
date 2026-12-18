@@ -32,28 +32,58 @@ const (
 
 	// PlatformShmPath is the /dev/shm volume mounted into every worker container.
 	PlatformShmPath = "/dev/shm"
+
+	// PlatformRuntimePath is the ephemeral runtime directory used for hostfile/SSH artifacts.
+	PlatformRuntimePath = "/var/run/training"
+
+	// RuntimeVolumeName is the internal emptyDir volume holding generated runtime files.
+	RuntimeVolumeName = "training-runtime"
+
+	// SSHKeyVolumeName is the internal read-only Secret volume mounted for spec.ssh.
+	SSHKeyVolumeName = "training-ssh-key"
+
+	// ReservedContainerNode is the main training container name.
+	ReservedContainerNode = "node"
+
+	// ReservedContainerBootstrap is the system initContainer materializing hostfile and SSH configs.
+	ReservedContainerBootstrap = "training-bootstrap"
+
+	// ReservedContainerSSHD is the system native sidecar running non-privileged sshd.
+	ReservedContainerSSHD = "training-sshd"
 )
 
 // QualifiedName joins prefix and suffix with a hyphen, staying within 63
 // characters by inserting a deterministic short SHA-256 digest when truncation
 // is needed so long prefixes never collide.
 func QualifiedName(prefix, suffix string) string {
+	return QualifiedNameWithLimit(prefix, suffix, MaxDNSLabelLen)
+}
+
+// QualifiedNameWithLimit joins prefix and suffix with a hyphen while keeping
+// the result within maxLen (capped at MaxDNSLabelLen). When truncation is
+// required, a deterministic 8-hex SHA-256 digest is embedded so distinct inputs
+// never collide.
+func QualifiedNameWithLimit(prefix, suffix string, maxLen int) string {
+	if maxLen <= 0 || maxLen > MaxDNSLabelLen {
+		maxLen = MaxDNSLabelLen
+	}
 	cleanPrefix := Sanitize(prefix)
 	cleanSuffix := Sanitize(suffix)
 	full := cleanPrefix + "-" + cleanSuffix
-	if len(full) <= MaxDNSLabelLen && full != "-" {
+	if len(full) <= maxLen && full != "-" {
 		return strings.Trim(full, "-")
 	}
 	sum := sha256.Sum256([]byte(prefix + "/" + suffix))
 	hash := hex.EncodeToString(sum[:4])
-	if len(cleanSuffix) > 24 {
-		cleanSuffix = strings.Trim(cleanSuffix[:24], "-")
+	maxSuffix := min(24, max(maxLen-11, 0))
+	if len(cleanSuffix) > maxSuffix {
+		cleanSuffix = strings.Trim(cleanSuffix[:maxSuffix], "-")
 	}
 	tail := "-" + hash
 	if cleanSuffix != "" {
 		tail += "-" + cleanSuffix
 	}
-	headMax := max(MaxDNSLabelLen-len(tail), 1)
+	headMax := max(maxLen-len(tail), 1)
 	head := cleanPrefix
 	if len(head) > headMax {
 		head = strings.Trim(head[:headMax], "-")
@@ -61,7 +91,11 @@ func QualifiedName(prefix, suffix string) string {
 	if head == "" {
 		head = "t"
 	}
-	return head + tail
+	res := head + tail
+	if len(res) > maxLen {
+		res = strings.Trim(res[:maxLen], "-")
+	}
+	return res
 }
 
 // Sanitize normalizes s to lowercase RFC-1123 alphanumeric characters and single hyphens.

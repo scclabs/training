@@ -169,14 +169,14 @@ s05_queue() { queue_scenario 05-queue examples/kueue/queues-gpu-small.yaml verif
 s06_queue_cpu() { queue_scenario 06-queue-cpu examples/kueue/queues-cpu.yaml verify-queue-cpu-1 verify-queue-cpu-2 verify-queue-cpu-3; }
 
 s07_multirole() {
-  echo "== 07 multi-role + Leader completion + endpoints + native sidecar"
+  echo "== 07 multi-role + targetRoles SuccessPolicy + endpoints + native sidecar"
   k apply -f "$V/07-multirole-sidecar-endpoints.yaml" >/dev/null
   if expect verify-multirole "Running" 300 has_phase verify-multirole Running; then
     local eps
     eps=$(field verify-multirole '{.status.endpoints[*].port}')
     check "endpoints expose 8080 and 8081" bash -c "echo '$eps' | grep -q 8080 && echo '$eps' | grep -q 8081"
   fi
-  if expect verify-multirole "Succeeded (Leader completion)" 300 has_phase verify-multirole Succeeded; then
+  if expect verify-multirole "Succeeded (targetRoles completion)" 300 has_phase verify-multirole Succeeded; then
     check "meteredSeconds > 0" test "$(field verify-multirole '{.status.meteredSeconds}')" -gt 0
   fi
   delete_tasks verify-multirole
@@ -198,20 +198,20 @@ s08_debug_hold() {
   delete_tasks verify-debug-hold
 }
 
-s10_spot_and_exclude() {
-  echo "== 10 Spot capacity tier + declarative excludedNodes recovery"
-  k apply -f "$V/10-elastic-spot.yaml" >/dev/null
-  if expect verify-spot-exclude "Running round 1" 300 has_phase verify-spot-exclude Running; then
+s10_node_exclusion() {
+  echo "== 10 declarative excludedNodes recovery + fault event"
+  k apply -f "$V/10-node-exclusion.yaml" >/dev/null
+  if expect verify-node-exclude "Running round 1" 300 has_phase verify-node-exclude Running; then
     local bad_node
-    bad_node=$(k get pods -l "training.scclabs.dev/task=verify-spot-exclude" -o jsonpath='{.items[0].spec.nodeName}')
-    k patch traintask verify-spot-exclude --type=merge -p "{\"spec\":{\"excludedNodes\":[\"$bad_node\"]}}" >/dev/null
-    if expect verify-spot-exclude "Succeeded after node exclusion" 300 has_phase verify-spot-exclude Succeeded; then
-      check "nodeFailureCount = 1" test "$(field verify-spot-exclude '{.status.nodeFailureCount}')" = 1
-      check "bad node excluded" bash -c "test \"\$(kubectl -n '$NS' get traintask verify-spot-exclude -o jsonpath='{.status.excludedNodes[0]}')\" = '$bad_node'"
+    bad_node=$(k get pods -l "training.scclabs.dev/task=verify-node-exclude" -o jsonpath='{.items[0].spec.nodeName}')
+    k patch traintask verify-node-exclude --type=merge -p "{\"spec\":{\"excludedNodes\":[\"$bad_node\"]}}" >/dev/null
+    if expect verify-node-exclude "Succeeded after node exclusion" 300 has_phase verify-node-exclude Succeeded; then
+      check "nodeFailureCount = 1" test "$(field verify-node-exclude '{.status.nodeFailureCount}')" = 1
+      check "bad node excluded" bash -c "test \"\$(kubectl -n '$NS' get traintask verify-node-exclude -o jsonpath='{.status.excludedNodes[0]}')\" = '$bad_node'"
     fi
   fi
-  delete_tasks verify-spot-exclude
-  kubectl delete nodereports.nodehealth.scclabs.dev -l "training.scclabs.dev/task=verify-spot-exclude" --ignore-not-found >/dev/null 2>&1 || true
+  delete_tasks verify-node-exclude
+  kubectl delete nodereports.nodehealth.scclabs.dev -l "training.scclabs.dev/task=verify-node-exclude" --ignore-not-found >/dev/null 2>&1 || true
 }
 
 s11_lifecycle_and_negative() {
@@ -224,9 +224,11 @@ metadata:
   name: verify-invalid-env
 spec:
   image: busybox:1.36
-  command: ['echo hi']
-  workers: 1
-  resources: {gpusPerWorker: 0, cpu: '250m', memory: 256Mi}
+  roles:
+    - name: worker
+      replicas: 1
+      script: 'echo hi'
+      resources: {cpu: '250m', memory: 256Mi}
   env: [{name: TASK_ID, value: spoof}]
 EOF"
   check "reject /dev/shm mount overlap" bash -c "! kubectl -n '$NS' apply -f - >/dev/null 2>&1 <<'EOF'
@@ -236,31 +238,42 @@ metadata:
   name: verify-invalid-shm
 spec:
   image: busybox:1.36
-  command: ['echo hi']
-  workers: 1
-  resources: {gpusPerWorker: 0, cpu: '250m', memory: 256Mi}
+  roles:
+    - name: worker
+      replicas: 1
+      script: 'echo hi'
+      resources: {cpu: '250m', memory: 256Mi}
   volumes: [{name: bad, mountPath: /dev/shm/x, persistentVolumeClaim: {claimName: p}}]
 EOF"
-
-  check "reject roles + spec.ports collision" bash -c "! kubectl -n '$NS' apply -f - >/dev/null 2>&1 <<'EOF'
+  check "reject role command + script conflict" bash -c "! kubectl -n '$NS' apply -f - >/dev/null 2>&1 <<'EOF'
 apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
-  name: verify-invalid-role-ports
+  name: verify-invalid-exec
 spec:
   image: busybox:1.36
-  ports: [{name: ui, containerPort: 8080, expose: true}]
-  roles: [{name: head, replicas: 1, script: 'echo hi'}]
+  roles:
+    - name: worker
+      replicas: 1
+      command: ['/bin/echo', 'hi']
+      script: 'echo hi'
 EOF"
-  check "reject roles + spec.workers collision" bash -c "! kubectl -n '$NS' apply -f - >/dev/null 2>&1 <<'EOF'
+  check "reject dependsOn cycle" bash -c "! kubectl -n '$NS' apply -f - >/dev/null 2>&1 <<'EOF'
 apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
-  name: verify-invalid-role-workers
+  name: verify-invalid-cycle
 spec:
   image: busybox:1.36
-  workers: 2
-  roles: [{name: head, replicas: 1, script: 'echo hi'}]
+  roles:
+    - name: a
+      replicas: 1
+      script: 'echo a'
+      dependsOn: [{role: b, status: Ready}]
+    - name: b
+      replicas: 1
+      script: 'echo b'
+      dependsOn: [{role: a, status: Ready}]
 EOF"
 
   # 2. Live suspend -> zero orphan workloads (and empty CompletionTime) -> resume -> Succeeded -> rerun -> delete cleanup.
@@ -271,16 +284,18 @@ metadata:
   name: verify-lifecycle
 spec:
   image: busybox:1.36
-  script: |
-    if [ "${RESTART_COUNT}" = "0" ] && [ "${RUN_ID}" = "1" ]; then
-      echo running-r1
-      sleep 180
-    fi
-    echo done-run-${RUN_ID}
-    sleep 2
-  workers: 1
-  resources: {gpusPerWorker: 0, cpu: "250m", memory: 256Mi}
-  ports: [{name: metrics, containerPort: 9090, appProtocol: http, expose: true}]
+  roles:
+    - name: worker
+      replicas: 1
+      script: |
+        if [ "${RESTART_COUNT}" = "0" ] && [ "${RUN_ID}" = "1" ]; then
+          echo running-r1
+          sleep 180
+        fi
+        echo done-run-${RUN_ID}
+        sleep 2
+      resources: {cpu: "250m", memory: 256Mi}
+      ports: [{name: metrics, containerPort: 9090, appProtocol: http, expose: true}]
   volumes:
     - {name: scratch, mountPath: /tmp/work, emptyDir: {}}
     - {name: nested, mountPath: /tmp/work/sub, emptyDir: {}}
@@ -295,7 +310,7 @@ EOF
     fi
     # Frozen field update rejected within same runID.
     check "reject frozen image change in same runID" bash -c "! kubectl -n '$NS' patch traintask verify-lifecycle --type=merge -p '{\"spec\":{\"image\":\"busybox:1.37\"}}' >/dev/null 2>&1"
-    # Rerun (runID=2, suspend=false) unlocks image & runs cleanly to Succeeded.
+    # Rerun (runID=2, suspend=false) runs cleanly to Succeeded.
     k patch traintask verify-lifecycle --type=merge -p '{"spec":{"runID":2,"suspend":false}}' >/dev/null
     if expect verify-lifecycle "Succeeded on runID=2" 300 has_phase verify-lifecycle Succeeded; then
       check "runID = 2" test "$(field verify-lifecycle '{.status.runID}')" = 2
@@ -309,6 +324,43 @@ EOF
   check "zero orphan resources after delete" assert_zero_orphans verify-lifecycle
 }
 
+s12_mechanisms() {
+  echo "== 12 composable mechanisms: native command + dependsOn + readyCheck + hostfile + restartPolicy:Pod + fastFailExitCodes"
+  k apply -f "$V/12-composable-mechanisms.yaml" >/dev/null
+  if expect verify-mechanisms "Succeeded" 300 has_phase verify-mechanisms Succeeded; then
+    check "driver logs show mechanisms-ok" logs_have verify-mechanisms "mechanisms-ok"
+    check "driver logs show hostfile entry" logs_have verify-mechanisms "slots="
+  fi
+  delete_tasks verify-mechanisms
+
+  # FastFailExitCodes skips retries immediately.
+  kubectl -n "$NS" apply -f - >/dev/null <<'EOF'
+apiVersion: training.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: verify-fastfail
+spec:
+  image: busybox:1.36
+  roles:
+    - name: worker
+      replicas: 1
+      script: "echo fatal config error; exit 2"
+      resources: {cpu: "250m", memory: 256Mi}
+  faultTolerance:
+    autoRestart: true
+    maxRestarts: 3
+    fastFailExitCodes: [2]
+    maxRuntimeSeconds: 300
+EOF
+  if expect verify-fastfail "Failed (FastFailExitCode)" 180 has_phase verify-fastfail Failed; then
+    local rc
+    rc=$(field verify-fastfail '{.status.restartCount}')
+    check "reason = FastFailExitCode" test "$(field verify-fastfail '{.status.reason}')" = FastFailExitCode
+    check "restartCount = 0" test "${rc:-0}" = 0
+  fi
+  delete_tasks verify-fastfail
+}
+
 main() {
   ensure_namespace
   selected 01 && { reset_namespace; s01_basic; }
@@ -319,8 +371,9 @@ main() {
   selected 06 && { reset_namespace; s06_queue_cpu; }
   selected 07 && { reset_namespace; s07_multirole; }
   selected 08 && { reset_namespace; s08_debug_hold; }
-  selected 10 && { reset_namespace; s10_spot_and_exclude; }
+  selected 10 && { reset_namespace; s10_node_exclusion; }
   selected 11 && { reset_namespace; s11_lifecycle_and_negative; }
+  selected 12 && { reset_namespace; s12_mechanisms; }
   echo
   if ((FAILS > 0)); then
     echo "RESULT: $FAILS assertion(s) failed"

@@ -27,6 +27,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,6 +43,7 @@ const (
 	testCLITaskName   = "hello"
 	testMultiTaskName = "multi"
 	testRoleHead      = "head"
+	testRoleWorker    = "worker"
 )
 
 func TestCLIDeclarativeLifecycle(t *testing.T) {
@@ -52,12 +54,13 @@ func TestCLIDeclarativeLifecycle(t *testing.T) {
 	task := &trainingv1alpha1.TrainTask{
 		Name:      testCLITaskName,
 		Namespace: "ml",
+		Labels:    map[string]string{render.QueueNameLabel: "gpu-queue"},
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   "busybox",
-			Command: []string{"echo"},
-			Workers: new(int32(2)),
-			RunID:   1,
-			Debug:   &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
+			Image:  "busybox",
+			Script: "echo hi",
+			Roles:  []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 2}},
+			RunID:  1,
+			Debug:  &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300},
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:             trainingv1alpha1.PhaseRunning,
@@ -69,10 +72,11 @@ func TestCLIDeclarativeLifecycle(t *testing.T) {
 		},
 	}
 
-	makePod := func(name, role, idx, node string) *corev1.Pod {
+	makePod := func(name, role, idx, node string, created time.Time) *corev1.Pod {
 		return &corev1.Pod{
-			Name:      name,
-			Namespace: "ml",
+			Name:              name,
+			Namespace:         "ml",
+			CreationTimestamp: metav1.NewTime(created),
 			Labels: map[string]string{
 				render.TaskLabel:  testCLITaskName,
 				render.RunIDLabel: "1",
@@ -86,21 +90,26 @@ func TestCLIDeclarativeLifecycle(t *testing.T) {
 		}
 	}
 
+	now := time.Now()
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
 		task,
-		makePod("hello-head-0-0", testRoleHead, "0", "gn-01"),
-		makePod("hello-worker-0-0", "worker", "0", "gn-02"),
-		makePod("hello-worker-0-1", "worker", "1", "gn-03"),
+		makePod("hello-head-0-0", testRoleHead, "0", "gn-01", now.Add(-time.Minute)),
+		makePod("hello-worker-0-0-old", testRoleWorker, "0", "gn-old", now.Add(-2*time.Minute)),
+		makePod("hello-worker-0-0-new", testRoleWorker, "0", "gn-02", now),
+		makePod("hello-worker-0-1", testRoleWorker, "1", "gn-03", now),
 	).Build()
 
 	var out bytes.Buffer
-	if err := cmdList(context.Background(), c, "ml", &out, time.Now()); err != nil {
+	if err := cmdList(context.Background(), c, "ml", &out, now); err != nil {
 		t.Fatalf("cmdList failed: %v", err)
 	}
-	if !strings.Contains(out.String(), testCLITaskName) ||
-		!strings.Contains(out.String(), "Running") ||
-		!strings.Contains(out.String(), "12") {
-		t.Fatalf("unexpected list output (expected ResolvedTotalGPUs=12):\n%s", out.String())
+	listOut := out.String()
+	if !strings.Contains(listOut, "QUEUE") || strings.Contains(listOut, "TIER") ||
+		!strings.Contains(listOut, "gpu-queue") ||
+		!strings.Contains(listOut, testCLITaskName) ||
+		!strings.Contains(listOut, "Running") ||
+		!strings.Contains(listOut, "12") {
+		t.Fatalf("unexpected list output (expected QUEUE=gpu-queue and ResolvedTotalGPUs=12):\n%s", listOut)
 	}
 
 	// Declarative stop
@@ -117,16 +126,16 @@ func TestCLIDeclarativeLifecycle(t *testing.T) {
 		t.Fatalf("expected spec.suspend=true after stop")
 	}
 
-	// Declarative report-worker with role disambiguation via Pod lookup -> spec.excludedNodes
+	// Declarative report-worker selects the newest pod for role=worker rank=0 (gn-02, not gn-old).
 	out.Reset()
-	if err := cmdReportWorker(context.Background(), c, "ml", testCLITaskName, "worker", 0, &out); err != nil {
+	if err := cmdReportWorker(context.Background(), c, "ml", testCLITaskName, testRoleWorker, 0, &out); err != nil {
 		t.Fatalf("cmdReportWorker failed: %v", err)
 	}
 	if err := c.Get(context.Background(), key, &updated); err != nil {
 		t.Fatalf("get task after report-worker: %v", err)
 	}
 	if !slices.Contains(updated.Spec.ExcludedNodes, "gn-02") {
-		t.Fatalf("expected gn-02 (role=worker idx=0) in spec.excludedNodes, got %v", updated.Spec.ExcludedNodes)
+		t.Fatalf("expected gn-02 (newest role=worker idx=0) in spec.excludedNodes, got %v", updated.Spec.ExcludedNodes)
 	}
 
 	// Declarative release-debug uses edge-triggered releaseToken
@@ -164,11 +173,12 @@ func TestCLIMultiRoleDefaultLeaderAndExcludeRetry(t *testing.T) {
 		Name:      testMultiTaskName,
 		Namespace: "ml",
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image: "busybox",
-			RunID: 1,
+			Image:      "busybox",
+			RunID:      1,
+			LeaderRole: testRoleHead,
 			Roles: []trainingv1alpha1.RoleSpec{
+				{Name: testRoleWorker, Replicas: 2, Command: []string{testRoleWorker}},
 				{Name: testRoleHead, Replicas: 1, Command: []string{testRoleHead}},
-				{Name: "worker", Replicas: 2, Command: []string{"worker"}},
 			},
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
@@ -204,8 +214,8 @@ func TestCLIMultiRoleDefaultLeaderAndExcludeRetry(t *testing.T) {
 			},
 		}).Build()
 
-	// Without explicit --role, report-worker on a multi-role task must target the leader role ("head")
-	// and retry cleanly on optimistic-lock Conflict.
+	// Without explicit --role, report-worker targets EffectiveLeaderRole ("head")
+	// and retries cleanly on optimistic-lock Conflict.
 	var out bytes.Buffer
 	if err := cmdReportWorker(context.Background(), c, "ml", testMultiTaskName, "", 0, &out); err != nil {
 		t.Fatalf("cmdReportWorker default leader + conflict retry failed: %v", err)

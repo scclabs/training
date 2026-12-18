@@ -17,13 +17,12 @@ limitations under the License.
 package render
 
 import (
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/pkg/naming"
@@ -33,16 +32,10 @@ import (
 const jobCompletionIndexFieldPath = "metadata.annotations['batch.kubernetes.io/job-completion-index']"
 
 var (
-	defaultWorkerCPU     = resource.MustParse("8")
-	defaultWorkerMemory  = resource.MustParse("32Gi")
-	defaultSidecarCPU    = resource.MustParse("1")
-	defaultSidecarMemory = resource.MustParse("2Gi")
-	sidecarReqCPU        = resource.MustParse("100m")
-	sidecarReqMemory     = resource.MustParse("256Mi")
-	initReqCPU           = resource.MustParse("250m")
-	initReqMemory        = resource.MustParse("512Mi")
-	initLimCPU           = resource.MustParse("2")
-	initLimMemory        = resource.MustParse("4Gi")
+	defaultSidecarCPU    = resource.MustParse("500m")
+	defaultSidecarMemory = resource.MustParse("1Gi")
+	defaultInitCPU       = resource.MustParse("1")
+	defaultInitMemory    = resource.MustParse("2Gi")
 )
 
 func jobCompletionIndexEnvSource() *corev1.EnvVarSource {
@@ -54,76 +47,92 @@ func jobCompletionIndexEnvSource() *corev1.EnvVarSource {
 	}
 }
 
+func resolveMainContainerResources(
+	rr resolvedRole,
+	opts Options,
+) (corev1.ResourceRequirements, corev1.ResourceList, *resource.Quantity, bool) {
+	final := make(corev1.ResourceList, len(rr.resources)+3)
+	for k, v := range rr.resources {
+		final[k] = v.DeepCopy()
+	}
+
+	// Fill operator default CPU/memory when configured (empty strings disable defaults so
+	// external mutating webhooks such as Workspace can inject resources cleanly).
+	if _, hasCPU := final[corev1.ResourceCPU]; !hasCPU && strings.TrimSpace(opts.DefaultWorkerCPU) != "" {
+		if q, err := resource.ParseQuantity(strings.TrimSpace(opts.DefaultWorkerCPU)); err == nil && q.Sign() > 0 {
+			final[corev1.ResourceCPU] = q
+		}
+	}
+	if _, hasMem := final[corev1.ResourceMemory]; !hasMem && strings.TrimSpace(opts.DefaultWorkerMemory) != "" {
+		if q, err := resource.ParseQuantity(strings.TrimSpace(opts.DefaultWorkerMemory)); err == nil && q.Sign() > 0 {
+			final[corev1.ResourceMemory] = q
+		}
+	}
+
+	hasExplicitRDMARes := false
+	for k := range final {
+		if validation.IsRDMAResourceName(k, opts.RDMAResourceName) {
+			hasExplicitRDMARes = true
+			break
+		}
+	}
+	rdmaOn := hasExplicitRDMARes
+	if rr.rdma != nil {
+		rdmaOn = *rr.rdma
+	}
+	if rdmaOn && !hasExplicitRDMARes && strings.TrimSpace(opts.RDMAResourceName) != "" {
+		rdmaKey, rdmaQty := rdmaResource(opts)
+		final[rdmaKey] = rdmaQty
+	}
+
+	var memPtr *resource.Quantity
+	if mem, ok := final[corev1.ResourceMemory]; ok && mem.Sign() > 0 {
+		m := mem.DeepCopy()
+		memPtr = &m
+	}
+
+	if len(final) == 0 {
+		return corev1.ResourceRequirements{}, final, nil, rdmaOn
+	}
+	return corev1.ResourceRequirements{
+		Requests: final,
+		Limits:   final.DeepCopy(),
+	}, final, memPtr, rdmaOn
+}
+
 func rolePodSpec(
 	task *trainingv1alpha1.TrainTask,
 	r Round,
+	roundName string,
 	rr resolvedRole,
 	allRoles []resolvedRole,
 	totalWorkers int32,
 	opts Options,
 ) corev1.PodSpec {
 	spec := &task.Spec
-	cpu := quantityOrDefault(rr.resources.CPU, defaultWorkerCPU)
-	memory := quantityOrDefault(rr.resources.Memory, defaultWorkerMemory)
+	resReqs, finalRes, memPtr, rdmaOn := resolveMainContainerResources(rr, opts)
 
-	limits := corev1.ResourceList{
-		corev1.ResourceCPU:    cpu.DeepCopy(),
-		corev1.ResourceMemory: memory.DeepCopy(),
-	}
-	requests := corev1.ResourceList{
-		corev1.ResourceCPU:    cpu.DeepCopy(),
-		corev1.ResourceMemory: memory.DeepCopy(),
-	}
-	gpuKey := effectiveGPUResourceName(rr.flavor, opts)
-	gpus := rr.resources.EffectiveGPUsPerWorker()
-	if rr.flavor != nil {
-		gpus = rr.flavor.GPUs
-	}
-	if gpus > 0 {
-		gpu := *resource.NewQuantity(int64(gpus), resource.DecimalSI)
-		limits[gpuKey] = gpu
-		requests[gpuKey] = gpu.DeepCopy()
-	}
-	if rr.resources.EphemeralStorage != nil && rr.resources.EphemeralStorage.Sign() > 0 {
-		qty := rr.resources.EphemeralStorage.DeepCopy()
-		limits[corev1.ResourceEphemeralStorage] = qty
-		requests[corev1.ResourceEphemeralStorage] = qty.DeepCopy()
-	} else if rr.flavor != nil && rr.flavor.EphemeralStorage != "" {
-		if qty, err := resource.ParseQuantity(rr.flavor.EphemeralStorage); err == nil && qty.Sign() > 0 {
-			limits[corev1.ResourceEphemeralStorage] = qty
-			requests[corev1.ResourceEphemeralStorage] = qty.DeepCopy()
-		}
-	}
-	rdmaOn := rdmaEnabledFor(rr.rdma, rr.flavor, totalWorkers, gpus)
-	if rdmaOn {
-		if rr.flavor != nil && rr.flavor.RDMA != nil {
-			for k, qty := range rr.flavor.RDMA.Resources {
-				limits[k] = qty.DeepCopy()
-				requests[k] = qty.DeepCopy()
-			}
-		} else {
-			rdmaKey, rdmaQty := rdmaResource(opts)
-			limits[rdmaKey] = rdmaQty
-			requests[rdmaKey] = rdmaQty.DeepCopy()
-		}
-	}
-
-	volumes := make([]corev1.Volume, 1, 1+len(spec.Volumes))
-	volumes[0] = sharedMemoryVolume(memory, opts.SharedMemoryRatio)
-	mounts := make([]corev1.VolumeMount, 1, 1+len(spec.Volumes))
+	volumes := make([]corev1.Volume, 1, 1+len(spec.Volumes)+2)
+	volumes[0] = sharedMemoryVolume(memPtr, opts.SharedMemoryRatio)
+	mounts := make([]corev1.VolumeMount, 1, 1+len(spec.Volumes)+2)
 	mounts[0] = corev1.VolumeMount{
 		Name:      SharedMemoryVolumeName,
 		MountPath: naming.PlatformShmPath,
 	}
-	volumes, mounts = appendVolumes(volumes, mounts, spec.Volumes)
+	volumes, mounts = appendRoleVolumes(volumes, mounts, spec.Volumes, rr.name)
+	volumes, mounts = appendDiscoveryVolumes(spec, rr.name, volumes, mounts)
 
-	baseEnv := rolePlatformEnv(task, r, rr, allRoles, totalWorkers, opts)
-	env := mergeEnv(baseEnv, rr.env)
+	baseEnv := rolePlatformEnv(task, r, roundName, rr, allRoles, totalWorkers, finalRes, opts)
+	allowRendezvous := rr.rendezvousScope == trainingv1alpha1.RendezvousScopeNone
+	env := mergeEnv(baseEnv, rr.env, allowRendezvous)
 
-	command, readinessProbe := buildMainContainerCommand(spec, rr.command, rr.script)
+	debugHoldActive := spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 && !spec.Debug.Release &&
+		rr.restartPolicy != trainingv1alpha1.RoleRestartPolicyPod
+	needsDynamicNproc := rr.rendezvousScope != trainingv1alpha1.RendezvousScopeNone && len(finalRes) == 0
+	command, args, readinessProbe := buildMainContainerExec(spec, rr, debugHoldActive, needsDynamicNproc)
 
 	grace := int64(30)
-	if spec.Checkpoint != nil {
+	if spec.Checkpoint != nil || rr.preStopCommand != "" {
 		if opts.DefaultCheckpointGraceSeconds > 0 {
 			grace = opts.DefaultCheckpointGraceSeconds
 		} else {
@@ -139,11 +148,13 @@ func rolePodSpec(
 		Image:                    rr.image,
 		ImagePullPolicy:          spec.ImagePullPolicy,
 		Command:                  command,
+		Args:                     args,
 		Env:                      env,
 		EnvFrom:                  rr.envFrom,
 		Ports:                    renderContainerPorts(rr.ports),
-		Resources:                corev1.ResourceRequirements{Limits: limits, Requests: requests},
+		Resources:                resReqs,
 		VolumeMounts:             mounts,
+		StartupProbe:             buildStartupProbe(rr.readyCheck),
 		ReadinessProbe:           readinessProbe,
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		SecurityContext:          workerSecurityContext(opts, rdmaOn),
@@ -151,37 +162,61 @@ func rolePodSpec(
 	if rr.workingDir != "" {
 		container.WorkingDir = rr.workingDir
 	}
-	if spec.Checkpoint != nil && strings.TrimSpace(spec.Checkpoint.PreStopCommand) != "" {
+	if strings.TrimSpace(rr.preStopCommand) != "" {
 		container.Lifecycle = &corev1.Lifecycle{
 			PreStop: &corev1.LifecycleHandler{
 				Exec: &corev1.ExecAction{
-					Command: []string{posixShell, "-c", spec.Checkpoint.PreStopCommand},
+					Command: []string{posixShell, "-c", rr.preStopCommand},
 				},
 			},
 		}
 	}
 
-	initContainers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Sidecars))
-	initContainers = append(initContainers, renderInitContainers(spec, rr.workingDir, mounts, baseEnv, opts)...)
+	initContainers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Sidecars)+2)
+	if boot := renderBootstrapInitContainer(task, roundName, rr, allRoles, mounts, opts); boot != nil {
+		initContainers = append(initContainers, *boot)
+	}
+	initContainers = append(initContainers, renderInitContainers(spec, rr.name, rr.isLeader, rr.workingDir, mounts, baseEnv, opts)...)
+	if sshd := renderSSHDSidecar(spec, rr, mounts, baseEnv, opts); sshd != nil {
+		initContainers = append(initContainers, *sshd)
+	}
 	initContainers = append(initContainers, renderSidecars(spec, rr.name, rr.isLeader, rr.workingDir, mounts, baseEnv, opts)...)
 
-	useHostNetwork := shouldUseHostNetwork(rdmaOn, rr.flavor, opts)
+	useHostNetwork := rdmaOn && !opts.DisallowHostNetwork
+
+	podSecCtx := &corev1.PodSecurityContext{
+		SeccompProfile: &corev1.SeccompProfile{
+			Type: corev1.SeccompProfileTypeRuntimeDefault,
+		},
+	}
+	if sc := spec.SecurityContext; sc != nil {
+		podSecCtx.RunAsUser = sc.RunAsUser
+		podSecCtx.RunAsGroup = sc.RunAsGroup
+		podSecCtx.FSGroup = sc.FSGroup
+		podSecCtx.RunAsNonRoot = sc.RunAsNonRoot
+	}
 
 	podSpec := corev1.PodSpec{
 		RestartPolicy:                 corev1.RestartPolicyNever,
 		TerminationGracePeriodSeconds: &grace,
 		ImagePullSecrets:              spec.ImagePullSecrets,
-		SecurityContext: &corev1.PodSecurityContext{
-			SeccompProfile: &corev1.SeccompProfile{
-				Type: corev1.SeccompProfileTypeRuntimeDefault,
-			},
-		},
-		InitContainers: initContainers,
-		Containers:     []corev1.Container{container},
-		Volumes:        volumes,
-		Affinity:       affinity(task, r, rr, totalWorkers, QueueName(task, opts) != "", useHostNetwork),
-		NodeSelector:   roleNodeSelector(rr.gpuType, rr.nodeSelector, opts),
-		Tolerations:    roleTolerations(spec.EffectiveCapacityType(), rr.tolerations, opts),
+		SecurityContext:               podSecCtx,
+		InitContainers:                initContainers,
+		Containers:                    []corev1.Container{container},
+		Volumes:                       volumes,
+		Affinity:                      affinity(task, r, rr, totalWorkers, QueueName(task, opts) != "", useHostNetwork),
+		NodeSelector:                  roleNodeSelector(rr.nodeSelector),
+		Tolerations:                   roleTolerations(finalRes, rr.tolerations, opts),
+	}
+	schedName := spec.SchedulerName
+	if schedName == "" {
+		schedName = opts.DefaultSchedulerName
+	}
+	if schedName != "" {
+		podSpec.SchedulerName = schedName
+	}
+	if spec.PriorityClassName != "" {
+		podSpec.PriorityClassName = spec.PriorityClassName
 	}
 	if spec.RuntimeClassName != "" {
 		rc := spec.RuntimeClassName
@@ -203,47 +238,104 @@ func rolePodSpec(
 	return podSpec
 }
 
-func buildMainContainerCommand(
+func buildMainContainerExec(
 	spec *trainingv1alpha1.TrainTaskSpec,
-	cmdLines []string,
-	roleScript string,
-) ([]string, *corev1.Probe) {
-	script := roleScript
-	if script == "" {
-		script = strings.Join(cmdLines, "\n")
-	}
-	if spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 && !spec.Debug.Release {
-		retainSec := spec.Debug.RetainOnFailureSeconds
-		readinessProbe := &corev1.Probe{
-			Exec: &corev1.ExecAction{
-				Command: []string{posixShell, "-c", "test ! -f " + DebugHoldFlagPath},
-			},
-			InitialDelaySeconds: 1,
-			PeriodSeconds:       2,
-			FailureThreshold:    1,
+	rr resolvedRole,
+	debugHoldActive, needsDynamicNproc bool,
+) ([]string, []string, *corev1.Probe) {
+	if rr.script != "" {
+		script := rr.script
+		if needsDynamicNproc {
+			script = dynamicPETNprocScriptPreamble() + script
 		}
-		return debugRetainCommand(script, retainSec), readinessProbe
+		if debugHoldActive {
+			return debugRetainScriptCommand(script, spec.Debug.RetainOnFailureSeconds), nil, debugHoldReadinessProbe()
+		}
+		return nonLoginShellCommand(script), nil, nil
 	}
-	return containerCommand(script), nil
+	if debugHoldActive && len(rr.command) > 0 {
+		cmd, args := debugRetainArgvCommand(rr.command, rr.args, spec.Debug.RetainOnFailureSeconds)
+		return cmd, args, debugHoldReadinessProbe()
+	}
+	return rr.command, rr.args, nil
 }
 
-func shouldUseHostNetwork(rdmaOn bool, flavor *FlavorShape, opts Options) bool {
-	if !rdmaOn || opts.DisallowHostNetwork {
-		return false
+func debugHoldReadinessProbe() *corev1.Probe {
+	return &corev1.Probe{
+		Exec: &corev1.ExecAction{
+			Command: []string{posixShell, "-c", "test ! -f " + DebugHoldFlagPath},
+		},
+		InitialDelaySeconds: 1,
+		PeriodSeconds:       2,
+		FailureThreshold:    1,
 	}
-	mode := RDMAModeHostNetwork
-	if flavor != nil && flavor.RDMA != nil && flavor.RDMA.Mode != "" {
-		mode = flavor.RDMA.Mode
-	}
-	return mode == RDMAModeHostNetwork
 }
 
-func containerCommand(script string) []string {
+func nonLoginShellCommand(script string) []string {
 	return []string{
 		posixShell,
 		"-c",
-		`if command -v bash >/dev/null 2>&1; then exec bash -lc "$0"; fi; exec sh -c "$0"`,
+		`if command -v bash >/dev/null 2>&1; then exec bash -c "$0"; fi; exec sh -c "$0"`,
 		script,
+	}
+}
+
+func buildStartupProbe(rc *trainingv1alpha1.ReadyCheckSpec) *corev1.Probe {
+	if rc == nil {
+		return nil
+	}
+	p := &corev1.Probe{
+		InitialDelaySeconds: rc.InitialDelaySeconds,
+		PeriodSeconds:       rc.PeriodSeconds,
+		TimeoutSeconds:      rc.TimeoutSeconds,
+		FailureThreshold:    rc.FailureThreshold,
+	}
+	if p.PeriodSeconds <= 0 {
+		p.PeriodSeconds = 5
+	}
+	if p.TimeoutSeconds <= 0 {
+		p.TimeoutSeconds = 5
+	}
+	if p.FailureThreshold <= 0 {
+		p.FailureThreshold = 30
+	}
+	switch {
+	case rc.TCPSocket != nil:
+		p.TCPSocket = &corev1.TCPSocketAction{Port: intstr.FromInt32(rc.TCPSocket.Port)}
+	case rc.HTTPGet != nil:
+		path := rc.HTTPGet.Path
+		if path == "" {
+			path = "/"
+		}
+		scheme := rc.HTTPGet.Scheme
+		if scheme == "" {
+			scheme = corev1.URISchemeHTTP
+		}
+		p.HTTPGet = &corev1.HTTPGetAction{
+			Path:   path,
+			Port:   intstr.FromInt32(rc.HTTPGet.Port),
+			Scheme: scheme,
+		}
+	case rc.Exec != nil:
+		p.Exec = &corev1.ExecAction{Command: rc.Exec.Command}
+	}
+	return p
+}
+
+func buildAuxResources(user corev1.ResourceList, defCPU, defMem resource.Quantity) corev1.ResourceRequirements {
+	res := make(corev1.ResourceList, max(len(user), 2))
+	for k, v := range user {
+		res[k] = v.DeepCopy()
+	}
+	if _, ok := res[corev1.ResourceCPU]; !ok {
+		res[corev1.ResourceCPU] = defCPU.DeepCopy()
+	}
+	if _, ok := res[corev1.ResourceMemory]; !ok {
+		res[corev1.ResourceMemory] = defMem.DeepCopy()
+	}
+	return corev1.ResourceRequirements{
+		Requests: res,
+		Limits:   res.DeepCopy(),
 	}
 }
 
@@ -265,29 +357,23 @@ func renderSidecars(
 		if !validation.SidecarAppliesToRole(sc, roleName, isLeader) {
 			continue
 		}
-		cpuLim := quantityOrDefault(sc.CPU, defaultSidecarCPU)
-		memLim := quantityOrDefault(sc.Memory, defaultSidecarMemory)
-		cpuReq := minQuantity(sidecarReqCPU, cpuLim)
-		memReq := minQuantity(sidecarReqMemory, memLim)
+		cmd, args := sc.Command, sc.Args
+		if sc.Script != "" {
+			cmd, args = nonLoginShellCommand(sc.Script), nil
+		}
 		c := corev1.Container{
-			Name:          sc.Name,
-			Image:         sc.Image,
-			Command:       containerCommand(strings.Join(sc.Command, "\n")),
-			RestartPolicy: &always,
-			Env:           mergeEnv(baseEnv, sc.Env),
-			EnvFrom:       sc.EnvFrom,
-			Ports:         renderContainerPorts(sc.Ports),
-			VolumeMounts:  mounts,
-			Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    cpuReq,
-					corev1.ResourceMemory: memReq,
-				},
-				Limits: corev1.ResourceList{
-					corev1.ResourceCPU:    cpuLim,
-					corev1.ResourceMemory: memLim,
-				},
-			},
+			Name:                     sc.Name,
+			Image:                    sc.Image,
+			ImagePullPolicy:          spec.ImagePullPolicy,
+			Command:                  cmd,
+			Args:                     args,
+			RestartPolicy:            &always,
+			Env:                      mergeEnv(baseEnv, sc.Env, false),
+			EnvFrom:                  sc.EnvFrom,
+			Ports:                    renderContainerPorts(sc.Ports),
+			VolumeMounts:             mounts,
+			Resources:                buildAuxResources(sc.Resources, defaultSidecarCPU, defaultSidecarMemory),
+			StartupProbe:             buildStartupProbe(sc.ReadyCheck),
 			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 			SecurityContext:          workerSecurityContext(opts, false),
 		}
@@ -301,6 +387,8 @@ func renderSidecars(
 
 func renderInitContainers(
 	spec *trainingv1alpha1.TrainTaskSpec,
+	roleName string,
+	isLeader bool,
 	workingDir string,
 	mounts []corev1.VolumeMount,
 	baseEnv []corev1.EnvVar,
@@ -311,23 +399,23 @@ func renderInitContainers(
 	}
 	out := make([]corev1.Container, 0, len(spec.InitContainers))
 	for _, ic := range spec.InitContainers {
+		if !validation.InitContainerAppliesToRole(ic, roleName, isLeader) {
+			continue
+		}
+		cmd, args := ic.Command, ic.Args
+		if ic.Script != "" {
+			cmd, args = nonLoginShellCommand(ic.Script), nil
+		}
 		c := corev1.Container{
-			Name:         ic.Name,
-			Image:        ic.Image,
-			Command:      containerCommand(strings.Join(ic.Command, "\n")),
-			Env:          mergeEnv(baseEnv, ic.Env),
-			EnvFrom:      ic.EnvFrom,
-			VolumeMounts: mounts,
-			Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    initReqCPU.DeepCopy(),
-					corev1.ResourceMemory: initReqMemory.DeepCopy(),
-				},
-				Limits: corev1.ResourceList{
-					corev1.ResourceCPU:    initLimCPU.DeepCopy(),
-					corev1.ResourceMemory: initLimMemory.DeepCopy(),
-				},
-			},
+			Name:                     ic.Name,
+			Image:                    ic.Image,
+			ImagePullPolicy:          spec.ImagePullPolicy,
+			Command:                  cmd,
+			Args:                     args,
+			Env:                      mergeEnv(baseEnv, ic.Env, false),
+			EnvFrom:                  ic.EnvFrom,
+			VolumeMounts:             mounts,
+			Resources:                buildAuxResources(ic.Resources, defaultInitCPU, defaultInitMemory),
 			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 			SecurityContext:          workerSecurityContext(opts, false),
 		}
@@ -361,40 +449,23 @@ func renderContainerPorts(ports []trainingv1alpha1.ContainerPortSpec) []corev1.C
 func rolePlatformEnv(
 	task *trainingv1alpha1.TrainTask,
 	r Round,
+	roundName string,
 	rr resolvedRole,
 	allRoles []resolvedRole,
 	totalWorkers int32,
+	finalRes corev1.ResourceList,
 	opts Options,
 ) []corev1.EnvVar {
-	roundName := Names(task.Name, r)
-	leaderRole := allRoles[0].name
+	leaderRole := EffectiveLeaderRole(task)
 	leaderAddr := RoleHostAddr(roundName, leaderRole, 0)
-	masterPort := MasterPort(&task.Spec, opts)
-
-	nproc := rr.resources.EffectiveGPUsPerWorker()
-	if rr.flavor != nil {
-		nproc = rr.flavor.GPUs
-	}
-	if nproc <= 0 {
-		nproc = 1
-	}
-
-	replicasStr := strconv.Itoa(int(rr.replicas))
 	roleLeaderAddr := RoleHostAddr(roundName, rr.name, 0)
-	env := make([]corev1.EnvVar, 0, 23+len(allRoles)*2)
+	replicasStr := strconv.Itoa(int(rr.replicas))
+
+	env := make([]corev1.EnvVar, 0, 24+len(allRoles)*2)
 	env = append(env,
 		corev1.EnvVar{Name: "TASK_ID", Value: task.Name},
 		corev1.EnvVar{Name: "RUN_ID", Value: strconv.Itoa(int(r.RunID))},
 		corev1.EnvVar{Name: "RESTART_COUNT", Value: strconv.Itoa(int(r.RestartCount))},
-		corev1.EnvVar{Name: "NNODES", Value: replicasStr},
-		corev1.EnvVar{Name: "MASTER_ADDR", Value: leaderAddr},
-		corev1.EnvVar{Name: "MASTER_PORT", Value: masterPort},
-		corev1.EnvVar{Name: "NODE_RANK", ValueFrom: jobCompletionIndexEnvSource()},
-		corev1.EnvVar{Name: "PET_NNODES", Value: replicasStr},
-		corev1.EnvVar{Name: "PET_NODE_RANK", ValueFrom: jobCompletionIndexEnvSource()},
-		corev1.EnvVar{Name: "PET_MASTER_ADDR", Value: leaderAddr},
-		corev1.EnvVar{Name: "PET_MASTER_PORT", Value: masterPort},
-		corev1.EnvVar{Name: "PET_NPROC_PER_NODE", Value: strconv.Itoa(int(nproc))},
 		corev1.EnvVar{Name: "ROLE_NAME", Value: rr.name},
 		corev1.EnvVar{Name: "ROLE_INDEX", ValueFrom: jobCompletionIndexEnvSource()},
 		corev1.EnvVar{Name: "ROLE_REPLICAS", Value: replicasStr},
@@ -404,29 +475,47 @@ func rolePlatformEnv(
 		corev1.EnvVar{Name: "JOBSET_DNS_SUBDOMAIN", Value: roundName},
 	)
 
-	switch inferAcceleratorVendor(rr.flavor, opts) {
-	case "ascend":
+	if rr.rendezvousScope != trainingv1alpha1.RendezvousScopeNone {
+		masterAddr := leaderAddr
+		if rr.rendezvousScope == trainingv1alpha1.RendezvousScopeRole {
+			masterAddr = roleLeaderAddr
+		}
+		masterPort := MasterPort(&task.Spec, opts)
 		env = append(env,
-			corev1.EnvVar{Name: "HCCL_CONNECT_TIMEOUT", Value: "1800"},
-			corev1.EnvVar{Name: "HCCL_EXEC_TIMEOUT", Value: "1800"},
+			corev1.EnvVar{Name: "NNODES", Value: replicasStr},
+			corev1.EnvVar{Name: "NODE_RANK", ValueFrom: jobCompletionIndexEnvSource()},
+			corev1.EnvVar{Name: "MASTER_ADDR", Value: masterAddr},
+			corev1.EnvVar{Name: "MASTER_PORT", Value: masterPort},
+			corev1.EnvVar{Name: "PET_NNODES", Value: replicasStr},
+			corev1.EnvVar{Name: "PET_NODE_RANK", ValueFrom: jobCompletionIndexEnvSource()},
+			corev1.EnvVar{Name: "PET_MASTER_ADDR", Value: masterAddr},
+			corev1.EnvVar{Name: "PET_MASTER_PORT", Value: masterPort},
 		)
-	case "amd":
-		env = append(env,
-			corev1.EnvVar{Name: "TORCH_NCCL_ASYNC_ERROR_HANDLING", Value: "1"},
-			corev1.EnvVar{Name: "NCCL_ASYNC_ERROR_HANDLING", Value: "1"},
-		)
-	default:
-		env = append(env, corev1.EnvVar{Name: "TORCH_NCCL_ASYNC_ERROR_HANDLING", Value: "1"})
-	}
-
-	if rr.flavor != nil && rr.flavor.RDMA != nil && len(rr.flavor.RDMA.Env) > 0 {
-		for _, k := range slices.Sorted(maps.Keys(rr.flavor.RDMA.Env)) {
-			if naming.IsReservedEnv(k) {
-				continue
-			}
-			env = append(env, corev1.EnvVar{Name: k, Value: rr.flavor.RDMA.Env[k]})
+		gpus := ExtractRoleGPUs(finalRes, opts)
+		if gpus > 0 {
+			env = append(env, corev1.EnvVar{Name: "PET_NPROC_PER_NODE", Value: strconv.Itoa(int(gpus))})
+		} else if len(finalRes) > 0 {
+			env = append(env, corev1.EnvVar{Name: "PET_NPROC_PER_NODE", Value: "1"})
 		}
 	}
+
+	if len(finalRes) > 0 && len(opts.DefaultEnvByResource) > 0 {
+		for _, resKey := range sortedKeys(opts.DefaultEnvByResource) {
+			qty, ok := finalRes[corev1.ResourceName(resKey)]
+			if !ok || qty.Sign() <= 0 {
+				continue
+			}
+			envMap := opts.DefaultEnvByResource[resKey]
+			for _, k := range sortedKeys(envMap) {
+				if naming.IsCoreReservedEnv(k) {
+					continue
+				}
+				env = append(env, corev1.EnvVar{Name: k, Value: envMap[k]})
+			}
+		}
+	}
+
+	env = append(env, discoveryEnv(&task.Spec, rr.name)...)
 
 	if len(allRoles) > 1 {
 		for _, peer := range allRoles {
@@ -444,23 +533,6 @@ func rolePlatformEnv(
 	return env
 }
 
-func inferAcceleratorVendor(flavor *FlavorShape, opts Options) string {
-	if flavor != nil && flavor.AcceleratorVendor != "" {
-		return flavor.AcceleratorVendor
-	}
-	res := strings.ToLower(string(effectiveGPUResourceName(flavor, opts)))
-	switch {
-	case strings.Contains(res, "ascend") || strings.Contains(res, "huawei"):
-		return "ascend"
-	case strings.Contains(res, "amd"):
-		return "amd"
-	case strings.Contains(res, "kunlun") || strings.Contains(res, "baidu"):
-		return "kunlun"
-	default:
-		return "nvidia"
-	}
-}
-
 func workerSecurityContext(opts Options, rdmaOn bool) *corev1.SecurityContext {
 	secCtx := &corev1.SecurityContext{
 		Privileged: new(false),
@@ -476,7 +548,7 @@ func workerSecurityContext(opts Options, rdmaOn bool) *corev1.SecurityContext {
 	return secCtx
 }
 
-func mergeEnv(base, user []corev1.EnvVar) []corev1.EnvVar {
+func mergeEnv(base, user []corev1.EnvVar, allowRendezvous bool) []corev1.EnvVar {
 	out := make([]corev1.EnvVar, len(base), len(base)+len(user))
 	copy(out, base)
 	if len(user) == 0 {
@@ -487,7 +559,7 @@ func mergeEnv(base, user []corev1.EnvVar) []corev1.EnvVar {
 		indexByName[out[i].Name] = i
 	}
 	for _, e := range user {
-		if naming.IsReservedEnv(e.Name) {
+		if naming.IsCoreReservedEnv(e.Name) || (!allowRendezvous && naming.IsRendezvousReservedEnv(e.Name)) {
 			continue
 		}
 		if idx, exists := indexByName[e.Name]; exists {
@@ -498,11 +570,4 @@ func mergeEnv(base, user []corev1.EnvVar) []corev1.EnvVar {
 		out = append(out, e)
 	}
 	return out
-}
-
-func minQuantity(a, b resource.Quantity) resource.Quantity {
-	if a.Cmp(b) <= 0 {
-		return a.DeepCopy()
-	}
-	return b.DeepCopy()
 }

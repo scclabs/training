@@ -21,29 +21,39 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/validation"
 )
 
-func sharedMemoryVolume(memory resource.Quantity, ratio float64) corev1.Volume {
-	if ratio <= 0 || ratio > 1 {
-		ratio = DefaultSharedMemoryRatio
+// sharedMemoryVolume builds /dev/shm. When memory is nil or <= 0 (e.g. resources left
+// empty for an external mutating webhook), SizeLimit is omitted so tmpfs is bounded by
+// the container's final cgroup memory limit rather than a stale default.
+func sharedMemoryVolume(memory *resource.Quantity, ratio float64) corev1.Volume {
+	ed := &corev1.EmptyDirVolumeSource{
+		Medium: corev1.StorageMediumMemory,
 	}
-	shm := resource.NewQuantity(int64(float64(memory.Value())*ratio), resource.BinarySI)
+	if memory != nil && memory.Sign() > 0 {
+		if ratio <= 0 || ratio > 1 {
+			ratio = DefaultSharedMemoryRatio
+		}
+		ed.SizeLimit = resource.NewQuantity(int64(float64(memory.Value())*ratio), resource.BinarySI)
+	}
 	return corev1.Volume{
-		Name: SharedMemoryVolumeName,
-		EmptyDir: &corev1.EmptyDirVolumeSource{
-			Medium:    corev1.StorageMediumMemory,
-			SizeLimit: shm,
-		},
+		Name:     SharedMemoryVolumeName,
+		EmptyDir: ed,
 	}
 }
 
-func appendVolumes(
+func appendRoleVolumes(
 	volumes []corev1.Volume,
 	mounts []corev1.VolumeMount,
 	items []trainingv1alpha1.TrainTaskVolume,
+	roleName string,
 ) ([]corev1.Volume, []corev1.VolumeMount) {
 	for i := range items {
 		v := &items[i]
+		if !validation.VolumeAppliesToRole(*v, roleName) {
+			continue
+		}
 		var src corev1.VolumeSource
 		readOnly := v.ReadOnly
 		switch {

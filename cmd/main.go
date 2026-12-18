@@ -39,9 +39,7 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	modelhubadapter "github.com/scclabs/training/internal/adapters/modelhub"
 	nodehealthadapter "github.com/scclabs/training/internal/adapters/nodehealth"
-	workspaceadapter "github.com/scclabs/training/internal/adapters/workspace"
 	"github.com/scclabs/training/internal/controller"
 	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/metrics"
@@ -175,55 +173,61 @@ func main() {
 		setupLog.Error(err, "Invalid flag", "flag", "unhealthy-node-taints")
 		os.Exit(1)
 	}
+	extraFaultPatterns, err := controller.ParseNodeFaultPatterns(f.ExtraNodeFaultPatterns)
+	if err != nil {
+		setupLog.Error(err, "Invalid flag", "flag", "extra-node-fault-patterns")
+		os.Exit(1)
+	}
+	tolerationMap, err := parseResourceTolerationMap(f.TolerationByResource)
+	if err != nil {
+		setupLog.Error(err, "Invalid flag", "flag", "toleration-by-resource")
+		os.Exit(1)
+	}
 
-	// Wire optional external ecosystem adapters ONLY when explicitly enabled.
-	var flavorResolver core.FlavorResolver
-	if f.EnableWorkspaceIntegration {
-		flavorResolver = &workspaceadapter.Resolver{Client: mgr.GetClient()}
-	}
-	var modelResolver core.ModelMountResolver
-	if f.EnableModelHubIntegration {
-		modelResolver = &modelhubadapter.Resolver{
-			Client:            mgr.GetClient(),
-			AllowedNamespaces: splitList(f.AllowedModelNamespaces),
-		}
-	}
 	var faultSink core.FaultSink = core.NoopFaultSink{}
 	if f.EnableNodeReporting {
 		faultSink = &nodehealthadapter.Sink{Client: mgr.GetClient()}
 	}
 
+	gpuResourceNames := splitList(f.GPUResourceNames)
+	gpuLabels := splitList(f.GPULabels)
 	passthroughPrefixes := splitList(f.PassthroughLabelPrefixes)
+
+	renderOpts := render.Options{
+		GPULabels:                     gpuLabels,
+		GPUResourceNames:              gpuResourceNames,
+		TolerationByResource:          tolerationMap,
+		DefaultEnvByResource:          f.DefaultEnvByResource,
+		DefaultWorkerCPU:              strings.TrimSpace(f.DefaultWorkerCPU),
+		DefaultWorkerMemory:           strings.TrimSpace(f.DefaultWorkerMemory),
+		DefaultSchedulerName:          strings.TrimSpace(f.DefaultSchedulerName),
+		BootstrapImage:                strings.TrimSpace(f.BootstrapImage),
+		SSHDImage:                     strings.TrimSpace(f.SSHDImage),
+		SharedMemoryRatio:             f.SharedMemoryRatio,
+		ServiceAccountName:            f.WorkerServiceAccount,
+		AllowCustomServiceAccount:     f.AllowCustomServiceAccount,
+		DefaultQueueName:              f.DefaultQueueName,
+		EnforceDefaultQueue:           enforceQueue,
+		RDMAResourceName:              strings.TrimSpace(f.RDMAResourceName),
+		RDMAPerWorker:                 int32(f.RDMAPerWorker),
+		DefaultMasterPort:             int32(f.DefaultMasterPort),
+		DefaultCheckpointGraceSeconds: f.DefaultCheckpointGraceSeconds,
+		DisallowHostNetwork:           !f.AllowHostNetwork,
+		DisallowRDMAIPCLock:           !f.AllowRDMAIPCLock,
+		RelaxedWorkerSecurity:         !f.StrictWorkerSecurity,
+		PassthroughLabelPrefixes:      passthroughPrefixes,
+	}
 
 	if err := (&controller.TrainTaskReconciler{
 		Client:                          mgr.GetClient(),
 		APIReader:                       mgr.GetAPIReader(),
 		Scheme:                          mgr.GetScheme(),
-		GPULabel:                        f.GPULabel,
-		GPUResourceName:                 f.GPUResourceName,
-		GPUTolerationKeys:               splitList(f.GPUTolerationKeys),
-		SpotTolerationKeys:              splitList(f.SpotTolerationKeys),
-		SpotPriorityClass:               strings.TrimSpace(f.SpotPriorityClass),
-		GuaranteedPriorityClass:         strings.TrimSpace(f.GuaranteedPriorityClass),
-		SharedMemoryRatio:               f.SharedMemoryRatio,
-		ServiceAccountName:              f.WorkerServiceAccount,
-		AllowCustomServiceAccount:       f.AllowCustomServiceAccount,
-		DefaultQueueName:                f.DefaultQueueName,
-		EnforceDefaultQueue:             enforceQueue,
-		RDMAResourceName:                f.RDMAResourceName,
-		RDMAPerWorker:                   int32(f.RDMAPerWorker),
-		DefaultMasterPort:               int32(f.DefaultMasterPort),
-		DefaultCheckpointGraceSeconds:   f.DefaultCheckpointGraceSeconds,
-		DisallowHostNetwork:             !f.AllowHostNetwork,
-		DisallowRDMAIPCLock:             !f.AllowRDMAIPCLock,
-		RelaxedWorkerSecurity:           !f.StrictWorkerSecurity,
-		PassthroughLabelPrefixes:        passthroughPrefixes,
+		Options:                         renderOpts,
 		DefaultTTLSecondsAfterFinished:  defaultTTLPtr,
 		DeleteFinishedTasksAfterSeconds: deleteFinishedPtr,
 		UnhealthyNodeConditions:         unhealthyConditionRules,
 		UnhealthyNodeTaints:             unhealthyTaintRules,
-		FlavorResolver:                  flavorResolver,
-		ModelMountResolver:              modelResolver,
+		ExtraNodeFaultPatterns:          extraFaultPatterns,
 		FaultSink:                       faultSink,
 		MaxConcurrentReconciles:         f.ConcurrentTrainTaskReconciles,
 	}).SetupWithManager(mgr); err != nil {
@@ -235,8 +239,9 @@ func main() {
 		if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
 			EnforceDefaultQueue:       enforceQueue,
 			AllowCustomServiceAccount: f.AllowCustomServiceAccount,
-			DisallowInstanceTypeRef:   !f.EnableWorkspaceIntegration,
-			DisallowModelMounts:       !f.EnableModelHubIntegration,
+			AllowHostNetwork:          f.AllowHostNetwork,
+			GPUResourceNames:          renderOpts.EffectiveGPUResourceNames(),
+			RDMAResourceName:          renderOpts.RDMAResourceName,
 		}); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "TrainTask")
 			os.Exit(1)
@@ -259,7 +264,7 @@ func main() {
 		}
 	}
 
-	setupLog.Info("Starting manager", "gpuLabel", f.GPULabel, "webhook", f.EnableWebhook)
+	setupLog.Info("Starting manager", "gpuLabels", f.GPULabels, "webhook", f.EnableWebhook)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)

@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
@@ -56,10 +57,10 @@ func TestJobSetExecutionBackendLifecycle(t *testing.T) {
 		Namespace: testNamespace,
 		UID:       types.UID("uid-native-js"),
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   testFeatureBusybox,
-			Command: []string{testEchoOKCmd},
-			Workers: new(int32(1)),
-			RunID:   1,
+			Image:  testFeatureBusybox,
+			Script: testEchoOKCmd,
+			Roles:  []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
+			RunID:  1,
 			FaultTolerance: trainingv1alpha1.FaultTolerance{
 				AutoRestart: new(true),
 				MaxRestarts: new(int32(2)),
@@ -77,7 +78,7 @@ func TestJobSetExecutionBackendLifecycle(t *testing.T) {
 		t.Fatalf("phase = %s, want Queued", got.Status.Phase)
 	}
 
-	roundName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+	roundName := render.JobSetName(tk, render.Round{RunID: 1, Round: 1})
 	var js jobsetv1alpha2.JobSet
 	if err := c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: roundName}, &js); err != nil {
 		t.Fatalf("expected native JobSet %s: %v", roundName, err)
@@ -93,7 +94,7 @@ func TestJobSetExecutionBackendLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod := workerPod(tk.Name, 1, "gn-a")
-	pod.Labels[render.RoleLabel] = render.DefaultRoleName
+	pod.Labels[render.RoleLabel] = testRoleWorker
 	pod.Labels[render.RunIDLabel] = "1"
 	pod.Labels[jobsetv1alpha2.JobSetUIDKey] = string(js.UID)
 	pod.Status.Phase = corev1.PodRunning
@@ -129,10 +130,10 @@ func TestDeleteFinishedTasksAfterSeconds(t *testing.T) {
 		Namespace: testNamespace,
 		UID:       types.UID("uid-gc-done"),
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   testFeatureBusybox,
-			Command: []string{"echo done"},
-			Workers: new(int32(1)),
-			RunID:   1,
+			Image:  testFeatureBusybox,
+			Script: "echo done",
+			Roles:  []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
+			RunID:  1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:          trainingv1alpha1.PhaseSucceeded,
@@ -194,10 +195,10 @@ func TestStartedRoundCacheLagAvoidsPhantomPreemption(t *testing.T) {
 		Namespace: testNamespace,
 		UID:       types.UID("uid-cache-lag"),
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   testFeatureBusybox,
-			Command: []string{"echo hi"},
-			Workers: new(int32(1)),
-			RunID:   1,
+			Image:  testFeatureBusybox,
+			Script: "echo hi",
+			Roles:  []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
+			RunID:  1,
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:        trainingv1alpha1.PhaseQueued,
@@ -259,8 +260,8 @@ func TestSuspendedTaskNeverDeletedByFinishedTaskGC(t *testing.T) {
 		UID:       types.UID("uid-paused-task"),
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   testFeatureBusybox,
-			Command: []string{testEchoOKCmd},
-			Workers: new(int32(1)),
+			Script:  testEchoOKCmd,
+			Roles:   []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
 			RunID:   1,
 			Suspend: true,
 		},
@@ -296,11 +297,11 @@ func TestDebugReleaseTokenEdgeTriggeredAcrossRounds(t *testing.T) {
 		Namespace: testNamespace,
 		UID:       types.UID("uid-dbg-tok"),
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   testFeatureBusybox,
-			Command: []string{"exit 1"},
-			Workers: new(int32(1)),
-			RunID:   1,
-			Debug:   &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 600},
+			Image:  testFeatureBusybox,
+			Script: "exit 1",
+			Roles:  []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
+			RunID:  1,
+			Debug:  &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 600},
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:          trainingv1alpha1.PhaseDebugHolding,
@@ -348,14 +349,15 @@ func TestDebugReleaseTokenEdgeTriggeredAcrossRounds(t *testing.T) {
 	}
 	pod2 := workerPod(got.Name, 2, "gn-1")
 	pod2.Labels[render.RunIDLabel] = "1"
-	pod2.Labels[render.RoleLabel] = render.DefaultRoleName
+	pod2.Labels[render.RoleLabel] = testRoleWorker
 	pod2.Labels[jobsetv1alpha2.JobSetUIDKey] = string(js2.UID)
-	pod2.Annotations = map[string]string{render.DebugHoldAnnotation: "true"}
+	pod2.Annotations = map[string]string{render.DebugHoldAnnotation: testBoolTrue}
 	pod2.Status.Phase = corev1.PodRunning
 	pod2.Status.ContainerStatuses = []corev1.ContainerStatus{{
-		Name:  render.NodeContainerName,
-		Ready: false,
-		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(fixedNow.Add(-10 * time.Second))}},
+		Name:    render.NodeContainerName,
+		Ready:   false,
+		Started: new(true),
+		State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(fixedNow.Add(-10 * time.Second))}},
 	}}
 	if err := c.Create(t.Context(), pod2); err != nil {
 		t.Fatal(err)
@@ -394,16 +396,24 @@ func TestAdmittedConditionPolarityAndMultiRoleStatusRoles(t *testing.T) {
 			Image: testFeatureBusybox,
 			Roles: []trainingv1alpha1.RoleSpec{
 				{
-					Name:      testRoleHead,
-					Replicas:  1,
-					Script:    "echo head",
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: qtyPtr("2"), Memory: qtyPtr("4Gi")},
+					Name:     testRoleHead,
+					Replicas: 1,
+					Script:   "echo head",
+					Resources: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("2"),
+						corev1.ResourceMemory: resource.MustParse("4Gi"),
+					},
 				},
 				{
-					Name:      testRoleWorker,
-					Replicas:  2,
-					Script:    "echo worker",
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(4)), CPU: qtyPtr("16"), Memory: qtyPtr("64Gi")},
+					Name:     testRoleWorker,
+					Replicas: 2,
+					Script:   "echo worker",
+					Resources: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("16"),
+						corev1.ResourceMemory: resource.MustParse("64Gi"),
+						render.GPUKey:         resource.MustParse("4"),
+					},
+					NodeSelector: map[string]string{render.GPULabel: "NVIDIA-H100"},
 				},
 			},
 			RunID: 1,
@@ -423,14 +433,12 @@ func TestAdmittedConditionPolarityAndMultiRoleStatusRoles(t *testing.T) {
 	if legacy := meta.FindStatusCondition(got.Status.Conditions, "Queued"); legacy != nil {
 		t.Fatalf("unexpected legacy Queued condition: %+v", legacy)
 	}
-	// Multi-role heterogeneous task populates bounded status.roles[] and leaves top-level status.resources nil.
-	if got.Status.Resources != nil {
-		t.Fatalf("heterogeneous multi-role task should not populate misleading top-level status.resources: %+v", got.Status.Resources)
-	}
+	// Multi-role heterogeneous task populates bounded status.roles[] and resolvedTotalGPUs.
 	if len(got.Status.Roles) != 2 || got.Status.Roles[0].Name != testRoleHead ||
-		got.Status.Roles[0].Resources.EffectiveGPUsPerWorker() != 0 ||
+		got.Status.Roles[0].GPUs != 0 || got.Status.Roles[0].GPUType != "" ||
 		got.Status.Roles[1].Name != testRoleWorker ||
-		got.Status.Roles[1].Resources.EffectiveGPUsPerWorker() != 4 {
-		t.Fatalf("unexpected status.roles = %+v", got.Status.Roles)
+		got.Status.Roles[1].GPUs != 4 || got.Status.Roles[1].GPUType != "NVIDIA-H100" ||
+		got.Status.ResolvedTotalGPUs != 8 {
+		t.Fatalf("unexpected status.roles=%+v resolvedTotalGPUs=%d", got.Status.Roles, got.Status.ResolvedTotalGPUs)
 	}
 }

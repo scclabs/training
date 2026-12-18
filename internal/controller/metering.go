@@ -29,7 +29,7 @@ import (
 
 var meteringLog = ctrl.Log.WithName("metering")
 
-// markRunning opens the active runtime window when every worker of the round is running.
+// markRunning opens the active runtime window when startup roles of the round are running.
 func (r *TrainTaskReconciler) markRunning(
 	task *trainingv1alpha1.TrainTask,
 	now time.Time,
@@ -48,7 +48,7 @@ func (r *TrainTaskReconciler) markRunning(
 	if task.Status.SegmentStartedAt == nil {
 		task.Status.SegmentStartedAt = timePtr(now)
 	}
-	r.setCondition(task, ConditionWorkersReady, metav1.ConditionTrue, "AllRunning", "all workers are running")
+	r.setCondition(task, ConditionWorkersReady, metav1.ConditionTrue, "AllRunning", "all startup roles are running")
 }
 
 // openSegmentFromPods anchors a short round that started and finished between reconciles
@@ -83,7 +83,6 @@ func (r *TrainTaskReconciler) openSegmentFromPods(
 		}
 	}
 	if !foundContainerStart {
-		// Fall back to pod StartTime only when ContainerStatuses lack StartedAt (e.g. minimal unit test fixtures).
 		start = now
 		for i := range pods {
 			if t := pods[i].Status.StartTime; t != nil && t.Time.Before(start) {
@@ -110,6 +109,10 @@ func (r *TrainTaskReconciler) closeSegment(task *trainingv1alpha1.TrainTask, now
 	task.Status.MeteredSeconds += seconds
 	task.Status.SegmentStartedAt = nil
 
+	queue := render.QueueName(task, r.Options)
+	if queue == "" {
+		queue = "none"
+	}
 	meteringLog.Info("Closed TrainTask active round",
 		"namespace", task.Namespace,
 		"trainTask", task.Name,
@@ -117,7 +120,7 @@ func (r *TrainTaskReconciler) closeSegment(task *trainingv1alpha1.TrainTask, now
 		"round", task.Status.Round,
 		"workers", task.Status.CurrentWorkers,
 		"totalGPUs", task.Status.ResolvedTotalGPUs,
-		"capacityType", task.Spec.EffectiveCapacityType(),
+		"queue", queue,
 		"roundSeconds", seconds,
 		"meteredSeconds", task.Status.MeteredSeconds,
 		"endReason", reason,

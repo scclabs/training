@@ -33,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
@@ -41,19 +40,16 @@ import (
 	"github.com/scclabs/training/internal/render"
 )
 
-// TestE2EActiveRoundImmunityDuringExternalCRDOutage verifies:
-// 1. /readyz?verbose exposes the live webhook readiness checker and webhook enforces TLS >= 1.2.
-// 2. Deleting external InstanceType & ModelCache CRs mid-run does NOT disrupt an active round.
-// 3. Completion counts WorkerSummary.Succeeded, sets WorkersReady=False, and cleans up Services.
-func TestE2EActiveRoundImmunityDuringExternalCRDOutage(t *testing.T) {
-	ns := newTestNamespace(t, "spi-immune")
+// TestE2EWebhookTLS_Readyz_And_CompletionStatus verifies:
+//  1. /readyz?verbose exposes the live webhook readiness checker and webhook enforces TLS >= 1.2.
+//  2. Completion counts WorkerSummary.Succeeded, sets WorkersReady=False, and cleans up JobSets/Services on TTL=0.
+func TestE2EWebhookTLS_Readyz_And_CompletionStatus(t *testing.T) {
+	ns := newTestNamespace(t, "wh-tls")
 	ttlZero := 0
 	mgr := startManager(t, managerOpts{
 		watchNamespaces:   []string{ns},
 		enableWebhook:     true,
 		webhookNamespace:  ns,
-		enableWorkspace:   true,
-		enableModelHub:    true,
 		defaultTTLSeconds: &ttlZero,
 	})
 
@@ -84,46 +80,26 @@ func TestE2EActiveRoundImmunityDuringExternalCRDOutage(t *testing.T) {
 		t.Fatal("webhook server accepted deprecated TLS 1.1 handshake; expected TLS 1.2+ enforcement")
 	}
 
-	// 3. Seed InstanceType + Ready ModelCache and start task.
-	flavorName := fmt.Sprintf("e2e-it-immune-%d", e2eNSSeq.Add(1))
-	itObj := makeInstanceType(flavorName, map[string]any{
-		e2eKeyCPU:      "4",
-		e2eKeyMemory:   e2eMem16Gi,
-		e2eKeyGPU:      int64(1),
-		e2eKeyGPUModel: e2eGPUModel,
-	})
-	if err := e2eClient.Create(testCtx(t), itObj); err != nil {
-		t.Fatalf("create InstanceType: %v", err)
-	}
-	t.Cleanup(func() { _ = e2eClient.Delete(testCtx(t), itObj) })
-
-	cacheObj := makeModelCache(ns, "llama-immune", "models-pvc")
-	if err := e2eClient.Create(testCtx(t), cacheObj); err != nil {
-		t.Fatalf("create ModelCache: %v", err)
-	}
-	origCache := cacheObj.DeepCopy()
-	cacheObj.Object["status"] = map[string]any{e2eKeyPhase: "Ready"}
-	if err := e2eClient.Status().Patch(testCtx(t), cacheObj, client.MergeFrom(origCache)); err != nil {
-		t.Fatalf("mark ModelCache Ready: %v", err)
-	}
-
+	// 3. Start task with exposed port and verify completion cleanup.
 	tk := &trainingv1alpha1.TrainTask{
-		Name:      "immune-job",
+		Name:      "tls-complete-job",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:           e2eTestImage,
-			Command:         []string{e2eTestCmd},
-			Workers:         new(int32(1)),
-			InstanceTypeRef: flavorName,
-			ModelMounts:     []trainingv1alpha1.ModelMountSpec{{ModelCache: "llama-immune"}},
-			Ports:           []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      e2eRoleWorker,
+				Replicas:  1,
+				Script:    e2eTestCmd,
+				Resources: e2eRes("4", e2eMem16Gi, 1),
+				Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: e2ePortHTTP, ContainerPort: 8080, Expose: true}},
+			}},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), tk); err != nil {
 		t.Fatalf("create TrainTask: %v", err)
 	}
 
-	r1 := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+	r1 := roundName(tk, 1, 1)
 	js := waitJobSet(t, ns, r1)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: tk.Name, roundName: r1, runID: 1, round: 1,
@@ -132,33 +108,7 @@ func TestE2EActiveRoundImmunityDuringExternalCRDOutage(t *testing.T) {
 	})
 	waitTaskPhase(t, ns, tk.Name, trainingv1alpha1.PhaseRunning)
 
-	// 4. Fault injection: delete BOTH external CRs while round is Running.
-	if err := e2eClient.Delete(testCtx(t), itObj); err != nil {
-		t.Fatalf("delete InstanceType mid-run: %v", err)
-	}
-	if err := e2eClient.Delete(testCtx(t), cacheObj); err != nil {
-		t.Fatalf("delete ModelCache mid-run: %v", err)
-	}
-
-	// Patch an unrelated description to force reconcile while external CRs are absent.
-	cur := getTask(t, ns, tk.Name)
-	orig := cur.DeepCopy()
-	cur.Spec.Description = "reconcile-during-spi-outage"
-	if err := e2eClient.Patch(testCtx(t), cur, client.MergeFrom(orig)); err != nil {
-		t.Fatalf("patch task description: %v", err)
-	}
-	waitFor(t, "task stays Running after external CR deletion", func() (bool, error) {
-		live := getTask(t, ns, tk.Name)
-		if live.Status.ObservedGeneration < cur.Generation {
-			return false, fmt.Errorf("waiting for observedGeneration %d", cur.Generation)
-		}
-		if live.Status.Phase != trainingv1alpha1.PhaseRunning {
-			return false, fmt.Errorf("unexpected phase=%s msg=%q", live.Status.Phase, live.Status.Message)
-		}
-		return true, nil
-	})
-
-	// 5. Mark pod Succeeded & complete JobSet -> Succeeded, WorkerSummary.Succeeded==1, WorkersReady=False, zero orphans.
+	// Mark pod Succeeded & complete JobSet -> Succeeded, WorkerSummary.Succeeded==1, WorkersReady=False, zero orphans.
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: tk.Name, roundName: r1, runID: 1, round: 1,
 		index: 0, nodeName: e2eNode0, jobSetUID: js.UID,
@@ -196,15 +146,14 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), evictTask); err != nil {
 		t.Fatalf("create evict task: %v", err)
 	}
-	er1 := render.Names(evictTask.Name, render.Round{RunID: 1, Round: 1})
+	er1 := roundName(evictTask, 1, 1)
 	ejs1 := waitJobSet(t, ns, er1)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: evictTask.Name, roundName: er1, runID: 1, round: 1,
@@ -232,15 +181,14 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), sdTask); err != nil {
 		t.Fatalf("create nodeshutdown task: %v", err)
 	}
-	sr1 := render.Names(sdTask.Name, render.Round{RunID: 1, Round: 1})
+	sr1 := roundName(sdTask, 1, 1)
 	sjs1 := waitJobSet(t, ns, sr1)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: sdTask.Name, roundName: sr1, runID: 1, round: 1,
@@ -261,7 +209,7 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 		return false, fmt.Errorf("nodeFail=%d restart=%d excluded=%v",
 			cur.Status.NodeFailureCount, cur.Status.RestartCount, cur.Status.ExcludedNodes)
 	})
-	sr2 := render.Names(sdTask.Name, render.Round{RunID: 1, Round: 2})
+	sr2 := roundName(sdTask, 1, 2)
 	sjs2 := waitJobSet(t, ns, sr2)
 	assertNodeExcludedInAffinity(t, sjs2, shutdownNode)
 
@@ -272,8 +220,7 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
@@ -281,7 +228,7 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 	if err := e2eClient.Create(testCtx(t), secTask); err != nil {
 		t.Fatalf("create secret-xid task: %v", err)
 	}
-	xr1 := render.Names(secTask.Name, render.Round{RunID: 1, Round: 1})
+	xr1 := roundName(secTask, 1, 1)
 	xjs1 := waitJobSet(t, ns, xr1)
 
 	const (
@@ -336,9 +283,9 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 }
 
 // TestE2EExcludedNodesDedupAndCLIMultiRoleLeader verifies:
-// 1. kubectl-training report-worker without --role defaults to the leader role on multi-role tasks.
-// 2. Two tasks excluding the same node report training_excluded_nodes == 1 (deduplicated).
-// 3. Repeated kubectl-training stop is idempotent and teardown zeroes active metrics cleanly.
+//  1. kubectl-training report-worker without --role defaults to the leader role on multi-role tasks.
+//  2. Two tasks excluding the same node report training_excluded_nodes == 1 (deduplicated).
+//  3. Repeated kubectl-training stop is idempotent and teardown zeroes active metrics cleanly.
 func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 	ns := newTestNamespace(t, "dedup-cli")
 	mgr := startManager(t, managerOpts{
@@ -352,8 +299,7 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:          e2eTestImage,
-			Command:        []string{e2eTestCmd},
-			Workers:        new(int32(1)),
+			Roles:          []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true)},
 		},
 	}
@@ -363,8 +309,8 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image: e2eTestImage,
 			Roles: []trainingv1alpha1.RoleSpec{
-				{Name: e2eRoleHead, Replicas: 1, Command: []string{e2eTestCmd}},
-				{Name: e2eRoleWorker, Replicas: 1, Command: []string{e2eTestCmd}},
+				{Name: e2eRoleHead, Replicas: 1, Script: e2eTestCmd},
+				{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd},
 			},
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true)},
 		},
@@ -378,7 +324,7 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 		t.Fatalf("create taskB: %v", err)
 	}
 
-	rA := render.Names(taskA.Name, render.Round{RunID: 1, Round: 1})
+	rA := roundName(taskA, 1, 1)
 	jsA := waitJobSet(t, ns, rA)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: taskA.Name, roundName: rA, runID: 1, round: 1,
@@ -387,7 +333,7 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 	})
 	waitTaskPhase(t, ns, taskA.Name, trainingv1alpha1.PhaseRunning)
 
-	rB := render.Names(taskB.Name, render.Round{RunID: 1, Round: 1})
+	rB := roundName(taskB, 1, 1)
 	jsB := waitJobSet(t, ns, rB)
 	upsertWorkerPod(t, podSpecInput{
 		ns: ns, taskName: taskB.Name, roundName: rB, runID: 1, round: 1,
@@ -419,7 +365,6 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 		return true, nil
 	})
 
-	// Unique-node refcounted metric must report 1 (not 2!).
 	waitFor(t, "training_excluded_nodes deduplicated to 1", func() (bool, error) {
 		body := mgr.scrapeMetrics(t)
 		excl, ok := extractMetricValue(body, `training_excluded_nodes `)
@@ -433,7 +378,6 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 		return true, nil
 	})
 
-	// Idempotent stop twice via CLI + delete clears all metrics and resources.
 	for range 2 {
 		if out, err := runCLI(t, "stop", taskA.Name, "-n", ns); err != nil {
 			t.Fatalf("idempotent CLI stop taskA: %v\n%s", err, out)
@@ -460,8 +404,8 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 }
 
 // TestE2EWebhookHardeningPayloads verifies real API-server + TLS ValidatingWebhook
-// rejects Phase 2 hardened invalid payloads (control chars, /proc model mounts,
-// bad secret modes, invalid enums) while accepting valid tasks cleanly.
+// rejects hardened invalid payloads (control chars, /proc mounts, bad secret modes)
+// while accepting valid tasks cleanly.
 func TestE2EWebhookHardeningPayloads(t *testing.T) {
 	ns := newTestNamespace(t, "wh-harden")
 	_ = startManager(t, managerOpts{
@@ -478,34 +422,34 @@ func TestE2EWebhookHardeningPayloads(t *testing.T) {
 		{
 			name: "image-newline-injection",
 			spec: trainingv1alpha1.TrainTaskSpec{
-				Image:   "busybox:1.36\nmalicious",
-				Command: []string{e2eTestCmd},
-				Workers: new(int32(1)),
+				Image: "busybox:1.36\nmalicious",
+				Roles: []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 			},
 		},
 		{
 			name: "command-nul-byte",
 			spec: trainingv1alpha1.TrainTaskSpec{
-				Image:   e2eTestImage,
-				Command: []string{"echo\x00bad"},
-				Workers: new(int32(1)),
+				Image: e2eTestImage,
+				Roles: []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Command: []string{"echo\x00bad"}}},
 			},
 		},
 		{
-			name: "modelmount-proc-forbidden",
+			name: "volume-proc-forbidden",
 			spec: trainingv1alpha1.TrainTaskSpec{
-				Image:       e2eTestImage,
-				Command:     []string{e2eTestCmd},
-				Workers:     new(int32(1)),
-				ModelMounts: []trainingv1alpha1.ModelMountSpec{{ModelCache: "m1", MountPath: "/proc/models"}},
+				Image: e2eTestImage,
+				Roles: []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
+				Volumes: []trainingv1alpha1.TrainTaskVolume{{
+					Name:                  "proc-vol",
+					MountPath:             "/proc/models",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc"},
+				}},
 			},
 		},
 		{
 			name: "secret-mode-out-of-range",
 			spec: trainingv1alpha1.TrainTaskSpec{
-				Image:   e2eTestImage,
-				Command: []string{e2eTestCmd},
-				Workers: new(int32(1)),
+				Image: e2eTestImage,
+				Roles: []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 				Volumes: []trainingv1alpha1.TrainTaskVolume{{
 					Name:      "creds",
 					MountPath: "/etc/creds",
@@ -532,15 +476,10 @@ func TestE2EWebhookHardeningPayloads(t *testing.T) {
 		})
 	}
 
-	// Verify a valid baseline TrainTask still succeeds and can be fetched cleanly.
 	good := &trainingv1alpha1.TrainTask{
 		Name:      "valid-after-rejects",
 		Namespace: ns,
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   e2eTestImage,
-			Command: []string{e2eTestCmd},
-			Workers: new(int32(1)),
-		},
+		Spec:      e2eSingleRoleSpec(1, e2eTestCmd, nil),
 	}
 	if err := e2eClient.Create(testCtx(t), good); err != nil {
 		t.Fatalf("create valid TrainTask failed: %v", err)

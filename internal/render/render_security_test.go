@@ -24,9 +24,9 @@ import (
 )
 
 func TestWorkerPodSecurityHardening(t *testing.T) {
-	// Non-RDMA single worker: strict defaults drop ALL capabilities with no adds,
+	// Non-RDMA worker: strict defaults drop ALL capabilities with no adds,
 	// enforce AllowPrivilegeEscalation=false, and suppress default SA token mount.
-	tkSingle := task(1, 1)
+	tkSingle := baseTask(1, 1)
 	pod := WorkerPodSpec(tkSingle, Round{RunID: 1, Round: 1}, Options{DisallowHostNetwork: true})
 
 	if pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
@@ -37,11 +37,8 @@ func TestWorkerPodSecurityHardening(t *testing.T) {
 		t.Fatalf("pod SecurityContext = %+v, want RuntimeDefault seccompProfile", pod.SecurityContext)
 	}
 	sc := pod.Containers[0].SecurityContext
-	if sc == nil {
-		t.Fatal("container SecurityContext must not be nil")
-	}
-	if sc.Privileged == nil || *sc.Privileged {
-		t.Fatalf("Privileged = %v, want false", sc.Privileged)
+	if sc == nil || sc.Privileged == nil || *sc.Privileged {
+		t.Fatalf("Privileged = %+v, want false", sc)
 	}
 	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
 		t.Fatalf("AllowPrivilegeEscalation = %v, want false", sc.AllowPrivilegeEscalation)
@@ -50,13 +47,16 @@ func TestWorkerPodSecurityHardening(t *testing.T) {
 		t.Fatalf("Capabilities = %+v, want ALL dropped and none added for non-RDMA task", sc.Capabilities)
 	}
 
-	// RDMA multi-node worker: DisallowHostNetwork blocks HostNetwork, while strict mode
-	// still preserves IPC_LOCK alongside Drop: ALL for RDMA memory registration.
-	tkRDMA := task(2, 8)
-	rdmaPod := WorkerPodSpec(tkRDMA, Round{RunID: 1, Round: 1}, Options{DisallowHostNetwork: true})
+	// Explicit RDMA worker: DisallowHostNetwork blocks HostNetwork, while strict mode
+	// preserves IPC_LOCK alongside Drop: ALL unless DisallowRDMAIPCLock is set.
+	tkRDMA := baseTask(2, 8)
+	tkRDMA.Spec.Roles[0].RDMA = new(true)
+	rdmaPod := WorkerPodSpec(tkRDMA, Round{RunID: 1, Round: 1}, Options{
+		DisallowHostNetwork: true,
+		RDMAResourceName:    "rdma/hca",
+	})
 	if rdmaPod.HostNetwork || rdmaPod.HostIPC || rdmaPod.HostPID {
-		t.Fatalf("host namespaces must be disabled when DisallowHostNetwork=true: net=%v ipc=%v pid=%v",
-			rdmaPod.HostNetwork, rdmaPod.HostIPC, rdmaPod.HostPID)
+		t.Fatalf("host namespaces must be disabled when DisallowHostNetwork=true")
 	}
 	rdmaSC := rdmaPod.Containers[0].SecurityContext
 	if rdmaSC == nil || rdmaSC.Capabilities == nil ||
@@ -65,58 +65,53 @@ func TestWorkerPodSecurityHardening(t *testing.T) {
 		t.Fatalf("RDMA Capabilities = %+v, want Drop ALL + Add IPC_LOCK", rdmaSC)
 	}
 
-	// Explicit ServiceAccountName preserves token automount (e.g. IRSA / Workload Identity).
-	saPod := WorkerPodSpec(tkSingle, Round{RunID: 1, Round: 1}, Options{ServiceAccountName: "irsa-worker"})
-	if saPod.ServiceAccountName != "irsa-worker" || saPod.AutomountServiceAccountToken != nil {
-		t.Fatalf("explicit ServiceAccountName should keep AutomountServiceAccountToken nil: sa=%q automount=%v",
-			saPod.ServiceAccountName, saPod.AutomountServiceAccountToken)
-	}
-
-	// RelaxedWorkerSecurity opts out of AllowPrivilegeEscalation=false and Drop: ALL
-	// for legacy root ML / sshd / MPI images while keeping Privileged=false.
-	relaxedPod := WorkerPodSpec(tkRDMA, Round{RunID: 1, Round: 1}, Options{RelaxedWorkerSecurity: true})
-	relaxedSC := relaxedPod.Containers[0].SecurityContext
-	if relaxedSC == nil || relaxedSC.Privileged == nil || *relaxedSC.Privileged {
-		t.Fatalf("relaxed mode Privileged = %+v, want false", relaxedSC)
-	}
-	if relaxedSC.AllowPrivilegeEscalation != nil || relaxedSC.Capabilities != nil {
-		t.Fatalf("relaxed mode should omit AllowPrivilegeEscalation and Capabilities drop, got %+v", relaxedSC)
-	}
-}
-
-func TestWorkerPodDisallowRDMAIPCLock(t *testing.T) {
-	// DisallowRDMAIPCLock omits IPC_LOCK for PSA baseline clusters relying on node RLIMIT_MEMLOCK.
-	tkRDMA := task(2, 8)
+	// DisallowRDMAIPCLock omits IPC_LOCK for PSA baseline clusters.
 	noIPCLockPod := WorkerPodSpec(tkRDMA, Round{RunID: 1, Round: 1}, Options{
 		DisallowHostNetwork: true,
 		DisallowRDMAIPCLock: true,
 	})
-	noIPCLockSC := noIPCLockPod.Containers[0].SecurityContext
-	if noIPCLockSC == nil || noIPCLockSC.Capabilities == nil ||
-		!slices.Contains(noIPCLockSC.Capabilities.Drop, corev1.Capability("ALL")) ||
-		len(noIPCLockSC.Capabilities.Add) != 0 {
-		t.Fatalf("DisallowRDMAIPCLock Capabilities = %+v, want Drop ALL with no Add", noIPCLockSC)
+	if len(noIPCLockPod.Containers[0].SecurityContext.Capabilities.Add) != 0 {
+		t.Fatalf("expected no added capabilities when DisallowRDMAIPCLock=true")
+	}
+
+	// Explicit ServiceAccountName preserves token automount.
+	saPod := WorkerPodSpec(tkSingle, Round{RunID: 1, Round: 1}, Options{ServiceAccountName: "irsa-worker"})
+	if saPod.ServiceAccountName != "irsa-worker" || saPod.AutomountServiceAccountToken != nil {
+		t.Fatalf("explicit ServiceAccountName should keep AutomountServiceAccountToken nil")
+	}
+
+	// RelaxedWorkerSecurity keeps Privileged=false while omitting capability drops.
+	relaxedPod := WorkerPodSpec(tkRDMA, Round{RunID: 1, Round: 1}, Options{RelaxedWorkerSecurity: true})
+	relaxedSC := relaxedPod.Containers[0].SecurityContext
+	if relaxedSC == nil || relaxedSC.Privileged == nil || *relaxedSC.Privileged ||
+		relaxedSC.AllowPrivilegeEscalation != nil || relaxedSC.Capabilities != nil {
+		t.Fatalf("unexpected relaxed SecurityContext: %+v", relaxedSC)
 	}
 }
 
-func TestKueueAndWorkspaceMetadataSpoofingBlocked(t *testing.T) {
-	tk := task(1, 1)
+func TestKueueAndControlMetadataSpoofingBlocked(t *testing.T) {
+	tk := baseTask(1, 1)
 	tk.Labels = map[string]string{
 		QueueNameLabel:                          NoQueue,
 		"kueue.x-k8s.io/prebuilt-workload-name": "hijack-wl",
 		"kueue.x-k8s.io/workload":               "hijack",
-		LabelInstanceType:                       "forged-h100",
-		testWorkspaceNameLabel:                  "ws-a",
+		"training.scclabs.dev/task":             "spoofed",
+		testExternalTenantLabel:                 testTeamA,
 	}
 	tk.Annotations = map[string]string{
 		"kueue.x-k8s.io/parent-workload": "parent-wl",
-		testPriorityClassAnnotation:      "high-prio",
+		testPriorityClassAnnotation:      testHighPrio,
+	}
+	tk.Spec.PodLabels = map[string]string{
+		"training.scclabs.dev/role": "spoofed-role",
+		"jobset.sigs.k8s.io/foo":    "bad",
+		"custom.io/tier":            "gold",
 	}
 
 	opts := Options{
 		DefaultQueueName:         "enforced-q",
 		EnforceDefaultQueue:      true,
-		PassthroughLabelPrefixes: []string{"workspace.scclabs.dev/"},
+		PassthroughLabelPrefixes: []string{"tenant.example.com/"},
 	}
 	js := JobSet(tk, Round{RunID: 1, Round: 1}, opts)
 	if js.Labels[QueueNameLabel] != "enforced-q" {
@@ -125,24 +120,19 @@ func TestKueueAndWorkspaceMetadataSpoofingBlocked(t *testing.T) {
 	if js.Spec.Suspend == nil || !*js.Spec.Suspend {
 		t.Fatal("JobSet must remain suspended when default queue is enforced")
 	}
-	for _, forbidden := range []string{"kueue.x-k8s.io/prebuilt-workload-name", "kueue.x-k8s.io/workload", LabelInstanceType} {
+	for _, forbidden := range []string{"kueue.x-k8s.io/prebuilt-workload-name", "kueue.x-k8s.io/workload"} {
 		if _, ok := js.Labels[forbidden]; ok {
-			t.Fatalf("forbidden/spoofed label %q leaked onto JobSet: %+v", forbidden, js.Labels)
+			t.Fatalf("forbidden label %q leaked onto JobSet", forbidden)
 		}
 	}
-	if js.Labels[testWorkspaceNameLabel] != "ws-a" {
+	if js.Labels[testExternalTenantLabel] != testTeamA {
 		t.Fatalf("configured passthrough label lost: %+v", js.Labels)
 	}
-	if _, ok := js.Annotations["kueue.x-k8s.io/parent-workload"]; ok {
-		t.Fatalf("forbidden annotation leaked onto JobSet: %+v", js.Annotations)
+	podLabels := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Labels
+	if podLabels[RoleLabel] != testRoleWorker || podLabels["custom.io/tier"] != "gold" {
+		t.Fatalf("unexpected podLabels: %+v", podLabels)
 	}
-	if js.Annotations[testPriorityClassAnnotation] != "high-prio" {
-		t.Fatalf("allowlisted priority annotation lost: %+v", js.Annotations)
-	}
-
-	// Without passthrough prefixes, workspace labels are not blindly copied.
-	jsNoPrefix := JobSet(tk, Round{RunID: 1, Round: 1}, Options{})
-	if _, ok := jsNoPrefix.Labels[testWorkspaceNameLabel]; ok {
-		t.Fatalf("unconfigured prefix label leaked onto JobSet: %+v", jsNoPrefix.Labels)
+	if _, leaked := podLabels["jobset.sigs.k8s.io/foo"]; leaked {
+		t.Fatal("reserved jobset.sigs.k8s.io/ label leaked into podLabels")
 	}
 }

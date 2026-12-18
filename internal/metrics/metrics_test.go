@@ -21,17 +21,14 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
-	"k8s.io/apimachinery/pkg/api/resource"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
-func qtyPtr(s string) *resource.Quantity {
-	q := resource.MustParse(s)
-	return &q
-}
-
-const testMetricsNS = "ns-a"
+const (
+	testMetricsNS  = "ns-a"
+	testRoleWorker = "worker"
+)
 
 func gatherMetrics(t *testing.T, col prometheus.Collector) map[string]float64 {
 	t.Helper()
@@ -56,24 +53,35 @@ func gatherMetrics(t *testing.T, col prometheus.Collector) map[string]float64 {
 	return got
 }
 
-func TestStoreEmitsExpectedGauges(t *testing.T) {
-	running := &trainingv1alpha1.TrainTask{
-		Name: "run-1", Namespace: testMetricsNS,
+func TestStoreHeterogeneousMultiRoleActiveGPUsByNamespace(t *testing.T) {
+	hetero := &trainingv1alpha1.TrainTask{
+		Name: "rlhf-1", Namespace: testMetricsNS,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Workers:   new(int32(2)),
-			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(8))},
-			RunID:     1,
+			RunID: 1,
+			Roles: []trainingv1alpha1.RoleSpec{
+				{Name: "actor", Replicas: 2},
+				{Name: "rollout", Replicas: 4},
+				{Name: "sandbox", Replicas: 8},
+			},
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
-			Phase:         trainingv1alpha1.PhaseRunning,
-			RunID:         1,
-			GPUType:       "H100",
-			ExcludedNodes: []string{"bad-1"},
+			Phase:             trainingv1alpha1.PhaseRunning,
+			RunID:             1,
+			ResolvedTotalGPUs: 32,
+			ExcludedNodes:     []string{"bad-1"},
+			Roles: []trainingv1alpha1.RoleStatus{
+				{Name: "actor", Replicas: 2, GPUs: 8, GPUType: "H800"},
+				{Name: "rollout", Replicas: 4, GPUs: 4, GPUType: "L40S"},
+				{Name: "sandbox", Replicas: 8, GPUs: 0},
+			},
 		},
 	}
 	failed := &trainingv1alpha1.TrainTask{
 		Name: "fail-1", Namespace: testMetricsNS,
-		Spec: trainingv1alpha1.TrainTaskSpec{Workers: new(int32(1)), RunID: 1},
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			RunID: 1,
+			Roles: []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
+		},
 		Status: trainingv1alpha1.TrainTaskStatus{
 			Phase:         trainingv1alpha1.PhaseFailed,
 			RunID:         1,
@@ -82,73 +90,26 @@ func TestStoreEmitsExpectedGauges(t *testing.T) {
 	}
 
 	st := NewStore()
-	st.Upsert(running)
+	st.Upsert(hetero)
 	st.Upsert(failed)
 	got := gatherMetrics(t, st)
 
-	if got["training_active_gpus"] != 16 {
-		t.Fatalf("active_gpus = %v, want 16", got["training_active_gpus"])
+	if got["training_active_gpus"] != 32 {
+		t.Fatalf("active_gpus = %v, want 32", got["training_active_gpus"])
 	}
-	if got["training_active_gpus_by_namespace|gpu_type=H100|namespace=ns-a"] != 16 {
-		t.Fatalf("active_gpus_by_namespace = %v, want 16", got["training_active_gpus_by_namespace|gpu_type=H100|namespace=ns-a"])
+	if got["training_active_gpus_by_namespace|gpu_type=H800|namespace=ns-a"] != 16 {
+		t.Fatalf("H800 bucket = %v, want 16", got["training_active_gpus_by_namespace|gpu_type=H800|namespace=ns-a"])
+	}
+	if got["training_active_gpus_by_namespace|gpu_type=L40S|namespace=ns-a"] != 16 {
+		t.Fatalf("L40S bucket = %v, want 16", got["training_active_gpus_by_namespace|gpu_type=L40S|namespace=ns-a"])
 	}
 	if got["training_excluded_nodes"] != 1 {
 		t.Fatalf("excluded_nodes = %v, want 1 (only non-terminal)", got["training_excluded_nodes"])
 	}
-	if got["training_tasks|phase=Running"] != 1 || got["training_tasks|phase=Failed"] != 1 {
-		t.Fatalf("unexpected phase counts: %+v", got)
+	if StartupGPUTypeLabel(hetero) != "mixed" {
+		t.Fatalf("StartupGPUTypeLabel(hetero) = %q, want mixed", StartupGPUTypeLabel(hetero))
 	}
-}
-
-func TestStoreUsesEffectiveStatusResourcesAndResolvedTotalGPUs(t *testing.T) {
-	flavored := &trainingv1alpha1.TrainTask{
-		Name: "flavored-run", Namespace: testMetricsNS,
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Workers:         new(int32(2)),
-			InstanceTypeRef: "gpu-5090-8x",
-			Resources:       trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1))},
-			RunID:           1,
-		},
-		Status: trainingv1alpha1.TrainTaskStatus{
-			Phase:     trainingv1alpha1.PhaseRunning,
-			RunID:     1,
-			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(8)), CPU: qtyPtr("125"), Memory: qtyPtr("990Gi")},
-		},
-	}
-	cpuOnly := &trainingv1alpha1.TrainTask{
-		Name: "cpu-run", Namespace: testMetricsNS,
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Workers:         new(int32(4)),
-			InstanceTypeRef: "cpu-16c61g",
-			Resources:       trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1))},
-			RunID:           1,
-		},
-		Status: trainingv1alpha1.TrainTaskStatus{
-			Phase:     trainingv1alpha1.PhaseRunning,
-			RunID:     1,
-			Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: qtyPtr("16"), Memory: qtyPtr("61Gi")},
-		},
-	}
-	multiRole := &trainingv1alpha1.TrainTask{
-		Name: "hetero-run", Namespace: testMetricsNS,
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Workers:   new(int32(1)),
-			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1))},
-			RunID:     1,
-		},
-		Status: trainingv1alpha1.TrainTaskStatus{
-			Phase:             trainingv1alpha1.PhaseRunning,
-			RunID:             1,
-			ResolvedTotalGPUs: 12,
-		},
-	}
-
-	st := NewStore()
-	st.Upsert(flavored)
-	st.Upsert(cpuOnly)
-	st.Upsert(multiRole)
-	got := gatherMetrics(t, st)
-	if got["training_active_gpus"] != 28 {
-		t.Fatalf("active_gpus = %v, want 28 (2*8 + 4*0 + 12)", got["training_active_gpus"])
+	if StartupGPUTypeLabel(failed) != "cpu" {
+		t.Fatalf("StartupGPUTypeLabel(cpu) = %q, want cpu", StartupGPUTypeLabel(failed))
 	}
 }

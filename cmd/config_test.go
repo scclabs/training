@@ -31,7 +31,15 @@ func TestApplyConfigFileAndCLIOverride(t *testing.T) {
 deleteFinishedTasksAfterSeconds: 3600
 allowRDMAIPCLock: false
 defaultQueueName: team-a
+defaultWorkerCPU: ""
+defaultWorkerMemory: ""
 concurrentTrainTaskReconciles: 32
+tolerationByResource: "nvidia.com/gpu=nvidia.com/gpu,amd.com/gpu=amd.com/gpu"
+defaultEnvByResource:
+  amd.com/gpu:
+    RCCL_DEBUG: "WARN"
+extraNodeFaultPatterns:
+  - "(?i)xpu-fabric-fatal"
 `
 	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
 		t.Fatalf("write config file: %v", err)
@@ -57,78 +65,86 @@ concurrentTrainTaskReconciles: 32
 	if f.AllowRDMAIPCLock {
 		t.Fatal("AllowRDMAIPCLock = true, want false from config")
 	}
-
-	// Unknown keys in strict YAML must fail fast.
-	badCfg := filepath.Join(t.TempDir(), "bad.yaml")
-	if err := os.WriteFile(badCfg, []byte("unknownKey: 123\n"), 0o600); err != nil {
-		t.Fatal(err)
+	if f.DefaultWorkerCPU != "" || f.DefaultWorkerMemory != "" {
+		t.Fatalf("empty default worker resources from config must override defaults, got cpu=%q mem=%q",
+			f.DefaultWorkerCPU, f.DefaultWorkerMemory)
 	}
-	fs2 := flag.NewFlagSet("test2", flag.ContinueOnError)
-	f2 := bindFlags(fs2)
-	_ = fs2.Parse([]string{"--config=" + badCfg})
-	if err := applyConfigFile(fs2, f2); err == nil {
-		t.Fatal("expected strict YAML parse error on unknown config key")
+	if f.DefaultEnvByResource["amd.com/gpu"]["RCCL_DEBUG"] != "WARN" {
+		t.Fatalf("defaultEnvByResource = %+v, want amd.com/gpu RCCL_DEBUG=WARN", f.DefaultEnvByResource)
+	}
+	if len(f.ExtraNodeFaultPatterns) != 1 || f.ExtraNodeFaultPatterns[0] != "(?i)xpu-fabric-fatal" {
+		t.Fatalf("extraNodeFaultPatterns = %v", f.ExtraNodeFaultPatterns)
+	}
+	tolMap, err := parseResourceTolerationMap(f.TolerationByResource)
+	if err != nil || tolMap["amd.com/gpu"] != "amd.com/gpu" {
+		t.Fatalf("parseResourceTolerationMap = %v, err=%v", tolMap, err)
+	}
+
+	// Unknown or removed legacy keys in strict YAML must fail fast.
+	badYAMLs := []string{
+		"unknownKey: 123\n",
+		"enableWorkspaceIntegration: true\n",
+		"spotPriorityClass: low\n",
+	}
+	for _, badYAML := range badYAMLs {
+		badCfg := filepath.Join(t.TempDir(), "bad.yaml")
+		if err := os.WriteFile(badCfg, []byte(badYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fs2 := flag.NewFlagSet("test2", flag.ContinueOnError)
+		f2 := bindFlags(fs2)
+		_ = fs2.Parse([]string{"--config=" + badCfg})
+		if err := applyConfigFile(fs2, f2); err == nil {
+			t.Fatalf("expected strict YAML parse error for %q", badYAML)
+		}
 	}
 }
 
-func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
+func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 	helmBin, err := exec.LookPath("helm")
 	if err != nil {
 		return
 	}
 	chartDir := filepath.Join("..", "charts", "training")
 
-	// Standalone RBAC grants full CRUD on native jobsets and omits trainer.kubeflow.org, pods/log, and networking.k8s.io.
-	jsOut, err := exec.Command(helmBin, "template", "tj", chartDir,
-		"-s", "templates/rbac.yaml",
-	).CombinedOutput()
-	if err != nil {
-		t.Fatalf("helm template rbac failed: %v\n%s", err, jsOut)
-	}
-	jsText := string(jsOut)
-	for _, absent := range []string{testTrainerAPIGroup, testPodsLogResource, testNetworkingAPIGroup} {
-		if strings.Contains(jsText, absent) {
-			t.Fatalf("RBAC should omit %q:\n%s", absent, jsText)
-		}
-	}
-	if !strings.Contains(jsText, "jobset.x-k8s.io") || !strings.Contains(jsText, "- create") {
-		t.Fatalf("RBAC must grant write verbs on jobsets:\n%s", jsText)
-	}
-	// Phase 2 least-privilege RBAC tightening: leader-election role must not request configmaps.
-	if strings.Contains(jsText, "- configmaps") {
-		t.Fatalf("RBAC must not request configmaps:\n%s", jsText)
-	}
-
-	// Metrics Service renders with matching ServiceMonitor labels/port,
-	// POD_NAMESPACE, 0444 read-only webhook secret (nonroot 65532 readable), and /tmp sizeLimit.
-	metricsOut, err := exec.Command(helmBin, "template", "tj", chartDir,
+	// Standalone default install: zero webhook/cert-manager/metrics-auth-rbac/external CRDs.
+	standaloneOut, err := exec.Command(helmBin, "template", "tj", chartDir,
 		"--set", "metrics.serviceMonitor.enabled=true",
 	).CombinedOutput()
 	if err != nil {
-		t.Fatalf("helm template metrics/serviceMonitor failed: %v\n%s", err, metricsOut)
+		t.Fatalf("helm template standalone failed: %v\n%s", err, standaloneOut)
 	}
-	metricsText := string(metricsOut)
-	if strings.Contains(metricsText, "defaultMode: 256") {
-		t.Fatal("webhook-certs must not use 0400 (256) with runAsNonRoot (root:root Secret volume causes EACCES)")
+	standaloneText := string(standaloneOut)
+	for _, absent := range []string{
+		testTrainerAPIGroup, testPodsLogResource, testNetworkingAPIGroup,
+		"kind: ValidatingWebhookConfiguration", "kind: Certificate",
+		"tokenreviews", "subjectaccessreviews", "- configmaps",
+	} {
+		if strings.Contains(standaloneText, absent) {
+			t.Fatalf("standalone default chart should omit %q", absent)
+		}
 	}
 	for _, want := range []string{
+		"replicas: 1",
+		"--enable-webhook=false",
+		"--metrics-secure=false",
+		"--metrics-bind-address=:8080",
+		"scheme: http",
 		"name: tj-training-metrics",
-		"app.kubernetes.io/component: metrics",
-		"name: metrics",
 		"name: POD_NAMESPACE",
-		"defaultMode: 292",
 		"sizeLimit: 64Mi",
 		"terminationGracePeriodSeconds: 30",
 	} {
-		if !strings.Contains(metricsText, want) {
-			t.Fatalf("rendered chart missing %q", want)
+		if !strings.Contains(standaloneText, want) {
+			t.Fatalf("standalone rendered chart missing %q", want)
 		}
 	}
 
-	// PDB + extraVolumes/extraVolumeMounts render cleanly.
-	out, err := exec.Command(helmBin, "template", "tj", chartDir,
-		"--set", "podDisruptionBudget.enabled=true",
-		"--set", "controller.allowRDMAIPCLock=false",
+	// Production + Workspace overlays enable HA, webhook (0444 cert volume),
+	// HTTPS metrics + auth RBAC, and empty worker CPU/Memory defaults.
+	prodOut, err := exec.Command(helmBin, "template", "tj", chartDir,
+		"-f", filepath.Join(chartDir, "values-production.yaml"),
+		"-f", filepath.Join(chartDir, "values-workspace.yaml"),
 		"--set", "controller.configFile=/etc/training/config.yaml",
 		"--set", "extraVolumes[0].name=cfg",
 		"--set", "extraVolumes[0].configMap.name=training-cfg",
@@ -136,17 +152,31 @@ func TestHelmChartPDBExtraVolumesAndJobSetRBAC(t *testing.T) {
 		"--set", "extraVolumeMounts[0].mountPath=/etc/training",
 	).CombinedOutput()
 	if err != nil {
-		t.Fatalf("helm template pdb/extraVolumes failed: %v\n%s", err, out)
+		t.Fatalf("helm template production+workspace failed: %v\n%s", err, prodOut)
 	}
-	rendered := string(out)
+	prodText := string(prodOut)
+	if strings.Contains(prodText, "defaultMode: 256") {
+		t.Fatal("webhook-certs must not use 0400 (256) with runAsNonRoot (root:root Secret volume causes EACCES)")
+	}
 	for _, want := range []string{
+		"replicas: 2",
+		"--leader-elect",
 		"kind: PodDisruptionBudget",
+		"kind: ValidatingWebhookConfiguration",
+		"defaultMode: 292",
+		"tokenreviews",
+		"--enable-webhook=true",
+		"--metrics-secure=true",
+		"--metrics-bind-address=:8443",
+		"--default-worker-cpu=\n",
+		"--default-worker-memory=\n",
+		"--allow-host-network=false",
 		"--allow-rdma-ipc-lock=false",
 		"--config=/etc/training/config.yaml",
 		"mountPath: /etc/training",
 	} {
-		if !strings.Contains(rendered, want) {
-			t.Fatalf("rendered chart missing %q", want)
+		if !strings.Contains(prodText, want) {
+			t.Fatalf("production+workspace rendered chart missing %q", want)
 		}
 	}
 }

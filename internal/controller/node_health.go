@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -47,6 +48,26 @@ type NodeTaintRule struct {
 	Key      string
 	Value    string
 	HasValue bool
+}
+
+// ParseNodeFaultPatterns compiles optional operator-supplied hardware/fabric fault regex patterns.
+func ParseNodeFaultPatterns(entries []string) ([]*regexp.Regexp, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make([]*regexp.Regexp, 0, len(entries))
+	for _, raw := range entries {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		re, err := regexp.Compile(s)
+		if err != nil {
+			return nil, fmt.Errorf("invalid node fault regex %q: %w", raw, err)
+		}
+		out = append(out, re)
+	}
+	return out, nil
 }
 
 // ParseNodeConditionRules parses flag entries into NodeConditionRules.
@@ -237,16 +258,30 @@ func nodeUnhealthy(n *corev1.Node, now time.Time) bool {
 	return true
 }
 
+// reportSuspectedNode emits a standardized SuspectedNodeFault K8s Event (with Related: Node)
+// and defers any optional FaultSink submission until after the status patch commits.
 func (r *TrainTaskReconciler) reportSuspectedNode(
-	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	nodeName, source, reason, evidence string,
+	delta *roundMetricDelta,
 ) {
-	if r.FaultSink == nil || nodeName == "" {
+	if nodeName == "" {
 		return
 	}
-	_ = r.FaultSink.ReportSuspectedNode(ctx, core.SuspectedNodeEvent{
+	redacted := redactAndTruncate(evidence)
+	relatedNode := &corev1.Node{
+		APIVersion: "v1", Kind: "Node",
+		Name: nodeName,
+	}
+	delta.deferRelatedEvent(
+		relatedNode,
+		corev1.EventTypeWarning,
+		"SuspectedNodeFault",
+		fmt.Sprintf("node=%s source=%s reason=%s run=%d round=%d: %s",
+			nodeName, source, reason, round.RunID, round.Round, redacted),
+	)
+	delta.deferNodeReport(core.SuspectedNodeEvent{
 		TaskNamespace: task.Namespace,
 		TaskName:      task.Name,
 		RunID:         round.RunID,
@@ -254,6 +289,6 @@ func (r *TrainTaskReconciler) reportSuspectedNode(
 		NodeName:      nodeName,
 		Source:        source,
 		Reason:        reason,
-		Evidence:      redactAndTruncate(evidence),
+		Evidence:      redacted,
 	})
 }
