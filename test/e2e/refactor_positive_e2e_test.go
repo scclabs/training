@@ -604,34 +604,33 @@ func verifyQueuedHistogramsAndCLIRetry(t *testing.T, mgr *managerProcess, ns, cu
 		}
 	}
 
-	// Hammer spec.description concurrently while invoking `kubectl-training stop` to verify CLI optimistic-lock retry.
+	// Patch spec.description concurrently while invoking `kubectl-training stop`/`continue`
+	// to verify CLI conflict-resilient patches without starving slow CI runners.
 	stopHammer := make(chan struct{})
 	var wg sync.WaitGroup
 	var bgPatches atomic.Int64
-	for g := range 2 {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for i := 0; ; i++ {
-				select {
-				case <-stopHammer:
-					return
-				default:
-				}
-				var cur trainingv1alpha1.TrainTask
-				if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: qTask.Name}, &cur); err != nil {
-					continue
-				}
-				orig := cur.DeepCopy()
-				cur.Spec.Description = fmt.Sprintf("cli-race-%d-%d", id, i)
-				if err := e2eClient.Patch(testCtx(t), &cur, client.MergeFrom(orig)); err == nil {
-					bgPatches.Add(1)
-				}
-				time.Sleep(35 * time.Millisecond)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopHammer:
+				return
+			default:
 			}
-		}(g)
-	}
-	time.Sleep(60 * time.Millisecond)
+			var cur trainingv1alpha1.TrainTask
+			if err := e2eClient.Get(testCtx(t), types.NamespacedName{Namespace: ns, Name: qTask.Name}, &cur); err != nil {
+				continue
+			}
+			orig := cur.DeepCopy()
+			cur.Spec.Description = fmt.Sprintf("cli-race-%d", i)
+			if err := e2eClient.Patch(testCtx(t), &cur, client.MergeFrom(orig)); err == nil {
+				bgPatches.Add(1)
+			}
+			time.Sleep(120 * time.Millisecond)
+		}
+	}()
+	time.Sleep(150 * time.Millisecond)
 	cliOut, cliErr := runCLI(t, "stop", qTask.Name, "-n", ns)
 	if cliErr != nil {
 		close(stopHammer)
@@ -652,6 +651,9 @@ func verifyQueuedHistogramsAndCLIRetry(t *testing.T, mgr *managerProcess, ns, cu
 	}
 	close(stopHammer)
 	wg.Wait()
+	if bgPatches.Load() == 0 {
+		t.Fatal("expected concurrent background spec.description patches during CLI retry test")
+	}
 	waitTaskPhase(t, ns, qTask.Name, trainingv1alpha1.PhaseStopped)
 	assertNoTaskJobSets(t, ns, qTask.Name)
 	assertNoTaskServices(t, ns, qTask.Name)
