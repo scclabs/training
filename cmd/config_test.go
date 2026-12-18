@@ -33,6 +33,7 @@ allowRDMAIPCLock: false
 defaultQueueName: team-a
 defaultWorkerCPU: ""
 defaultWorkerMemory: ""
+defaultSharedMemorySize: "8Gi"
 concurrentTrainTaskReconciles: 32
 tolerationByResource: "nvidia.com/gpu=nvidia.com/gpu,amd.com/gpu=amd.com/gpu"
 defaultEnvByResource:
@@ -68,6 +69,17 @@ extraNodeFaultPatterns:
 	if f.DefaultWorkerCPU != "" || f.DefaultWorkerMemory != "" {
 		t.Fatalf("empty default worker resources from config must override defaults, got cpu=%q mem=%q",
 			f.DefaultWorkerCPU, f.DefaultWorkerMemory)
+	}
+	if f.DefaultSharedMemorySize != "8Gi" {
+		t.Fatalf("DefaultSharedMemorySize = %q, want 8Gi", f.DefaultSharedMemorySize)
+	}
+	if _, _, err := buildRenderOptions(f); err != nil {
+		t.Fatalf("buildRenderOptions failed: %v", err)
+	}
+	for _, bad := range []string{"0", "-1Gi", "not-a-qty"} {
+		if _, err := parseOptionalPositiveQuantity(bad); err == nil {
+			t.Fatalf("parseOptionalPositiveQuantity(%q) succeeded, want error", bad)
+		}
 	}
 	if f.DefaultEnvByResource["amd.com/gpu"]["RCCL_DEBUG"] != "WARN" {
 		t.Fatalf("defaultEnvByResource = %+v, want amd.com/gpu RCCL_DEBUG=WARN", f.DefaultEnvByResource)
@@ -170,6 +182,7 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 		"--metrics-bind-address=:8443",
 		"--default-worker-cpu=\n",
 		"--default-worker-memory=\n",
+		"--default-shared-memory-size=8Gi",
 		"--allow-host-network=false",
 		"--allow-rdma-ipc-lock=false",
 		"--config=/etc/training/config.yaml",

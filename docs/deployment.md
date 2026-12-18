@@ -49,7 +49,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `controller.defaultWorkerCPU` / `defaultWorkerMemory` | `"4"` / `"16Gi"` | 未显式填写 CPU/内存时的保底值；设为空字符串 `""` 时禁用自动填充（供外部 Mutating Webhook 注入） |
 | `controller.defaultSchedulerName` | `""` | 默认自定义调度器名（如 `volcano`、`yunikorn`） |
 | `controller.bootstrapImage` / `sshdImage` | `""` / `""` | `spec.hostfile` 的 `training-bootstrap` 与 `spec.ssh` 的 `training-sshd` 镜像（留空默认复用对应角色主容器镜像） |
-| `controller.sharedMemoryRatio` | `0.5` | `/dev/shm` 占内存上限比例 |
+| `controller.sharedMemoryRatio` / `defaultSharedMemorySize` | `0.5` / `""` | `/dev/shm` 占内存上限比例；当角色未显式声明内存且 `defaultWorkerMemory=""`（如对接外部 Webhook）时，若设置了 `defaultSharedMemorySize`（`values-workspace.yaml` 默认 `"8Gi"`）则填充正值 `sizeLimit` 以满足严格准入策略 |
 | `controller.workerServiceAccount` / `allowCustomServiceAccount` | `""` / `false` | worker Pod ServiceAccount 与任务级自定义开关 |
 | `controller.defaultQueueName` / `enforceDefaultQueue` | `""` / `false` | 全局默认 LocalQueue 及是否禁止 `queue-name=none` 跳过 |
 | `controller.allowHostNetwork` / `allowRDMAIPCLock` / `strictWorkerSecurity` | `true` / `true` / `true` | `hostNetwork` 许可、RDMA `IPC_LOCK` 注入（PSA `baseline` 设为 `false`）与严格容器安全上下文 |

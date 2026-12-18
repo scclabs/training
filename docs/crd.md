@@ -97,7 +97,7 @@ spec:
 
 ### 3. MPI 多机任务（零 ConfigMap `hostfile` + 零 Secret RBAC `ssh`）
 
-按需开启 `spec.hostfile` 与 `spec.ssh`：控制器自动注入 `training-bootstrap` initContainer 将确定性 hostfile 与 `topology.json` 写入 `/var/run/training/`，并在 `serverRoles` 上注入非特权 `training-sshd` 原生 Sidecar（`0400` 只读挂载用户提供的同命名空间 Secret）：
+按需开启 `spec.hostfile` 与 `spec.ssh`：控制器自动注入 `training-bootstrap` initContainer 将确定性 hostfile、`topology.json` 与 SSH 配置写入 `/var/run/training/`，由 kubelet `0400` 只读挂载用户提供的同命名空间 Secret。对于使用 `script` 且复用角色镜像的 `serverRoles`，`sshd` 直接在主容器内启动（确保 `mpirun`/`pdsh` 派生的远程进程共享该角色的隔离 GPU、CPU/内存 cgroup、`/dev/shm` 与 RDMA）；对于原生 `command`/`args` 角色或显式指定 `ssh.image`/`--sshd-image` 的场景，则注入独立的非特权 `training-sshd` 原生 Sidecar：
 
 ```yaml
 apiVersion: training.scclabs.dev/v1alpha1

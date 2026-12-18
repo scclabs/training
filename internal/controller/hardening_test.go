@@ -219,6 +219,41 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 	if node != "gn-empty-log" || !strings.Contains(summary, "OOMKilled") || !hasCode || code != 137 {
 		t.Fatalf("B08 extractFirstFailure = (%q, %q, %d, %v), want node gn-empty-log, OOMKilled, 137", summary, node, code, hasCode)
 	}
+
+	// Non-empty container logs (TerminationMessageFallbackToLogsOnError) must still preserve
+	// the OOMKilled prefix and redact secrets even when truncated.
+	oomPods := []corev1.Pod{{
+		Spec: corev1.PodSpec{NodeName: "gn-oom-log"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: render.NodeContainerName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 137,
+						Reason:   "OOMKilled",
+						Message:  strings.Repeat("step log line\n", 120) + "allocating 150MB with HF_TOKEN=hf_SecretTokenForRedactionTest123456",
+					},
+				},
+			}},
+		},
+	}}
+	oomSummary, oomNode, oomCode, oomHasCode := extractFirstFailure(oomPods, nil)
+	if oomNode != "gn-oom-log" || oomCode != 137 || !oomHasCode {
+		t.Fatalf("OOM extractFirstFailure meta = (%q, %d, %v), want gn-oom-log, 137, true", oomNode, oomCode, oomHasCode)
+	}
+	if !strings.HasPrefix(oomSummary, "OOMKilled (exit code 137): ") {
+		t.Fatalf("OOM extractFirstFailure missing prefix: %q", oomSummary)
+	}
+	if strings.Contains(oomSummary, "hf_SecretTokenForRedactionTest123456") || !strings.Contains(oomSummary, "[REDACTED]") {
+		t.Fatalf("OOM extractFirstFailure did not redact secret: %q", oomSummary)
+	}
+	if len(oomSummary) > maxFailureSummaryLen {
+		t.Fatalf("OOM extractFirstFailure exceeded bound: len=%d", len(oomSummary))
+	}
+	if r.isSuspectedHardwareOrCommFault(oomSummary) {
+		t.Fatalf("OOMKilled summary must not trigger suspected hardware fault: %q", oomSummary)
+	}
 }
 
 // B11: openSegmentFromPods uses container StartedAt (excluding image pull wait) instead of Pod StartTime.

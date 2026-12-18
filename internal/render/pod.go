@@ -113,7 +113,7 @@ func rolePodSpec(
 	resReqs, finalRes, memPtr, rdmaOn := resolveMainContainerResources(rr, opts)
 
 	volumes := make([]corev1.Volume, 1, 1+len(spec.Volumes)+2)
-	volumes[0] = sharedMemoryVolume(memPtr, opts.SharedMemoryRatio)
+	volumes[0] = sharedMemoryVolume(memPtr, opts.SharedMemoryRatio, opts.DefaultSharedMemorySize)
 	mounts := make([]corev1.VolumeMount, 1, 1+len(spec.Volumes)+2)
 	mounts[0] = corev1.VolumeMount{
 		Name:      SharedMemoryVolumeName,
@@ -129,7 +129,8 @@ func rolePodSpec(
 	debugHoldActive := spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 && !spec.Debug.Release &&
 		rr.restartPolicy != trainingv1alpha1.RoleRestartPolicyPod
 	needsDynamicNproc := rr.rendezvousScope != trainingv1alpha1.RendezvousScopeNone && len(finalRes) == 0
-	command, args, readinessProbe := buildMainContainerExec(spec, rr, debugHoldActive, needsDynamicNproc)
+	inContainerSSHD := usesInContainerSSHD(spec, rr, opts)
+	command, args, readinessProbe := buildMainContainerExec(spec, rr, debugHoldActive, needsDynamicNproc, inContainerSSHD)
 
 	grace := int64(30)
 	if spec.Checkpoint != nil || rr.preStopCommand != "" {
@@ -143,6 +144,31 @@ func rolePodSpec(
 		grace = *spec.TerminationGracePeriodSeconds
 	}
 
+	ports := renderContainerPorts(rr.ports)
+	startupProbe := buildStartupProbe(rr.readyCheck)
+	mainSecCtx := workerSecurityContext(opts, rdmaOn)
+	if inContainerSSHD {
+		sshPort := effectiveSSHPort(spec.SSH)
+		hasPort := false
+		for _, p := range ports {
+			if p.ContainerPort == sshPort {
+				hasPort = true
+				break
+			}
+		}
+		if !hasPort {
+			ports = append(ports, corev1.ContainerPort{
+				Name:          "ssh",
+				ContainerPort: sshPort,
+				Protocol:      corev1.ProtocolTCP,
+			})
+		}
+		if startupProbe == nil {
+			startupProbe = sshdStartupProbe(spec.SSH)
+		}
+		mainSecCtx = sshdSecurityContext(spec, opts, rdmaOn)
+	}
+
 	container := corev1.Container{
 		Name:                     NodeContainerName,
 		Image:                    rr.image,
@@ -151,13 +177,13 @@ func rolePodSpec(
 		Args:                     args,
 		Env:                      env,
 		EnvFrom:                  rr.envFrom,
-		Ports:                    renderContainerPorts(rr.ports),
+		Ports:                    ports,
 		Resources:                resReqs,
 		VolumeMounts:             mounts,
-		StartupProbe:             buildStartupProbe(rr.readyCheck),
+		StartupProbe:             startupProbe,
 		ReadinessProbe:           readinessProbe,
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-		SecurityContext:          workerSecurityContext(opts, rdmaOn),
+		SecurityContext:          mainSecCtx,
 	}
 	if rr.workingDir != "" {
 		container.WorkingDir = rr.workingDir
@@ -177,7 +203,7 @@ func rolePodSpec(
 		initContainers = append(initContainers, *boot)
 	}
 	initContainers = append(initContainers, renderInitContainers(spec, rr.name, rr.isLeader, rr.workingDir, mounts, baseEnv, opts)...)
-	if sshd := renderSSHDSidecar(spec, rr, mounts, baseEnv, opts); sshd != nil {
+	if sshd := renderSSHDSidecar(spec, rr, mounts, env, opts); sshd != nil {
 		initContainers = append(initContainers, *sshd)
 	}
 	initContainers = append(initContainers, renderSidecars(spec, rr.name, rr.isLeader, rr.workingDir, mounts, baseEnv, opts)...)
@@ -241,12 +267,15 @@ func rolePodSpec(
 func buildMainContainerExec(
 	spec *trainingv1alpha1.TrainTaskSpec,
 	rr resolvedRole,
-	debugHoldActive, needsDynamicNproc bool,
+	debugHoldActive, needsDynamicNproc, inContainerSSHD bool,
 ) ([]string, []string, *corev1.Probe) {
 	if rr.script != "" {
 		script := rr.script
 		if needsDynamicNproc {
 			script = dynamicPETNprocScriptPreamble() + script
+		}
+		if inContainerSSHD {
+			script = inContainerSSHDPreamble() + script
 		}
 		if debugHoldActive {
 			return debugRetainScriptCommand(script, spec.Debug.RetainOnFailureSeconds), nil, debugHoldReadinessProbe()
@@ -541,7 +570,7 @@ func workerSecurityContext(opts Options, rdmaOn bool) *corev1.SecurityContext {
 		secCtx.AllowPrivilegeEscalation = new(false)
 		caps := &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}
 		if rdmaOn && !opts.DisallowRDMAIPCLock {
-			caps.Add = []corev1.Capability{"IPC_LOCK"}
+			caps.Add = []corev1.Capability{capIPCLock}
 		}
 		secCtx.Capabilities = caps
 	}
