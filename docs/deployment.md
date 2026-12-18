@@ -54,7 +54,8 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `controller.defaultEnvByResource` | `{"nvidia.com/gpu":{"TORCH_NCCL_ASYNC_ERROR_HANDLING":"1"}}` | 按资源名注入默认环境变量（可由用户 `env` 覆盖；当 `resources` 留空交由外部 Webhook 展开时，`script` 角色会在启动期按实际可见加速器动态回退注入） |
 | `controller.defaultWorkerCPU` / `defaultWorkerMemory` | `"4"` / `"16Gi"` | 未显式填写 CPU/内存时的保底值；设为空字符串 `""` 时禁用自动填充（供外部 Mutating Webhook 注入） |
 | `controller.defaultSchedulerName` | `""` | 默认自定义调度器名（如 `volcano`、`yunikorn`） |
-| `controller.bootstrapImage` / `sshdImage` | `""` / `""` | `spec.hostfile` 的 `training-bootstrap` 与 `spec.ssh` 的 `training-sshd` 镜像（留空默认复用对应角色主容器镜像） |
+| `controller.runtimeImage` / `autoSSHSecret` | `""`(默认同 operator 镜像) / `true` | 内置纯 Go `/training-runtime` 辅助镜像（免业务镜像预装 `ssh`/`sshd`，设为 `"none"` 关闭）与 `spec.ssh.secretName` 留空时自动盲写创建不可变 Ed25519 Secret 开关（配套 `rbac.autoSSHSecret`） |
+| `controller.bootstrapImage` / `sshdImage` | `""` / `""` | 传统 Shell 模式 `training-bootstrap` 与自定义 OpenSSH `training-sshd` 原生 Sidecar 覆盖镜像（留空默认走内置纯 Go 运行时） |
 | `controller.sharedMemoryRatio` / `defaultSharedMemorySize` | `0.5` / `""` | `/dev/shm` 占内存上限比例；当角色未显式声明内存且 `defaultWorkerMemory=""`（如对接外部 Webhook）时，若设置了 `defaultSharedMemorySize`（`values-workspace.yaml` 默认 `"8Gi"`）则填充正值 `sizeLimit` 以满足严格准入策略 |
 | `controller.workerServiceAccount` / `allowCustomServiceAccount` | `""` / `false` | worker Pod ServiceAccount 与任务级自定义开关 |
 | `controller.defaultQueueName` / `enforceDefaultQueue` | `""` / `false` | 全局默认 LocalQueue 及是否禁止 `queue-name=none` 跳过 |
@@ -74,10 +75,10 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 
 ## 安全与权限边界
 
-- **极简最小权限面**：Operator **不拥有任何 `secrets`、`configmaps`、`pods/log`、`networking.k8s.io`、`workspace.scclabs.dev`、`modelhub.scclabs.dev`、`nodehealth.scclabs.dev` 或 `finalizers` 权限**；对 `traintasks` 仅 `get;list;watch;delete`（状态走 `traintasks/status`），对 `jobsets` 仅 `get;list;watch;create;delete`，对 `services` 仅 `get;list;watch;create;patch;delete`，对 `events` 仅按需指数退避查询 `JobCreationFailed`/`FailedCreate` 告警并发送 `SuspectedNodeFault` 事件；`metrics-auth-rbac` 仅在 `metrics.secure=true` 时渲染。
+- **极简最小权限面**：Operator **永不拥有 `secrets` 的 `get`/`list`/`watch`/`update`/`patch`/`delete` 权限**（仅在 `rbac.autoSSHSecret=true` 时授予盲写 `create` 用于创建带 `OwnerReference` 的一次性不可变 SSH Secret，可设 `rbac.autoSSHSecret=false` 与 `controller.autoSSHSecret=false` 完全关闭），且**不拥有任何 `configmaps`、`pods/log`、`networking.k8s.io`、`workspace.scclabs.dev`、`modelhub.scclabs.dev`、`nodehealth.scclabs.dev` 或 `finalizers` 权限**；对 `traintasks` 仅 `get;list;watch;delete`（状态走 `traintasks/status`），对 `jobsets` 仅 `get;list;watch;create;delete`，对 `services` 仅 `get;list;watch;create;patch;delete`，对 `events` 仅按需指数退避查询 `JobCreationFailed`/`FailedCreate` 告警并发送 `SuspectedNodeFault` 事件；`metrics-auth-rbac` 仅在 `metrics.secure=true` 时渲染。
 - **Webhook 强一致与纵深防御**：生产环境启用 `webhook.failurePolicy: Fail`（TLS 1.2+，`/readyz` 探针校验 Webhook 就绪，拦截全命名空间 `TrainTask`）；未启用 Webhook 时，CRD CEL 与控制器入口复用 `pkg/validation` 兜底纵深防御。
-- **凭据隔离**：`envFrom`、`spec.volumes[].secret` 与 `spec.ssh.secretName`（自动 `0400` 只读）均由 kubelet 在节点侧直接挂载，控制器永不读取任何 Secret 明文。`training-bootstrap` initContainer 仅挂载 `training-runtime` 与 `training-ssh-key` 两个系统卷，无法访问业务数据卷或凭据卷。
-- **Worker 与 SSH 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]` 与 `seccompProfile: RuntimeDefault`；`training-sshd` 始终 `Drop: ["ALL"]`（仅在 UID 0 模式下按需保留最小 privsep 能力 `SYS_CHROOT`/`SETUID`/`SETGID`/`DAC_OVERRIDE`）并收紧 `AcceptEnv` 白名单。在强制 PSA `baseline` 的集群中，叠加 `values-workspace.yaml` 或设置 `--set controller.allowRDMAIPCLock=false --set controller.allowHostNetwork=false`。
+- **凭据隔离**：`envFrom`、`spec.volumes[].secret` 与 `spec.ssh` 密钥卷均由 kubelet 在节点侧直接只读挂载，控制器永不读取任何 Secret 明文。`training-bootstrap` initContainer 仅挂载 `training-runtime` 与 `training-ssh-key` 两个系统卷，无法访问业务数据卷或凭据卷。
+- **Worker 与 SSH 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]` 与 `seccompProfile: RuntimeDefault`；内置纯 Go `sshd` 始终 `Drop: ["ALL"]` 且**无需任何附加 Linux Capabilities**（原生兼容 `runAsNonRoot` 与 PSA `restricted`）并收紧 `AcceptEnv` 白名单；仅传统 OpenSSH 模式在 UID 0 下按需保留最小 privsep 能力。在强制 PSA `baseline` 的集群中，叠加 `values-workspace.yaml` 或设置 `--set controller.allowRDMAIPCLock=false --set controller.allowHostNetwork=false`。
 
 ## 与外部节点健康系统的零耦合联动
 

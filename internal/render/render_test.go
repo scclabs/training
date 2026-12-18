@@ -59,6 +59,10 @@ const (
 	testTrainImage              = "example/train:v1"
 	testTorchNCCLEnv            = "TORCH_NCCL_ASYNC_ERROR_HANDLING"
 	testShellPathEnv            = "PATH=/usr/bin:/bin"
+	testBusyboxImage            = "busybox:1.36"
+	testServeArg                = "--serve"
+	testSleepInfinity           = "sleep infinity"
+	testRoleArgvWorker          = "argv-worker"
 )
 
 func resList(pairs ...string) corev1.ResourceList {
@@ -127,7 +131,7 @@ func TestNativeCommandArgsNonLoginScriptAndGuaranteedQoS(t *testing.T) {
 			Checkpoint: &trainingv1alpha1.CheckpointSpec{Dir: "s3://bucket/ckpt"},
 			InitContainers: []trainingv1alpha1.InitContainerSpec{{
 				Name:      "prep",
-				Image:     "busybox:1.36",
+				Image:     testBusyboxImage,
 				Command:   []string{"echo", "prep"},
 				Resources: resList("cpu", "2", "memory", "4Gi"),
 				Roles:     []string{testRoleActor},
@@ -161,7 +165,7 @@ func TestNativeCommandArgsNonLoginScriptAndGuaranteedQoS(t *testing.T) {
 					Name:      "entrypoint-only",
 					Replicas:  1,
 					Resources: resList("cpu", "2", "memory", "8Gi"),
-					Args:      []string{"--serve"},
+					Args:      []string{testServeArg},
 				},
 			},
 		},
@@ -637,7 +641,7 @@ func TestSSHServerInContainerAndSecurityContext(t *testing.T) {
 				{
 					Name:     testRoleWorker,
 					Replicas: 2,
-					Script:   "sleep infinity",
+					Script:   testSleepInfinity,
 				},
 				{
 					Name:            testRoleLauncher,
@@ -759,7 +763,7 @@ func TestHardeningRenderRegressions(t *testing.T) {
 			Roles: []trainingv1alpha1.RoleSpec{{
 				Name:     testRoleWorker,
 				Replicas: 2,
-				Script:   "sleep infinity",
+				Script:   testSleepInfinity,
 				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: "ssh", ContainerPort: 2200}},
 			}},
 		},
@@ -793,5 +797,151 @@ func TestHardeningRenderRegressions(t *testing.T) {
 	}
 	if portNames["ssh"] != 1 || portNames["training-ssh"] != 1 {
 		t.Fatalf("expected deduplicated port names ssh + training-ssh, got %+v", mainPorts)
+	}
+}
+
+func TestBuiltinRuntimeSSHAndAutoSecretRender(t *testing.T) {
+	tk := &trainingv1alpha1.TrainTask{
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: testBusyboxImage,
+			RunID: 1,
+			Hostfile: &trainingv1alpha1.HostfileSpec{
+				Format: trainingv1alpha1.HostfileFormatOpenMPI,
+				Roles:  []string{testRoleWorker},
+			},
+			SSH: &trainingv1alpha1.SSHSpec{
+				// SecretName omitted -> auto-generated per-task Secret name.
+				ServerRoles: []string{testRoleWorker, testRoleArgvWorker, "entrypoint-worker"},
+				ClientRoles: []string{testRoleLauncher},
+			},
+			Roles: []trainingv1alpha1.RoleSpec{
+				{
+					Name:     testRoleWorker,
+					Replicas: 2,
+					Script:   testSleepInfinity,
+				},
+				{
+					Name:     testRoleArgvWorker,
+					Replicas: 1,
+					Command:  []string{"/bin/sleep"},
+					Args:     []string{"300"},
+				},
+				{
+					Name:     "entrypoint-worker",
+					Replicas: 1,
+					Args:     []string{testServeArg},
+				},
+				{
+					Name:            testRoleLauncher,
+					Replicas:        1,
+					RendezvousScope: trainingv1alpha1.RendezvousScopeNone,
+					Script:          "ssh worker-0 hostname",
+				},
+			},
+		},
+	}
+	tk.Name = "builtin-ssh-job"
+	tk.Namespace = "ml"
+	tk.UID = "12345678-90ab-cdef-1234-567890abcdef"
+
+	opts := Options{RuntimeImage: "ghcr.io/scclabs/training:v0.10.0"}
+	js := JobSet(tk, Round{RunID: 1, Round: 1}, opts)
+
+	wantSecret := naming.AutoSSHSecretName(tk.Name, string(tk.UID))
+	if got := EffectiveSSHSecretName(tk); got != wantSecret {
+		t.Fatalf("EffectiveSSHSecretName = %q, want %q", got, wantSecret)
+	}
+
+	scriptPod := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	argvPod := js.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec
+	entryPod := js.Spec.ReplicatedJobs[2].Template.Spec.Template.Spec
+	launcherPod := js.Spec.ReplicatedJobs[3].Template.Spec.Template.Spec
+
+	assertBuiltinSSHSecretAndBootstrap(t, scriptPod, wantSecret, opts.RuntimeImage)
+	assertBuiltinInContainerSSHD(t, "script-worker", scriptPod)
+	assertBuiltinInContainerSSHD(t, testRoleArgvWorker, argvPod)
+	if !slices.Equal(argvPod.Containers[0].Args, []string{"300"}) {
+		t.Fatalf("argv-worker lost original args: %v", argvPod.Containers[0].Args)
+	}
+	assertBuiltinSSHDSidecarFallback(t, entryPod, opts.RuntimeImage)
+	assertBuiltinSSHClientLauncher(t, launcherPod)
+}
+
+func assertBuiltinSSHSecretAndBootstrap(t *testing.T, pod corev1.PodSpec, wantSecret, runtimeImg string) {
+	t.Helper()
+	var foundSSHVol bool
+	for _, v := range pod.Volumes {
+		if v.Name == naming.SSHKeyVolumeName && v.Secret != nil {
+			foundSSHVol = true
+			if v.Secret.SecretName != wantSecret {
+				t.Fatalf("SSH SecretName = %q, want %q", v.Secret.SecretName, wantSecret)
+			}
+			if v.Secret.DefaultMode == nil || *v.Secret.DefaultMode != 0o444 {
+				t.Fatalf("built-in SSH Secret DefaultMode = %v, want 0444", v.Secret.DefaultMode)
+			}
+		}
+	}
+	if !foundSSHVol {
+		t.Fatal("missing training-ssh-key volume on worker pod")
+	}
+	if len(pod.InitContainers) != 1 || pod.InitContainers[0].Name != naming.ReservedContainerBootstrap {
+		t.Fatalf("expected only training-bootstrap on script worker, got %+v", pod.InitContainers)
+	}
+	boot := pod.InitContainers[0]
+	if boot.Image != runtimeImg || !slices.Equal(boot.Command, []string{"/training-runtime", "bootstrap"}) {
+		t.Fatalf("unexpected builtin bootstrap container: image=%q cmd=%v", boot.Image, boot.Command)
+	}
+	if !strings.Contains(envMap(boot.Env)["TRAINING_BOOTSTRAP_CONFIG"].Value, `"installBinary":true`) {
+		t.Fatalf("expected installBinary=true in bootstrap config: %+v", boot.Env)
+	}
+}
+
+func assertBuiltinInContainerSSHD(t *testing.T, name string, pod corev1.PodSpec) {
+	t.Helper()
+	c := pod.Containers[0]
+	if len(c.Command) < 4 || c.Command[0] != "/var/run/training/bin/training-runtime" || c.Command[1] != "run-with-sshd" {
+		t.Fatalf("%s expected run-with-sshd wrapper, got cmd=%v", name, c.Command)
+	}
+	if c.StartupProbe == nil || c.StartupProbe.TCPSocket == nil || c.StartupProbe.TCPSocket.Port.IntVal != 2222 {
+		t.Fatalf("%s missing TCP 2222 startupProbe", name)
+	}
+	if c.SecurityContext == nil || c.SecurityContext.Capabilities == nil ||
+		!slices.Contains(c.SecurityContext.Capabilities.Drop, corev1.Capability("ALL")) ||
+		len(c.SecurityContext.Capabilities.Add) != 0 {
+		t.Fatalf("%s pure-Go sshd must drop ALL caps with zero privsep caps, got %+v", name, c.SecurityContext)
+	}
+}
+
+func assertBuiltinSSHDSidecarFallback(t *testing.T, pod corev1.PodSpec, runtimeImg string) {
+	t.Helper()
+	var entrySSHD *corev1.Container
+	for i := range pod.InitContainers {
+		if pod.InitContainers[i].Name == naming.ReservedContainerSSHD {
+			entrySSHD = &pod.InitContainers[i]
+		}
+	}
+	if entrySSHD == nil || entrySSHD.Image != runtimeImg ||
+		len(entrySSHD.Command) < 2 || entrySSHD.Command[0] != "/training-runtime" || entrySSHD.Command[1] != "sshd" {
+		t.Fatalf("entrypoint-worker expected pure-Go training-sshd sidecar, got %+v", entrySSHD)
+	}
+	if len(entrySSHD.SecurityContext.Capabilities.Add) != 0 {
+		t.Fatalf("pure-Go training-sshd sidecar must require zero Linux capabilities, got %+v", entrySSHD.SecurityContext)
+	}
+}
+
+func assertBuiltinSSHClientLauncher(t *testing.T, launcherPod corev1.PodSpec) {
+	t.Helper()
+	lEnv := envMap(launcherPod.Containers[0].Env)
+	for _, k := range []string{
+		"OMPI_MCA_plm_rsh_agent", "PRTE_MCA_plm_ssh_agent",
+		"HYDRA_LAUNCHER_EXEC", "I_MPI_HYDRA_BOOTSTRAP_EXEC",
+	} {
+		if lEnv[k].Value != "/var/run/training/bin/ssh" {
+			t.Fatalf("launcher env %s = %q, want /var/run/training/bin/ssh", k, lEnv[k].Value)
+		}
+	}
+	if len(launcherPod.Containers[0].Command) < 4 ||
+		!strings.Contains(launcherPod.Containers[0].Command[3], `export PATH="/var/run/training/bin${PATH:+:$PATH}"`) {
+		t.Fatalf("launcher script missing runtime bin PATH prepend: %v", launcherPod.Containers[0].Command)
 	}
 }

@@ -17,8 +17,10 @@ limitations under the License.
 package render
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -26,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/runtimehelper"
 	"github.com/scclabs/training/pkg/naming"
 )
 
@@ -41,31 +44,81 @@ const (
 )
 
 var (
-	runtimeEmptyDirLimit = resource.MustParse("16Mi")
+	runtimeEmptyDirLimit = resource.MustParse("32Mi")
 	systemContainerCPU   = resource.MustParse("100m")
 	systemContainerMem   = resource.MustParse("128Mi")
 )
+
+// EffectiveSSHSecretName returns spec.ssh.secretName if set, or the deterministic
+// auto-generated per-task Secret name when secretName is omitted.
+func EffectiveSSHSecretName(task *trainingv1alpha1.TrainTask) string {
+	if task == nil || task.Spec.SSH == nil {
+		return ""
+	}
+	if task.Spec.SSH.SecretName != "" {
+		return task.Spec.SSH.SecretName
+	}
+	return naming.AutoSSHSecretName(task.Name, string(task.UID))
+}
 
 func effectiveSSHPort(ssh *trainingv1alpha1.SSHSpec) int32 {
 	if ssh != nil && ssh.Port >= 1024 {
 		return ssh.Port
 	}
-	return 2222
+	return runtimehelper.DefaultSSHPort
+}
+
+func effectiveSSHPrivateKeyFile(ssh *trainingv1alpha1.SSHSpec) string {
+	if ssh != nil && ssh.PrivateKeyFile != "" {
+		return ssh.PrivateKeyFile
+	}
+	return "id_rsa"
+}
+
+func effectiveSSHAuthorizedKeysFile(ssh *trainingv1alpha1.SSHSpec) string {
+	if ssh != nil && ssh.AuthorizedKeysFile != "" {
+		return ssh.AuthorizedKeysFile
+	}
+	return "authorized_keys"
+}
+
+func usesBuiltinRuntime(opts Options) bool {
+	img := strings.TrimSpace(opts.RuntimeImage)
+	return img != "" && !strings.EqualFold(img, "none") && !strings.EqualFold(img, "disabled")
+}
+
+func usesBuiltinSSH(spec *trainingv1alpha1.TrainTaskSpec, opts Options) bool {
+	return spec.SSH != nil && usesBuiltinRuntime(opts) && spec.SSH.Image == "" && opts.SSHDImage == ""
+}
+
+func usesBuiltinBootstrap(spec *trainingv1alpha1.TrainTaskSpec, opts Options) bool {
+	return usesBuiltinSSH(spec, opts) || (usesBuiltinRuntime(opts) && opts.BootstrapImage == "")
 }
 
 func isSSHServerRole(spec *trainingv1alpha1.TrainTaskSpec, roleName string) bool {
 	return spec.SSH != nil && slices.Contains(spec.SSH.ServerRoles, roleName)
 }
 
-// usesInContainerSSHD reports whether an SSH server role should start sshd inside
-// the main worker container rather than in a separate training-sshd sidecar.
-// Running sshd in the main container ensures SSH-spawned workloads (such as mpirun
-// or pdsh workers) inherit the worker's allocated GPUs, CPU/memory cgroup, /dev/shm,
-// and RDMA devices without double-charging resources or leaking host GPUs.
-// Roles using pure argv command/args or an explicit sshd image keep the native sidecar.
-func usesInContainerSSHD(spec *trainingv1alpha1.TrainTaskSpec, rr resolvedRole, opts Options) bool {
-	return isSSHServerRole(spec, rr.name) && rr.script != "" &&
+// usesBuiltinInContainerSSHD reports whether an SSH server role should wrap its
+// main container entrypoint with the injected pure-Go training-runtime sshd.
+// Running sshd in-process inside the main container gives SSH-spawned workloads
+// full access to GPUs, RDMA, /dev/shm, and cgroup resources without needing
+// OpenSSH or Linux privsep capabilities in user images.
+func usesBuiltinInContainerSSHD(spec *trainingv1alpha1.TrainTaskSpec, rr resolvedRole, opts Options) bool {
+	return isSSHServerRole(spec, rr.name) && usesBuiltinSSH(spec, opts) &&
+		(rr.script != "" || len(rr.command) > 0)
+}
+
+// usesLegacyInContainerSSHD reports whether a script-based SSH server role
+// should launch image-provided /usr/sbin/sshd inside the main container when
+// built-in runtime injection is disabled.
+func usesLegacyInContainerSSHD(spec *trainingv1alpha1.TrainTaskSpec, rr resolvedRole, opts Options) bool {
+	return !usesBuiltinSSH(spec, opts) && isSSHServerRole(spec, rr.name) && rr.script != "" &&
 		spec.SSH.Image == "" && opts.SSHDImage == ""
+}
+
+func usesInContainerSSHD(spec *trainingv1alpha1.TrainTaskSpec, rr resolvedRole, opts Options) bool {
+	return usesBuiltinInContainerSSHD(spec, rr, opts) || usesLegacyInContainerSSHD(spec, rr, opts)
 }
 
 func isSSHClientRole(spec *trainingv1alpha1.TrainTaskSpec, roleName string) bool {
@@ -83,11 +136,13 @@ func needsRuntimeDiscovery(spec *trainingv1alpha1.TrainTaskSpec, roleName string
 }
 
 func appendDiscoveryVolumes(
-	spec *trainingv1alpha1.TrainTaskSpec,
+	task *trainingv1alpha1.TrainTask,
 	roleName string,
 	volumes []corev1.Volume,
 	mounts []corev1.VolumeMount,
+	opts Options,
 ) ([]corev1.Volume, []corev1.VolumeMount, []corev1.VolumeMount) {
+	spec := &task.Spec
 	if !needsRuntimeDiscovery(spec, roleName) {
 		return volumes, mounts, nil
 	}
@@ -107,11 +162,17 @@ func appendDiscoveryVolumes(
 	bootstrapMounts[0] = runtimeMount
 
 	if isSSHServerRole(spec, roleName) || isSSHClientRole(spec, roleName) {
+		// Built-in pure-Go SSH tolerates 0444 read-only Secret mounts so non-root
+		// containers can read root:root kubelet Secret files without fsGroup;
+		// legacy OpenSSH clients require strict 0400 permissions on private keys.
 		mode := int32(0o400)
+		if usesBuiltinSSH(spec, opts) {
+			mode = 0o444
+		}
 		volumes = append(volumes, corev1.Volume{
 			Name: naming.SSHKeyVolumeName,
 			Secret: &corev1.SecretVolumeSource{
-				SecretName:  spec.SSH.SecretName,
+				SecretName:  EffectiveSSHSecretName(task),
 				DefaultMode: &mode,
 			},
 		})
@@ -126,7 +187,7 @@ func appendDiscoveryVolumes(
 	return volumes, mounts, bootstrapMounts
 }
 
-func discoveryEnv(spec *trainingv1alpha1.TrainTaskSpec, roleName string) []corev1.EnvVar {
+func discoveryEnv(spec *trainingv1alpha1.TrainTaskSpec, roleName string, opts Options) []corev1.EnvVar {
 	var env []corev1.EnvVar
 	if spec.Hostfile != nil {
 		env = append(env,
@@ -141,6 +202,17 @@ func discoveryEnv(spec *trainingv1alpha1.TrainTaskSpec, roleName string) []corev
 			corev1.EnvVar{Name: "OMPI_MCA_orte_keep_fqdn_hostnames", Value: "1"},
 			corev1.EnvVar{Name: "PDSH_SSH_ARGS_APPEND", Value: "-F " + runtimeSSHConfigPath},
 		)
+		if usesBuiltinSSH(spec, opts) {
+			env = append(env,
+				corev1.EnvVar{Name: "OMPI_MCA_plm_rsh_agent", Value: runtimehelper.SSHClientBinaryPath},
+				corev1.EnvVar{Name: "PRTE_MCA_plm_ssh_agent", Value: runtimehelper.SSHClientBinaryPath},
+				corev1.EnvVar{Name: "HYDRA_LAUNCHER", Value: sshPortName},
+				corev1.EnvVar{Name: "HYDRA_LAUNCHER_EXEC", Value: runtimehelper.SSHClientBinaryPath},
+				corev1.EnvVar{Name: "I_MPI_HYDRA_BOOTSTRAP", Value: sshPortName},
+				corev1.EnvVar{Name: "I_MPI_HYDRA_BOOTSTRAP_EXEC", Value: runtimehelper.SSHClientBinaryPath},
+				corev1.EnvVar{Name: "PDSH_RCMD_TYPE", Value: sshPortName},
+			)
+		}
 	}
 	return env
 }
@@ -171,6 +243,15 @@ func renderBootstrapInitContainer(
 		return nil
 	}
 
+	res := corev1.ResourceList{
+		corev1.ResourceCPU:    systemContainerCPU.DeepCopy(),
+		corev1.ResourceMemory: systemContainerMem.DeepCopy(),
+	}
+
+	if usesBuiltinBootstrap(spec, opts) {
+		return renderBuiltinBootstrapInitContainer(task, roundName, rr, allRoles, mounts, res, opts)
+	}
+
 	var b strings.Builder
 	b.WriteString("set -eu\n")
 	b.WriteString("mkdir -p " + naming.PlatformRuntimePath + "\n")
@@ -189,16 +270,87 @@ func renderBootstrapInitContainer(
 	if img == "" {
 		img = rr.image
 	}
-	res := corev1.ResourceList{
-		corev1.ResourceCPU:    systemContainerCPU.DeepCopy(),
-		corev1.ResourceMemory: systemContainerMem.DeepCopy(),
-	}
 	return &corev1.Container{
 		Name:            naming.ReservedContainerBootstrap,
 		Image:           img,
 		ImagePullPolicy: spec.ImagePullPolicy,
 		Command:         []string{posixShell, "-c", b.String()},
 		VolumeMounts:    mounts,
+		Resources: corev1.ResourceRequirements{
+			Requests: res,
+			Limits:   res.DeepCopy(),
+		},
+		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+		SecurityContext:          workerSecurityContext(opts, false),
+	}
+}
+
+func renderBuiltinBootstrapInitContainer(
+	task *trainingv1alpha1.TrainTask,
+	roundName string,
+	rr resolvedRole,
+	allRoles []resolvedRole,
+	mounts []corev1.VolumeMount,
+	res corev1.ResourceList,
+	opts Options,
+) *corev1.Container {
+	spec := &task.Spec
+	cfg := runtimehelper.BootstrapConfig{
+		RuntimeDir:    naming.PlatformRuntimePath,
+		BinDir:        runtimehelper.RuntimeBinDir,
+		InstallBinary: usesBuiltinSSH(spec, opts),
+	}
+	if spec.Hostfile != nil {
+		format := string(spec.Hostfile.Format)
+		if format == "" {
+			format = string(trainingv1alpha1.HostfileFormatOpenMPI)
+		}
+		roles := make([]runtimehelper.HostfileRole, 0, len(allRoles))
+		for _, r := range allRoles {
+			if len(spec.Hostfile.Roles) == 0 || slices.Contains(spec.Hostfile.Roles, r.name) {
+				roles = append(roles, runtimehelper.HostfileRole{
+					Name:     r.name,
+					Replicas: r.replicas,
+					Slots:    resolveRoleSlots(r, opts),
+				})
+			}
+		}
+		cfg.Hostfile = &runtimehelper.HostfileBootstrap{
+			JobSet: roundName,
+			Format: format,
+			Roles:  roles,
+		}
+	}
+	if isSSHClientRole(spec, rr.name) {
+		cfg.SSHClient = &runtimehelper.SSHClientBootstrap{
+			Port:           effectiveSSHPort(spec.SSH),
+			PrivateKeyPath: runtimeSSHKeysDir + "/" + effectiveSSHPrivateKeyFile(spec.SSH),
+			ConfigPath:     runtimeSSHConfigPath,
+		}
+	}
+	if isSSHServerRole(spec, rr.name) {
+		srvCfg := &runtimehelper.SSHServerBootstrap{
+			Port:               effectiveSSHPort(spec.SSH),
+			AuthorizedKeysPath: runtimeSSHKeysDir + "/" + effectiveSSHAuthorizedKeysFile(spec.SSH),
+			ConfigPath:         runtimeSSHDConfigPath,
+		}
+		if spec.SSH.HostKeyFile != "" {
+			srvCfg.HostKeyPath = runtimeSSHKeysDir + "/" + spec.SSH.HostKeyFile
+		}
+		cfg.SSHServer = srvCfg
+	}
+	cfgJSON, _ := json.Marshal(cfg)
+
+	return &corev1.Container{
+		Name:            naming.ReservedContainerBootstrap,
+		Image:           strings.TrimSpace(opts.RuntimeImage),
+		ImagePullPolicy: spec.ImagePullPolicy,
+		Command:         []string{runtimehelper.ContainerBinaryPath, "bootstrap"},
+		Env: []corev1.EnvVar{{
+			Name:  runtimehelper.BootstrapConfigEnv,
+			Value: string(cfgJSON),
+		}},
+		VolumeMounts: mounts,
 		Resources: corev1.ResourceRequirements{
 			Requests: res,
 			Limits:   res.DeepCopy(),
@@ -265,10 +417,7 @@ func writeHostfileBootstrap(
 
 func writeSSHClientBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) {
 	port := effectiveSSHPort(ssh)
-	privKey := ssh.PrivateKeyFile
-	if privKey == "" {
-		privKey = "id_rsa"
-	}
+	privKey := effectiveSSHPrivateKeyFile(ssh)
 	b.WriteString("mkdir -p " + runtimeSSHDir + "\n")
 	fmt.Fprintf(b, "cat > %s <<'EOF'\n", runtimeSSHConfigPath)
 	b.WriteString("Host *\n")
@@ -283,10 +432,7 @@ func writeSSHClientBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) 
 
 func writeSSHServerBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) {
 	port := effectiveSSHPort(ssh)
-	authKeys := ssh.AuthorizedKeysFile
-	if authKeys == "" {
-		authKeys = "authorized_keys"
-	}
+	authKeys := effectiveSSHAuthorizedKeysFile(ssh)
 	b.WriteString("mkdir -p " + runtimeSSHDir + "\n")
 	hostKeyPath := runtimeSSHDir + "/ssh_host_ed25519_key"
 	if ssh.HostKeyFile != "" {
@@ -306,7 +452,7 @@ func writeSSHServerBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) 
 	b.WriteString("KbdInteractiveAuthentication no\n")
 	b.WriteString("PubkeyAuthentication yes\n")
 	b.WriteString("PermitRootLogin prohibit-password\n")
-	b.WriteString("AcceptEnv OMPI_* PMIX_* NCCL_* RCCL_* HCCL_* CUDA_* NVIDIA_* ROCR_* ASCEND_* PET_* MASTER_* ROLE_* TASK_* RUN_* RESTART_COUNT CHECKPOINT_DIR TRAINING_* PATH LD_LIBRARY_PATH\n")
+	b.WriteString("AcceptEnv " + runtimehelper.AcceptEnvSpec + "\n")
 	b.WriteString("Subsystem sftp internal-sftp\n")
 	b.WriteString("LogLevel ERROR\n")
 	b.WriteString("EOF\n")
@@ -334,7 +480,7 @@ func podRunsNonRoot(sc *trainingv1alpha1.PodSecurityContextSpec) bool {
 	return sc.RunAsUser != nil && *sc.RunAsUser > 0
 }
 
-// sshdSecurityContext keeps SSH server containers non-privileged with
+// sshdSecurityContext keeps legacy OpenSSH server containers non-privileged with
 // allowPrivilegeEscalation=false and always drops ALL Linux capabilities.
 // When the pod explicitly runs as non-root (PSA restricted), OpenSSH skips
 // privilege separation and no capabilities are added. When running as UID 0
@@ -356,6 +502,27 @@ func sshdSecurityContext(spec *trainingv1alpha1.TrainTaskSpec, opts Options, rdm
 		secCtx.Capabilities = caps
 	}
 	return secCtx
+}
+
+func builtinRuntimePathPreamble() string {
+	return `export PATH="` + runtimehelper.RuntimeBinDir + `${PATH:+:$PATH}"` + "\n"
+}
+
+func wrapWithBuiltinSSHD(ssh *trainingv1alpha1.SSHSpec, command, args []string) ([]string, []string) {
+	prefix := make([]string, 0, 10+len(command))
+	prefix = append(prefix,
+		runtimehelper.RuntimeBinaryPath,
+		"run-with-sshd",
+		"--port", strconv.Itoa(int(effectiveSSHPort(ssh))),
+		"--authorized-keys", runtimeSSHKeysDir+"/"+effectiveSSHAuthorizedKeysFile(ssh),
+		"--bin-dir", runtimehelper.RuntimeBinDir,
+	)
+	if ssh != nil && ssh.HostKeyFile != "" {
+		prefix = append(prefix, "--host-key", runtimeSSHKeysDir+"/"+ssh.HostKeyFile)
+	}
+	prefix = append(prefix, "--")
+	prefix = append(prefix, command...)
+	return prefix, args
 }
 
 func inContainerSSHDPreamble() string {
@@ -392,13 +559,6 @@ func renderSSHDSidecar(
 		return nil
 	}
 	port := effectiveSSHPort(spec.SSH)
-	img := spec.SSH.Image
-	if img == "" {
-		img = opts.SSHDImage
-	}
-	if img == "" {
-		img = rr.image
-	}
 	always := corev1.ContainerRestartPolicyAlways
 	res := corev1.ResourceList{
 		corev1.ResourceCPU:    systemContainerCPU.DeepCopy(),
@@ -409,11 +569,40 @@ func renderSSHDSidecar(
 	if !slices.ContainsFunc(sidecarEnv, func(e corev1.EnvVar) bool { return e.Name == "NVIDIA_VISIBLE_DEVICES" }) {
 		sidecarEnv = append(sidecarEnv, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"})
 	}
+
+	var img string
+	var cmd []string
+	var secCtx *corev1.SecurityContext
+	if usesBuiltinSSH(spec, opts) {
+		img = strings.TrimSpace(opts.RuntimeImage)
+		cmd = []string{
+			runtimehelper.ContainerBinaryPath,
+			"sshd",
+			"--port", strconv.Itoa(int(port)),
+			"--authorized-keys", runtimeSSHKeysDir + "/" + effectiveSSHAuthorizedKeysFile(spec.SSH),
+			"--bin-dir", runtimehelper.RuntimeBinDir,
+		}
+		if spec.SSH.HostKeyFile != "" {
+			cmd = append(cmd, "--host-key", runtimeSSHKeysDir+"/"+spec.SSH.HostKeyFile)
+		}
+		secCtx = workerSecurityContext(opts, false)
+	} else {
+		img = spec.SSH.Image
+		if img == "" {
+			img = opts.SSHDImage
+		}
+		if img == "" {
+			img = rr.image
+		}
+		cmd = []string{"/usr/sbin/sshd", "-D", "-e", "-f", runtimeSSHDConfigPath}
+		secCtx = sshdSecurityContext(spec, opts, false)
+	}
+
 	c := &corev1.Container{
 		Name:            naming.ReservedContainerSSHD,
 		Image:           img,
 		ImagePullPolicy: spec.ImagePullPolicy,
-		Command:         []string{"/usr/sbin/sshd", "-D", "-e", "-f", runtimeSSHDConfigPath},
+		Command:         cmd,
 		RestartPolicy:   &always,
 		Env:             sidecarEnv,
 		EnvFrom:         rr.envFrom,
@@ -429,7 +618,7 @@ func renderSSHDSidecar(
 		},
 		StartupProbe:             sshdStartupProbe(spec.SSH),
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-		SecurityContext:          sshdSecurityContext(spec, opts, false),
+		SecurityContext:          secCtx,
 	}
 	if rr.workingDir != "" {
 		c.WorkingDir = rr.workingDir

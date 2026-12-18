@@ -22,6 +22,10 @@ serviceAccount:
 
 rbac:
   create: true
+  # Grant write-only secrets create permission so the controller can auto-generate
+  # immutable per-task Ed25519 Secrets when spec.ssh.secretName is omitted.
+  # Zero read/list/watch/update/patch/delete permissions are granted on secrets.
+  autoSSHSecret: true
 
 # Operator-wide render and controller options, mirroring manager CLI flags.
 controller:
@@ -40,9 +44,14 @@ controller:
   defaultWorkerMemory: "16Gi"
   # Optional default schedulerName (e.g. volcano, yunikorn) applied when spec.schedulerName is unset.
   defaultSchedulerName: ""
-  # Optional image for the system training-bootstrap initContainer (empty reuses role image).
+  # Image carrying /training-runtime for built-in zero-OpenSSH ssh/sshd and pure-Go bootstrap.
+  # Empty defaults to the operator image ({{ include "training.image" . }}); set "none" to disable.
+  runtimeImage: ""
+  # Auto-generate an immutable per-task Ed25519 Secret when spec.ssh.secretName is omitted.
+  autoSSHSecret: true
+  # Optional image for the legacy shell training-bootstrap initContainer (empty uses runtimeImage or role image).
   bootstrapImage: ""
-  # Optional default image for the system training-sshd native sidecar (empty reuses role image).
+  # Optional default image for a custom OpenSSH training-sshd native sidecar (empty uses built-in pure-Go sshd).
   sshdImage: ""
   # Fraction of a worker's memory limit mounted as /dev/shm.
   sharedMemoryRatio: 0.5

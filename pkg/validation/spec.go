@@ -710,17 +710,37 @@ func validateSSH(
 	p *field.Path,
 	ssh *trainingv1alpha1.SSHSpec,
 	definedRoles map[string]bool,
+	opts Options,
 ) field.ErrorList {
 	if ssh == nil {
 		return nil
 	}
 	var errs field.ErrorList
-	if err := naming.ValidateResourceName(ssh.SecretName); err != nil {
-		errs = append(errs, field.Invalid(p.Child("secretName"), ssh.SecretName, err.Error()))
-	} else if len(ssh.SecretName) > 253 {
-		errs = append(errs, field.TooLong(p.Child("secretName"), ssh.SecretName, 253))
-	} else if nameErrs := k8svalidation.IsDNS1123Subdomain(ssh.SecretName); len(nameErrs) > 0 {
-		errs = append(errs, field.Invalid(p.Child("secretName"), ssh.SecretName, strings.Join(nameErrs, "; ")))
+	if ssh.SecretName == "" {
+		if opts.DisableAutoSSHSecret {
+			errs = append(errs, field.Required(p.Child("secretName"),
+				"secretName is required when auto SSH secret generation is disabled"))
+		}
+		if ssh.PrivateKeyFile != "" && ssh.PrivateKeyFile != "id_rsa" && ssh.PrivateKeyFile != "id_ed25519" {
+			errs = append(errs, field.Invalid(p.Child("privateKeyFile"), ssh.PrivateKeyFile,
+				"auto-generated SSH secret only provides id_rsa and id_ed25519"))
+		}
+		if ssh.AuthorizedKeysFile != "" && ssh.AuthorizedKeysFile != "authorized_keys" {
+			errs = append(errs, field.Invalid(p.Child("authorizedKeysFile"), ssh.AuthorizedKeysFile,
+				"auto-generated SSH secret only provides authorized_keys"))
+		}
+		if ssh.HostKeyFile != "" && ssh.HostKeyFile != "ssh_host_ed25519_key" {
+			errs = append(errs, field.Invalid(p.Child("hostKeyFile"), ssh.HostKeyFile,
+				"auto-generated SSH secret only provides ssh_host_ed25519_key"))
+		}
+	} else {
+		if err := naming.ValidateResourceName(ssh.SecretName); err != nil {
+			errs = append(errs, field.Invalid(p.Child("secretName"), ssh.SecretName, err.Error()))
+		} else if len(ssh.SecretName) > 253 {
+			errs = append(errs, field.TooLong(p.Child("secretName"), ssh.SecretName, 253))
+		} else if nameErrs := k8svalidation.IsDNS1123Subdomain(ssh.SecretName); len(nameErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Child("secretName"), ssh.SecretName, strings.Join(nameErrs, "; ")))
+		}
 	}
 	if ssh.Port != 0 && (ssh.Port < 1024 || ssh.Port > 65535) {
 		errs = append(errs, field.Invalid(p.Child("port"), ssh.Port, "must be between 1024 and 65535"))

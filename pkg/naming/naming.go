@@ -60,6 +60,18 @@ func QualifiedName(prefix, suffix string) string {
 	return QualifiedNameWithLimit(prefix, suffix, MaxDNSLabelLen)
 }
 
+// AutoSSHSecretName returns the deterministic DNS-1123 Secret name generated for
+// a TrainTask's ephemeral SSH keypair when spec.ssh.secretName is omitted.
+// Incorporating a hash of taskUID prevents cross-run collisions and pre-squatting.
+func AutoSSHSecretName(taskName, taskUID string) string {
+	seed := taskUID
+	if seed == "" {
+		seed = taskName
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return QualifiedName(taskName, "ssh-"+hex.EncodeToString(sum[:4]))
+}
+
 // QualifiedNameWithLimit joins prefix and suffix with a hyphen while keeping
 // the result within maxLen (capped at MaxDNSLabelLen). When truncation is
 // required, a deterministic 8-hex SHA-256 digest is embedded so distinct inputs

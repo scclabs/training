@@ -754,6 +754,49 @@ func TestRenderedFeaturesPassRealJobSetCRDAndZeroExternalRBAC(t *testing.T) {
 	if err := k8sClient.Create(ctx(t), mpiJS); err != nil {
 		t.Fatalf("MPI JobSet rejected by real JobSet CRD: %v", err)
 	}
+
+	// Zero-OpenSSH auto-Secret SSH task (secretName omitted + built-in RuntimeImage) against real CRDs.
+	autoSSH := &trainingv1alpha1.TrainTask{
+		ObjectMeta: metav1.ObjectMeta{Name: "contract-auto-ssh", Namespace: testNamespace},
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: "busybox:1.36",
+			Hostfile: &trainingv1alpha1.HostfileSpec{
+				Format: trainingv1alpha1.HostfileFormatOpenMPI,
+				Roles:  []string{"worker"},
+			},
+			SSH: &trainingv1alpha1.SSHSpec{
+				ServerRoles: []string{"worker"},
+				ClientRoles: []string{"launcher"},
+			},
+			SuccessPolicy: &trainingv1alpha1.SuccessPolicySpec{
+				Operator:    trainingv1alpha1.SuccessPolicyOperatorAll,
+				TargetRoles: []string{"launcher"},
+			},
+			Roles: []trainingv1alpha1.RoleSpec{
+				{
+					Name:      "worker",
+					Replicas:  2,
+					Command:   []string{"sleep", "infinity"},
+					Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("512Mi")},
+				},
+				{
+					Name:            "launcher",
+					Replicas:        1,
+					Script:          `ssh -n "${WORKER_HOST}" echo ok`,
+					RendezvousScope: trainingv1alpha1.RendezvousScopeNone,
+					DependsOn:       []trainingv1alpha1.RoleDependencySpec{{Role: "worker", Status: trainingv1alpha1.RoleDependencyReady}},
+					Resources:       corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m"), corev1.ResourceMemory: resource.MustParse("256Mi")},
+				},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx(t), autoSSH); err != nil {
+		t.Fatalf("create auto-SSH TrainTask failed: %v", err)
+	}
+	autoSSHJS := render.JobSet(autoSSH, round, render.Options{RuntimeImage: "ghcr.io/scclabs/training:v0.10.0"})
+	if err := k8sClient.Create(ctx(t), autoSSHJS); err != nil {
+		t.Fatalf("auto-SSH JobSet rejected by real JobSet CRD: %v", err)
+	}
 }
 
 // TestHardenedCRDCELRejectsBypassInputs verifies the hardened CEL rules in TrainTask CRD

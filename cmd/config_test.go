@@ -34,6 +34,8 @@ defaultQueueName: team-a
 defaultWorkerCPU: ""
 defaultWorkerMemory: ""
 defaultSharedMemorySize: "8Gi"
+runtimeImage: "ghcr.io/scclabs/training:v0.10.0"
+autoSSHSecret: false
 concurrentTrainTaskReconciles: 32
 tolerationByResource: "nvidia.com/gpu=nvidia.com/gpu,amd.com/gpu=amd.com/gpu"
 defaultEnvByResource:
@@ -73,8 +75,18 @@ extraNodeFaultPatterns:
 	if f.DefaultSharedMemorySize != "8Gi" {
 		t.Fatalf("DefaultSharedMemorySize = %q, want 8Gi", f.DefaultSharedMemorySize)
 	}
-	if _, _, err := buildRenderOptions(f); err != nil {
+	if f.RuntimeImage != "ghcr.io/scclabs/training:v0.10.0" {
+		t.Fatalf("RuntimeImage = %q, want ghcr.io/scclabs/training:v0.10.0", f.RuntimeImage)
+	}
+	if f.AutoSSHSecret {
+		t.Fatal("AutoSSHSecret = true, want false from config")
+	}
+	opts, _, err := buildRenderOptions(f)
+	if err != nil {
 		t.Fatalf("buildRenderOptions failed: %v", err)
+	}
+	if opts.RuntimeImage != "ghcr.io/scclabs/training:v0.10.0" {
+		t.Fatalf("render.Options.RuntimeImage = %q, want ghcr.io/scclabs/training:v0.10.0", opts.RuntimeImage)
 	}
 	for _, bad := range []string{"0", "-1Gi", "not-a-qty"} {
 		if _, err := parseOptionalPositiveQuantity(bad); err == nil {

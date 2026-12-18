@@ -1,0 +1,93 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package runtimehelper
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"syscall"
+)
+
+// RunWithSSHD starts the pure-Go SSH server in-process on cfg.Port, ensures
+// cfg.BinDir is on PATH, executes cmdArgs as a child process while forwarding
+// termination signals, and returns the child's exit code.
+func RunWithSSHD(
+	ctx context.Context,
+	cfg SSHDConfig,
+	cmdArgs []string,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+) int {
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	if len(cmdArgs) == 0 {
+		_, _ = fmt.Fprintln(stderr, "training-runtime: run-with-sshd requires a target command after --")
+		return 2
+	}
+	if cfg.BinDir != "" {
+		_ = os.Setenv("PATH", PrependPath(os.Getenv("PATH"), cfg.BinDir))
+	}
+
+	srv, err := StartSSHD(ctx, cfg)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "training-runtime: failed to start sshd: %v\n", err)
+		return 1
+	}
+	defer func() { _ = srv.Close() }()
+
+	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.Env = os.Environ()
+
+	if err := cmd.Start(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "training-runtime: failed to exec %s: %v\n", cmdArgs[0], err)
+		return 127
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	done := make(chan struct{})
+	go func() {
+		defer signal.Stop(sigCh)
+		for {
+			select {
+			case sig := <-sigCh:
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(sig)
+				}
+			case <-ctx.Done():
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(syscall.SIGTERM)
+				}
+				return
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	waitErr := cmd.Wait()
+	close(done)
+	return int(exitCodeFromError(waitErr))
+}

@@ -59,6 +59,11 @@ spec:
             {{- if .Values.controller.defaultSchedulerName }}
             - {{ printf "--default-scheduler-name=%s" .Values.controller.defaultSchedulerName | quote }}
             {{- end }}
+            {{- $runtimeImage := .Values.controller.runtimeImage | default (include "training.image" .) }}
+            {{- if and (ne $runtimeImage "none") (ne $runtimeImage "disabled") }}
+            - {{ printf "--runtime-image=%s" $runtimeImage | quote }}
+            {{- end }}
+            - --auto-ssh-secret={{ if hasKey .Values.controller "autoSSHSecret" }}{{ .Values.controller.autoSSHSecret }}{{ else }}true{{ end }}
             {{- if .Values.controller.bootstrapImage }}
             - {{ printf "--bootstrap-image=%s" .Values.controller.bootstrapImage | quote }}
             {{- end }}

@@ -360,6 +360,28 @@ EOF
   delete_tasks verify-fastfail
 }
 
+s13_builtin_ssh() {
+  echo "== 13 built-in pure-Go ssh/sshd + auto SSH secret (bare busybox, non-root)"
+  k apply -f "$V/13-builtin-ssh.yaml" >/dev/null
+  if expect verify-builtin-ssh "Succeeded" 300 has_phase verify-builtin-ssh Succeeded; then
+    check "auto SSH Secret created and immutable" bash -c "
+      sec=\$(kubectl -n '$NS' get secret -l 'training.scclabs.dev/task=verify-builtin-ssh' -o jsonpath='{.items[0].metadata.name}')
+      imm=\$(kubectl -n '$NS' get secret -l 'training.scclabs.dev/task=verify-builtin-ssh' -o jsonpath='{.items[0].immutable}')
+      [[ -n \"\$sec\" && \"\$imm\" == true ]]
+    "
+    check "launcher used injected /var/run/training/bin/ssh" logs_have verify-builtin-ssh "ssh_bin=/var/run/training/bin/ssh"
+    check "worker-0 remote exec + non-root uid=1000 + SendEnv passed" logs_have verify-builtin-ssh "worker-0-0 uid=1000 env=builtin-ssh-env-ok"
+    check "worker-1 remote exec + non-root uid=1000 + SendEnv passed" logs_have verify-builtin-ssh "worker-0-1 uid=1000 env=builtin-ssh-env-ok"
+    check "remote exit code 42 propagated" logs_have verify-builtin-ssh "remote_exit_code=42"
+    check "builtin-ssh-ok logged" logs_have verify-builtin-ssh "builtin-ssh-ok"
+  fi
+  k delete traintask verify-builtin-ssh --wait=true --timeout=120s >/dev/null 2>&1 || true
+  check "auto SSH Secret GC cleaned after task delete" wait_for 120 bash -c "
+    left=\$(kubectl -n '$NS' get secret -l 'training.scclabs.dev/task=verify-builtin-ssh' --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    [[ \"\$left\" == 0 ]]
+  "
+}
+
 main() {
   ensure_namespace
   selected 01 && { reset_namespace; s01_basic; }
@@ -373,6 +395,7 @@ main() {
   selected 10 && { reset_namespace; s10_node_exclusion; }
   selected 11 && { reset_namespace; s11_lifecycle_and_negative; }
   selected 12 && { reset_namespace; s12_mechanisms; }
+  selected 13 && { reset_namespace; s13_builtin_ssh; }
   echo
   if ((FAILS > 0)); then
     echo "RESULT: $FAILS assertion(s) failed"

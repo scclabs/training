@@ -153,6 +153,7 @@ type Options struct {
 	DefaultWorkerCPU              string
 	DefaultWorkerMemory           string
 	DefaultSchedulerName          string
+	RuntimeImage                  string
 	BootstrapImage                string
 	SSHDImage                     string
 	SharedMemoryRatio             float64
@@ -473,6 +474,17 @@ func ObjectLabels(taskName string, r Round) map[string]string {
 		TaskLabel:         taskName,
 		RunIDLabel:        strconv.Itoa(int(r.RunID)),
 		RoundLabel:        strconv.Itoa(int(r.Round)),
+		ManagedByLabel:    ManagedByValue,
+	}
+}
+
+// TaskSSHSecretLabels are applied to auto-generated per-task SSH keypair Secrets.
+func TaskSSHSecretLabels(taskName string) map[string]string {
+	return map[string]string{
+		appNameLabel:      appNameValue,
+		appComponentLabel: "training",
+		InstanceLabel:     taskName,
+		TaskLabel:         taskName,
 		ManagedByLabel:    ManagedByValue,
 	}
 }

@@ -52,6 +52,8 @@ type managerFlags struct {
 	DefaultWorkerCPU                string                       `json:"defaultWorkerCPU,omitempty"`
 	DefaultWorkerMemory             string                       `json:"defaultWorkerMemory,omitempty"`
 	DefaultSchedulerName            string                       `json:"defaultSchedulerName,omitempty"`
+	RuntimeImage                    string                       `json:"runtimeImage,omitempty"`
+	AutoSSHSecret                   bool                         `json:"autoSSHSecret,omitempty"`
 	BootstrapImage                  string                       `json:"bootstrapImage,omitempty"`
 	SSHDImage                       string                       `json:"sshdImage,omitempty"`
 	SharedMemoryRatio               float64                      `json:"sharedMemoryRatio,omitempty"`
@@ -102,6 +104,7 @@ func defaultManagerFlags() *managerFlags {
 		},
 		DefaultWorkerCPU:                "4",
 		DefaultWorkerMemory:             "16Gi",
+		AutoSSHSecret:                   true,
 		SharedMemoryRatio:               0.5,
 		AllowHostNetwork:                true,
 		AllowRDMAIPCLock:                true,
@@ -230,6 +233,10 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Default memory request/limit when role resources omit memory (empty disables default injection).")
 	fs.StringVar(&f.DefaultSchedulerName, "default-scheduler-name", f.DefaultSchedulerName,
 		"Optional default Kubernetes schedulerName applied when spec.schedulerName is unset.")
+	fs.StringVar(&f.RuntimeImage, "runtime-image", f.RuntimeImage,
+		"Image carrying /training-runtime for built-in zero-OpenSSH ssh/sshd & pure-Go bootstrap (empty or 'none' disables).")
+	fs.BoolVar(&f.AutoSSHSecret, "auto-ssh-secret", f.AutoSSHSecret,
+		"Auto-create an immutable per-task Ed25519 Secret when spec.ssh.secretName is omitted (requires secrets create).")
 	fs.StringVar(&f.BootstrapImage, "bootstrap-image", f.BootstrapImage,
 		"Optional image for the system training-bootstrap initContainer (empty reuses role image).")
 	fs.StringVar(&f.SSHDImage, "sshd-image", f.SSHDImage,
@@ -387,6 +394,7 @@ func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
 		DefaultWorkerCPU:              defaultWorkerCPU,
 		DefaultWorkerMemory:           defaultWorkerMemory,
 		DefaultSchedulerName:          strings.TrimSpace(f.DefaultSchedulerName),
+		RuntimeImage:                  strings.TrimSpace(f.RuntimeImage),
 		BootstrapImage:                strings.TrimSpace(f.BootstrapImage),
 		SSHDImage:                     strings.TrimSpace(f.SSHDImage),
 		SharedMemoryRatio:             f.SharedMemoryRatio,

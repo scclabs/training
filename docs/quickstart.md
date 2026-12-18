@@ -45,7 +45,7 @@ kubectl -n training-demo get traintasks -w
 ## 4. 进阶特性实战
 
 - **多角色拓扑与完成策略**：在 `spec.roles[]` 中定义任意异构角色，配合 `spec.successPolicy`（`operator: All|Any`、`targetRoles`）控制完成条件（示例见 [`examples/verification/07-multirole-sidecar-endpoints.yaml`](../examples/verification/07-multirole-sidecar-endpoints.yaml) 与 [crd.md](crd.md)）。
-- **可组合通用机制**：组合原生 `command`/`args`、`dependsOn`（`Ready|Complete`）、`readyCheck`（`startupProbe`）、零 ConfigMap `hostfile`、零 Secret RBAC `ssh`、`restartPolicy: Pod` 与 `fastFailExitCodes`（示例见 [`examples/verification/12-composable-mechanisms.yaml`](../examples/verification/12-composable-mechanisms.yaml)）。
+- **可组合通用机制**：组合原生 `command`/`args`、`dependsOn`（`Ready|Complete`）、`readyCheck`（`startupProbe`）、零 ConfigMap `hostfile`、内置纯 Go `ssh`/`sshd`（自动生成一次性密钥，业务镜像无需预装 OpenSSH）、`restartPolicy: Pod` 与 `fastFailExitCodes`（示例见 [`examples/verification/12-composable-mechanisms.yaml`](../examples/verification/12-composable-mechanisms.yaml) 与 [`examples/verification/13-builtin-ssh.yaml`](../examples/verification/13-builtin-ssh.yaml)）。
 - **失败保留现场**：设置 `spec.debug.retainOnFailureSeconds: 600`，命令异常退出后容器停留在 `DebugHolding`，可直接 `kubectl exec` 排查，完毕后执行 `kubectl training release-debug <name>` 提前释放。
 - **端口暴露与原生 Sidecar（如 TensorBoard）**：在 `roles[].ports[]` 或 `spec.sidecars[].ports[]` 设 `expose: true`，控制器自动创建 ClusterIP Service 并将地址写入 `status.endpoints[]`。
 

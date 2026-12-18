@@ -109,6 +109,9 @@ func (r *TrainTaskReconciler) createRoundJobSet(
 	round render.Round,
 	opts render.Options,
 ) (roundJobSet, error) {
+	if err := r.ensureAutoSSHSecret(ctx, task); err != nil {
+		return roundJobSet{}, err
+	}
 	js := render.JobSet(task, round, opts)
 	if err := controllerutil.SetControllerReference(task, js, r.Scheme); err != nil {
 		return roundJobSet{}, err
