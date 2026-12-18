@@ -461,3 +461,126 @@ func dynamicPETNprocScriptPreamble() string {
 fi
 `
 }
+
+const (
+	accFamilyNVIDIA = "nvidia"
+	accFamilyAMD    = "amd"
+	accFamilyAscend = "ascend"
+)
+
+func acceleratorProbeFamily(resName corev1.ResourceName) string {
+	s := string(resName)
+	switch {
+	case s == string(GPUKey) || strings.HasPrefix(s, "nvidia.com/"):
+		return accFamilyNVIDIA
+	case strings.HasPrefix(s, "amd.com/"):
+		return accFamilyAMD
+	case strings.HasPrefix(s, "huawei.com/"):
+		return accFamilyAscend
+	default:
+		return ""
+	}
+}
+
+func isValidShellEnvName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// dynamicDefaultEnvScriptPreamble generates a POSIX shell snippet that applies
+// operator --default-env-by-resource defaults at container startup when a role's
+// resources are left empty for an external Mutating Webhook to inject.
+// User-specified env vars and runtime envFrom/webhook-injected vars always win.
+func dynamicDefaultEnvScriptPreamble(defaultEnvs []compiledResourceEnv, userEnv []corev1.EnvVar) string {
+	if len(defaultEnvs) == 0 {
+		return ""
+	}
+	userKeys := make(map[string]struct{}, len(userEnv))
+	for _, e := range userEnv {
+		userKeys[e.Name] = struct{}{}
+	}
+
+	familyOrder := []string{accFamilyNVIDIA, accFamilyAMD, accFamilyAscend}
+	byFamily := make(map[string][]corev1.EnvVar, 3)
+	seenInFamily := make(map[string]map[string]struct{}, 3)
+
+	for i := range defaultEnvs {
+		fam := acceleratorProbeFamily(defaultEnvs[i].resName)
+		if fam == "" {
+			continue
+		}
+		seen := seenInFamily[fam]
+		if seen == nil {
+			seen = make(map[string]struct{}, len(defaultEnvs[i].envs))
+			seenInFamily[fam] = seen
+		}
+		for _, ev := range defaultEnvs[i].envs {
+			if !isValidShellEnvName(ev.Name) {
+				continue
+			}
+			if _, overridden := userKeys[ev.Name]; overridden {
+				continue
+			}
+			if _, dup := seen[ev.Name]; dup {
+				continue
+			}
+			seen[ev.Name] = struct{}{}
+			byFamily[fam] = append(byFamily[fam], ev)
+		}
+	}
+	if len(byFamily) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	for _, fam := range familyOrder {
+		envs := byFamily[fam]
+		if len(envs) == 0 {
+			continue
+		}
+		switch fam {
+		case accFamilyNVIDIA:
+			b.WriteString("_tr_has_acc=0\n")
+			b.WriteString(`for _v in "${NVIDIA_VISIBLE_DEVICES:-}" "${CUDA_VISIBLE_DEVICES:-}"; do` + "\n")
+			b.WriteString(`  if [ -n "$_v" ] && [ "$_v" != "all" ] && [ "$_v" != "none" ] && [ "$_v" != "void" ] && [ "$_v" != "NoDevFiles" ]; then _tr_has_acc=1; break; fi` + "\n")
+			b.WriteString("done\n")
+			b.WriteString(`if [ "$_tr_has_acc" = 0 ]; then for _d in /dev/nvidia[0-9]*; do if [ -e "$_d" ]; then _tr_has_acc=1; break; fi; done; fi` + "\n")
+			b.WriteString(`if [ "$_tr_has_acc" = 0 ] && command -v nvidia-smi >/dev/null 2>&1; then if [ "$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')" -gt 0 ] 2>/dev/null; then _tr_has_acc=1; fi; fi` + "\n")
+		case accFamilyAMD:
+			b.WriteString("_tr_has_acc=0\n")
+			b.WriteString(`for _v in "${ROCR_VISIBLE_DEVICES:-}" "${HIP_VISIBLE_DEVICES:-}"; do` + "\n")
+			b.WriteString(`  if [ -n "$_v" ] && [ "$_v" != "all" ] && [ "$_v" != "none" ] && [ "$_v" != "void" ] && [ "$_v" != "NoDevFiles" ]; then _tr_has_acc=1; break; fi` + "\n")
+			b.WriteString("done\n")
+			b.WriteString(`if [ "$_tr_has_acc" = 0 ] && [ -e /dev/kfd ]; then _tr_has_acc=1; fi` + "\n")
+		case accFamilyAscend:
+			b.WriteString("_tr_has_acc=0\n")
+			b.WriteString(`if [ -n "${ASCEND_RT_VISIBLE_DEVICES:-}" ] && [ "${ASCEND_RT_VISIBLE_DEVICES}" != "all" ] && [ "${ASCEND_RT_VISIBLE_DEVICES}" != "none" ] && [ "${ASCEND_RT_VISIBLE_DEVICES}" != "void" ] && [ "${ASCEND_RT_VISIBLE_DEVICES}" != "NoDevFiles" ]; then _tr_has_acc=1; fi` + "\n")
+			b.WriteString(`if [ "$_tr_has_acc" = 0 ]; then for _d in /dev/davinci[0-9]*; do if [ -e "$_d" ]; then _tr_has_acc=1; break; fi; done; fi` + "\n")
+		}
+		b.WriteString(`if [ "$_tr_has_acc" = 1 ]; then` + "\n")
+		for _, ev := range envs {
+			fmt.Fprintf(&b, "  if [ -z \"${%s+x}\" ]; then export %s=%s; fi\n",
+				ev.Name, ev.Name, shellSingleQuote(ev.Value))
+		}
+		b.WriteString("fi\n")
+	}
+	b.WriteString("unset _tr_has_acc _v _d 2>/dev/null || true\n")
+	return b.String()
+}

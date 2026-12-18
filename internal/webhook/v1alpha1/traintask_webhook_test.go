@@ -139,4 +139,25 @@ func TestWebhookWarningsAndPolicyGuardrails(t *testing.T) {
 	if _, err := w.ValidateCreate(ctx, badSched); err == nil {
 		t.Fatal("expected disallowed schedulerName rejected")
 	}
+
+	// DefaultQueueName forwards TAS spreadPolicy=Required warning on create and update.
+	wQ := &TrainTaskWebhook{DefaultQueueName: "ondemand"}
+	tasTask := validTask()
+	tasTask.Spec.SpreadPolicy = trainingv1alpha1.SpreadPolicyRequired
+	tasWarns, err := wQ.ValidateCreate(ctx, tasTask)
+	if err != nil {
+		t.Fatalf("unexpected error for queued spreadPolicy=Required: %v", err)
+	}
+	if len(tasWarns) == 0 {
+		t.Fatal("expected TAS admission warning for queued multi-replica spreadPolicy=Required")
+	}
+	tasMut := tasTask.DeepCopy()
+	tasMut.Spec.Suspend = true
+	updWarns, err := wQ.ValidateUpdate(ctx, tasTask, tasMut)
+	if err != nil {
+		t.Fatalf("unexpected update error: %v", err)
+	}
+	if len(updWarns) == 0 {
+		t.Fatal("expected TAS admission warning on update as well")
+	}
 }

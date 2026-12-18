@@ -38,6 +38,12 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
   -f charts/training/values-workspace.yaml
 ```
 
+对接 Workspace 时的实践要点：
+- **机型展开与动态默认环境变量**：角色留空 `resources` 并在 `roles[].podLabels` 指定 `workspace.scclabs.dev/instance-type` 时，控制器会自动从落盘后的 `JobSet` 回读生效资源（含 `rdma/hca`）与 GPU 型号；`script` 角色还会在启动期按实际分配的加速器动态推导 `PET_NPROC_PER_NODE` 与 `controller.defaultEnvByResource`（不覆盖用户显式设置的 `env`）。
+- **多机 Multus RDMA**：多机（≥2 副本）使用满节点 RDMA 机型时，须在 `roles[].podLabels` 同时声明 `workspace.scclabs.dev/rdma: "true"`（单节点携带会被 Workspace Webhook 拒绝）。
+- **Kueue TAS 与 `spreadPolicy`**：若 Workspace 的 `ResourceFlavor` 绑定了含 `kubernetes.io/hostname` 层级的 Kueue `Topology`，非满卡多副本角色应使用默认 `spreadPolicy: Preferred`（或 `None`），避免与 TAS 主机级 bin-packing 产生调度死锁。
+- **镜像仓库前缀策略**：Workspace 启用镜像白名单 VAP（如 `workspace-workload-image-policy`）时，任务镜像需携带显式允许的仓库前缀（例如 `docker.io/library/busybox:1.36` 而非裸 `busybox:1.36`）；若子 Job 创建被 VAP 拒绝，控制器会通过 `JobCreationFailed` 快速失败并回填 `status.lastFailureSummary`。
+
 ## 核心配置参数（[`charts/training/values.yaml`](../charts/training/values.yaml)）
 
 | Key | 默认值（独立） | 说明 |
@@ -45,7 +51,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `replicaCount` / `leaderElection` | `1` / `false` | 控制器副本与选主（`values-production.yaml` 设为 `2` / `true`，HA 模式下仅 Leader 输出集群 Gauge 指标） |
 | `controller.gpuNodeLabels` / `gpuResourceNames` | `nvidia.com/gpu.product` / `nvidia.com/gpu` | 逗号分隔的加速器型号节点标签（只读观测）与加速器资源名（支持多厂商如 `nvidia.com/gpu,amd.com/gpu`） |
 | `controller.tolerationByResource` | `nvidia.com/gpu=nvidia.com/gpu` | 按资源名自动注入污点容忍（格式 `res=key[:NoSchedule\|PreferNoSchedule\|NoExecute]`，逗号分隔） |
-| `controller.defaultEnvByResource` | `{"nvidia.com/gpu":{"TORCH_NCCL_ASYNC_ERROR_HANDLING":"1"}}` | 按资源名注入默认环境变量（可由用户 `env` 覆盖） |
+| `controller.defaultEnvByResource` | `{"nvidia.com/gpu":{"TORCH_NCCL_ASYNC_ERROR_HANDLING":"1"}}` | 按资源名注入默认环境变量（可由用户 `env` 覆盖；当 `resources` 留空交由外部 Webhook 展开时，`script` 角色会在启动期按实际可见加速器动态回退注入） |
 | `controller.defaultWorkerCPU` / `defaultWorkerMemory` | `"4"` / `"16Gi"` | 未显式填写 CPU/内存时的保底值；设为空字符串 `""` 时禁用自动填充（供外部 Mutating Webhook 注入） |
 | `controller.defaultSchedulerName` | `""` | 默认自定义调度器名（如 `volcano`、`yunikorn`） |
 | `controller.bootstrapImage` / `sshdImage` | `""` / `""` | `spec.hostfile` 的 `training-bootstrap` 与 `spec.ssh` 的 `training-sshd` 镜像（留空默认复用对应角色主容器镜像） |

@@ -214,6 +214,7 @@ func main() {
 
 	if f.EnableWebhook {
 		if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
+			DefaultQueueName:          f.DefaultQueueName,
 			EnforceDefaultQueue:       enforceQueue,
 			AllowCustomServiceAccount: f.AllowCustomServiceAccount,
 			AllowHostNetwork:          f.AllowHostNetwork,

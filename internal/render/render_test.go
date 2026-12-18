@@ -18,6 +18,7 @@ package render
 
 import (
 	"fmt"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -55,6 +56,9 @@ const (
 	testTeamA                   = "team-a"
 	testHighPrio                = "high-prio"
 	testAMDGPU                  = "amd.com/gpu"
+	testTrainImage              = "example/train:v1"
+	testTorchNCCLEnv            = "TORCH_NCCL_ASYNC_ERROR_HANDLING"
+	testShellPathEnv            = "PATH=/usr/bin:/bin"
 )
 
 func resList(pairs ...string) corev1.ResourceList {
@@ -222,7 +226,7 @@ func TestNoImplicitRDMAExactTolerationsAndResourceEnv(t *testing.T) {
 			testAMDGPU:     testAMDGPU,
 		},
 		DefaultEnvByResource: map[string]map[string]string{
-			string(GPUKey): {"TORCH_NCCL_ASYNC_ERROR_HANDLING": "1"},
+			string(GPUKey): {testTorchNCCLEnv: "1"},
 			testAMDGPU:     {"NCCL_ASYNC_ERROR_HANDLING": "1"},
 		},
 		DefaultWorkerCPU:    "",
@@ -244,7 +248,7 @@ func TestNoImplicitRDMAExactTolerationsAndResourceEnv(t *testing.T) {
 	if len(pod8.Tolerations) != 1 || pod8.Tolerations[0].Key != "nvidia.com/gpu" {
 		t.Fatalf("expected exact nvidia.com/gpu toleration, got %+v", pod8.Tolerations)
 	}
-	if envMap(pod8.Containers[0].Env)["TORCH_NCCL_ASYNC_ERROR_HANDLING"].Value != "1" {
+	if envMap(pod8.Containers[0].Env)[testTorchNCCLEnv].Value != "1" {
 		t.Fatal("expected TORCH_NCCL_ASYNC_ERROR_HANDLING=1 for nvidia.com/gpu role")
 	}
 
@@ -254,7 +258,7 @@ func TestNoImplicitRDMAExactTolerationsAndResourceEnv(t *testing.T) {
 	if len(podCPU.Tolerations) != 0 {
 		t.Fatalf("pure-CPU role must not receive GPU tolerations, got %+v", podCPU.Tolerations)
 	}
-	if _, has := envMap(podCPU.Containers[0].Env)["TORCH_NCCL_ASYNC_ERROR_HANDLING"]; has {
+	if _, has := envMap(podCPU.Containers[0].Env)[testTorchNCCLEnv]; has {
 		t.Fatal("pure-CPU role must not receive TORCH_NCCL_ASYNC_ERROR_HANDLING")
 	}
 
@@ -263,7 +267,7 @@ func TestNoImplicitRDMAExactTolerationsAndResourceEnv(t *testing.T) {
 	tkWebhook := &trainingv1alpha1.TrainTask{
 		Name: "wh-task", Namespace: "ml",
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:  "example/train:v1",
+			Image:  testTrainImage,
 			Script: "python train.py",
 			Roles: []trainingv1alpha1.RoleSpec{{
 				Name:      testRoleWorker,
@@ -290,8 +294,127 @@ func TestNoImplicitRDMAExactTolerationsAndResourceEnv(t *testing.T) {
 	if _, hasStatic := envMap(podWH.Containers[0].Env)["PET_NPROC_PER_NODE"]; hasStatic {
 		t.Fatal("webhook-expanded empty resources should not statically hardcode PET_NPROC_PER_NODE=1")
 	}
+	if _, hasStatic := envMap(podWH.Containers[0].Env)[testTorchNCCLEnv]; hasStatic {
+		t.Fatal("webhook-expanded empty resources should not statically hardcode GPU defaultEnvByResource")
+	}
 	if !strings.Contains(podWH.Containers[0].Command[3], "PET_NPROC_PER_NODE") {
 		t.Fatalf("expected dynamic PET_NPROC_PER_NODE probe preamble in script mode, got %v", podWH.Containers[0].Command)
+	}
+	if !strings.Contains(podWH.Containers[0].Command[3], "export "+testTorchNCCLEnv+"='1'") {
+		t.Fatalf("expected dynamic defaultEnvByResource preamble in script mode, got %v", podWH.Containers[0].Command[3])
+	}
+}
+
+func TestDynamicDefaultEnvByResourcePreambleExecution(t *testing.T) {
+	opts := Options{
+		DefaultEnvByResource: map[string]map[string]string{
+			string(GPUKey): {
+				testTorchNCCLEnv: "1",
+				"CUSTOM_QUOTED":  "a'b c",
+			},
+			testAMDGPU: {
+				"NCCL_ASYNC_ERROR_HANDLING": "1",
+			},
+			"huawei.com/Ascend910": {
+				"HCCL_CONNECT_TIMEOUT": "1800",
+			},
+		},
+		DefaultWorkerCPU:    "",
+		DefaultWorkerMemory: "",
+	}
+
+	// 1) User override suppresses dynamic preamble emission for that key.
+	tkOverride := &trainingv1alpha1.TrainTask{
+		Name: "wh-env-override", Namespace: "ml",
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:  testTrainImage,
+			Script: "echo ok",
+			Env:    []corev1.EnvVar{{Name: testTorchNCCLEnv, Value: "0"}},
+			Roles:  []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
+		},
+	}
+	podOverride := WorkerPodSpec(tkOverride, Round{RunID: 1, Round: 1}, opts)
+	overrideScript := podOverride.Containers[0].Command[3]
+	if strings.Contains(overrideScript, testTorchNCCLEnv) {
+		t.Fatalf("user-overridden env must be omitted from dynamic preamble: %s", overrideScript)
+	}
+	if !strings.Contains(overrideScript, `export CUSTOM_QUOTED='a'\''b c'`) {
+		t.Fatalf("expected POSIX single-quoted value in dynamic preamble: %s", overrideScript)
+	}
+
+	// 2) Native command/args role without script is not wrapped.
+	tkArgv := &trainingv1alpha1.TrainTask{
+		Name: "wh-argv", Namespace: "ml",
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:   testTrainImage,
+			Command: []string{"/bin/echo", "hi"},
+			Roles:   []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 1}},
+		},
+	}
+	podArgv := WorkerPodSpec(tkArgv, Round{RunID: 1, Round: 1}, opts)
+	if !slices.Equal(podArgv.Containers[0].Command, []string{"/bin/echo", "hi"}) {
+		t.Fatalf("native argv command must not be wrapped: %v", podArgv.Containers[0].Command)
+	}
+
+	// 3) Execute generated preamble directly under /bin/sh to verify runtime semantics.
+	tkProbe := &trainingv1alpha1.TrainTask{
+		Name: "wh-probe", Namespace: "ml",
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:  testTrainImage,
+			Script: `printf 'torch=%s quoted=%s amd=%s ascend=%s' "${TORCH_NCCL_ASYNC_ERROR_HANDLING:-UNSET}" "${CUSTOM_QUOTED:-UNSET}" "${NCCL_ASYNC_ERROR_HANDLING:-UNSET}" "${HCCL_CONNECT_TIMEOUT:-UNSET}"`,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:            testRoleWorker,
+				Replicas:        1,
+				RendezvousScope: trainingv1alpha1.RendezvousScopeNone,
+			}},
+		},
+	}
+	podProbe := WorkerPodSpec(tkProbe, Round{RunID: 1, Round: 1}, opts)
+	scriptBody := podProbe.Containers[0].Command[3]
+
+	cases := []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{
+			name: "nvidia device visible",
+			env:  []string{testShellPathEnv, "NVIDIA_VISIBLE_DEVICES=GPU-1234"},
+			want: "torch=1 quoted=a'b c amd=UNSET ascend=UNSET",
+		},
+		{
+			name: "cuda base image placeholder all on cpu pod",
+			env:  []string{testShellPathEnv, "NVIDIA_VISIBLE_DEVICES=all"},
+			want: "torch=UNSET quoted=UNSET amd=UNSET ascend=UNSET",
+		},
+		{
+			name: "pre-set runtime envFrom value preserved",
+			env:  []string{testShellPathEnv, "NVIDIA_VISIBLE_DEVICES=GPU-1234", testTorchNCCLEnv + "=0"},
+			want: "torch=0 quoted=a'b c amd=UNSET ascend=UNSET",
+		},
+		{
+			name: "amd rocr device visible",
+			env:  []string{testShellPathEnv, "ROCR_VISIBLE_DEVICES=0,1"},
+			want: "torch=UNSET quoted=UNSET amd=1 ascend=UNSET",
+		},
+		{
+			name: "ascend device visible",
+			env:  []string{testShellPathEnv, "ASCEND_RT_VISIBLE_DEVICES=0"},
+			want: "torch=UNSET quoted=UNSET amd=UNSET ascend=1800",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("/bin/sh", "-c", scriptBody)
+			cmd.Env = tc.env
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("sh execution failed: %v\noutput: %s", err, out)
+			}
+			if string(out) != tc.want {
+				t.Fatalf("got %q, want %q", string(out), tc.want)
+			}
+		})
 	}
 }
 

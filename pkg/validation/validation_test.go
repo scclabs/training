@@ -17,6 +17,8 @@ limitations under the License.
 package validation
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -26,14 +28,15 @@ import (
 )
 
 const (
-	testBusyboxImg   = "busybox:1.36"
-	testDataMount    = "/data"
-	testScratchMount = "/scratch"
-	testCfgName      = "cfg"
-	testRoleWorker   = "worker"
-	testCmdSleep     = "sleep"
-	testValTrue      = "true"
-	testInstTypeLbl  = "workspace.scclabs.dev/instance-type"
+	testBusyboxImg    = "busybox:1.36"
+	testDataMount     = "/data"
+	testScratchMount  = "/scratch"
+	testCfgName       = "cfg"
+	testRoleWorker    = "worker"
+	testCmdSleep      = "sleep"
+	testValTrue       = "true"
+	testInstTypeLbl   = "workspace.scclabs.dev/instance-type"
+	testQueueOndemand = "ondemand"
 )
 
 func baseTask() *trainingv1alpha1.TrainTask {
@@ -429,5 +432,47 @@ func TestHardeningValidationRegressions(t *testing.T) {
 	rdzvNone.Spec.Env = []corev1.EnvVar{{Name: "MASTER_ADDR", Value: "custom.svc"}}
 	if errs := ValidateTrainTaskCreate(rdzvNone, Options{}); len(errs) != 0 {
 		t.Fatalf("expected MASTER_ADDR in spec.env allowed when all roles set rendezvousScope=None, got %v", errs)
+	}
+
+	// Kueue TAS + spreadPolicy=Required warning on multi-replica queued roles.
+	hasTASWarning := func(warns []string) bool {
+		return slices.ContainsFunc(warns, func(w string) bool {
+			return strings.Contains(w, "spreadPolicy=Required") && strings.Contains(w, "TAS")
+		})
+	}
+	tasWarn := baseTask()
+	tasWarn.Labels = map[string]string{QueueNameLabel: testQueueOndemand}
+	tasWarn.Spec.SpreadPolicy = trainingv1alpha1.SpreadPolicyRequired
+	tasWarn.Spec.Roles[0].Replicas = 2
+	if warns := CollectWarnings(tasWarn); !hasTASWarning(warns) {
+		t.Fatalf("expected Kueue TAS spreadPolicy=Required warning, got %v", warns)
+	}
+
+	// DefaultQueueName triggers TAS warning when queue label is omitted, but queue-name=none suppresses it.
+	tasDefaultQ := baseTask()
+	tasDefaultQ.Spec.Roles[0].Replicas = 2
+	tasDefaultQ.Spec.Roles[0].SpreadPolicy = trainingv1alpha1.SpreadPolicyRequired
+	if w := CollectWarnings(tasDefaultQ, Options{DefaultQueueName: testQueueOndemand}); !hasTASWarning(w) {
+		t.Fatalf("expected TAS warning when DefaultQueueName is active, got %v", w)
+	}
+	if w := CollectWarnings(tasDefaultQ); hasTASWarning(w) {
+		t.Fatalf("expected no TAS warning on standalone task without queue, got %v", w)
+	}
+	tasOptOut := tasDefaultQ.DeepCopy()
+	tasOptOut.Labels = map[string]string{QueueNameLabel: NoQueue}
+	if w := CollectWarnings(tasOptOut, Options{DefaultQueueName: testQueueOndemand}); hasTASWarning(w) {
+		t.Fatalf("expected no TAS warning when queue-name=none, got %v", w)
+	}
+
+	// Single replica or default Preferred spreadPolicy produces no TAS warning.
+	tasSingle := tasWarn.DeepCopy()
+	tasSingle.Spec.Roles[0].Replicas = 1
+	if w := CollectWarnings(tasSingle); hasTASWarning(w) {
+		t.Fatalf("expected no TAS warning for replicas=1, got %v", w)
+	}
+	tasPreferred := tasWarn.DeepCopy()
+	tasPreferred.Spec.SpreadPolicy = trainingv1alpha1.SpreadPolicyPreferred
+	if w := CollectWarnings(tasPreferred); hasTASWarning(w) {
+		t.Fatalf("expected no TAS warning for spreadPolicy=Preferred, got %v", w)
 	}
 }

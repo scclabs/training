@@ -32,7 +32,7 @@ func BenchmarkJobSet(b *testing.B) {
 	}
 	tk := &trainingv1alpha1.TrainTask{
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:   "example/train:v1",
+			Image:   testTrainImage,
 			Command: []string{"python", testTrainScript},
 			Roles: []trainingv1alpha1.RoleSpec{{
 				Name:      testRoleWorker,
