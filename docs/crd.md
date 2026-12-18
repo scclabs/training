@@ -99,7 +99,7 @@ spec:
 
 按需开启 `spec.hostfile` 与 `spec.ssh`：省略 `secretName` 时，控制器通过盲写 `secrets create` 为任务自动生成一次性不可变 Ed25519 Secret（带 `OwnerReference` 随任务 GC 自动回收，也可显式传已有 `secretName`）。默认启用 `--runtime-image` 时，`training-bootstrap` 将纯 Go 静态二进制 `/training-runtime` 注入 `/var/run/training/bin/` 并写入 `hostfile`/`topology.json`/`ssh/config`，**业务镜像无需预装 `openssh-server` 或 `openssh-client`**：
 - `serverRoles`（`script` 与原生 `command` 角色）由 `training-runtime run-with-sshd` 在主容器内以协程运行纯 Go `sshd`（零 Linux Capabilities，原生兼容 `runAsNonRoot` / PSA `restricted`，且 `mpirun`/`pdsh`/DeepSpeed 派生的远端进程直接共享主容器 GPU、RDMA、`/dev/shm` 与 cgroup）；仅使用隐式 `ENTRYPOINT`（只填 `args`）或显式指定 `ssh.image`/`--sshd-image` 时回退为原生 Sidecar。
-- `clientRoles` 自动注入 `/var/run/training/bin/ssh`（自动对接 `OMPI_MCA_plm_rsh_agent`、`PRTE_MCA_plm_ssh_agent`、`HYDRA_LAUNCHER_EXEC`、`I_MPI_HYDRA_BOOTSTRAP_EXEC`、`PDSH_RCMD_TYPE` 并在脚本中前置 `PATH`）。
+- `clientRoles` 自动注入 `/var/run/training/bin/ssh`（自动对接 `OMPI_MCA_plm_rsh_agent`、`PRTE_MCA_plm_ssh_agent`、`HYDRA_LAUNCHER_EXEC`、`I_MPI_HYDRA_BOOTSTRAP_EXEC`、`PDSH_RCMD_TYPE` 并在脚本中前置 `PATH`）；启用 `spec.hostfile` 时同步注入默认主机列表变量（`OMPI_MCA_orte_default_hostfile`、`PRTE_MCA_prte_default_hostfile`，以及 `Plain`/`Both` 模式下的 `HYDRA_HOST_FILE`/`I_MPI_HYDRA_HOST_FILE`），严格安全模式下同步注入 `OMPI_MCA_hwloc_base_binding_policy=none` 与 `PRTE_MCA_hwloc_default_binding_policy=none` 以避免 `RuntimeDefault` seccomp 下的 NUMA 内存绑定告警——均可由用户通过 `spec.env` 或命令行参数覆盖，通常可直接运行 `mpirun --allow-run-as-root ./allreduce` 而无需显式指定 `--hostfile`。
 
 ```yaml
 apiVersion: training.scclabs.dev/v1alpha1
@@ -128,10 +128,7 @@ spec:
           status: Ready
       rendezvousScope: None
       script: |
-        mpirun --allow-run-as-root \
-          --hostfile "${TRAINING_HOSTFILE}" \
-          -x OMPI_MCA_plm_rsh_args="-F ${TRAINING_SSH_CONFIG}" \
-          ./allreduce
+        mpirun --allow-run-as-root ./allreduce
       resources: {cpu: "4", memory: 8Gi}
     - name: worker
       replicas: 2
