@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,30 +43,11 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/pkg/validation"
 )
 
 const (
-	// ConditionAdmitted reports Kueue admission state (True = admitted, False = queued/rejected).
-	ConditionAdmitted = trainingv1alpha1.ConditionAdmitted
-	// ConditionWorkersReady reports whether all required workers of the round are running and ready.
-	ConditionWorkersReady = trainingv1alpha1.ConditionWorkersReady
-	// ConditionStopped reports the user-requested stop.
-	ConditionStopped = trainingv1alpha1.ConditionStopped
-	// ConditionDebugHolding reports an active hold-on-failure inspection window.
-	ConditionDebugHolding = trainingv1alpha1.ConditionDebugHolding
-	// ConditionSpecValid reports defense-in-depth spec validation state.
-	ConditionSpecValid = trainingv1alpha1.ConditionSpecValid
-
-	// ConditionReasonAdmitted / NotAdmitted / AdmissionRejected qualify ConditionAdmitted.
-	ConditionReasonAdmitted          = trainingv1alpha1.ConditionReasonAdmitted
-	ConditionReasonNotAdmitted       = trainingv1alpha1.ConditionReasonNotAdmitted
-	ConditionReasonAdmissionRejected = trainingv1alpha1.ConditionReasonAdmissionRejected
-
-	legacyConditionQueued = "Queued"
-
 	taskLabel  = render.TaskLabel
 	roundLabel = render.RoundLabel
 
@@ -75,8 +58,8 @@ const (
 	maxAutoExcludedNodes     = 16
 )
 
-// TrainTaskReconciler reconciles a TrainTask object using zero-external-coupling
-// core logic and an optional pluggable FaultSink adapter.
+// TrainTaskReconciler reconciles a TrainTask object using a pure native JobSet core
+// with zero external CRD coupling.
 type TrainTaskReconciler struct {
 	client.Client
 	// APIReader bypasses the informer cache only for rare point-checks (e.g. confirming
@@ -88,6 +71,12 @@ type TrainTaskReconciler struct {
 	// Embedded render options eliminate duplicate field plumbing across reconciler and renderer.
 	render.Options
 
+	// Cluster policy guardrails enforced in defense-in-depth validation (mirroring webhook options).
+	RequireNonRoot        bool
+	DeniedPriorityClasses []string
+	AllowedRuntimeClasses []string
+	AllowedSchedulers     []string
+
 	DefaultTTLSecondsAfterFinished  *int32
 	DeleteFinishedTasksAfterSeconds *int32
 
@@ -95,15 +84,19 @@ type TrainTaskReconciler struct {
 	UnhealthyNodeTaints     []NodeTaintRule
 	ExtraNodeFaultPatterns  []*regexp.Regexp
 
-	// Optional pluggable fault sink (nil disables external node-report CRD publishing cleanly).
-	FaultSink core.FaultSink
-
 	// MaxConcurrentReconciles bounds parallel TrainTask reconciles (defaults to 16).
 	MaxConcurrentReconciles int
 
 	// Now and BackoffJitter are overridable for deterministic tests.
 	Now           func() time.Time
 	BackoffJitter func(base time.Duration) time.Duration
+
+	// Lock-free node health snapshot populated by the Node informer (with cache fallback).
+	nodeHealthSnap sync.Map
+
+	// Bounded per-JobSet throttle map for direct Event API lookups during startup diagnosis.
+	eventChecksMu sync.Mutex
+	eventChecks   map[string]eventCheckEntry
 }
 
 // +kubebuilder:rbac:groups=training.scclabs.dev,resources=traintasks,verbs=get;list;watch;delete
@@ -129,26 +122,49 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	now := r.now()
-	origTask := task.DeepCopy()
+	origStatus := *task.Status.DeepCopy()
+	prevObservedGen := task.Status.ObservedGeneration
 	delta := &roundMetricDelta{}
 
+	var result ctrl.Result
+	var err error
+	beginRejected := false
 	if task.Spec.RunID != task.Status.RunID {
-		if err := r.beginRun(ctx, &task, delta); err != nil {
-			return ctrl.Result{}, err
+		if task.Status.RunID != 0 && task.Spec.WantsRunning() && !r.validateDefenseInDepth(&task, 0) {
+			// Preserve the active run intact when a rerun spec fails defense-in-depth validation.
+			beginRejected = true
+		} else {
+			r.beginRun(&task, delta)
+			prevObservedGen = 0
 		}
 	}
 
-	r.applyResumeToken(&task)
-	task.Status.ObservedGeneration = task.Generation
-
-	result, err := r.reconcile(ctx, &task, now, delta)
-	if err != nil {
-		return ctrl.Result{}, err
+	if !beginRejected {
+		r.applyResumeToken(&task)
+		task.Status.ObservedGeneration = task.Generation
+		result, err = r.reconcile(ctx, &task, prevObservedGen, now, delta)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	} else {
+		task.Status.ObservedGeneration = task.Generation
 	}
 
-	if !equalStatus(&origTask.Status, &task.Status) {
-		if err := r.Status().Patch(ctx, &task,
-			client.MergeFromWithOptions(origTask, client.MergeFromWithOptimisticLock{})); err != nil {
+	if !equalStatus(&origStatus, &task.Status) {
+		base := &trainingv1alpha1.TrainTask{
+			Name:            task.Name,
+			Namespace:       task.Namespace,
+			ResourceVersion: task.ResourceVersion,
+			Status:          origStatus,
+		}
+		target := &trainingv1alpha1.TrainTask{
+			Name:            task.Name,
+			Namespace:       task.Namespace,
+			ResourceVersion: task.ResourceVersion,
+			Status:          task.Status,
+		}
+		if err := r.Status().Patch(ctx, target,
+			client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			if apierrors.IsConflict(err) {
 				return ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
 			}
@@ -157,7 +173,8 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			}
 			return ctrl.Result{}, err
 		}
-		delta.apply(ctx, r, &task)
+		task.ResourceVersion = target.ResourceVersion
+		delta.apply(r, &task)
 		logger.V(1).Info("Updated TrainTask status", "trainTask", task.Name, "phase", task.Status.Phase,
 			"run", task.Status.RunID, "round", task.Status.Round)
 	}
@@ -168,22 +185,38 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	return result, nil
 }
 
-func (r *TrainTaskReconciler) validateDefenseInDepth(task *trainingv1alpha1.TrainTask) bool {
-	opts := validation.Options{
+func (r *TrainTaskReconciler) validationOptions() validation.Options {
+	return validation.Options{
 		EnforceDefaultQueue:       r.EnforceDefaultQueue && r.DefaultQueueName != "" && r.DefaultQueueName != render.NoQueue,
 		AllowCustomServiceAccount: r.AllowCustomServiceAccount,
 		AllowHostNetwork:          !r.DisallowHostNetwork,
+		RequireNonRoot:            r.RequireNonRoot,
+		DeniedPriorityClasses:     r.DeniedPriorityClasses,
+		AllowedRuntimeClasses:     r.AllowedRuntimeClasses,
+		AllowedSchedulers:         r.AllowedSchedulers,
 		GPUResourceNames:          r.EffectiveGPUResourceNames(),
 		RDMAResourceName:          r.RDMAResourceName,
 	}
-	errs := validation.ValidateTrainTaskCreate(task, opts)
+}
+
+func (r *TrainTaskReconciler) validateDefenseInDepth(task *trainingv1alpha1.TrainTask, prevObservedGen int64) bool {
+	opts := r.validationOptions()
+	specUnchanged := prevObservedGen > 0 && prevObservedGen == task.Generation &&
+		!meta.IsStatusConditionFalse(task.Status.Conditions, trainingv1alpha1.ConditionSpecValid)
+
+	var errs field.ErrorList
+	if specUnchanged {
+		errs = validation.ValidateTrainTaskMetadata(task, opts)
+	} else {
+		errs = validation.ValidateTrainTaskCreate(task, opts)
+	}
 	if len(errs) == 0 {
-		meta.RemoveStatusCondition(&task.Status.Conditions, ConditionSpecValid)
+		meta.RemoveStatusCondition(&task.Status.Conditions, trainingv1alpha1.ConditionSpecValid)
 		return true
 	}
 	msg := errs.ToAggregate().Error()
 	task.Status.Message = "Invalid spec: " + msg
-	r.setCondition(task, ConditionSpecValid, metav1.ConditionFalse, "InvalidSpec", msg)
+	r.setCondition(task, trainingv1alpha1.ConditionSpecValid, metav1.ConditionFalse, "InvalidSpec", msg)
 	return false
 }
 
@@ -199,17 +232,20 @@ func (r *TrainTaskReconciler) applyResumeToken(task *trainingv1alpha1.TrainTask)
 }
 
 func (r *TrainTaskReconciler) beginRun(
-	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	delta *roundMetricDelta,
-) error {
+) {
 	oldRun := task.Status.RunID
 	if oldRun != 0 {
-		if err := r.deleteAllOwnedJobSets(ctx, task); err != nil {
-			return err
-		}
-		if err := r.cleanupTaskNetworkResources(ctx, task); err != nil {
-			return err
+		if task.Spec.WantsRunning() {
+			keepName := render.JobSetName(task, render.Round{RunID: task.Spec.RunID, Round: 1})
+			delta.deferDeleteStaleJobSets(keepName)
+			if !taskHasExposedPorts(task) {
+				delta.deferNetworkCleanup()
+			}
+		} else {
+			delta.deferDeleteAllJobSets()
+			delta.deferNetworkCleanup()
 		}
 	}
 
@@ -238,25 +274,24 @@ func (r *TrainTaskReconciler) beginRun(
 	task.Status.DebugHoldUntil = nil
 	task.Status.Reason = ""
 	task.Status.StartingStep = ""
-	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
+	meta.RemoveStatusCondition(&task.Status.Conditions, trainingv1alpha1.ConditionDebugHolding)
 
 	if !task.Spec.WantsRunning() {
 		task.Status.Phase = trainingv1alpha1.PhaseStopped
 		task.Status.Reason = trainingv1alpha1.ReasonUserStopped
 		task.Status.Message = "Stopped: created or started in suspended state"
 		task.Status.CompletionTime = nil
-		r.setCondition(task, ConditionStopped, metav1.ConditionTrue, "UserStopped", "stopped by the user")
-		r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, "Stopped", "task stopped by user")
-		return nil
+		r.setCondition(task, trainingv1alpha1.ConditionStopped, metav1.ConditionTrue, "UserStopped", "stopped by the user")
+		r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionFalse, "Stopped", "task stopped by user")
+		return
 	}
 
 	task.Status.Phase = trainingv1alpha1.PhaseQueued
 	task.Status.Message = "Queued"
-	r.setCondition(task, ConditionStopped, metav1.ConditionFalse, "RunStarted", "run started")
+	r.setCondition(task, trainingv1alpha1.ConditionStopped, metav1.ConditionFalse, "RunStarted", "run started")
 	if oldRun != 0 {
 		delta.deferEvent(corev1.EventTypeNormal, "RunStarted", fmt.Sprintf("run %d started", task.Spec.RunID))
 	}
-	return nil
 }
 
 func (r *TrainTaskReconciler) syncSpecExcludedNodes(
@@ -277,7 +312,7 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 		}
 		r.excludeNode(task, nodeName, delta)
 		if r.taskHasPodOnNode(ctx, task, round, nodeName) {
-			r.reportSuspectedNode(task, round, nodeName, "user", "UserExcludedNode",
+			r.reportSuspectedNode(round, nodeName, "user", "UserExcludedNode",
 				fmt.Sprintf("user excluded node %s via spec.excludedNodes", nodeName), delta)
 			affectedRunning = true
 		}
@@ -321,14 +356,18 @@ func (r *TrainTaskReconciler) ensureTaskServices(
 			}
 		}
 	}
-	if existingSvcs, err := r.listTaskServices(ctx, task); err == nil {
-		for i := range existingSvcs {
-			svc := &existingSvcs[i]
-			if !metav1.IsControlledBy(svc, task) {
-				continue
-			}
-			if _, keep := desiredNames[svc.Name]; !keep {
-				_ = r.Delete(ctx, svc)
+	existingSvcs, err := r.listTaskServices(ctx, task)
+	if err != nil {
+		return fmt.Errorf("list endpoint services: %w", err)
+	}
+	for i := range existingSvcs {
+		svc := &existingSvcs[i]
+		if !metav1.IsControlledBy(svc, task) {
+			continue
+		}
+		if _, keep := desiredNames[svc.Name]; !keep {
+			if err := client.IgnoreNotFound(r.Delete(ctx, svc)); err != nil {
+				return fmt.Errorf("delete obsolete endpoint service %s: %w", svc.Name, err)
 			}
 		}
 	}
@@ -336,13 +375,18 @@ func (r *TrainTaskReconciler) ensureTaskServices(
 	return nil
 }
 
-// SetupWithManager sets up the controller and field indexes.
+// SetupWithManager sets up the controller, field indexes, and lock-free Node health snapshot.
 func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("training")
 	}
 	if err := RegisterTrainTaskFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
 		return err
+	}
+	if nodeInformer, err := mgr.GetCache().GetInformer(context.Background(), &corev1.Node{}); err != nil {
+		return fmt.Errorf("get Node informer for health snapshot: %w", err)
+	} else if _, err := nodeInformer.AddEventHandler(r.nodeHealthEventHandler()); err != nil {
+		return fmt.Errorf("attach Node health snapshot handler: %w", err)
 	}
 
 	workers := r.MaxConcurrentReconciles
@@ -475,8 +519,7 @@ func (r *TrainTaskReconciler) setAdmittedCondition(
 	status metav1.ConditionStatus,
 	reason, message string,
 ) {
-	meta.RemoveStatusCondition(&task.Status.Conditions, legacyConditionQueued)
-	r.setCondition(task, ConditionAdmitted, status, reason, message)
+	r.setCondition(task, trainingv1alpha1.ConditionAdmitted, status, reason, message)
 }
 
 func (r *TrainTaskReconciler) now() time.Time {

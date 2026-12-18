@@ -102,11 +102,6 @@ func IsReservedRoleName(name string) bool {
 	return IsReservedEnv(prefix+"_HOST") || IsReservedEnv(prefix+"_REPLICAS")
 }
 
-// ValidateEnvName checks that name is a valid, non-reserved environment variable identifier.
-func ValidateEnvName(name string) error {
-	return ValidateEnvNameWithScope(name, false)
-}
-
 // ValidateEnvNameWithScope checks env var identifier syntax and reserved collisions.
 // When allowRendezvous is true (role.rendezvousScope == None), rendezvous variables
 // (MASTER_ADDR, MASTER_PORT, NNODES, NODE_RANK, PET_*) may be set by the user.
@@ -251,6 +246,29 @@ func IsSubPath(parent, child string) bool {
 		return strings.HasPrefix(c, "/")
 	}
 	return strings.HasPrefix(c, p+"/")
+}
+
+// ValidateSafeFilename checks that name is a single shell- and SSH-config-safe filename
+// matching ^[A-Za-z0-9._-]+$ (excluding "." and "..") and <= 128 bytes.
+func ValidateSafeFilename(name string) error {
+	if name == "" {
+		return fmt.Errorf("filename is required")
+	}
+	if len(name) > 128 {
+		return fmt.Errorf("filename %q exceeds 128 characters", name)
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("filename %q must not be '.' or '..'", name)
+	}
+	for i := range len(name) {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-'
+		if !ok {
+			return fmt.Errorf("filename %q must match [A-Za-z0-9._-]+", name)
+		}
+	}
+	return nil
 }
 
 // ValidateTopologyKey checks that key is a plausible Kubernetes label key for topology placement.

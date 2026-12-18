@@ -103,7 +103,7 @@ func (r *TrainTaskReconciler) sweepTerminalOrphans(
 	}
 	// Preserve Succeeded round JobSet until TTL clears StartedRound; for all other terminal
 	// phases or post-TTL Succeeded (StartedRound == 0), sweep any lingering owned JobSets.
-	if task.Status.StartedRound == 0 && !delta.deleteAllJobSets && len(delta.deletions) == 0 {
+	if task.Status.StartedRound == 0 && !delta.deleteStaleJobSets && len(delta.deletions) == 0 {
 		if jss, err := r.listTaskJobSets(ctx, task); err == nil {
 			for i := range jss {
 				if metav1.IsControlledBy(&jss[i], task) && jss[i].DeletionTimestamp.IsZero() {

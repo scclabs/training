@@ -211,7 +211,6 @@ s10_node_exclusion() {
     fi
   fi
   delete_tasks verify-node-exclude
-  kubectl delete nodereports.nodehealth.scclabs.dev -l "training.scclabs.dev/task=verify-node-exclude" --ignore-not-found >/dev/null 2>&1 || true
 }
 
 s11_lifecycle_and_negative() {

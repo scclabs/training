@@ -60,14 +60,6 @@ rules:
     - get
     - list
     - watch
-  {{- if .Values.controller.enableNodeReporting }}
-  - apiGroups:
-    - nodehealth.scclabs.dev
-    resources:
-    - nodereports
-    verbs:
-    - create
-  {{- end }}
   - apiGroups:
     - training.scclabs.dev
     resources:

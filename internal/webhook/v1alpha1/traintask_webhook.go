@@ -35,6 +35,10 @@ type TrainTaskWebhook struct {
 	EnforceDefaultQueue       bool
 	AllowCustomServiceAccount bool
 	AllowHostNetwork          bool
+	RequireNonRoot            bool
+	DeniedPriorityClasses     []string
+	AllowedRuntimeClasses     []string
+	AllowedSchedulers         []string
 	GPUResourceNames          []string
 	RDMAResourceName          string
 }
@@ -58,6 +62,10 @@ func (w *TrainTaskWebhook) options() validation.Options {
 		EnforceDefaultQueue:       w.EnforceDefaultQueue,
 		AllowCustomServiceAccount: w.AllowCustomServiceAccount,
 		AllowHostNetwork:          w.AllowHostNetwork,
+		RequireNonRoot:            w.RequireNonRoot,
+		DeniedPriorityClasses:     w.DeniedPriorityClasses,
+		AllowedRuntimeClasses:     w.AllowedRuntimeClasses,
+		AllowedSchedulers:         w.AllowedSchedulers,
 		GPUResourceNames:          w.GPUResourceNames,
 		RDMAResourceName:          w.RDMAResourceName,
 	}

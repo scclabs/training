@@ -1,5 +1,5 @@
-# Recommended Kueue manager configuration snippet when running with nodehealth
-# node quarantine taints (scclabs.dev/node-unhealthy / scclabs.dev/node-suspected).
+# Recommended Kueue manager configuration snippet when running with external
+# node-health quarantine taints (e.g. node-unhealthy / node-suspected).
 #
 # Tainting a node does not reduce ClusterQueue nominalQuota. Enabling
 # waitForPodsReady ensures that if a gang JobSet is admitted by Kueue but

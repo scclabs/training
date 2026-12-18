@@ -203,7 +203,7 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 		}
 	}
 
-	pods := []corev1.Pod{{
+	pods := []*corev1.Pod{{
 		Spec: corev1.PodSpec{NodeName: "gn-empty-log"},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodFailed,
@@ -222,7 +222,7 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 
 	// Non-empty container logs (TerminationMessageFallbackToLogsOnError) must still preserve
 	// the OOMKilled prefix and redact secrets even when truncated.
-	oomPods := []corev1.Pod{{
+	oomPods := []*corev1.Pod{{
 		Spec: corev1.PodSpec{NodeName: "gn-oom-log"},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodFailed,
@@ -260,7 +260,7 @@ func TestB08GreyFaultPrecisionAndEmptyTerminationLog(t *testing.T) {
 func TestB11OpenSegmentUsesContainerStartedAt(t *testing.T) {
 	podScheduled := fixedNow.Add(-10 * time.Minute)
 	containerStarted := fixedNow.Add(-2 * time.Minute)
-	pods := []corev1.Pod{{
+	pods := []*corev1.Pod{{
 		Status: corev1.PodStatus{
 			StartTime: &metav1.Time{Time: podScheduled},
 			ContainerStatuses: []corev1.ContainerStatus{{

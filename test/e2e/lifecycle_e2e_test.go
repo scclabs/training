@@ -434,14 +434,13 @@ func TestE2E_DeclarativeLifecycle_And_KubectlTrainingCLI(t *testing.T) {
 
 // TestE2E_DebugHold_And_ReportWorker covers:
 //   - DebugHolding entry & early release via kubectl-training release-debug
-//   - User report-worker exclusion, standard SuspectedNodeFault K8s Event, & optional NodeReport filing.
+//   - User report-worker exclusion and standard SuspectedNodeFault K8s Event.
 func TestE2E_DebugHold_And_ReportWorker(t *testing.T) {
 	ns := newTestNamespace(t, "features")
 	startManager(t, managerOpts{
-		watchNamespaces:     []string{ns},
-		enableWebhook:       true,
-		webhookNamespace:    ns,
-		enableNodeReporting: true,
+		watchNamespaces:  []string{ns},
+		enableWebhook:    true,
+		webhookNamespace: ns,
 	})
 
 	// --- A. DebugHolding + declarative release ---
@@ -499,7 +498,7 @@ func TestE2E_DebugHold_And_ReportWorker(t *testing.T) {
 		t.Fatalf("reason = %q, want RestartsExhausted", failed.Status.Reason)
 	}
 
-	// --- B. User report-worker node exclusion + standard SuspectedNodeFault Event + NodeReport ---
+	// --- B. User report-worker node exclusion + standard SuspectedNodeFault Event ---
 	exclTask := &trainingv1alpha1.TrainTask{
 		Name: "node-exclude-job", Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
@@ -511,7 +510,6 @@ func TestE2E_DebugHold_And_ReportWorker(t *testing.T) {
 	if err := e2eClient.Create(testCtx(t), exclTask); err != nil {
 		t.Fatalf("create exclTask: %v", err)
 	}
-	cleanupNodeReportsForTask(t, exclTask.Name)
 	eR1 := roundName(exclTask, 1, 1)
 	eJS1 := waitJobSet(t, ns, eR1)
 	now := time.Now().Add(-2 * time.Second)
@@ -544,7 +542,7 @@ func TestE2E_DebugHold_And_ReportWorker(t *testing.T) {
 		t.Fatalf("unexpected report-worker recovery: excluded=%v nf=%d restarts=%d",
 			eDone.Status.ExcludedNodes, eDone.Status.NodeFailureCount, eDone.Status.RestartCount)
 	}
-	assertRedactedNodeReport(t, exclTask.Name, e2eNode2, "")
+	assertRedactedSuspectedNodeEvent(t, ns, exclTask.Name, e2eNode2, "")
 }
 
 // TestE2E_StandaloneConfig_ExternalWebhookReadback_And_ResourceDefaults covers:

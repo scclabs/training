@@ -65,13 +65,13 @@ func TestDebugHoldingAndDeclarativeRelease(t *testing.T) {
 	if got.Status.Phase != trainingv1alpha1.PhaseDebugHolding || got.Status.DebugHoldUntil == nil {
 		t.Fatalf("expected DebugHolding with deadline, got phase=%q until=%v", got.Status.Phase, got.Status.DebugHoldUntil)
 	}
-	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionDebugHolding)
+	cond := meta.FindStatusCondition(got.Status.Conditions, trainingv1alpha1.ConditionDebugHolding)
 	if cond == nil || cond.Status != metav1.ConditionTrue {
 		t.Fatalf("expected DebugHolding=True condition, got %+v", cond)
 	}
 
-	// Releasing debug hold early ends the round and transitions to Recovering.
-	got.Spec.Debug.Release = true
+	// Releasing debug hold early via releaseToken ends the round and transitions to Recovering.
+	got.Spec.Debug.ReleaseToken = "rel-1"
 	if err := c.Update(context.Background(), got); err != nil {
 		t.Fatal(err)
 	}

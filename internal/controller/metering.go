@@ -48,7 +48,7 @@ func (r *TrainTaskReconciler) markRunning(
 	if task.Status.SegmentStartedAt == nil {
 		task.Status.SegmentStartedAt = timePtr(now)
 	}
-	r.setCondition(task, ConditionWorkersReady, metav1.ConditionTrue, "AllRunning", "all startup roles are running")
+	r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionTrue, "AllRunning", "all startup roles are running")
 }
 
 // openSegmentFromPods anchors a short round that started and finished between reconciles
@@ -56,7 +56,7 @@ func (r *TrainTaskReconciler) markRunning(
 // counted against maxRuntimeSeconds.
 func (r *TrainTaskReconciler) openSegmentFromPods(
 	task *trainingv1alpha1.TrainTask,
-	pods []corev1.Pod,
+	pods []*corev1.Pod,
 	now time.Time,
 ) {
 	if task.Status.SegmentStartedAt != nil {
@@ -64,8 +64,8 @@ func (r *TrainTaskReconciler) openSegmentFromPods(
 	}
 	var start time.Time
 	var foundContainerStart bool
-	for i := range pods {
-		for _, cs := range pods[i].Status.ContainerStatuses {
+	for _, p := range pods {
+		for _, cs := range p.Status.ContainerStatuses {
 			if cs.Name != render.NodeContainerName {
 				continue
 			}
@@ -84,8 +84,8 @@ func (r *TrainTaskReconciler) openSegmentFromPods(
 	}
 	if !foundContainerStart {
 		start = now
-		for i := range pods {
-			if t := pods[i].Status.StartTime; t != nil && t.Time.Before(start) {
+		for _, p := range pods {
+			if t := p.Status.StartTime; t != nil && t.Time.Before(start) {
 				start = t.Time
 			}
 		}

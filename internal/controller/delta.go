@@ -25,7 +25,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/metrics"
 	"github.com/scclabs/training/internal/render"
 )
@@ -57,12 +56,12 @@ type roundMetricDelta struct {
 	taskTerminal        map[terminalKey]int
 	admissionRejections map[string]int
 	deletions           []render.Round
-	deleteAllJobSets    bool
+	deleteStaleJobSets  bool
+	keepJobSetName      string
 	cleanupNetwork      bool
 	deleteTask          bool
 	events              []deferredEvent
 	transientEvents     []deferredEvent
-	nodeReports         []core.SuspectedNodeEvent
 	queueWaits          []queueWaitObs
 	startups            []startupObs
 }
@@ -72,7 +71,13 @@ func (d *roundMetricDelta) deferDelete(round render.Round) {
 }
 
 func (d *roundMetricDelta) deferDeleteAllJobSets() {
-	d.deleteAllJobSets = true
+	d.deleteStaleJobSets = true
+	d.keepJobSetName = ""
+}
+
+func (d *roundMetricDelta) deferDeleteStaleJobSets(keepName string) {
+	d.deleteStaleJobSets = true
+	d.keepJobSetName = keepName
 }
 
 func (d *roundMetricDelta) deferNetworkCleanup() {
@@ -96,11 +101,6 @@ func (d *roundMetricDelta) deferRelatedEvent(related runtime.Object, eventType, 
 		reason:    reason,
 		message:   message,
 	})
-}
-
-// deferNodeReport queues an optional FaultSink submission emitted only after a status patch commits.
-func (d *roundMetricDelta) deferNodeReport(ev core.SuspectedNodeEvent) {
-	d.nodeReports = append(d.nodeReports, ev)
 }
 
 // deferTransientEvent queues an informational Event emitted even when status does not change
@@ -138,7 +138,7 @@ func (d *roundMetricDelta) admissionRejection(reason string) {
 	d.admissionRejections[reason]++
 }
 
-func (d *roundMetricDelta) apply(ctx context.Context, r *TrainTaskReconciler, task *trainingv1alpha1.TrainTask) {
+func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainingv1alpha1.TrainTask) {
 	for reason, n := range d.roundTerminations {
 		metrics.RoundTerminationsTotal.WithLabelValues(reason).Add(float64(n))
 	}
@@ -149,24 +149,18 @@ func (d *roundMetricDelta) apply(ctx context.Context, r *TrainTaskReconciler, ta
 		metrics.AdmissionRejectionsTotal.WithLabelValues(reason).Add(float64(n))
 	}
 	for _, obs := range d.queueWaits {
-		metrics.QueueWaitSeconds.WithLabelValues(obs.queue).Observe(obs.seconds)
+		metrics.ObserveQueueWait(obs.queue, obs.seconds)
 	}
 	for _, obs := range d.startups {
-		metrics.StartupSeconds.WithLabelValues(obs.gpuType).Observe(obs.seconds)
+		metrics.ObserveStartup(obs.gpuType, obs.seconds)
 	}
 	for _, ev := range d.events {
 		r.event(task, ev.related, ev.eventType, ev.reason, ev.message)
-	}
-	if r.FaultSink != nil {
-		for _, nr := range d.nodeReports {
-			_ = r.FaultSink.ReportSuspectedNode(ctx, nr)
-		}
 	}
 	clear(d.roundTerminations)
 	clear(d.taskTerminal)
 	clear(d.admissionRejections)
 	d.events = nil
-	d.nodeReports = nil
 	d.queueWaits = nil
 	d.startups = nil
 }
@@ -190,9 +184,11 @@ func (r *TrainTaskReconciler) runDeferredDeletes(
 		}
 	}
 	delta.deletions = nil
-	if delta.deleteAllJobSets {
-		delta.deleteAllJobSets = false
-		if err := r.deleteAllOwnedJobSets(ctx, task); err != nil && firstErr == nil {
+	if delta.deleteStaleJobSets {
+		keep := delta.keepJobSetName
+		delta.deleteStaleJobSets = false
+		delta.keepJobSetName = ""
+		if err := r.deleteOwnedJobSetsExcept(ctx, task, keep); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

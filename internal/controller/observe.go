@@ -37,7 +37,7 @@ func (r *TrainTaskReconciler) observeDebugHoldingRound(
 	task *trainingv1alpha1.TrainTask,
 	h roundJobSet,
 	round render.Round,
-	pods []corev1.Pod,
+	pods []*corev1.Pod,
 	now time.Time,
 	delta *roundMetricDelta,
 ) ctrl.Result {
@@ -50,17 +50,14 @@ func (r *TrainTaskReconciler) observeDebugHoldingRound(
 		delta.deferEvent(corev1.EventTypeNormal, "DebugHoldReleased", "debug hold released by user")
 		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
 	}
-	if task.Spec.Debug != nil && task.Spec.Debug.Release {
-		delta.deferEvent(corev1.EventTypeNormal, "DebugHoldReleased", "debug hold released by user")
-		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
-	}
 	if task.Status.DebugHoldUntil != nil && !now.Before(task.Status.DebugHoldUntil.Time) {
 		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
 	}
-	if failed := r.detectWorkerFailure(ctx, task, round, pods, now, delta); failed != "" {
+	failed, unknownWait := r.detectWorkerFailure(ctx, task, round, pods, now, delta)
+	if failed != "" {
 		return r.finishRound(ctx, task, round, now, failed, "", delta)
 	}
-	res := r.runningRequeueResult(ctx, task, h, pods, now)
+	res := r.runningRequeueResult(ctx, task, h, pods, now, 0, unknownWait)
 	if task.Status.DebugHoldUntil != nil {
 		holdRem := max(task.Status.DebugHoldUntil.Sub(now), time.Second)
 		if res.RequeueAfter == 0 || holdRem < res.RequeueAfter {
@@ -75,7 +72,7 @@ func (r *TrainTaskReconciler) observeRunningRound(
 	task *trainingv1alpha1.TrainTask,
 	h roundJobSet,
 	round render.Round,
-	pods []corev1.Pod,
+	pods []*corev1.Pod,
 	now time.Time,
 	delta *roundMetricDelta,
 ) ctrl.Result {
@@ -86,24 +83,28 @@ func (r *TrainTaskReconciler) observeRunningRound(
 	if holdPod, _ := detectDebugHoldPod(task, pods, now); holdPod != nil {
 		return r.enterDebugHolding(task, holdPod, now, delta)
 	}
-	if failed := r.detectWorkerFailure(ctx, task, round, pods, now, delta); failed != "" {
+	failed, unknownWait := r.detectWorkerFailure(ctx, task, round, pods, now, delta)
+	if failed != "" {
 		return r.finishRound(ctx, task, round, now, failed, "", delta)
 	}
+	var dsEventDelay time.Duration
 	if hasRoleDependencies(task) {
-		if dsFailed := r.detectDownstreamStartupFailure(ctx, task, h, round, pods, now, delta); dsFailed != "" {
+		var dsFailed string
+		dsFailed, dsEventDelay = r.detectDownstreamStartupFailure(ctx, task, h, round, pods, now, delta)
+		if dsFailed != "" {
 			return r.finishRound(ctx, task, round, now, dsFailed, "", delta)
 		}
 	}
-	return r.runningRequeueResult(ctx, task, h, pods, now)
+	return r.runningRequeueResult(ctx, task, h, pods, now, dsEventDelay, unknownWait)
 }
 
-func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now time.Time) (*corev1.Pod, time.Duration) {
-	if task.Spec.Debug == nil || task.Spec.Debug.RetainOnFailureSeconds <= 0 || task.Spec.Debug.Release {
+func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod, now time.Time) (*corev1.Pod, time.Duration) {
+	if task.Spec.Debug == nil || task.Spec.Debug.RetainOnFailureSeconds <= 0 {
 		return nil, 0
 	}
+	var bestPod *corev1.Pod
 	var minWait time.Duration
-	for i := range pods {
-		p := &pods[i]
+	for _, p := range pods {
 		if p.Status.Phase != corev1.PodRunning || isPodRestartRole(task, p) {
 			continue
 		}
@@ -119,12 +120,18 @@ func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now
 				continue
 			}
 			if task.Status.Phase == trainingv1alpha1.PhaseRunning {
-				return p, 0
+				if bestPod == nil || p.Name < bestPod.Name {
+					bestPod = p
+				}
+				continue
 			}
 			if !cs.State.Running.StartedAt.IsZero() {
 				age := now.Sub(cs.State.Running.StartedAt.Time)
 				if age >= 5*time.Second {
-					return p, 0
+					if bestPod == nil || p.Name < bestPod.Name {
+						bestPod = p
+					}
+					continue
 				}
 				wait := 5*time.Second - age
 				if minWait == 0 || wait < minWait {
@@ -132,6 +139,9 @@ func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now
 				}
 			}
 		}
+	}
+	if bestPod != nil {
+		return bestPod, 0
 	}
 	return nil, minWait
 }
@@ -151,9 +161,9 @@ func (r *TrainTaskReconciler) enterDebugHolding(
 		"DebugHolding: worker %s exited non-zero, retained until %s (set spec.debug.releaseToken to release early)",
 		holdPod.Name, until.UTC().Format(time.RFC3339),
 	)
-	r.setCondition(task, ConditionDebugHolding, metav1.ConditionTrue, "RetainOnFailure",
+	r.setCondition(task, trainingv1alpha1.ConditionDebugHolding, metav1.ConditionTrue, "RetainOnFailure",
 		fmt.Sprintf("pod %s held for inspection until %s", holdPod.Name, until.UTC().Format(time.RFC3339)))
-	r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, "DebugHolding", "worker container held on failure")
+	r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionFalse, "DebugHolding", "worker container held on failure")
 	delta.deferEvent(corev1.EventTypeWarning, "DebugHolding",
 		fmt.Sprintf("worker pod %s exited non-zero and is retained for %s", holdPod.Name, retain))
 	res := ctrl.Result{RequeueAfter: retain}
@@ -178,7 +188,7 @@ func (r *TrainTaskReconciler) finishRound(
 	r.closeSegment(task, now, reason)
 	delta.roundTermination(reason)
 	task.Status.DebugHoldUntil = nil
-	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
+	meta.RemoveStatusCondition(&task.Status.Conditions, trainingv1alpha1.ConditionDebugHolding)
 
 	if reason == trainingv1alpha1.ReasonSucceeded {
 		task.Status.Phase = trainingv1alpha1.PhaseSucceeded
@@ -186,7 +196,7 @@ func (r *TrainTaskReconciler) finishRound(
 		task.Status.Message = "Succeeded: all target workers exited cleanly"
 		task.Status.CompletionTime = timePtr(now)
 		task.Status.Endpoints = nil
-		r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, reason, "all target workers completed")
+		r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionFalse, reason, "all target workers completed")
 		delta.deferNetworkCleanup()
 		delta.terminalTransition(trainingv1alpha1.PhaseSucceeded, reason)
 		delta.deferEvent(corev1.EventTypeNormal, "Succeeded", "all target workers exited successfully")
@@ -248,7 +258,7 @@ func (r *TrainTaskReconciler) finishRound(
 		task.Status.NextRoundAfter = timePtr(now.Add(backoff))
 		task.Status.StartingStep = ""
 		task.Status.StartingSince = nil
-		r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, reason, "round ended; preparing next attempt")
+		r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionFalse, reason, "round ended; preparing next attempt")
 		res = ctrl.Result{RequeueAfter: backoff}
 	}
 
@@ -301,7 +311,7 @@ func (r *TrainTaskReconciler) terminal(
 	task.Status.NextRoundAfter = nil
 	task.Status.DebugHoldUntil = nil
 	task.Status.Endpoints = nil
-	r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, reason, message)
+	r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionFalse, reason, message)
 	delta.deferNetworkCleanup()
 	delta.terminalTransition(phase, reason)
 }
@@ -318,20 +328,16 @@ func (r *TrainTaskReconciler) endRun(
 	task.Status.StartedRound = 0
 	delta.deferDelete(round)
 	delta.deferNetworkCleanup()
-	phase := trainingv1alpha1.PhaseFailed
-	if reason == trainingv1alpha1.ReasonUserStopped {
-		phase = trainingv1alpha1.PhaseStopped
-	}
-	task.Status.Phase = phase
+	task.Status.Phase = trainingv1alpha1.PhaseFailed
 	task.Status.Reason = reason
 	task.Status.Message = "Failed: maximum runtime limit exceeded"
 	task.Status.CompletionTime = timePtr(now)
 	task.Status.NextRoundAfter = nil
 	task.Status.DebugHoldUntil = nil
 	task.Status.Endpoints = nil
-	r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, reason, task.Status.Message)
-	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
-	delta.terminalTransition(phase, reason)
+	r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionFalse, reason, task.Status.Message)
+	meta.RemoveStatusCondition(&task.Status.Conditions, trainingv1alpha1.ConditionDebugHolding)
+	delta.terminalTransition(trainingv1alpha1.PhaseFailed, reason)
 	delta.deferEvent(corev1.EventTypeWarning, reason, task.Status.Message)
 }
 
@@ -370,7 +376,7 @@ func (r *TrainTaskReconciler) queueExpired(
 	task.Status.Message = "Interrupted: queue wait timeout exceeded"
 	task.Status.CompletionTime = timePtr(now)
 	r.setAdmittedCondition(task, metav1.ConditionFalse, trainingv1alpha1.ReasonQueueTimeout, "queue timeout")
-	r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, trainingv1alpha1.ReasonQueueTimeout, "queue wait timeout exceeded")
+	r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionFalse, trainingv1alpha1.ReasonQueueTimeout, "queue wait timeout exceeded")
 	delta.terminalTransition(trainingv1alpha1.PhaseInterrupted, trainingv1alpha1.ReasonQueueTimeout)
 	delta.deferEvent(corev1.EventTypeWarning, "QueueTimeout", "task waited longer than the queue timeout")
 	return true
@@ -391,7 +397,7 @@ func (r *TrainTaskReconciler) concludeRound(
 	return r.finishRound(ctx, task, round, now, reason, "", delta)
 }
 
-func (r *TrainTaskReconciler) refreshWorkers(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) {
+func (r *TrainTaskReconciler) refreshWorkers(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod) {
 	summary := &trainingv1alpha1.WorkerSummary{Total: int32(len(pods))}
 	for i := range task.Status.Roles {
 		task.Status.Roles[i].Pending = 0
@@ -400,8 +406,7 @@ func (r *TrainTaskReconciler) refreshWorkers(task *trainingv1alpha1.TrainTask, p
 		task.Status.Roles[i].Succeeded = 0
 		task.Status.Roles[i].Failed = 0
 	}
-	for i := range pods {
-		p := &pods[i]
+	for _, p := range pods {
 		ready := podReady(p)
 		rs := findRoleStatus(task, p)
 		switch p.Status.Phase {
@@ -479,7 +484,7 @@ func podIsNewer(candidate, existing *corev1.Pod) bool {
 // latestPodsPerIndex deduplicates pods belonging to the same (role, completion-index)
 // by keeping the newest attempt (used when a role has restartPolicy: Pod).
 // The common case without duplicates returns pods unchanged with zero slice copies.
-func latestPodsPerIndex(pods []corev1.Pod) []corev1.Pod {
+func latestPodsPerIndex(pods []*corev1.Pod) []*corev1.Pod {
 	n := len(pods)
 	if n <= 1 {
 		return pods
@@ -487,9 +492,9 @@ func latestPodsPerIndex(pods []corev1.Pod) []corev1.Pod {
 	if n <= 16 {
 		hasDup := false
 		for i := range n {
-			ki := podKeyFor(&pods[i])
+			ki := podKeyFor(pods[i])
 			for j := i + 1; j < n; j++ {
-				if ki == podKeyFor(&pods[j]) {
+				if ki == podKeyFor(pods[j]) {
 					hasDup = true
 					break
 				}
@@ -505,10 +510,10 @@ func latestPodsPerIndex(pods []corev1.Pod) []corev1.Pod {
 	bestIdx := make(map[podIndexKey]int, n)
 	hasDup := false
 	for i := range n {
-		k := podKeyFor(&pods[i])
+		k := podKeyFor(pods[i])
 		if prev, ok := bestIdx[k]; ok {
 			hasDup = true
-			if podIsNewer(&pods[i], &pods[prev]) {
+			if podIsNewer(pods[i], pods[prev]) {
 				bestIdx[k] = i
 			}
 		} else {
@@ -518,21 +523,21 @@ func latestPodsPerIndex(pods []corev1.Pod) []corev1.Pod {
 	if !hasDup {
 		return pods
 	}
-	out := make([]corev1.Pod, 0, len(bestIdx))
+	out := make([]*corev1.Pod, 0, len(bestIdx))
 	for i := range n {
-		if bestIdx[podKeyFor(&pods[i])] == i {
+		if bestIdx[podKeyFor(pods[i])] == i {
 			out = append(out, pods[i])
 		}
 	}
 	return out
 }
 
-func allRunning(pods []corev1.Pod, want int) bool {
+func allRunning(pods []*corev1.Pod, want int) bool {
 	if len(pods) < want {
 		return false
 	}
-	for i := range pods {
-		if pods[i].Status.Phase != corev1.PodRunning || !podReady(&pods[i]) {
+	for _, p := range pods {
+		if p.Status.Phase != corev1.PodRunning || !podReady(p) {
 			return false
 		}
 	}

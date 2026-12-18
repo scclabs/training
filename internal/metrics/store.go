@@ -19,6 +19,7 @@ package metrics
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/client-go/tools/cache"
@@ -26,39 +27,73 @@ import (
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
+type taskKey struct {
+	namespace string
+	name      string
+}
+
 type nsGPUKey struct {
 	ns      string
 	gpuType string
 }
 
-type taskEntry struct {
-	namespace     string
-	phase         trainingv1alpha1.TrainTaskPhase
+type gpuBucket struct {
+	gpuType string
+	count   int64
+}
+
+type activeTaskEntry struct {
+	phaseIdx      uint8
 	activeGPUs    int64
-	gpuByType     map[string]int64
+	gpuBuckets    []gpuBucket
 	excludedNodes []string
 }
 
+type metricsSnapshot struct {
+	version uint64
+	metrics []prometheus.Metric
+}
+
 // Store maintains exact int64 O(1) incrementally updated control-plane metrics
-// from Informer events so Prometheus scrapes never perform O(N) cache Lists.
+// from Informer events with a compact terminal map, no-op Upsert fast path,
+// HA leader gating, and lock-free RCU Prometheus scrape snapshots.
 type Store struct {
+	gpuResourceNames []string
+	gpuTypeLabels    *boundedLabelSet
+	isLeader         atomic.Bool
+
 	mu               sync.RWMutex
-	tasks            map[string]taskEntry
-	phaseCounts      map[trainingv1alpha1.TrainTaskPhase]int64
+	activeTasks      map[taskKey]activeTaskEntry
+	terminalTasks    map[taskKey]uint8
+	phaseCounts      [len(allPhases)]int64
 	activeGPUs       int64
 	activeGPUsByNS   map[nsGPUKey]int64
 	excludedNodeRefs map[string]int
 	excludedNodes    int64
+
+	version  atomic.Uint64
+	snapshot atomic.Pointer[metricsSnapshot]
 }
 
 // NewStore constructs an incremental control-plane metrics store.
-func NewStore() *Store {
-	return &Store{
-		tasks:            make(map[string]taskEntry, 128),
-		phaseCounts:      make(map[trainingv1alpha1.TrainTaskPhase]int64, len(allPhases)),
+// Optional gpuResourceNames configure accelerator recognition for spec fallback.
+func NewStore(gpuResourceNames ...string) *Store {
+	s := &Store{
+		gpuResourceNames: slices.Clone(gpuResourceNames),
+		gpuTypeLabels:    newBoundedLabelSet(maxLabelCardinality, unknownLabel, otherLabel),
+		activeTasks:      make(map[taskKey]activeTaskEntry, 128),
+		terminalTasks:    make(map[taskKey]uint8, 256),
 		activeGPUsByNS:   make(map[nsGPUKey]int64, 16),
 		excludedNodeRefs: make(map[string]int, 16),
 	}
+	s.isLeader.Store(true)
+	return s
+}
+
+// SetLeader toggles whether this Store emits cluster-wide gauge metrics on scrape.
+// In HA deployments, standby replicas call SetLeader(false) until elected leader.
+func (s *Store) SetLeader(leader bool) {
+	s.isLeader.Store(leader)
 }
 
 // EventHandler returns a cache.ResourceEventHandler to attach to the TrainTask Informer.
@@ -95,59 +130,107 @@ func extractTask(obj any) (*trainingv1alpha1.TrainTask, bool) {
 }
 
 // Upsert incrementally updates aggregate counters for task t.
+// Unchanged tasks return on a zero-allocation read-lock fast path.
 func (s *Store) Upsert(t *trainingv1alpha1.TrainTask) {
-	key := t.Namespace + "/" + t.Name
-	next := buildTaskEntry(t)
+	key := taskKey{namespace: t.Namespace, name: t.Name}
+	phase := t.Status.Phase
+	if phase == "" {
+		phase = trainingv1alpha1.PhaseQueued
+	}
+	pIdx := phaseIndex(phase)
+
+	if phase.IsTerminal() {
+		s.mu.RLock()
+		if prevIdx, ok := s.terminalTasks[key]; ok && prevIdx == pIdx {
+			s.mu.RUnlock()
+			return
+		}
+		s.mu.RUnlock()
+
+		s.mu.Lock()
+		if prevIdx, ok := s.terminalTasks[key]; ok {
+			if prevIdx == pIdx {
+				s.mu.Unlock()
+				return
+			}
+			s.phaseCounts[prevIdx]--
+		} else if prev, ok := s.activeTasks[key]; ok {
+			s.subtractActiveLocked(key.namespace, prev)
+			delete(s.activeTasks, key)
+		}
+		s.terminalTasks[key] = pIdx
+		s.phaseCounts[pIdx]++
+		s.invalidateSnapshotLocked()
+		s.mu.Unlock()
+		return
+	}
+
+	var stackBuckets [8]gpuBucket
+	var activeGPUs int64
+	var buckets []gpuBucket
+	if phase == trainingv1alpha1.PhaseRunning || phase == trainingv1alpha1.PhaseDebugHolding {
+		activeGPUs, buckets = s.computeRoleGPUBuckets(t, stackBuckets[:0])
+	}
+
+	s.mu.RLock()
+	if prev, ok := s.activeTasks[key]; ok &&
+		prev.phaseIdx == pIdx &&
+		prev.activeGPUs == activeGPUs &&
+		bucketsEqual(prev.gpuBuckets, buckets) &&
+		excludedNodesMatch(prev.excludedNodes, t.Status.ExcludedNodes) {
+		s.mu.RUnlock()
+		return
+	}
+	s.mu.RUnlock()
+
+	var storedBuckets []gpuBucket
+	if len(buckets) > 0 {
+		storedBuckets = make([]gpuBucket, len(buckets))
+		copy(storedBuckets, buckets)
+	}
+	var excl []string
+	if len(t.Status.ExcludedNodes) > 0 {
+		excl = dedupNonEmpty(t.Status.ExcludedNodes)
+	}
+	next := activeTaskEntry{
+		phaseIdx:      pIdx,
+		activeGPUs:    activeGPUs,
+		gpuBuckets:    storedBuckets,
+		excludedNodes: excl,
+	}
 
 	s.mu.Lock()
-	if prev, exists := s.tasks[key]; exists {
-		s.subtractLocked(prev)
+	if prev, ok := s.activeTasks[key]; ok {
+		s.subtractActiveLocked(key.namespace, prev)
+	} else if prevIdx, ok := s.terminalTasks[key]; ok {
+		s.phaseCounts[prevIdx]--
+		delete(s.terminalTasks, key)
 	}
-	s.tasks[key] = next
-	s.addLocked(next)
+	s.activeTasks[key] = next
+	s.addActiveLocked(key.namespace, next)
+	s.invalidateSnapshotLocked()
 	s.mu.Unlock()
 }
 
 // Delete removes a deleted TrainTask from aggregate counters.
 func (s *Store) Delete(namespace, name string) {
-	key := namespace + "/" + name
+	key := taskKey{namespace: namespace, name: name}
 	s.mu.Lock()
-	if prev, exists := s.tasks[key]; exists {
-		s.subtractLocked(prev)
-		delete(s.tasks, key)
+	if prev, ok := s.activeTasks[key]; ok {
+		s.subtractActiveLocked(namespace, prev)
+		delete(s.activeTasks, key)
+		s.invalidateSnapshotLocked()
+	} else if prevIdx, ok := s.terminalTasks[key]; ok {
+		s.phaseCounts[prevIdx]--
+		delete(s.terminalTasks, key)
+		s.invalidateSnapshotLocked()
 	}
 	s.mu.Unlock()
 }
 
-func buildTaskEntry(t *trainingv1alpha1.TrainTask) taskEntry {
-	phase := t.Status.Phase
-	if phase == "" {
-		phase = trainingv1alpha1.PhaseQueued
-	}
-
-	var activeGPUs int64
-	var gpuByType map[string]int64
-	if phase == trainingv1alpha1.PhaseRunning || phase == trainingv1alpha1.PhaseDebugHolding {
-		activeGPUs, gpuByType = computeRoleGPUBuckets(t)
-	}
-	var excl []string
-	if !phase.IsTerminal() && len(t.Status.ExcludedNodes) > 0 {
-		excl = dedupNonEmpty(t.Status.ExcludedNodes)
-	}
-
-	return taskEntry{
-		namespace:     t.Namespace,
-		phase:         phase,
-		activeGPUs:    activeGPUs,
-		gpuByType:     gpuByType,
-		excludedNodes: excl,
-	}
-}
-
-func computeRoleGPUBuckets(t *trainingv1alpha1.TrainTask) (int64, map[string]int64) {
+func (s *Store) computeRoleGPUBuckets(t *trainingv1alpha1.TrainTask, dst []gpuBucket) (int64, []gpuBucket) {
 	if len(t.Status.Roles) > 0 {
 		var total int64
-		buckets := make(map[string]int64, len(t.Status.Roles))
 		for i := range t.Status.Roles {
 			r := &t.Status.Roles[i]
 			if r.GPUs <= 0 {
@@ -157,19 +240,78 @@ func computeRoleGPUBuckets(t *trainingv1alpha1.TrainTask) (int64, map[string]int
 			gt := r.GPUType
 			if gt == "" {
 				gt = unknownLabel
+			} else {
+				gt = s.gpuTypeLabels.sanitize(gt)
 			}
-			buckets[gt] += roleGPUs
+			merged := false
+			for j := range dst {
+				if dst[j].gpuType == gt {
+					dst[j].count += roleGPUs
+					merged = true
+					break
+				}
+			}
+			if !merged {
+				dst = append(dst, gpuBucket{gpuType: gt, count: roleGPUs})
+			}
 			total += roleGPUs
 		}
 		if total > 0 {
-			return total, buckets
+			return total, dst
 		}
 	}
-	total := taskActiveGPUs(t)
+	total := taskActiveGPUs(t, s.gpuResourceNames)
 	if total <= 0 {
 		return 0, nil
 	}
-	return total, map[string]int64{unknownLabel: total}
+	return total, append(dst[:0], gpuBucket{gpuType: unknownLabel, count: total})
+}
+
+func bucketsEqual(a, b []gpuBucket) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func excludedNodesMatch(prev, raw []string) bool {
+	if len(prev) == 0 && len(raw) == 0 {
+		return true
+	}
+	if len(raw) == 0 {
+		return false
+	}
+	// Verify every non-empty element in raw appears in prev and count unique matches.
+	if len(prev) == len(raw) {
+		exact := true
+		for i := range raw {
+			if raw[i] != prev[i] {
+				exact = false
+				break
+			}
+		}
+		if exact {
+			return true
+		}
+	}
+	matched := 0
+	for _, want := range prev {
+		if !slices.Contains(raw, want) {
+			return false
+		}
+		matched++
+	}
+	for _, n := range raw {
+		if n != "" && !slices.Contains(prev, n) {
+			return false
+		}
+	}
+	return matched == len(prev)
 }
 
 func dedupNonEmpty(nodes []string) []string {
@@ -183,12 +325,12 @@ func dedupNonEmpty(nodes []string) []string {
 	return out
 }
 
-func (s *Store) addLocked(e taskEntry) {
-	s.phaseCounts[e.phase]++
+func (s *Store) addActiveLocked(ns string, e activeTaskEntry) {
+	s.phaseCounts[e.phaseIdx]++
 	s.activeGPUs += e.activeGPUs
-	for gt, count := range e.gpuByType {
-		if count > 0 {
-			s.activeGPUsByNS[nsGPUKey{ns: e.namespace, gpuType: gt}] += count
+	for _, b := range e.gpuBuckets {
+		if b.count > 0 {
+			s.activeGPUsByNS[nsGPUKey{ns: ns, gpuType: b.gpuType}] += b.count
 		}
 	}
 	for _, node := range e.excludedNodes {
@@ -197,13 +339,13 @@ func (s *Store) addLocked(e taskEntry) {
 	s.excludedNodes = int64(len(s.excludedNodeRefs))
 }
 
-func (s *Store) subtractLocked(e taskEntry) {
-	s.phaseCounts[e.phase]--
+func (s *Store) subtractActiveLocked(ns string, e activeTaskEntry) {
+	s.phaseCounts[e.phaseIdx]--
 	s.activeGPUs -= e.activeGPUs
-	for gt, count := range e.gpuByType {
-		if count > 0 {
-			k := nsGPUKey{ns: e.namespace, gpuType: gt}
-			s.activeGPUsByNS[k] -= count
+	for _, b := range e.gpuBuckets {
+		if b.count > 0 {
+			k := nsGPUKey{ns: ns, gpuType: b.gpuType}
+			s.activeGPUsByNS[k] -= b.count
 			if s.activeGPUsByNS[k] <= 0 {
 				delete(s.activeGPUsByNS, k)
 			}
@@ -219,6 +361,11 @@ func (s *Store) subtractLocked(e taskEntry) {
 	s.excludedNodes = int64(len(s.excludedNodeRefs))
 }
 
+func (s *Store) invalidateSnapshotLocked() {
+	s.version.Add(1)
+	s.snapshot.Store(nil)
+}
+
 // Describe implements prometheus.Collector.
 func (s *Store) Describe(ch chan<- *prometheus.Desc) {
 	ch <- tasksDesc
@@ -227,12 +374,28 @@ func (s *Store) Describe(ch chan<- *prometheus.Desc) {
 	ch <- excludedNodesDesc
 }
 
-// Collect implements prometheus.Collector in O(namespaces) without holding locks during channel sends.
+// Collect implements prometheus.Collector via lock-free RCU snapshots when unchanged,
+// and emits nothing on non-leader HA replicas.
 func (s *Store) Collect(ch chan<- prometheus.Metric) {
+	if !s.isLeader.Load() {
+		return
+	}
+	curVer := s.version.Load()
+	snap := s.snapshot.Load()
+	if snap == nil || snap.version != curVer {
+		snap = s.buildSnapshot()
+	}
+	for _, m := range snap.metrics {
+		ch <- m
+	}
+}
+
+func (s *Store) buildSnapshot() *metricsSnapshot {
 	s.mu.RLock()
+	ver := s.version.Load()
 	out := make([]prometheus.Metric, 0, len(allPhases)+2+len(s.activeGPUsByNS))
-	for _, p := range allPhases {
-		out = append(out, prometheus.MustNewConstMetric(tasksDesc, prometheus.GaugeValue, float64(s.phaseCounts[p]), string(p)))
+	for i, p := range allPhases {
+		out = append(out, prometheus.MustNewConstMetric(tasksDesc, prometheus.GaugeValue, float64(s.phaseCounts[i]), string(p)))
 	}
 	out = append(out, prometheus.MustNewConstMetric(activeGPUsDesc, prometheus.GaugeValue, float64(s.activeGPUs)))
 	out = append(out, prometheus.MustNewConstMetric(excludedNodesDesc, prometheus.GaugeValue, float64(s.excludedNodes)))
@@ -243,7 +406,9 @@ func (s *Store) Collect(ch chan<- prometheus.Metric) {
 	}
 	s.mu.RUnlock()
 
-	for _, m := range out {
-		ch <- m
+	snap := &metricsSnapshot{version: ver, metrics: out}
+	if s.version.Load() == ver {
+		s.snapshot.Store(snap)
 	}
+	return snap
 }

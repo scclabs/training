@@ -166,6 +166,8 @@ type TrainTaskStatus struct {
 	StartedAt          *metav1.Time      `json:"startedAt,omitempty"`
 	CompletionTime     *metav1.Time      `json:"completionTime,omitempty"`
 	ObservedGeneration int64             `json:"observedGeneration,omitempty"`
+	// +listType=map
+	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=8
 	Roles []RoleStatus `json:"roles,omitempty"`
 	// +listType=map

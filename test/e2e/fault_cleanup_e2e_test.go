@@ -35,7 +35,6 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/controller"
 	"github.com/scclabs/training/internal/render"
 )
 
@@ -189,12 +188,12 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 	if err := e2eClient.Update(testCtx(t), mutated); err == nil {
 		t.Fatal("expected frozen spec.debug.retainOnFailureSeconds update to be rejected")
 	}
-	// Mutable debug.release must succeed within same runID (use Patch to avoid status RV races).
+	// Mutable debug.releaseToken must succeed within same runID (use Patch to avoid status RV races).
 	curGood := getTask(t, ns, good.Name)
 	origGood := curGood.DeepCopy()
-	curGood.Spec.Debug.Release = true
+	curGood.Spec.Debug.ReleaseToken = "release-1"
 	if err := e2eClient.Patch(testCtx(t), curGood, client.MergeFrom(origGood)); err != nil {
-		t.Fatalf("mutable spec.debug.release rejected: %v", err)
+		t.Fatalf("mutable spec.debug.releaseToken rejected: %v", err)
 	}
 	// Monotonic runID: advancing to 2 succeeds, decreasing back to 1 must be rejected.
 	curGood = getTask(t, ns, good.Name)
@@ -246,7 +245,7 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 	}
 	waitFor(t, "defense-in-depth SpecValid=False", func() (bool, error) {
 		cur := getTask(t, noWhNS, bypass.Name)
-		cond := meta.FindStatusCondition(cur.Status.Conditions, controller.ConditionSpecValid)
+		cond := meta.FindStatusCondition(cur.Status.Conditions, trainingv1alpha1.ConditionSpecValid)
 		return cond != nil && cond.Status == metav1.ConditionFalse, nil
 	})
 	assertNoTaskJobSets(t, noWhNS, bypass.Name)
@@ -891,7 +890,7 @@ func TestE2E_AbnormalInterruption_Cleanup_ForeignObjects_And_TTLGC(t *testing.T)
 		t.Fatalf("suspend holdStop: %v", err)
 	}
 	stoppedH := waitTaskPhase(t, ns, holdStop.Name, trainingv1alpha1.PhaseStopped)
-	if meta.FindStatusCondition(stoppedH.Status.Conditions, controller.ConditionDebugHolding) != nil {
+	if meta.FindStatusCondition(stoppedH.Status.Conditions, trainingv1alpha1.ConditionDebugHolding) != nil {
 		t.Fatal("DebugHolding condition must be removed when suspended")
 	}
 	assertNoTaskJobSets(t, ns, holdStop.Name)

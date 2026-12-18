@@ -2,9 +2,9 @@
 
 ## 前置条件
 
-1. Kubernetes ≥ 1.28（原生 Sidecar 与 Indexed Job 标签需要 1.28+），已安装 **JobSet**（`jobset.x-k8s.io/v1alpha2`）。
+1. Kubernetes ≥ 1.29（原生 Sidecar Beta 稳定、Indexed Job 标签与 CRD CEL `quantity()` 函数需要 1.29+），已安装 **JobSet**（`jobset.x-k8s.io/v1alpha2`）。
 2. （可选）如需成组排队与 TAS 拓扑感知调度，安装 **Kueue**（`kueue.x-k8s.io/v1beta2`）并在 `integrations.frameworks` 启用 `jobset.x-k8s.io/jobset`。
-3. （可选，生产推荐）安装 **cert-manager** 与名为 `selfsigned-cluster-issuer` 的 `ClusterIssuer` 以启用 Fail-closed TLS 准入 Webhook 与安全指标。
+3. （可选，生产推荐）安装 **cert-manager** 与名为 `selfsigned-cluster-issuer` 的 `ClusterIssuer` 以启用 Fail-closed TLS 准入 Webhook 与 cert-manager 签发的 HTTPS 指标证书。
 
 ## 安装模式（Standalone / Production / External Webhook）
 
@@ -19,7 +19,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 
 ### 2. 生产高可用安装（叠加 `values-production.yaml`）
 
-启用 2 副本选主、PodDisruptionBudget、cert-manager Fail-closed Webhook 及 TLS 1.2+ TokenReview/SAR 指标鉴权：
+启用 2 副本选主、PodDisruptionBudget、cert-manager Fail-closed Webhook 及 cert-manager HTTPS（TLS 1.2+，TokenReview/SAR 鉴权、校验证书 CA）指标端点：
 
 ```bash
 helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
@@ -42,9 +42,9 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 
 | Key | 默认值（独立） | 说明 |
 | --- | --- | --- |
-| `replicaCount` / `leaderElection` | `1` / `false` | 控制器副本与选主（`values-production.yaml` 设为 `2` / `true`） |
+| `replicaCount` / `leaderElection` | `1` / `false` | 控制器副本与选主（`values-production.yaml` 设为 `2` / `true`，HA 模式下仅 Leader 输出集群 Gauge 指标） |
 | `controller.gpuNodeLabels` / `gpuResourceNames` | `nvidia.com/gpu.product` / `nvidia.com/gpu` | 逗号分隔的加速器型号节点标签（只读观测）与加速器资源名（支持多厂商如 `nvidia.com/gpu,amd.com/gpu`） |
-| `controller.tolerationByResource` | `nvidia.com/gpu=nvidia.com/gpu` | 按资源名自动注入污点容忍（格式 `res=key[:effect]`，逗号分隔） |
+| `controller.tolerationByResource` | `nvidia.com/gpu=nvidia.com/gpu` | 按资源名自动注入污点容忍（格式 `res=key[:NoSchedule\|PreferNoSchedule\|NoExecute]`，逗号分隔） |
 | `controller.defaultEnvByResource` | `{"nvidia.com/gpu":{"TORCH_NCCL_ASYNC_ERROR_HANDLING":"1"}}` | 按资源名注入默认环境变量（可由用户 `env` 覆盖） |
 | `controller.defaultWorkerCPU` / `defaultWorkerMemory` | `"4"` / `"16Gi"` | 未显式填写 CPU/内存时的保底值；设为空字符串 `""` 时禁用自动填充（供外部 Mutating Webhook 注入） |
 | `controller.defaultSchedulerName` | `""` | 默认自定义调度器名（如 `volcano`、`yunikorn`） |
@@ -52,26 +52,27 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `controller.sharedMemoryRatio` / `defaultSharedMemorySize` | `0.5` / `""` | `/dev/shm` 占内存上限比例；当角色未显式声明内存且 `defaultWorkerMemory=""`（如对接外部 Webhook）时，若设置了 `defaultSharedMemorySize`（`values-workspace.yaml` 默认 `"8Gi"`）则填充正值 `sizeLimit` 以满足严格准入策略 |
 | `controller.workerServiceAccount` / `allowCustomServiceAccount` | `""` / `false` | worker Pod ServiceAccount 与任务级自定义开关 |
 | `controller.defaultQueueName` / `enforceDefaultQueue` | `""` / `false` | 全局默认 LocalQueue 及是否禁止 `queue-name=none` 跳过 |
-| `controller.allowHostNetwork` / `allowRDMAIPCLock` / `strictWorkerSecurity` | `true` / `true` / `true` | `hostNetwork` 许可、RDMA `IPC_LOCK` 注入（PSA `baseline` 设为 `false`）与严格容器安全上下文 |
+| `controller.allowHostNetwork` / `allowRDMAIPCLock` / `strictWorkerSecurity` | `true` / `true` / `true` | RDMA `hostNetwork` 许可、RDMA `IPC_LOCK` 注入（PSA `baseline` 设为 `false`）与严格容器安全上下文 |
+| `controller.requireNonRoot` / `deniedPriorityClasses` | `false` / `system-cluster-critical,system-node-critical` | 集群安全护栏：强制 worker/init/sidecar 非 root 运行，禁止抢占系统关键优先级类 |
+| `controller.allowedRuntimeClasses` / `allowedSchedulers` | `""` / `""` | 可选的 `runtimeClassName` 与 `schedulerName` 白名单（逗号分隔，留空不限制） |
 | `controller.passthroughLabelPrefixes` | `""` | 非 Kueue 标签透传白名单前缀（逗号分隔，无平台硬编码） |
 | `controller.rdmaResourceName` / `rdmaPerWorker` | `""` / `1` | `rdma: true` 时补齐的默认 RDMA 设备资源名与数量（留空仅注入能力/网络，不强加不存在的扩展资源） |
-| `controller.defaultTTLSecondsAfterFinished` / `deleteFinishedTasksAfterSeconds` | `-1` / `-1` | 终态子资源默认 TTL 与终态 `TrainTask` CR 自动 GC 保留秒数（`-1` 关闭） |
+| `controller.defaultTTLSecondsAfterFinished` / `deleteFinishedTasksAfterSeconds` | `-1` / `-1` | 终态子资源默认 TTL 与终态 `TrainTask` CR 自动 GC 保留秒数（支持设为 `0` 立即回收，`-1` 关闭） |
 | `controller.configFile` | `""` | 可选结构化 YAML 配置文件路径（显式 CLI 参数优先生效） |
 | `controller.unhealthyNodeConditions` / `unhealthyNodeTaints` | `""` / `""` | 确认硬件故障的节点 Condition / 污点（如 `scclabs.dev/node-unhealthy`） |
 | `controller.extraNodeFaultPatterns` | `[]` | 自定义灰故障正则表达式列表（扩展内置 NVIDIA/AMD/Ascend 规则） |
-| `controller.enableNodeReporting` | `false` | 可选外部 `nodehealth.scclabs.dev` `NodeReport` 适配器开关（关闭时仍发送标准 `SuspectedNodeFault` Warning Event） |
 | `controller.watchNamespaces` | `""` | 可选限制 Informer 监听的命名空间白名单（留空为全集群） |
-| `metrics.enabled` / `metrics.secure` / `metrics.port` | `true` / `false` / `8080` | Prometheus 控制面指标（`values-production.yaml` 开启 `metrics.secure: true`、端口 `8443`、TLS 1.2+ 与 TokenReview/SAR 鉴权） |
-| `webhook.enabled` / `webhook.failurePolicy` | `false` / `Fail` | 准入校验 Webhook（`values-production.yaml` 设为 `true`，排除 `kube-system` 与自身命名空间防死锁） |
+| `metrics.enabled` / `metrics.secure` / `metrics.port` / `metrics.certManager.enabled` | `true` / `false` / `8080` / `false` | Prometheus 控制面指标（`values-production.yaml` 开启 `metrics.secure: true`、端口 `8443`、cert-manager TLS 证书与 `insecureSkipVerify: false`） |
+| `webhook.enabled` / `webhook.failurePolicy` | `false` / `Fail` | 全集群范围 `TrainTask` 准入校验 Webhook（`values-production.yaml` 设为 `true`，无命名空间豁免绕过） |
 | `crds.install` / `crds.keep` | `true` / `true` | 安装 `TrainTask` CRD，`helm uninstall` 默认保留（升级 CRD 请执行 `kubectl apply --server-side -f config/crd/bases/training.scclabs.dev_traintasks.yaml`） |
 
 ## 安全与权限边界
 
-- **极简最小权限面**：Operator **不拥有任何 `secrets`、`configmaps`、`pods/log`、`networking.k8s.io`、`workspace.scclabs.dev`、`modelhub.scclabs.dev` 或 `finalizers` 权限**；对 `traintasks` 仅 `get;list;watch;delete`（状态走 `traintasks/status`），对 `jobsets` 仅 `get;list;watch;create;delete`，对 `services` 仅 `get;list;watch;create;patch;delete`，对 `events` 仅按需非缓存查询 `JobCreationFailed`/`FailedCreate` 告警并发送 `SuspectedNodeFault` 事件；`nodehealth.scclabs.dev` 仅在开启 `enableNodeReporting=true` 时注入 `create` 权限，`metrics-auth-rbac` 仅在 `metrics.secure=true` 时渲染。
-- **Webhook 强一致与纵深防御**：生产环境启用 `webhook.failurePolicy: Fail`（TLS 1.2+，`/readyz` 探针校验 Webhook 就绪）；未启用 Webhook 时，CRD CEL 与控制器入口复用 `pkg/validation` 兜底纵深防御。
-- **凭据隔离**：`envFrom`、`spec.volumes[].secret` 与 `spec.ssh.secretName`（自动 `0400` 只读）均由 kubelet 在节点侧直接挂载，控制器永不读取任何 Secret 明文。
-- **Worker 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]` 与 `seccompProfile: RuntimeDefault`。在强制 PSA `baseline` 的集群中，叠加 `values-workspace.yaml` 或设置 `--set controller.allowRDMAIPCLock=false --set controller.allowHostNetwork=false`。
+- **极简最小权限面**：Operator **不拥有任何 `secrets`、`configmaps`、`pods/log`、`networking.k8s.io`、`workspace.scclabs.dev`、`modelhub.scclabs.dev`、`nodehealth.scclabs.dev` 或 `finalizers` 权限**；对 `traintasks` 仅 `get;list;watch;delete`（状态走 `traintasks/status`），对 `jobsets` 仅 `get;list;watch;create;delete`，对 `services` 仅 `get;list;watch;create;patch;delete`，对 `events` 仅按需指数退避查询 `JobCreationFailed`/`FailedCreate` 告警并发送 `SuspectedNodeFault` 事件；`metrics-auth-rbac` 仅在 `metrics.secure=true` 时渲染。
+- **Webhook 强一致与纵深防御**：生产环境启用 `webhook.failurePolicy: Fail`（TLS 1.2+，`/readyz` 探针校验 Webhook 就绪，拦截全命名空间 `TrainTask`）；未启用 Webhook 时，CRD CEL 与控制器入口复用 `pkg/validation` 兜底纵深防御。
+- **凭据隔离**：`envFrom`、`spec.volumes[].secret` 与 `spec.ssh.secretName`（自动 `0400` 只读）均由 kubelet 在节点侧直接挂载，控制器永不读取任何 Secret 明文。`training-bootstrap` initContainer 仅挂载 `training-runtime` 与 `training-ssh-key` 两个系统卷，无法访问业务数据卷或凭据卷。
+- **Worker 与 SSH 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]` 与 `seccompProfile: RuntimeDefault`；`training-sshd` 始终 `Drop: ["ALL"]`（仅在 UID 0 模式下按需保留最小 privsep 能力 `SYS_CHROOT`/`SETUID`/`SETGID`/`DAC_OVERRIDE`）并收紧 `AcceptEnv` 白名单。在强制 PSA `baseline` 的集群中，叠加 `values-workspace.yaml` 或设置 `--set controller.allowRDMAIPCLock=false --set controller.allowHostNetwork=false`。
 
-## 可选联动独立组件 `scclabs/nodehealth`
+## 与外部节点健康系统的零耦合联动
 
-无论是否开启 `enableNodeReporting`，当检测到灰故障或用户排除活跃节点时，控制器均会在对应 `Node` 与 `TrainTask` 上发送标准 Kubernetes Warning Event（`SuspectedNodeFault`）。当显式开启 `--set controller.enableNodeReporting=true` 时，额外脱敏提交 `nodehealth.scclabs.dev/v1alpha1` `NodeReport`（建议同步配置 `controller.unhealthyNodeTaints: "scclabs.dev/node-unhealthy"`）。
+当检测到灰故障、慢启动掉队节点或用户排除活跃节点时，控制器始终在对应 `TrainTask` 与 `Node`（`Related` 对象）上发送脱敏后的标准 Kubernetes Warning Event（`SuspectedNodeFault`）。外部节点健康系统（如 Node Problem Detector / 自研节点隔离控制器）可通过订阅 `SuspectedNodeFault` 事件触发诊断与打污点，控制器再通过 `--unhealthy-node-conditions` / `--unhealthy-node-taints` 零耦合感知节点隔离状态。

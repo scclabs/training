@@ -17,6 +17,8 @@ limitations under the License.
 package main
 
 import (
+	"slices"
+
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -30,36 +32,50 @@ import (
 
 const lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 
-func managerCacheOptions() cache.Options {
-	return buildManagerCacheOptions(nil)
+var keptPodLabels = []string{
+	render.TaskLabel,
+	render.RunIDLabel,
+	render.RoundLabel,
+	render.RoleLabel,
+	jobsetv1alpha2.JobSetUIDKey,
+	batchv1.JobCompletionIndexAnnotation,
 }
 
-func buildManagerCacheOptions(watchNamespaces []string) cache.Options {
+func buildManagerCacheOptions(watchNamespaces, gpuLabels []string) cache.Options {
 	managedSel := labels.SelectorFromSet(labels.Set{render.ManagedByLabel: render.ManagedByValue})
+	if len(gpuLabels) == 0 {
+		gpuLabels = []string{render.GPULabel}
+	}
 	byObj := map[client.Object]cache.ByObject{
 		&corev1.Pod{}: {
-			Label:     managedSel,
-			Transform: transformPod,
+			Label:                 managedSel,
+			Transform:             transformPod,
+			UnsafeDisableDeepCopy: new(true),
 		},
 		&corev1.Service{}: {
 			Label:     managedSel,
 			Transform: transformService,
 		},
 		&corev1.Node{}: {
-			Transform: transformNode,
+			Transform:             transformNode,
+			UnsafeDisableDeepCopy: new(true),
 		},
 		&batchv1.Job{}: {
-			Label:     managedSel,
-			Transform: transformJob,
+			Label:                 managedSel,
+			Transform:             transformJob,
+			UnsafeDisableDeepCopy: new(true),
 		},
 		&jobsetv1alpha2.JobSet{}: {
-			Label:     managedSel,
-			Transform: transformJobSet,
+			Label:                 managedSel,
+			Transform:             makeTransformJobSet(gpuLabels),
+			UnsafeDisableDeepCopy: new(true),
 		},
 	}
 
 	opts := cache.Options{
-		DefaultTransform: cache.TransformStripManagedFields(),
+		// Controller only patches TrainTask /status (never calls Update on spec/metadata),
+		// so stripping ManagedFields and kubectl last-applied-configuration safely cuts cache RAM.
+		DefaultTransform: stripReadOnlyMetadata,
 		ByObject:         byObj,
 	}
 	if len(watchNamespaces) > 0 {
@@ -108,9 +124,23 @@ func transformPod(obj any) (any, error) {
 		return stripReadOnlyMetadata(obj)
 	}
 	p.ManagedFields = nil
+
+	if len(p.Labels) > 0 {
+		var keepLabels map[string]string
+		for _, k := range keptPodLabels {
+			if v, exists := p.Labels[k]; exists {
+				if keepLabels == nil {
+					keepLabels = make(map[string]string, len(keptPodLabels))
+				}
+				keepLabels[k] = v
+			}
+		}
+		p.Labels = keepLabels
+	}
+
 	var keepAnns map[string]string
-	if idx, exists := p.Annotations["batch.kubernetes.io/job-completion-index"]; exists {
-		keepAnns = map[string]string{"batch.kubernetes.io/job-completion-index": idx}
+	if idx, exists := p.Annotations[batchv1.JobCompletionIndexAnnotation]; exists {
+		keepAnns = map[string]string{batchv1.JobCompletionIndexAnnotation: idx}
 	}
 	if dh, exists := p.Annotations[render.DebugHoldAnnotation]; exists {
 		if keepAnns == nil {
@@ -175,63 +205,110 @@ func transformJob(obj any) (any, error) {
 	}
 	j.ManagedFields = nil
 	j.Annotations = nil
+	if len(j.Labels) > 0 {
+		var keep map[string]string
+		for _, k := range []string{jobsetv1alpha2.JobSetNameKey, jobsetv1alpha2.ReplicatedJobNameKey} {
+			if v, ok := j.Labels[k]; ok {
+				if keep == nil {
+					keep = make(map[string]string, 2)
+				}
+				keep[k] = v
+			}
+		}
+		j.Labels = keep
+	}
 	j.Spec = batchv1.JobSpec{}
-	j.Status = batchv1.JobStatus{}
+	j.Status = batchv1.JobStatus{
+		Active:     j.Status.Active,
+		Succeeded:  j.Status.Succeeded,
+		Failed:     j.Status.Failed,
+		Conditions: j.Status.Conditions,
+	}
 	return j, nil
 }
 
-func transformJobSet(obj any) (any, error) {
-	js, ok := obj.(*jobsetv1alpha2.JobSet)
-	if !ok {
-		return stripReadOnlyMetadata(obj)
-	}
-	js.ManagedFields = nil
-	js.Annotations = nil
-	var trimmedJobs []jobsetv1alpha2.ReplicatedJob
-	if len(js.Spec.ReplicatedJobs) > 0 {
-		trimmedJobs = make([]jobsetv1alpha2.ReplicatedJob, 0, len(js.Spec.ReplicatedJobs))
-		for i := range js.Spec.ReplicatedJobs {
-			src := &js.Spec.ReplicatedJobs[i]
-			var mainContainers []corev1.Container
-			srcContainers := src.Template.Spec.Template.Spec.Containers
-			for j := range srcContainers {
-				if srcContainers[j].Name == render.NodeContainerName {
-					mainContainers = []corev1.Container{{
-						Name:      srcContainers[j].Name,
-						Resources: srcContainers[j].Resources,
-					}}
-					break
+func makeTransformJobSet(gpuLabels []string) func(any) (any, error) {
+	keepGPULabels := slices.Clone(gpuLabels)
+	return func(obj any) (any, error) {
+		js, ok := obj.(*jobsetv1alpha2.JobSet)
+		if !ok {
+			return stripReadOnlyMetadata(obj)
+		}
+		js.ManagedFields = nil
+		js.Annotations = nil
+		if len(js.Labels) > 0 {
+			if taskName, ok := js.Labels[render.TaskLabel]; ok {
+				js.Labels = map[string]string{render.TaskLabel: taskName}
+			} else {
+				js.Labels = nil
+			}
+		}
+		var trimmedJobs []jobsetv1alpha2.ReplicatedJob
+		if len(js.Spec.ReplicatedJobs) > 0 {
+			trimmedJobs = make([]jobsetv1alpha2.ReplicatedJob, 0, len(js.Spec.ReplicatedJobs))
+			for i := range js.Spec.ReplicatedJobs {
+				src := &js.Spec.ReplicatedJobs[i]
+				var mainContainers []corev1.Container
+				srcContainers := src.Template.Spec.Template.Spec.Containers
+				var mainSrc *corev1.Container
+				for j := range srcContainers {
+					if srcContainers[j].Name == render.NodeContainerName {
+						mainSrc = &srcContainers[j]
+						break
+					}
 				}
-			}
-			if len(mainContainers) == 0 && len(srcContainers) > 0 {
-				mainContainers = []corev1.Container{{
-					Name:      srcContainers[0].Name,
-					Resources: srcContainers[0].Resources,
-				}}
-			}
-			trimmedJobs = append(trimmedJobs, jobsetv1alpha2.ReplicatedJob{
-				Name: src.Name,
-				Template: batchv1.JobTemplateSpec{
-					Spec: batchv1.JobSpec{
-						Completions: src.Template.Spec.Completions,
-						Template: corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								NodeSelector: src.Template.Spec.Template.Spec.NodeSelector,
-								Containers:   mainContainers,
+				if mainSrc == nil && len(srcContainers) > 0 {
+					mainSrc = &srcContainers[0]
+				}
+				if mainSrc != nil {
+					var res corev1.ResourceRequirements
+					if len(mainSrc.Resources.Limits) > 0 {
+						res.Limits = mainSrc.Resources.Limits
+					} else if len(mainSrc.Resources.Requests) > 0 {
+						res.Requests = mainSrc.Resources.Requests
+					}
+					mainContainers = []corev1.Container{{
+						Name:      mainSrc.Name,
+						Resources: res,
+					}}
+				}
+
+				var keptNS map[string]string
+				if srcNS := src.Template.Spec.Template.Spec.NodeSelector; len(srcNS) > 0 {
+					for _, key := range keepGPULabels {
+						if v, ok := srcNS[key]; ok {
+							if keptNS == nil {
+								keptNS = make(map[string]string, 1)
+							}
+							keptNS[key] = v
+						}
+					}
+				}
+
+				trimmedJobs = append(trimmedJobs, jobsetv1alpha2.ReplicatedJob{
+					Name: src.Name,
+					Template: batchv1.JobTemplateSpec{
+						Spec: batchv1.JobSpec{
+							Completions: src.Template.Spec.Completions,
+							Template: corev1.PodTemplateSpec{
+								Spec: corev1.PodSpec{
+									NodeSelector: keptNS,
+									Containers:   mainContainers,
+								},
 							},
 						},
 					},
-				},
-			})
+				})
+			}
 		}
+		js.Spec = jobsetv1alpha2.JobSetSpec{
+			Suspend:        js.Spec.Suspend,
+			ReplicatedJobs: trimmedJobs,
+		}
+		js.Status = jobsetv1alpha2.JobSetStatus{
+			Conditions:           js.Status.Conditions,
+			ReplicatedJobsStatus: js.Status.ReplicatedJobsStatus,
+		}
+		return js, nil
 	}
-	js.Spec = jobsetv1alpha2.JobSetSpec{
-		Suspend:        js.Spec.Suspend,
-		ReplicatedJobs: trimmedJobs,
-	}
-	js.Status = jobsetv1alpha2.JobSetStatus{
-		Conditions:           js.Status.Conditions,
-		ReplicatedJobsStatus: js.Status.ReplicatedJobsStatus,
-	}
-	return js, nil
 }

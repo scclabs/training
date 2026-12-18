@@ -204,7 +204,7 @@ spec:
 
 以下变量由平台自动注入，禁止在 `spec.env` / `roles[].env` 中覆盖：
 - 始终保留：`TASK_ID`、`RUN_ID`、`RESTART_COUNT`、`CHECKPOINT_DIR`、`ROLE_NAME`、`ROLE_INDEX`、`ROLE_REPLICAS`、`ROLE_LEADER_ADDR`、`TOTAL_WORKERS`、`LEADER_ADDR`、`JOBSET_DNS_SUBDOMAIN`、`TRAINING_HOSTFILE`、`TRAINING_TOPOLOGY_FILE`、`TRAINING_SSH_CONFIG`。
-- 当 `rendezvousScope != None` 时保留：`NNODES`、`NODE_RANK`、`MASTER_ADDR`、`MASTER_PORT` 及 `PET_*`。
+- 当 `rendezvousScope != None` 时保留：`NNODES`、`NODE_RANK`、`MASTER_ADDR`、`MASTER_PORT` 及 `PET_*`（若全部角色均设为 `rendezvousScope: None`，允许在 `spec.env` 中显式传递这些变量）。
 
 > 角色名禁止与保留变量前缀碰撞（`role`、`pet`、`pet-*`）。多角色场景还会按角色注入可覆盖变量 `<ROLE>_HOST` 与 `<ROLE>_REPLICAS`。
 
@@ -223,18 +223,18 @@ spec:
 | `command` / `args` / `script` | `[]string` / `[]string` / `string` | — | 顶层默认执行入口；`command`/`args` 为原生 exec argv，与 `script`（POSIX shell）互斥；角色级声明任一项即原子替换顶层入口 |
 | `resources` | `ResourceList` | — | 顶层默认 K8s `ResourceList`（最多 12 项，正值，禁止 `hugepages-*`），按 key 与 `roles[].resources` 合并后对称渲染 Requests == Limits |
 | `podLabels` / `podAnnotations` | `map[string]string` | — | 透传至全部角色 PodTemplate（最多 32 项，禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`app.kubernetes.io/`、`jobset.sigs.k8s.io/` 保留前缀） |
-| `nodeSelector` / `tolerations` | map / list | — | 原生节点筛选与污点容忍（按角色合并/追加） |
-| `schedulerName` / `priorityClassName` | string | — | 原生调度器名（Volcano/YuniKorn 等）与 Pod 优先级类（独立部署无 Kueue 时使用） |
-| `securityContext` | `*PodSecurityContextSpec` | — | 受控 Pod 级 UID/GID（`runAsUser`、`runAsGroup`、`fsGroup`、`runAsNonRoot`） |
+| `nodeSelector` / `tolerations` | map / list | — | 原生节点筛选（最多 32 项）与污点容忍（最多 32 项，按角色合并/追加） |
+| `schedulerName` / `priorityClassName` | string | — | 原生调度器名（Volcano/YuniKorn 等，受 `--allowed-schedulers` 护栏约束）与 Pod 优先级类（受 `--denied-priority-classes` 护栏约束，默认拒绝 `system-cluster-critical`/`system-node-critical`） |
+| `securityContext` | `*PodSecurityContextSpec` | — | 受控 Pod 级 UID/GID（`runAsUser`、`runAsGroup`、`fsGroup`、`runAsNonRoot`；受 `--require-non-root` 护栏约束） |
 | `volumes` | `[]TrainTaskVolume` | — | 最多 32 项，每项一选一 `persistentVolumeClaim`/`secret`/`configMap`/`emptyDir`，支持 `roles[]` 定向挂载，禁止重叠 `/dev/shm`、`/var/run/training` 及内核路径 |
 | `initContainers` / `sidecars` | list | — | 最多各 4 个，原生 `ResourceList`（最多 6 项）与 `command`/`args`/`script`，支持 `leaderOnly` / `roles[]`；`sidecars[]` 渲染为 K8s 原生 Sidecar 且支持 `readyCheck` |
 | `hostfile` | `*HostfileSpec` | — | `{format: OpenMPI\|Plain\|Both, roles: []string}`，通过 `training-bootstrap` initContainer 写入 `/var/run/training/hostfile` 与 `topology.json` |
-| `ssh` | `*SSHSpec` | — | `{secretName, port(1024-65535, 默认 2222), serverRoles, clientRoles, privateKeyFile, authorizedKeysFile, hostKeyFile}` |
+| `ssh` | `*SSHSpec` | — | `{secretName, port(1024-65535, 默认 2222), serverRoles, clientRoles, privateKeyFile, authorizedKeysFile, hostKeyFile}`（文件名仅限 `[A-Za-z0-9._-]`，禁止路径穿越） |
 | `topology` | `*TopologySpec` | — | `{required \| preferred \| unconstrained}`（Kueue TAS 注解，无队列降级为 `podAffinity`） |
 | `spreadPolicy` | enum | `Preferred` | `Preferred` / `Required` / `None`（主机级反亲和打散策略） |
 | `checkpoint` / `preStopCommand` | struct / string | — | `checkpoint.dir` 注入 `CHECKPOINT_DIR`（非可写 PVC 本地路径在准入时返回 Warning），两者均将默认宽限期提升至 `120s` |
 | `rdma` | `*bool` | — | `true` 按 `--rdma-resource-name`/`--rdma-per-worker` 补齐设备资源与 `IPC_LOCK`；`false` 显式关闭 |
-| `debug` | `*DebugSpec` | — | `{retainOnFailureSeconds, releaseToken, release}`，失败保留现场（`retainOnFailureSeconds` 同 `runID` 冻结，`releaseToken`/`release` 可变） |
+| `debug` | `*DebugSpec` | — | `{retainOnFailureSeconds, releaseToken}`，失败保留现场（`retainOnFailureSeconds` 同 `runID` 冻结，`releaseToken` 边沿触发可变） |
 | `faultTolerance` | `FaultTolerance` | — | `autoRestart`(true)、`maxRestarts`(10)、`maxPreemptions`(40)、`maxNodeFailures`(20)、`queueTimeoutSeconds`(86400)、`maxRuntimeSeconds`(604800)、`startupTimeoutSeconds`(900，可按大镜像调整)、`fastFailExitCodes` |
 | `excludedNodes` / `resumeToken` / `suspend` / `runID` | mutable | — | 声明式生命周期控制（同 `runID` 内仅可变字段可原地修改；递增 `runID` 解锁全部冻结字段） |
 

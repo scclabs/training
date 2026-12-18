@@ -30,6 +30,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -37,6 +38,8 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,7 +56,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -68,12 +70,15 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/adapters/nodehealth"
 	"github.com/scclabs/training/internal/render"
 )
 
 const (
 	e2eDefaultTimeout  = 25 * time.Second
+	e2eRuntimeNvidia   = "nvidia"
+	e2eSchedulerVolc   = "volcano"
+	e2ePodNodeShutdown = "NodeShutdown"
+	e2eScriptExit1     = "exit 1"
 	e2ePollInterval    = 50 * time.Millisecond
 	e2eNode0           = "e2e-gpu-node-0"
 	e2eNode1           = "e2e-gpu-node-1"
@@ -209,7 +214,6 @@ func collectCRDPaths() ([]string, error) {
 	}
 	return []string{
 		filepath.Join("..", "..", "config", "crd", "bases"),
-		filepath.Join("..", "contract", "testdata"),
 		filepath.Join(jobSetDir, "config", "components", "crd", "bases", "jobset.x-k8s.io_jobsets.yaml"),
 	}, nil
 }
@@ -227,11 +231,6 @@ func buildScheme() *runtime.Scheme {
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
-	s.AddKnownTypeWithName(nodehealth.NodeReportGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(
-		nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"),
-		&unstructured.UnstructuredList{},
-	)
 	return s
 }
 
@@ -406,6 +405,7 @@ func (b *syncBuffer) String() string {
 }
 
 type managerOpts struct {
+	kubeconfig               string
 	watchNamespaces          []string
 	configFile               string
 	enableWebhook            bool
@@ -414,7 +414,6 @@ type managerOpts struct {
 	leaderElectionNamespace  string
 	defaultQueueName         string
 	enforceDefaultQueue      bool
-	enableNodeReporting      bool
 	rdmaResourceName         string
 	rdmaPerWorker            *int
 	defaultTTLSeconds        *int
@@ -422,6 +421,12 @@ type managerOpts struct {
 	allowCustomSA            bool
 	allowHostNetwork         *bool
 	allowRDMAIPCLock         *bool
+	requireNonRoot           bool
+	deniedPriorityClasses    []string
+	allowedRuntimeClasses    []string
+	allowedSchedulers        []string
+	gpuLabels                []string
+	tolerationByResource     string
 	passthroughLabelPrefixes []string
 	unhealthyNodeConditions  []string
 	unhealthyNodeTaints      []string
@@ -452,6 +457,11 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 		{"--watch-namespaces", strings.Join(opts.watchNamespaces, ",")},
 		{"--default-queue-name", opts.defaultQueueName},
 		{"--rdma-resource-name", opts.rdmaResourceName},
+		{"--gpu-node-labels", strings.Join(opts.gpuLabels, ",")},
+		{"--toleration-by-resource", opts.tolerationByResource},
+		{"--denied-priority-classes", strings.Join(opts.deniedPriorityClasses, ",")},
+		{"--allowed-runtime-classes", strings.Join(opts.allowedRuntimeClasses, ",")},
+		{"--allowed-schedulers", strings.Join(opts.allowedSchedulers, ",")},
 		{"--passthrough-label-prefixes", strings.Join(opts.passthroughLabelPrefixes, ",")},
 		{"--unhealthy-node-conditions", strings.Join(opts.unhealthyNodeConditions, ",")},
 		{"--unhealthy-node-taints", strings.Join(opts.unhealthyNodeTaints, ",")},
@@ -466,8 +476,8 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 		on   bool
 	}{
 		{"--enforce-default-queue", opts.enforceDefaultQueue},
-		{"--enable-node-reporting", opts.enableNodeReporting},
 		{"--allow-custom-service-account", opts.allowCustomSA},
+		{"--require-non-root", opts.requireNonRoot},
 	} {
 		if pair.on {
 			args = append(args, pair.flag+"=true")
@@ -521,8 +531,12 @@ func startManager(t *testing.T, opts managerOpts) *managerProcess {
 	}
 	args = append(args, opts.extraArgs...)
 
+	kc := opts.kubeconfig
+	if kc == "" {
+		kc = e2eKubeconfig
+	}
 	cmd := exec.Command(e2eManagerBin, args...)
-	cmd.Env = append(os.Environ(), "KUBECONFIG="+e2eKubeconfig)
+	cmd.Env = append(os.Environ(), "KUBECONFIG="+kc)
 	if opts.leaderElectionNamespace != "" {
 		cmd.Env = append(cmd.Env, "POD_NAMESPACE="+opts.leaderElectionNamespace)
 	}
@@ -857,21 +871,6 @@ func setJobSetSuspend(t *testing.T, ns, name string, suspend bool) *jobsetv1alph
 	return &js
 }
 
-func cleanupNodeReportsForTask(t *testing.T, taskName string) {
-	t.Helper()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		var nr unstructured.UnstructuredList
-		nr.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
-		if err := e2eClient.List(ctx, &nr, client.MatchingLabels{render.TaskLabel: taskName}); err == nil {
-			for i := range nr.Items {
-				_ = e2eClient.Delete(ctx, &nr.Items[i])
-			}
-		}
-	})
-}
-
 func completeJobSet(t *testing.T, ns, name string, succeeded bool) {
 	t.Helper()
 	condType := string(jobsetv1alpha2.JobSetCompleted)
@@ -1057,3 +1056,216 @@ func extractMetricValue(metricsText, metricPrefix string) (float64, bool) {
 	}
 	return 0, false
 }
+
+// --- Fault-injecting kube-apiserver proxy for disconnect & transient-error E2E tests ---
+
+type faultRule struct {
+	method     string
+	pathSubstr string
+	statusCode int
+	remaining  int
+	hits       int
+}
+
+type faultProxy struct {
+	kubeconfig string
+	server     *http.Server
+	ln         *cuttableListener
+
+	mu    sync.Mutex
+	rules []*faultRule
+}
+
+type cuttableListener struct {
+	net.Listener
+	cut   atomic.Bool
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+}
+
+func (l *cuttableListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if l.cut.Load() {
+			_ = c.Close()
+			continue
+		}
+		tracked := &trackedConn{Conn: c, parent: l}
+		l.mu.Lock()
+		l.conns[tracked] = struct{}{}
+		l.mu.Unlock()
+		return tracked, nil
+	}
+}
+
+func (l *cuttableListener) setCut(on bool) {
+	l.cut.Store(on)
+	if !on {
+		return
+	}
+	l.mu.Lock()
+	snapshot := make([]net.Conn, 0, len(l.conns))
+	for c := range l.conns {
+		snapshot = append(snapshot, c)
+	}
+	l.mu.Unlock()
+	for _, c := range snapshot {
+		_ = c.Close()
+	}
+}
+
+type trackedConn struct {
+	net.Conn
+	parent *cuttableListener
+	once   sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() {
+		c.parent.mu.Lock()
+		delete(c.parent.conns, c)
+		c.parent.mu.Unlock()
+	})
+	return c.Conn.Close()
+}
+
+func startFaultProxy(t *testing.T) *faultProxy {
+	t.Helper()
+	upstreamURL, err := url.Parse(e2eRestCfg.Host)
+	if err != nil {
+		t.Fatalf("parse apiserver host %q: %v", e2eRestCfg.Host, err)
+	}
+	upstreamTransport, err := rest.TransportFor(e2eRestCfg)
+	if err != nil {
+		t.Fatalf("build upstream transport: %v", err)
+	}
+
+	certDir := t.TempDir()
+	caPEM := generateWebhookCerts(t, certDir)
+	srvCert, err := tls.LoadX509KeyPair(filepath.Join(certDir, "tls.crt"), filepath.Join(certDir, "tls.key"))
+	if err != nil {
+		t.Fatalf("load proxy keypair: %v", err)
+	}
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen faultProxy: %v", err)
+	}
+	cln := &cuttableListener{
+		Listener: rawLn,
+		conns:    make(map[net.Conn]struct{}),
+	}
+	tlsLn := tls.NewListener(cln, &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{srvCert},
+	})
+
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	rp.Transport = upstreamTransport
+	rp.FlushInterval = -1
+	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
+		w.WriteHeader(http.StatusBadGateway)
+	}
+
+	fp := &faultProxy{ln: cln}
+	fp.server = &http.Server{
+		Handler:      http.HandlerFunc(fp.serveHTTP(rp)),
+		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
+	}
+
+	proxyHost := "https://" + rawLn.Addr().String()
+	proxyCfg := &rest.Config{
+		Host:            proxyHost,
+		TLSClientConfig: rest.TLSClientConfig{CAData: caPEM},
+		BearerToken:     "e2e-fault-proxy-token",
+	}
+	fp.kubeconfig = filepath.Join(certDir, "proxy-kubeconfig")
+	if err := writeKubeconfig(proxyCfg, fp.kubeconfig); err != nil {
+		t.Fatalf("write proxy kubeconfig: %v", err)
+	}
+
+	go func() { _ = fp.server.Serve(tlsLn) }()
+	t.Cleanup(func() {
+		cln.setCut(true)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = fp.server.Shutdown(ctx)
+	})
+	return fp
+}
+
+func (fp *faultProxy) serveHTTP(rp *httputil.ReverseProxy) func(http.ResponseWriter, *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if fp.ln.cut.Load() {
+			http.Error(w, "proxy disconnected", http.StatusServiceUnavailable)
+			return
+		}
+		if code, ok := fp.matchRule(r.Method, r.URL.Path); ok {
+			reason := metav1.StatusReasonServiceUnavailable
+			switch code {
+			case http.StatusTooManyRequests:
+				reason = metav1.StatusReasonTooManyRequests
+			case http.StatusForbidden:
+				reason = metav1.StatusReasonForbidden
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if code == http.StatusServiceUnavailable || code == http.StatusTooManyRequests {
+				w.Header().Set("Retry-After", "1")
+			}
+			w.WriteHeader(code)
+			st := metav1.Status{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+				Status:   metav1.StatusFailure,
+				Message:  fmt.Sprintf("e2e faultProxy injected HTTP %d on %s %s", code, r.Method, r.URL.Path),
+				Reason:   reason,
+				Code:     int32(code),
+			}
+			if code == http.StatusServiceUnavailable || code == http.StatusTooManyRequests {
+				st.Details = &metav1.StatusDetails{RetryAfterSeconds: 1}
+			}
+			_ = json.NewEncoder(w).Encode(st)
+			return
+		}
+		// Strip proxy auth header so upstream transport applies envtest credentials cleanly.
+		r.Header.Del("Authorization")
+		rp.ServeHTTP(w, r)
+	}
+}
+
+func (fp *faultProxy) matchRule(method, path string) (int, bool) {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	for _, rule := range fp.rules {
+		if rule.remaining > 0 && rule.method == method && strings.Contains(path, rule.pathSubstr) {
+			rule.remaining--
+			rule.hits++
+			return rule.statusCode, true
+		}
+	}
+	return 0, false
+}
+
+func (fp *faultProxy) injectHTTPStatus(method, pathSubstr string, statusCode, count int) *faultRule {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	rule := &faultRule{
+		method:     method,
+		pathSubstr: pathSubstr,
+		statusCode: statusCode,
+		remaining:  count,
+	}
+	fp.rules = append(fp.rules, rule)
+	return rule
+}
+
+func (fp *faultProxy) ruleHits(rule *faultRule) int {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	return rule.hits
+}
+
+func (fp *faultProxy) cut()  { fp.ln.setCut(true) }
+func (fp *faultProxy) heal() { fp.ln.setCut(false) }

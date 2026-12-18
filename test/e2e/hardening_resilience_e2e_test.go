@@ -36,7 +36,6 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/controller"
 	"github.com/scclabs/training/internal/render"
 )
 
@@ -119,7 +118,7 @@ func TestE2EWebhookTLS_Readyz_And_CompletionStatus(t *testing.T) {
 	if done.Status.WorkerSummary == nil || done.Status.WorkerSummary.Succeeded != 1 {
 		t.Fatalf("WorkerSummary = %+v, want Succeeded=1", done.Status.WorkerSummary)
 	}
-	wr := meta.FindStatusCondition(done.Status.Conditions, controller.ConditionWorkersReady)
+	wr := meta.FindStatusCondition(done.Status.Conditions, trainingv1alpha1.ConditionWorkersReady)
 	if wr == nil || wr.Status != metav1.ConditionFalse {
 		t.Fatalf("WorkersReady on Succeeded = %+v, want False", wr)
 	}
@@ -131,13 +130,11 @@ func TestE2EWebhookTLS_Readyz_And_CompletionStatus(t *testing.T) {
 //  1. Fast JobSet failure with Pod Reason=Evicted charges preemptionCount (not restartCount).
 //  2. Fast JobSet failure with Pod Reason=NodeShutdown charges nodeFailureCount + excludes node.
 //  3. Prefixed secrets (HF_TOKEN=, AWS_SECRET_ACCESS_KEY=, WANDB_API_KEY=) are redacted BEFORE
-//     truncation in both TrainTask status.lastFailureSummary and NodeReport.spec.evidence, and
-//     training_node_reports_total increments on live /metrics.
+//     truncation in both TrainTask status.lastFailureSummary and SuspectedNodeFault Events.
 func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 	ns := newTestNamespace(t, "fault-classify")
-	mgr := startManager(t, managerOpts{
-		watchNamespaces:     []string{ns},
-		enableNodeReporting: true,
+	startManager(t, managerOpts{
+		watchNamespaces: []string{ns},
 	})
 
 	// --- A. Pod Evicted -> PreemptionCount ---
@@ -213,7 +210,7 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 	sjs2 := waitJobSet(t, ns, sr2)
 	assertNodeExcludedInAffinity(t, sjs2, shutdownNode)
 
-	// --- C. Prefixed Secret Redaction Before Truncation + NodeReport Metric ---
+	// --- C. Prefixed Secret Redaction Before Truncation + SuspectedNodeFault Event ---
 	secretNode := createTestNode(t, "xid-secret")
 	secTask := &trainingv1alpha1.TrainTask{
 		Name:      "prefixed-secret-xid",
@@ -224,7 +221,6 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true), MaxRestarts: new(int32(2))},
 		},
 	}
-	cleanupNodeReportsForTask(t, secTask.Name)
 	if err := e2eClient.Create(testCtx(t), secTask); err != nil {
 		t.Fatalf("create secret-xid task: %v", err)
 	}
@@ -264,7 +260,7 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 	completeJobSet(t, ns, xr1, false)
 
 	for _, leaked := range []string{hfSecret, awsSecret, wandbSecret} {
-		assertRedactedNodeReport(t, secTask.Name, secretNode, leaked)
+		assertRedactedSuspectedNodeEvent(t, ns, secTask.Name, secretNode, leaked)
 	}
 	curSec := getTask(t, ns, secTask.Name)
 	for _, leaked := range []string{hfSecret, awsSecret, wandbSecret} {
@@ -272,14 +268,6 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 			t.Fatalf("secret %q leaked into status.lastFailureSummary: %s", leaked, curSec.Status.LastFailureSummary)
 		}
 	}
-	waitFor(t, "training_node_reports_total{source=training,result=created} >= 1", func() (bool, error) {
-		body := mgr.scrapeMetrics(t)
-		v, ok := extractMetricValue(body, `training_node_reports_total{result="created",source="training"}`)
-		if !ok || v < 1 {
-			return false, fmt.Errorf("metric ok=%v val=%v", ok, v)
-		}
-		return true, nil
-	})
 }
 
 // TestE2EExcludedNodesDedupAndCLIMultiRoleLeader verifies:
@@ -289,8 +277,7 @@ func TestE2EFastFailureClassificationAndPrefixedSecretRedaction(t *testing.T) {
 func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 	ns := newTestNamespace(t, "dedup-cli")
 	mgr := startManager(t, managerOpts{
-		watchNamespaces:     []string{ns},
-		enableNodeReporting: true,
+		watchNamespaces: []string{ns},
 	})
 	sharedBadNode := createTestNode(t, "shared-bad")
 
@@ -315,8 +302,6 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 			FaultTolerance: trainingv1alpha1.FaultTolerance{AutoRestart: new(true)},
 		},
 	}
-	cleanupNodeReportsForTask(t, taskA.Name)
-	cleanupNodeReportsForTask(t, taskB.Name)
 	if err := e2eClient.Create(testCtx(t), taskA); err != nil {
 		t.Fatalf("create taskA: %v", err)
 	}
@@ -371,12 +356,9 @@ func TestE2EExcludedNodesDedupAndCLIMultiRoleLeader(t *testing.T) {
 		if !ok || excl != 1 {
 			return false, fmt.Errorf("training_excluded_nodes ok=%v val=%v, want 1", ok, excl)
 		}
-		userNR, nrOK := extractMetricValue(body, `training_node_reports_total{result="created",source="user"}`)
-		if !nrOK || userNR < 1 {
-			return false, fmt.Errorf("user node reports ok=%v val=%v", nrOK, userNR)
-		}
 		return true, nil
 	})
+	assertRedactedSuspectedNodeEvent(t, ns, taskB.Name, sharedBadNode, "")
 
 	for range 2 {
 		if out, err := runCLI(t, "stop", taskA.Name, "-n", ns); err != nil {

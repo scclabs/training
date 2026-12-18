@@ -77,12 +77,16 @@ type Options struct {
 	EnforceDefaultQueue       bool
 	AllowCustomServiceAccount bool
 	AllowHostNetwork          bool
+	RequireNonRoot            bool
+	DeniedPriorityClasses     []string
+	AllowedRuntimeClasses     []string
+	AllowedSchedulers         []string
 	GPUResourceNames          []string
 	RDMAResourceName          string
 }
 
 // FrozenSpecFields lists every TrainTaskSpec JSON field frozen within a runID.
-// Note: debug is partially frozen (debug.retainOnFailureSeconds frozen; debug.release / debug.releaseToken mutable).
+// Note: debug is partially frozen (debug.retainOnFailureSeconds frozen; debug.releaseToken mutable).
 var FrozenSpecFields = map[string]bool{
 	"image":                         true,
 	"command":                       true,
@@ -145,6 +149,12 @@ func ResourceListSemanticEqual(a, b corev1.ResourceList) bool {
 		}
 	}
 	return true
+}
+
+// ValidateTrainTaskMetadata validates TrainTask metadata (name, labels, annotations)
+// without re-validating spec fields.
+func ValidateTrainTaskMetadata(task *trainingv1alpha1.TrainTask, opts Options) field.ErrorList {
+	return validateMetadata(task, opts)
 }
 
 // ValidateTrainTaskCreate validates a TrainTask on creation (and controller defense-in-depth).
@@ -332,15 +342,21 @@ func ValidateTrainTaskSpec(
 
 	if err := naming.ValidateWorkingDir(spec.WorkingDir); err != nil {
 		errs = append(errs, field.Invalid(p.Child("workingDir"), spec.WorkingDir, err.Error()))
+	} else if len(spec.WorkingDir) > 512 {
+		errs = append(errs, field.TooLong(p.Child("workingDir"), spec.WorkingDir, 512))
 	}
 	errs = append(errs, validateMainResources(p.Child("resources"), spec.Resources, 12, spec.RDMA, opts)...)
 	errs = append(errs, validateFaultTolerance(p.Child("faultTolerance"), spec.FaultTolerance)...)
-	errs = append(errs, validateEnv(p.Child("env"), spec.Env, false)...)
-	errs = append(errs, validateEnvFrom(p.Child("envFrom"), spec.EnvFrom)...)
+	errs = append(errs, validateEnv(p.Child("env"), spec.Env, allRolesDisableRendezvous(spec.Roles), 256)...)
+	errs = append(errs, validateEnvFrom(p.Child("envFrom"), spec.EnvFrom, 64)...)
 	errs = append(errs, validateImagePullSecrets(p.Child("imagePullSecrets"), spec.ImagePullSecrets)...)
 	errs = append(errs, validateImagePullPolicy(p.Child("imagePullPolicy"), spec.ImagePullPolicy)...)
 	errs = append(errs, validatePodLabels(p.Child("podLabels"), spec.PodLabels)...)
 	errs = append(errs, validatePodAnnotations(p.Child("podAnnotations"), spec.PodAnnotations)...)
+	errs = append(errs, validateNodeSelector(p.Child("nodeSelector"), spec.NodeSelector)...)
+	if len(spec.Tolerations) > 32 {
+		errs = append(errs, field.TooMany(p.Child("tolerations"), len(spec.Tolerations), 32))
+	}
 	errs = append(errs, ValidateAllMounts(p, spec, definedRoles)...)
 	errs = append(errs, validateTopology(p.Child("topology"), spec.Topology)...)
 	errs = append(errs, validateCheckpoint(p.Child("checkpoint"), spec.Checkpoint)...)
@@ -358,8 +374,8 @@ func ValidateTrainTaskSpec(
 	return errs
 }
 
-// CollectWarnings returns non-fatal admission warnings highlighting deprecated fields
-// or local checkpoint paths not backed by a writable PVC.
+// CollectWarnings returns non-fatal admission warnings highlighting local checkpoint paths
+// not backed by a writable PVC or external-webhook command roles without PET_NPROC_PER_NODE detection.
 func CollectWarnings(task *trainingv1alpha1.TrainTask) []string {
 	if task == nil {
 		return nil
@@ -367,19 +383,31 @@ func CollectWarnings(task *trainingv1alpha1.TrainTask) []string {
 	spec := &task.Spec
 	var warnings []string
 
-	if spec.Debug != nil && spec.Debug.Release {
-		warnings = append(warnings,
-			"spec.debug.release is deprecated; use spec.debug.releaseToken so subsequent "+
-				"auto-restarted rounds keep retainOnFailureSeconds active")
-	}
-
 	if spec.Checkpoint != nil && strings.HasPrefix(spec.Checkpoint.Dir, "/") &&
-		!checkpointCoveredByWritablePVC(spec.Checkpoint.Dir, spec.Volumes) {
+		!checkpointCoveredByWritablePVC(spec.Checkpoint.Dir, spec.Volumes, spec.Roles) {
 		warnings = append(warnings, fmt.Sprintf(
-			"spec.checkpoint.dir %q is a local path not covered by a writable PVC in spec.volumes; "+
+			"spec.checkpoint.dir %q is a local path not covered by a writable PVC on all roles in spec.volumes; "+
 				"checkpoints will be lost across pod restarts unless persisted externally",
 			spec.Checkpoint.Dir,
 		))
+	}
+
+	if len(spec.Resources) == 0 {
+		for i := range spec.Roles {
+			role := &spec.Roles[i]
+			if len(role.Resources) > 0 || role.EffectiveRendezvousScope() == trainingv1alpha1.RendezvousScopeNone {
+				continue
+			}
+			_, _, script := effectiveRoleExec(spec, role)
+			if script == "" {
+				warnings = append(warnings, fmt.Sprintf(
+					"role %q omits resources and uses native command/args with rendezvousScope=%s; "+
+						"PET_NPROC_PER_NODE will not be auto-injected (pass --nproc_per_node=gpu or inject via external webhook)",
+					role.Name, role.EffectiveRendezvousScope(),
+				))
+				break
+			}
+		}
 	}
 
 	return warnings

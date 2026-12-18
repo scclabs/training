@@ -52,24 +52,32 @@ var secretRules = []redactRule{
 		re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
 		repl: "[REDACTED]",
 	},
-	// Cloud & ML provider tokens (AWS, Aliyun, GCP, GitHub, GitLab, OpenAI/Anthropic, HF, W&B, Slack).
+	// Cloud & ML provider tokens (AWS, Aliyun, GCP, GitHub classic/fine-grained,
+	// GitLab, OpenAI/Anthropic, HF, W&B, NVIDIA NGC, PyPI, Slack).
 	{
 		re: regexp.MustCompile(
 			`\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|LTAI[0-9A-Za-z]{12,24}|AIza[0-9A-Za-z\-_]{35,}|` +
-				`gh[pousr]_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9\-_]{20,}|` +
+				`gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9\-_]{20,}|` +
 				`sk-[A-Za-z0-9\-_]{20,}|hf_[A-Za-z0-9]{20,}|wandb_v1_[A-Za-z0-9_]{20,}|` +
+				`nvapi-[A-Za-z0-9\-_]{20,}|pypi-[A-Za-z0-9\-_]{20,}|` +
 				`xox[baprs]-[0-9A-Za-z\-]{10,})\b`,
 		),
 		repl: "[REDACTED]",
 	},
-	// Key-value, prefixed env var, header & query-parameter secret assignments
-	// (e.g. HF_TOKEN=..., AWS_SECRET_ACCESS_KEY=..., WANDB_API_KEY=..., DB_PASSWORD=..., X-Auth-Token: ...).
+	// Key-value, JSON, prefixed env var, header & query-parameter secret assignments
+	// (e.g. HF_TOKEN=..., {"api_key": "..."}, AWS_SECRET_ACCESS_KEY=..., WANDB_API_KEY=..., X-Auth-Token: ...).
 	{
 		re: regexp.MustCompile(
 			`(?i)(^|[\s?&;,{"'])((?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|secret(?:[_-]?access[_-]?key|[_-]?key)?|` +
-				`client[_-]?secret|token|api[_-]?key|access[_-]?key|private[_-]?key|sig|signature)\s*[:=]\s*["']?)([^\s"',;}{&]+)`,
+				`client[_-]?secret|token|api[_-]?key|access[_-]?key|private[_-]?key|` +
+				`x-amz-signature|hmac[_-]?sig|signature)["']?\s*[:=]\s*["']?)([^\s"',;}{&]+)`,
 		),
 		repl: "${1}${2}[REDACTED]",
+	},
+	// Signed URL query-parameter ?sig=... / &sig=... (e.g. Azure SAS), without false-matching process exit "sig=11".
+	{
+		re:   regexp.MustCompile(`(?i)([?&]sig=)([^&\s"']+)`),
+		repl: "${1}[REDACTED]",
 	},
 }
 

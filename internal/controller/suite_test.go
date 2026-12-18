@@ -25,7 +25,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -36,7 +35,6 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/adapters/nodehealth"
 	"github.com/scclabs/training/internal/render"
 )
 
@@ -47,8 +45,6 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
-	s.AddKnownTypeWithName(nodehealth.NodeReportGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"), &unstructured.UnstructuredList{})
 	return s
 }
 
@@ -132,7 +128,6 @@ func newReconciler(t *testing.T, objs ...client.Object) (*TrainTaskReconciler, c
 		SharedMemoryRatio:    0.5,
 		DefaultWorkerCPU:     "4",
 		DefaultWorkerMemory:  "8Gi",
-		FaultSink:            &nodehealth.Sink{Client: c},
 		Now:                  func() time.Time { return fixedNow },
 		BackoffJitter:        func(d time.Duration) time.Duration { return d },
 	}, c

@@ -27,14 +27,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 // NodeConditionRule matches a NodeCondition that marks a node unhealthy.
@@ -48,6 +49,19 @@ type NodeTaintRule struct {
 	Key      string
 	Value    string
 	HasValue bool
+}
+
+type nodeHealthState uint8
+
+const (
+	nodeStateHealthy nodeHealthState = iota
+	nodeStateUnhealthy
+	nodeStateUnknown
+)
+
+type nodeHealthEntry struct {
+	state            nodeHealthState
+	unknownSinceUnix int64
 }
 
 // ParseNodeFaultPatterns compiles optional operator-supplied hardware/fabric fault regex patterns.
@@ -132,32 +146,131 @@ func ParseNodeTaintRules(entries []string) ([]NodeTaintRule, error) {
 	return rules, nil
 }
 
-func (r *TrainTaskReconciler) isNodeUnhealthy(n *corev1.Node, now time.Time) bool {
-	if nodeUnhealthy(n, now) {
-		return true
-	}
+func (r *TrainTaskReconciler) classifyNode(n *corev1.Node) nodeHealthEntry {
 	for _, rule := range r.UnhealthyNodeConditions {
 		for _, c := range n.Status.Conditions {
 			if c.Type == rule.Type && c.Status == rule.UnhealthyStatus {
-				return true
+				return nodeHealthEntry{state: nodeStateUnhealthy}
 			}
 		}
 	}
 	for _, rule := range r.UnhealthyNodeTaints {
 		for _, t := range n.Spec.Taints {
 			if t.Key == rule.Key && (!rule.HasValue || t.Value == rule.Value) {
-				return true
+				return nodeHealthEntry{state: nodeStateUnhealthy}
 			}
 		}
 	}
-	return false
+	for _, c := range n.Status.Conditions {
+		if c.Type != corev1.NodeReady {
+			continue
+		}
+		switch c.Status {
+		case corev1.ConditionTrue:
+			return nodeHealthEntry{state: nodeStateHealthy}
+		case corev1.ConditionFalse:
+			return nodeHealthEntry{state: nodeStateUnhealthy}
+		case corev1.ConditionUnknown:
+			if c.LastTransitionTime.IsZero() {
+				return nodeHealthEntry{state: nodeStateUnhealthy}
+			}
+			return nodeHealthEntry{
+				state:            nodeStateUnknown,
+				unknownSinceUnix: c.LastTransitionTime.UnixNano(),
+			}
+		}
+	}
+	return nodeHealthEntry{state: nodeStateUnhealthy}
+}
+
+func entryHealthAt(e nodeHealthEntry, now time.Time) (unhealthy bool, unknownWait time.Duration) {
+	switch e.state {
+	case nodeStateHealthy:
+		return false, 0
+	case nodeStateUnhealthy:
+		return true, 0
+	case nodeStateUnknown:
+		since := time.Unix(0, e.unknownSinceUnix)
+		if now.Sub(since) > nodeUnknownGrace {
+			return true, 0
+		}
+		rem := since.Add(nodeUnknownGrace).Sub(now) + time.Second
+		return false, max(rem, time.Second)
+	default:
+		return true, 0
+	}
+}
+
+func (r *TrainTaskReconciler) isNodeUnhealthy(n *corev1.Node, now time.Time) bool {
+	unhealthy, _ := entryHealthAt(r.classifyNode(n), now)
+	return unhealthy
+}
+
+func nodeReadyStatus(n *corev1.Node) corev1.ConditionStatus {
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			return c.Status
+		}
+	}
+	return ""
+}
+
+func (r *TrainTaskReconciler) upsertNodeHealth(n *corev1.Node) {
+	if n == nil || n.Name == "" {
+		return
+	}
+	next := r.classifyNode(n)
+	if prev, ok := r.nodeHealthSnap.Load(n.Name); ok && prev.(nodeHealthEntry) == next {
+		return
+	}
+	r.nodeHealthSnap.Store(n.Name, next)
+}
+
+func (r *TrainTaskReconciler) deleteNodeHealth(name string) {
+	if name != "" {
+		r.nodeHealthSnap.Delete(name)
+	}
+}
+
+func (r *TrainTaskReconciler) nodeHealthEventHandler() cache.ResourceEventHandler {
+	extractNode := func(obj any) (*corev1.Node, bool) {
+		if n, ok := obj.(*corev1.Node); ok {
+			return n, true
+		}
+		if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+			if n, ok := d.Obj.(*corev1.Node); ok {
+				return n, true
+			}
+		}
+		return nil, false
+	}
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			if n, ok := extractNode(obj); ok {
+				r.upsertNodeHealth(n)
+			}
+		},
+		UpdateFunc: func(_, newObj any) {
+			if n, ok := extractNode(newObj); ok {
+				r.upsertNodeHealth(n)
+			}
+		},
+		DeleteFunc: func(obj any) {
+			if n, ok := extractNode(obj); ok {
+				r.deleteNodeHealth(n.Name)
+			}
+		},
+	}
 }
 
 func (r *TrainTaskReconciler) nodeHealthTransitionPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			n, ok := e.Object.(*corev1.Node)
-			return ok && r.isNodeUnhealthy(n, r.now())
+			if !ok {
+				return false
+			}
+			return r.isNodeUnhealthy(n, r.now()) || nodeReadyStatus(n) == corev1.ConditionUnknown
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldNode, ok1 := e.ObjectOld.(*corev1.Node)
@@ -166,7 +279,12 @@ func (r *TrainTaskReconciler) nodeHealthTransitionPredicate() predicate.Predicat
 				return false
 			}
 			now := r.now()
-			return !r.isNodeUnhealthy(oldNode, now) && r.isNodeUnhealthy(newNode, now)
+			if !r.isNodeUnhealthy(oldNode, now) && r.isNodeUnhealthy(newNode, now) {
+				return true
+			}
+			// Enqueue on transition into Ready=Unknown so affected tasks schedule a
+			// RequeueAfter timer for the 1-minute grace expiry even if no further Node updates arrive.
+			return nodeReadyStatus(oldNode) != corev1.ConditionUnknown && nodeReadyStatus(newNode) == corev1.ConditionUnknown
 		},
 		DeleteFunc:  func(_ event.DeleteEvent) bool { return true },
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
@@ -177,38 +295,64 @@ func (r *TrainTaskReconciler) mapNodeToTasks(ctx context.Context, obj client.Obj
 	return r.listTasksOnNode(ctx, obj.GetName())
 }
 
+func (r *TrainTaskReconciler) checkNodeHealth(
+	ctx context.Context,
+	nodeName string,
+	now time.Time,
+) (unhealthy bool, unknownWait time.Duration) {
+	if raw, ok := r.nodeHealthSnap.Load(nodeName); ok {
+		return entryHealthAt(raw.(nodeHealthEntry), now)
+	}
+	var node corev1.Node
+	if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, &node); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, 0
+		}
+		return false, 0
+	}
+	return entryHealthAt(r.classifyNode(&node), now)
+}
+
 func (r *TrainTaskReconciler) excludeUnhealthyPodNodes(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
-	pods []corev1.Pod,
+	pods []*corev1.Pod,
 	now time.Time,
 	delta *roundMetricDelta,
-) bool {
-	foundUnhealthy := false
-	seen := make(map[string]struct{}, len(pods))
-	for i := range pods {
-		nodeName := pods[i].Spec.NodeName
+) (foundUnhealthy bool, minUnknownWait time.Duration) {
+	var seenBuf [8]string
+	seenSlice := seenBuf[:0]
+	var seenMap map[string]struct{}
+	if len(pods) > len(seenBuf) {
+		seenMap = make(map[string]struct{}, min(len(pods), 64))
+	}
+
+	for _, p := range pods {
+		nodeName := p.Spec.NodeName
 		if nodeName == "" {
 			continue
 		}
-		if _, done := seen[nodeName]; done {
-			continue
-		}
-		seen[nodeName] = struct{}{}
-		var node corev1.Node
-		if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, &node); err != nil {
-			if apierrors.IsNotFound(err) {
-				r.excludeNode(task, nodeName, delta)
-				foundUnhealthy = true
+		if seenMap != nil {
+			if _, done := seenMap[nodeName]; done {
+				continue
 			}
-			continue
+			seenMap[nodeName] = struct{}{}
+		} else {
+			if slices.Contains(seenSlice, nodeName) {
+				continue
+			}
+			seenSlice = append(seenSlice, nodeName)
 		}
-		if r.isNodeUnhealthy(&node, now) {
+
+		unhealthy, wait := r.checkNodeHealth(ctx, nodeName, now)
+		if unhealthy {
 			r.excludeNode(task, nodeName, delta)
 			foundUnhealthy = true
+		} else if wait > 0 && (minUnknownWait == 0 || wait < minUnknownWait) {
+			minUnknownWait = wait
 		}
 	}
-	return foundUnhealthy
+	return foundUnhealthy, minUnknownWait
 }
 
 // excludeNode adds node to status.excludedNodes using an independent FIFO cap
@@ -238,30 +382,9 @@ func (r *TrainTaskReconciler) excludeNode(task *trainingv1alpha1.TrainTask, node
 		fmt.Sprintf("node %s excluded for the rest of run %d", node, task.Spec.RunID))
 }
 
-func nodeUnhealthy(n *corev1.Node, now time.Time) bool {
-	for _, c := range n.Status.Conditions {
-		if c.Type != corev1.NodeReady {
-			continue
-		}
-		switch c.Status {
-		case corev1.ConditionTrue:
-			return false
-		case corev1.ConditionFalse:
-			return true
-		case corev1.ConditionUnknown:
-			if c.LastTransitionTime.IsZero() {
-				return true
-			}
-			return now.Sub(c.LastTransitionTime.Time) > nodeUnknownGrace
-		}
-	}
-	return true
-}
-
-// reportSuspectedNode emits a standardized SuspectedNodeFault K8s Event (with Related: Node)
-// and defers any optional FaultSink submission until after the status patch commits.
+// reportSuspectedNode emits a standardized SuspectedNodeFault Kubernetes Warning Event
+// carrying a Related Node reference so external node-health systems can consume it purely via K8s Events.
 func (r *TrainTaskReconciler) reportSuspectedNode(
-	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	nodeName, source, reason, evidence string,
 	delta *roundMetricDelta,
@@ -269,7 +392,7 @@ func (r *TrainTaskReconciler) reportSuspectedNode(
 	if nodeName == "" {
 		return
 	}
-	redacted := redactAndTruncate(evidence)
+	redacted := naming.RedactAndTruncateTail(evidence, maxFailureSummaryLen)
 	relatedNode := &corev1.Node{
 		APIVersion: "v1", Kind: "Node",
 		Name: nodeName,
@@ -281,14 +404,4 @@ func (r *TrainTaskReconciler) reportSuspectedNode(
 		fmt.Sprintf("node=%s source=%s reason=%s run=%d round=%d: %s",
 			nodeName, source, reason, round.RunID, round.Round, redacted),
 	)
-	delta.deferNodeReport(core.SuspectedNodeEvent{
-		TaskNamespace: task.Namespace,
-		TaskName:      task.Name,
-		RunID:         round.RunID,
-		Round:         round.Round,
-		NodeName:      nodeName,
-		Source:        source,
-		Reason:        reason,
-		Evidence:      redacted,
-	})
 }

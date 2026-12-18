@@ -150,12 +150,19 @@ func (r *TrainTaskReconciler) deleteRoundJobSet(
 	}))
 }
 
-func (r *TrainTaskReconciler) deleteAllOwnedJobSets(ctx context.Context, task *trainingv1alpha1.TrainTask) error {
+func (r *TrainTaskReconciler) deleteOwnedJobSetsExcept(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	keepName string,
+) error {
 	jss, err := r.listTaskJobSets(ctx, task)
 	if err != nil {
 		return err
 	}
 	for i := range jss {
+		if keepName != "" && jss[i].Name == keepName {
+			continue
+		}
 		if ref := metav1.GetControllerOf(&jss[i]); ref == nil || ref.UID != task.UID {
 			continue
 		}

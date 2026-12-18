@@ -146,11 +146,11 @@ func TestCLIDeclarativeLifecycle(t *testing.T) {
 	if err := c.Get(context.Background(), key, &updated); err != nil {
 		t.Fatalf("get task after release-debug: %v", err)
 	}
-	if updated.Spec.Debug == nil || updated.Spec.Debug.ReleaseToken != "rel-tok-1" || updated.Spec.Debug.Release {
+	if updated.Spec.Debug == nil || updated.Spec.Debug.ReleaseToken != "rel-tok-1" {
 		t.Fatalf("expected spec.debug.releaseToken=rel-tok-1, got %+v", updated.Spec.Debug)
 	}
 
-	// Declarative rerun increments runID and resets suspend & debug.release
+	// Declarative rerun increments runID and clears suspend
 	out.Reset()
 	if err := cmdRerun(context.Background(), c, "ml", testCLITaskName, &out); err != nil {
 		t.Fatalf("cmdRerun failed: %v", err)
@@ -158,7 +158,7 @@ func TestCLIDeclarativeLifecycle(t *testing.T) {
 	if err := c.Get(context.Background(), key, &updated); err != nil {
 		t.Fatalf("get task after rerun: %v", err)
 	}
-	if updated.Spec.RunID != 2 || updated.Spec.Suspend || updated.Spec.Debug.Release {
+	if updated.Spec.RunID != 2 || updated.Spec.Suspend {
 		t.Fatalf("unexpected task after rerun: runID=%d suspend=%v debug=%+v",
 			updated.Spec.RunID, updated.Spec.Suspend, updated.Spec.Debug)
 	}
@@ -230,5 +230,48 @@ func TestCLIMultiRoleDefaultLeaderAndExcludeRetry(t *testing.T) {
 	}
 	if conflicts.Load() < 2 {
 		t.Fatalf("expected conflict retry on Patch, got %d calls", conflicts.Load())
+	}
+
+	// Verify stop, continue, rerun, release-debug also retry on Conflict.
+	conflicts.Store(0)
+	out.Reset()
+	if err := cmdStop(context.Background(), c, "ml", testMultiTaskName, &out); err != nil {
+		t.Fatalf("cmdStop conflict retry failed: %v", err)
+	}
+	if conflicts.Load() < 2 {
+		t.Fatalf("cmdStop did not retry on Conflict: calls=%d", conflicts.Load())
+	}
+
+	// Verify status subcommand outputs phase, roles, endpoints, conditions, and failure summary.
+	var stTask trainingv1alpha1.TrainTask
+	if err := c.Get(context.Background(), key, &stTask); err != nil {
+		t.Fatal(err)
+	}
+	stTask.Status.Phase = trainingv1alpha1.PhaseRecovering
+	stTask.Status.Reason = trainingv1alpha1.ReasonNodeFailure
+	stTask.Status.Round = 2
+	stTask.Status.LastFailureSummary = "NVRM: Xid 79"
+	stTask.Status.Roles = []trainingv1alpha1.RoleStatus{{Name: testRoleHead, Replicas: 1, GPUs: 8, GPUType: "H100"}}
+	stTask.Status.Endpoints = []trainingv1alpha1.ServiceEndpoint{{
+		Name: "tb", ServiceName: "multi-svc", Port: 6006, URL: "http://multi-svc.ml.svc:6006",
+	}}
+	if err := c.Update(context.Background(), &stTask); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := cmdStatus(context.Background(), c, "ml", testMultiTaskName, &out, time.Now()); err != nil {
+		t.Fatalf("cmdStatus failed: %v", err)
+	}
+	statusText := out.String()
+	for _, want := range []string{"Recovering (NodeFailure)", "NVRM: Xid 79", "H100", "tb=http://multi-svc.ml.svc:6006"} {
+		if !strings.Contains(statusText, want) {
+			t.Fatalf("cmdStatus missing %q:\n%s", want, statusText)
+		}
+	}
+
+	// Verify Recovering round-2 task falls back to round-1 pod when searching logs.
+	pod, err := findWorkerPod(context.Background(), c, &stTask, testRoleHead, 0, true)
+	if err != nil || pod == nil || pod.Name != "multi-head-0-0" {
+		t.Fatalf("expected Recovering logs fallback to round-1 pod multi-head-0-0, got pod=%v err=%v", pod, err)
 	}
 }

@@ -29,17 +29,23 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
 )
 
+func managerCacheOptions() cache.Options {
+	return buildManagerCacheOptions(nil, nil)
+}
+
 const (
 	testNetworkingAPIGroup = "networking.k8s.io"
 	testPodsLogResource    = "pods/log"
 	testTrainerAPIGroup    = "trainer.kubeflow.org"
 	testNodeName           = "node"
+	testRoleWorker         = "worker"
 )
 
 func TestManagerSchemeCoversWatchedTypes(t *testing.T) {
@@ -154,7 +160,7 @@ func TestManagerCacheServiceAndJobSetTransforms(t *testing.T) {
 				Spec: jobsetv1alpha2.JobSetSpec{
 					Suspend: new(true),
 					ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
-						Name: "worker",
+						Name: testRoleWorker,
 						Template: batchv1.JobTemplateSpec{
 							Spec: batchv1.JobSpec{
 								Completions: new(int32(2)),
@@ -175,7 +181,7 @@ func TestManagerCacheServiceAndJobSetTransforms(t *testing.T) {
 					}},
 				},
 				Status: jobsetv1alpha2.JobSetStatus{
-					ReplicatedJobsStatus: []jobsetv1alpha2.ReplicatedJobStatus{{Name: "worker", Ready: 1}},
+					ReplicatedJobsStatus: []jobsetv1alpha2.ReplicatedJobStatus{{Name: testRoleWorker, Ready: 1}},
 				},
 			}
 			outObj, err := v.Transform(js)
@@ -200,13 +206,13 @@ func TestManagerCacheServiceAndJobSetTransforms(t *testing.T) {
 }
 
 func TestManagerCacheWatchNamespaces(t *testing.T) {
-	opts := buildManagerCacheOptions([]string{"ns-a", "ns-b"})
+	opts := buildManagerCacheOptions([]string{"ns-a", "ns-b"}, nil)
 	if len(opts.DefaultNamespaces) != 2 {
 		t.Fatalf("DefaultNamespaces = %v, want 2 namespaces", opts.DefaultNamespaces)
 	}
 }
 
-func TestManagerCacheDefaultTransformPreservesLastAppliedConfig(t *testing.T) {
+func TestManagerCacheDefaultTransformStripsLastAppliedConfig(t *testing.T) {
 	opts := managerCacheOptions()
 	if opts.DefaultTransform == nil {
 		t.Fatal("DefaultTransform must be configured")
@@ -233,37 +239,23 @@ func TestManagerCacheDefaultTransformPreservesLastAppliedConfig(t *testing.T) {
 	if len(outTask.ManagedFields) != 0 {
 		t.Fatalf("DefaultTransform should strip ManagedFields, got %+v", outTask.ManagedFields)
 	}
-	if outTask.Annotations[lastAppliedConfigAnnotation] == "" {
-		t.Fatal("DefaultTransform must preserve kubectl last-applied-configuration on read-write CRDs before Update()")
+	if _, exists := outTask.Annotations[lastAppliedConfigAnnotation]; exists {
+		t.Fatal("DefaultTransform should strip kubectl last-applied-configuration from read-only TrainTask spec cache")
 	}
 	if outTask.Annotations["custom/key"] != "val" {
 		t.Fatalf("DefaultTransform lost custom annotation: %+v", outTask.Annotations)
 	}
 }
 
-func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
+func TestRBACLeastPrivilegeAndZeroExternalCoupling(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "charts", "training", "templates", "rbac.yaml"))
 	if err != nil {
 		t.Fatalf("read helm rbac.yaml: %v", err)
 	}
 	text := string(raw)
-	// NodeReports must only allow create (no get/list/watch/update/patch/delete).
-	idx := strings.Index(text, "- nodereports")
-	if idx < 0 {
-		t.Fatal("nodereports rule missing from helm rbac.yaml")
-	}
-	section := text[idx:min(len(text), idx+140)]
-	for _, forbidden := range []string{"- get", "- list", "- update", "- patch", "- delete"} {
-		if strings.Contains(section, forbidden) {
-			t.Fatalf("nodereports RBAC violates least privilege (%s):\n%s", forbidden, section)
-		}
-	}
-	if !strings.Contains(section, "- create") {
-		t.Fatalf("nodereports RBAC missing create:\n%s", section)
-	}
 	for _, forbidden := range []string{
-		"finalizers", "- configmaps", testPodsLogResource, testNetworkingAPIGroup, testTrainerAPIGroup,
-		"workspace.scclabs.dev", "modelhub.scclabs.dev",
+		"finalizers", "- secrets", "- configmaps", testPodsLogResource, testNetworkingAPIGroup, testTrainerAPIGroup,
+		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev", "nodereports",
 	} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("helm rbac.yaml still contains forbidden rule %q", forbidden)
@@ -281,7 +273,7 @@ func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
 	}
 	standalone := string(standaloneOut)
 	for _, absent := range []string{
-		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev",
+		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev", "nodereports",
 		testNetworkingAPIGroup, testTrainerAPIGroup, testPodsLogResource, "finalizers", "secrets", "configmaps",
 	} {
 		if strings.Contains(standalone, absent) {
@@ -289,14 +281,18 @@ func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
 		}
 	}
 
-	optInOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/rbac.yaml",
-		"--set", "controller.enableNodeReporting=true",
+	// Verify deleteFinishedTasksAfterSeconds=0 and defaultTTLSecondsAfterFinished=0 render properly (non-falsy).
+	zeroTTLOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/deployment.yaml",
+		"--set", "controller.defaultTTLSecondsAfterFinished=0",
+		"--set", "controller.deleteFinishedTasksAfterSeconds=0",
 	).CombinedOutput()
 	if err != nil {
-		t.Fatalf("helm template node reporting rbac failed: %v\n%s", err, optInOut)
+		t.Fatalf("helm template zero TTL failed: %v\n%s", err, zeroTTLOut)
 	}
-	if !strings.Contains(string(optInOut), "nodehealth.scclabs.dev") {
-		t.Fatalf("opt-in RBAC missing nodehealth.scclabs.dev:\n%s", optInOut)
+	zeroTTLText := string(zeroTTLOut)
+	if !strings.Contains(zeroTTLText, "--default-ttl-seconds-after-finished=0") ||
+		!strings.Contains(zeroTTLText, "--delete-finished-tasks-after-seconds=0") {
+		t.Fatalf("Helm deployment.yaml dropped explicit 0 TTL flags:\n%s", zeroTTLText)
 	}
 }
 

@@ -100,10 +100,11 @@ spec:
                 x-kubernetes-validations:
                 - message: checkpoint.dir must be a clean non-root local path outside
                     reserved paths or an object storage URI (s3/oss/gs/cos/az://...)
-                  rule: (self.dir.startsWith('/') && self.dir != '/' && !self.dir.contains('..')
-                    && !['/dev/shm', '/var/run/training', '/proc', '/sys', '/dev'].exists(p,
-                    self.dir == p || self.dir.startsWith(p + '/'))) || self.dir.matches('^(s3|oss|gs|cos|az)://[^
-                    \t\n\r]+$')
+                  rule: (self.dir.startsWith('/') && self.dir != '/' && !self.dir.endsWith('/')
+                    && !self.dir.contains('//') && !self.dir.split('/').exists(seg,
+                    seg == '.' || seg == '..') && !['/dev/shm', '/var/run/training',
+                    '/proc', '/sys', '/dev'].exists(p, self.dir == p || self.dir.startsWith(p
+                    + '/'))) || self.dir.matches('^(s3|oss|gs|cos|az)://[^ \t\n\r]+$')
               command:
                 description: |-
                   Command sets the default Kubernetes-native exec argv inherited by roles without execution overrides.
@@ -117,11 +118,6 @@ spec:
                 description: Debug configures failure retention (hold-on-failure)
                   for live container inspection.
                 properties:
-                  release:
-                    description: |-
-                      Release ends an active DebugHolding window early (deprecated: prefer releaseToken so
-                      subsequent auto-restarted rounds continue to retain on failure).
-                    type: boolean
                   releaseToken:
                     description: |-
                       ReleaseToken is an edge-triggered declarative token that ends an active DebugHolding window
@@ -810,8 +806,7 @@ spec:
                       request hugepages-*
                     rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
                       && (type(self.resources[k]) == int ? self.resources[k] > 0 :
-                      (!self.resources[k].startsWith(''-'') && !(self.resources[k]
-                      in [''0'',''+0'',''0.0'',''0m'',''0k'',''0M'',''0G'',''0Ki'',''0Mi'',''0Gi'',''0Ti'']))))'
+                      quantity(self.resources[k]).compareTo(quantity(''0'')) > 0))'
                   - message: initContainer.env cannot override reserved platform variables
                       or PET_* variables
                     rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG''])
@@ -842,13 +837,14 @@ spec:
                 additionalProperties:
                   type: string
                 description: NodeSelector is merged into every role's pod nodeSelector.
+                maxProperties: 32
                 type: object
               podAnnotations:
                 additionalProperties:
                   type: string
                 description: |-
                   PodAnnotations adds shared custom annotations to all rendered worker pods.
-                  Reserved prefixes (kueue.x-k8s.io/, training.scclabs.dev/) are forbidden.
+                  Reserved prefixes (kueue.x-k8s.io/, training.scclabs.dev/, jobset.sigs.k8s.io/) are forbidden.
                 maxProperties: 32
                 type: object
               podLabels:
@@ -1185,6 +1181,7 @@ spec:
                         type: string
                       description: NodeSelector merges role-specific node selector
                         constraints (e.g. nvidia.com/gpu.product).
+                      maxProperties: 32
                       type: object
                     podAnnotations:
                       additionalProperties:
@@ -1454,12 +1451,14 @@ spec:
                           description: Preferred expresses a soft preference for co-location
                             within a topology domain.
                           maxLength: 253
+                          pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
                           type: string
                         required:
                           description: |-
                             Required enforces strict placement within a single topology domain label,
                             e.g. "topology.kubernetes.io/zone" or "cloud.provider.com/topology-block".
                           maxLength: 253
+                          pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
                           type: string
                         unconstrained:
                           description: Unconstrained explicitly opts a role out of
@@ -1493,22 +1492,20 @@ spec:
                       > 0)))'
                   - message: role.workingDir must be an absolute path without '..'
                     rule: '!has(self.workingDir) || size(self.workingDir) == 0 ||
-                      (self.workingDir.startsWith(''/'') && !self.workingDir.contains(''..''))'
-                  - message: role.resources entries must be > 0 and cannot request
-                      hugepages-*
-                    rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
-                      && (type(self.resources[k]) == int ? self.resources[k] > 0 :
-                      (!self.resources[k].startsWith(''-'') && !(self.resources[k]
-                      in [''0'',''+0'',''0.0'',''0m'',''0k'',''0M'',''0G'',''0Ki'',''0Mi'',''0Gi'',''0Ti'']))))'
+                      (self.workingDir.startsWith(''/'') && !self.workingDir.split(''/'').exists(seg,
+                      seg == ''..''))'
+                  - message: role.resources cannot request hugepages-*
+                    rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-''))'
                   - message: role.podLabels cannot use reserved kueue.x-k8s.io/, training.scclabs.dev/,
                       app.kubernetes.io/, or jobset.sigs.k8s.io/ prefixes
                     rule: '!has(self.podLabels) || self.podLabels.all(k, !k.startsWith(''kueue.x-k8s.io/'')
                       && !k.startsWith(''training.scclabs.dev/'') && !k.startsWith(''app.kubernetes.io/'')
                       && !k.startsWith(''jobset.sigs.k8s.io/''))'
-                  - message: role.podAnnotations cannot use reserved kueue.x-k8s.io/
-                      or training.scclabs.dev/ prefixes
+                  - message: role.podAnnotations cannot use reserved kueue.x-k8s.io/,
+                      training.scclabs.dev/, or jobset.sigs.k8s.io/ prefixes
                     rule: '!has(self.podAnnotations) || self.podAnnotations.all(k,
-                      !k.startsWith(''kueue.x-k8s.io/'') && !k.startsWith(''training.scclabs.dev/''))'
+                      !k.startsWith(''kueue.x-k8s.io/'') && !k.startsWith(''training.scclabs.dev/'')
+                      && !k.startsWith(''jobset.sigs.k8s.io/''))'
                   - message: role cannot depend on itself
                     rule: '!has(self.dependsOn) || self.dependsOn.all(d, d.role !=
                       self.name)'
@@ -2035,8 +2032,7 @@ spec:
                       hugepages-*
                     rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
                       && (type(self.resources[k]) == int ? self.resources[k] > 0 :
-                      (!self.resources[k].startsWith(''-'') && !(self.resources[k]
-                      in [''0'',''+0'',''0.0'',''0m'',''0k'',''0M'',''0G'',''0Ki'',''0Mi'',''0Gi'',''0Ti'']))))'
+                      quantity(self.resources[k]).compareTo(quantity(''0'')) > 0))'
                   - message: sidecar.env cannot override reserved platform variables
                       or PET_* variables
                     rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG''])
@@ -2067,6 +2063,7 @@ spec:
                     description: AuthorizedKeysFile names the authorized_keys file
                       inside SecretName (default "authorized_keys").
                     maxLength: 128
+                    pattern: ^[A-Za-z0-9._-]+$
                     type: string
                   clientRoles:
                     description: |-
@@ -2082,6 +2079,7 @@ spec:
                       HostKeyFile optionally names a pre-generated SSH host key inside SecretName;
                       when omitted, training-bootstrap generates an ephemeral ed25519 host key.
                     maxLength: 128
+                    pattern: ^[A-Za-z0-9._-]+$
                     type: string
                   image:
                     description: Image optionally overrides the sshd sidecar image
@@ -2100,12 +2098,14 @@ spec:
                     description: PrivateKeyFile names the private key file inside
                       SecretName (default "id_rsa").
                     maxLength: 128
+                    pattern: ^[A-Za-z0-9._-]+$
                     type: string
                   secretName:
                     description: SecretName names an existing Secret in the same namespace
                       containing SSH keys (mounted read-only 0400).
                     maxLength: 253
                     minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
                     type: string
                   serverRoles:
                     description: ServerRoles lists roles running the non-privileged
@@ -2204,12 +2204,14 @@ spec:
                     description: Preferred expresses a soft preference for co-location
                       within a topology domain.
                     maxLength: 253
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
                     type: string
                   required:
                     description: |-
                       Required enforces strict placement within a single topology domain label,
                       e.g. "topology.kubernetes.io/zone" or "cloud.provider.com/topology-block".
                     maxLength: 253
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
                     type: string
                   unconstrained:
                     description: Unconstrained explicitly opts a role out of topology
@@ -2577,8 +2579,23 @@ spec:
                 == r.name))))
             - message: spec.resources entries must be > 0 and cannot request hugepages-*
               rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
-                && (type(self.resources[k]) == int ? self.resources[k] > 0 : (!self.resources[k].startsWith(''-'')
-                && !(self.resources[k] in [''0'',''+0'',''0.0'',''0m'',''0k'',''0M'',''0G'',''0Ki'',''0Mi'',''0Gi'',''0Ti'']))))'
+                && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity(''0''))
+                > 0))'
+            - message: roles[].resources entries must be > 0
+              rule: '[0,1,2].all(i, i >= size(self.roles) || !has(self.roles[i].resources)
+                || self.roles[i].resources.all(k, type(self.roles[i].resources[k])
+                == int ? self.roles[i].resources[k] > 0 : quantity(self.roles[i].resources[k]).compareTo(quantity(''0''))
+                > 0))'
+            - message: roles[].resources entries must be > 0
+              rule: '[3,4,5].all(i, i >= size(self.roles) || !has(self.roles[i].resources)
+                || self.roles[i].resources.all(k, type(self.roles[i].resources[k])
+                == int ? self.roles[i].resources[k] > 0 : quantity(self.roles[i].resources[k]).compareTo(quantity(''0''))
+                > 0))'
+            - message: roles[].resources entries must be > 0
+              rule: '[6,7].all(i, i >= size(self.roles) || !has(self.roles[i].resources)
+                || self.roles[i].resources.all(k, type(self.roles[i].resources[k])
+                == int ? self.roles[i].resources[k] > 0 : quantity(self.roles[i].resources[k]).compareTo(quantity(''0''))
+                > 0))'
             - message: volumes[].roles entries must reference defined spec.roles[].name
                 values
               rule: '!has(self.volumes) || self.volumes.all(v, !has(v.roles) || v.roles.all(rn,
@@ -2612,21 +2629,25 @@ spec:
               rule: '!has(self.podLabels) || self.podLabels.all(k, !k.startsWith(''kueue.x-k8s.io/'')
                 && !k.startsWith(''training.scclabs.dev/'') && !k.startsWith(''app.kubernetes.io/'')
                 && !k.startsWith(''jobset.sigs.k8s.io/''))'
-            - message: spec.podAnnotations cannot use reserved kueue.x-k8s.io/ or
-                training.scclabs.dev/ prefixes
+            - message: spec.podAnnotations cannot use reserved kueue.x-k8s.io/, training.scclabs.dev/,
+                or jobset.sigs.k8s.io/ prefixes
               rule: '!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith(''kueue.x-k8s.io/'')
-                && !k.startsWith(''training.scclabs.dev/''))'
-            - message: spec.env cannot override reserved platform variables or PET_*
-                variables
-              rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG''])
-                && !e.name.startsWith(''PET_''))'
+                && !k.startsWith(''training.scclabs.dev/'') && !k.startsWith(''jobset.sigs.k8s.io/''))'
+            - message: spec.env cannot override reserved platform variables
+              rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG'']))'
+            - message: spec.env cannot override rendezvous variables (NNODES, NODE_RANK,
+                MASTER_ADDR, MASTER_PORT, PET_*) unless all roles set rendezvousScope
+                to None
+              rule: self.roles.all(r, has(r.rendezvousScope) && r.rendezvousScope
+                == 'None') || !has(self.env) || self.env.all(e, !(e.name in ['NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT'])
+                && !e.name.startsWith('PET_'))
             - message: each spec.envFrom entry must set exactly one of configMapRef
                 or secretRef
               rule: '!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef)
                 != has(s.secretRef))'
             - message: spec.workingDir must be an absolute path without '..'
               rule: '!has(self.workingDir) || self.workingDir == '''' || (self.workingDir.startsWith(''/'')
-                && !self.workingDir.contains(''..''))'
+                && !self.workingDir.split(''/'').exists(seg, seg == ''..''))'
             - message: spec.runID cannot decrease
               rule: self.runID >= oldSelf.runID
             - message: image, command, args, and script can only change with a re-run
@@ -2714,123 +2735,12 @@ spec:
                 has(self.debug.retainOnFailureSeconds)) ? self.debug.retainOnFailureSeconds
                 : 0) == ((has(oldSelf.debug) && has(oldSelf.debug.retainOnFailureSeconds))
                 ? oldSelf.debug.retainOnFailureSeconds : 0))'
-            - message: initContainers can only change with a re-run (increment spec.runID)
+            - message: initContainers and sidecars can only change with a re-run (increment
+                spec.runID)
               rule: self.runID != oldSelf.runID || (has(self.initContainers) == has(oldSelf.initContainers)
-                && (!has(self.initContainers) || (size(self.initContainers) == size(oldSelf.initContainers)
-                && [0,1,2,3].all(i, i >= size(self.initContainers) || (self.initContainers[i].name
-                == oldSelf.initContainers[i].name && self.initContainers[i].image
-                == oldSelf.initContainers[i].image && has(self.initContainers[i].command)
-                == has(oldSelf.initContainers[i].command) && (!has(self.initContainers[i].command)
-                || self.initContainers[i].command == oldSelf.initContainers[i].command)
-                && has(self.initContainers[i].args) == has(oldSelf.initContainers[i].args)
-                && (!has(self.initContainers[i].args) || self.initContainers[i].args
-                == oldSelf.initContainers[i].args) && has(self.initContainers[i].script)
-                == has(oldSelf.initContainers[i].script) && (!has(self.initContainers[i].script)
-                || self.initContainers[i].script == oldSelf.initContainers[i].script)
-                && has(self.initContainers[i].env) == has(oldSelf.initContainers[i].env)
-                && (!has(self.initContainers[i].env) || self.initContainers[i].env
-                == oldSelf.initContainers[i].env) && has(self.initContainers[i].envFrom)
-                == has(oldSelf.initContainers[i].envFrom) && (!has(self.initContainers[i].envFrom)
-                || self.initContainers[i].envFrom == oldSelf.initContainers[i].envFrom)
-                && has(self.initContainers[i].leaderOnly) == has(oldSelf.initContainers[i].leaderOnly)
-                && (!has(self.initContainers[i].leaderOnly) || self.initContainers[i].leaderOnly
-                == oldSelf.initContainers[i].leaderOnly) && has(self.initContainers[i].roles)
-                == has(oldSelf.initContainers[i].roles) && (!has(self.initContainers[i].roles)
-                || self.initContainers[i].roles == oldSelf.initContainers[i].roles))))))
-            - message: initContainers[].resources can only change with a re-run (increment
-                spec.runID)
-              rule: 'self.runID != oldSelf.runID || (has(self.initContainers) == has(oldSelf.initContainers)
-                && (!has(self.initContainers) || (size(self.initContainers) == size(oldSelf.initContainers)
-                && [0,1].all(i, i >= size(self.initContainers) || (((!has(self.initContainers[i].resources)
-                || size(self.initContainers[i].resources) == 0) == (!has(oldSelf.initContainers[i].resources)
-                || size(oldSelf.initContainers[i].resources) == 0)) && (!has(self.initContainers[i].resources)
-                || size(self.initContainers[i].resources) == 0 || (size(self.initContainers[i].resources)
-                == size(oldSelf.initContainers[i].resources) && self.initContainers[i].resources.all(k,
-                k in oldSelf.initContainers[i].resources && (type(self.initContainers[i].resources[k])
-                == int ? (type(oldSelf.initContainers[i].resources[k]) == int ? self.initContainers[i].resources[k]
-                == oldSelf.initContainers[i].resources[k] : (quantity(oldSelf.initContainers[i].resources[k]).isInteger()
-                && quantity(oldSelf.initContainers[i].resources[k]).asInteger() ==
-                self.initContainers[i].resources[k])) : (type(oldSelf.initContainers[i].resources[k])
-                == int ? (quantity(self.initContainers[i].resources[k]).isInteger()
-                && quantity(self.initContainers[i].resources[k]).asInteger() == oldSelf.initContainers[i].resources[k])
-                : quantity(self.initContainers[i].resources[k]).compareTo(quantity(oldSelf.initContainers[i].resources[k]))
-                == 0))))))))))'
-            - message: initContainers[].resources can only change with a re-run (increment
-                spec.runID)
-              rule: 'self.runID != oldSelf.runID || (has(self.initContainers) == has(oldSelf.initContainers)
-                && (!has(self.initContainers) || (size(self.initContainers) == size(oldSelf.initContainers)
-                && [2,3].all(i, i >= size(self.initContainers) || (((!has(self.initContainers[i].resources)
-                || size(self.initContainers[i].resources) == 0) == (!has(oldSelf.initContainers[i].resources)
-                || size(oldSelf.initContainers[i].resources) == 0)) && (!has(self.initContainers[i].resources)
-                || size(self.initContainers[i].resources) == 0 || (size(self.initContainers[i].resources)
-                == size(oldSelf.initContainers[i].resources) && self.initContainers[i].resources.all(k,
-                k in oldSelf.initContainers[i].resources && (type(self.initContainers[i].resources[k])
-                == int ? (type(oldSelf.initContainers[i].resources[k]) == int ? self.initContainers[i].resources[k]
-                == oldSelf.initContainers[i].resources[k] : (quantity(oldSelf.initContainers[i].resources[k]).isInteger()
-                && quantity(oldSelf.initContainers[i].resources[k]).asInteger() ==
-                self.initContainers[i].resources[k])) : (type(oldSelf.initContainers[i].resources[k])
-                == int ? (quantity(self.initContainers[i].resources[k]).isInteger()
-                && quantity(self.initContainers[i].resources[k]).asInteger() == oldSelf.initContainers[i].resources[k])
-                : quantity(self.initContainers[i].resources[k]).compareTo(quantity(oldSelf.initContainers[i].resources[k]))
-                == 0))))))))))'
-            - message: sidecars can only change with a re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (has(self.sidecars) == has(oldSelf.sidecars)
-                && (!has(self.sidecars) || (size(self.sidecars) == size(oldSelf.sidecars)
-                && [0,1,2,3].all(i, i >= size(self.sidecars) || (self.sidecars[i].name
-                == oldSelf.sidecars[i].name && self.sidecars[i].image == oldSelf.sidecars[i].image
-                && has(self.sidecars[i].command) == has(oldSelf.sidecars[i].command)
-                && (!has(self.sidecars[i].command) || self.sidecars[i].command ==
-                oldSelf.sidecars[i].command) && has(self.sidecars[i].args) == has(oldSelf.sidecars[i].args)
-                && (!has(self.sidecars[i].args) || self.sidecars[i].args == oldSelf.sidecars[i].args)
-                && has(self.sidecars[i].script) == has(oldSelf.sidecars[i].script)
-                && (!has(self.sidecars[i].script) || self.sidecars[i].script == oldSelf.sidecars[i].script)
-                && has(self.sidecars[i].ports) == has(oldSelf.sidecars[i].ports) &&
-                (!has(self.sidecars[i].ports) || self.sidecars[i].ports == oldSelf.sidecars[i].ports)
-                && has(self.sidecars[i].env) == has(oldSelf.sidecars[i].env) && (!has(self.sidecars[i].env)
-                || self.sidecars[i].env == oldSelf.sidecars[i].env) && has(self.sidecars[i].envFrom)
-                == has(oldSelf.sidecars[i].envFrom) && (!has(self.sidecars[i].envFrom)
-                || self.sidecars[i].envFrom == oldSelf.sidecars[i].envFrom) && has(self.sidecars[i].readyCheck)
-                == has(oldSelf.sidecars[i].readyCheck) && (!has(self.sidecars[i].readyCheck)
-                || self.sidecars[i].readyCheck == oldSelf.sidecars[i].readyCheck)
-                && has(self.sidecars[i].leaderOnly) == has(oldSelf.sidecars[i].leaderOnly)
-                && (!has(self.sidecars[i].leaderOnly) || self.sidecars[i].leaderOnly
-                == oldSelf.sidecars[i].leaderOnly) && has(self.sidecars[i].roles)
-                == has(oldSelf.sidecars[i].roles) && (!has(self.sidecars[i].roles)
-                || self.sidecars[i].roles == oldSelf.sidecars[i].roles))))))
-            - message: sidecars[].resources can only change with a re-run (increment
-                spec.runID)
-              rule: 'self.runID != oldSelf.runID || (has(self.sidecars) == has(oldSelf.sidecars)
-                && (!has(self.sidecars) || (size(self.sidecars) == size(oldSelf.sidecars)
-                && [0,1].all(i, i >= size(self.sidecars) || (((!has(self.sidecars[i].resources)
-                || size(self.sidecars[i].resources) == 0) == (!has(oldSelf.sidecars[i].resources)
-                || size(oldSelf.sidecars[i].resources) == 0)) && (!has(self.sidecars[i].resources)
-                || size(self.sidecars[i].resources) == 0 || (size(self.sidecars[i].resources)
-                == size(oldSelf.sidecars[i].resources) && self.sidecars[i].resources.all(k,
-                k in oldSelf.sidecars[i].resources && (type(self.sidecars[i].resources[k])
-                == int ? (type(oldSelf.sidecars[i].resources[k]) == int ? self.sidecars[i].resources[k]
-                == oldSelf.sidecars[i].resources[k] : (quantity(oldSelf.sidecars[i].resources[k]).isInteger()
-                && quantity(oldSelf.sidecars[i].resources[k]).asInteger() == self.sidecars[i].resources[k]))
-                : (type(oldSelf.sidecars[i].resources[k]) == int ? (quantity(self.sidecars[i].resources[k]).isInteger()
-                && quantity(self.sidecars[i].resources[k]).asInteger() == oldSelf.sidecars[i].resources[k])
-                : quantity(self.sidecars[i].resources[k]).compareTo(quantity(oldSelf.sidecars[i].resources[k]))
-                == 0))))))))))'
-            - message: sidecars[].resources can only change with a re-run (increment
-                spec.runID)
-              rule: 'self.runID != oldSelf.runID || (has(self.sidecars) == has(oldSelf.sidecars)
-                && (!has(self.sidecars) || (size(self.sidecars) == size(oldSelf.sidecars)
-                && [2,3].all(i, i >= size(self.sidecars) || (((!has(self.sidecars[i].resources)
-                || size(self.sidecars[i].resources) == 0) == (!has(oldSelf.sidecars[i].resources)
-                || size(oldSelf.sidecars[i].resources) == 0)) && (!has(self.sidecars[i].resources)
-                || size(self.sidecars[i].resources) == 0 || (size(self.sidecars[i].resources)
-                == size(oldSelf.sidecars[i].resources) && self.sidecars[i].resources.all(k,
-                k in oldSelf.sidecars[i].resources && (type(self.sidecars[i].resources[k])
-                == int ? (type(oldSelf.sidecars[i].resources[k]) == int ? self.sidecars[i].resources[k]
-                == oldSelf.sidecars[i].resources[k] : (quantity(oldSelf.sidecars[i].resources[k]).isInteger()
-                && quantity(oldSelf.sidecars[i].resources[k]).asInteger() == self.sidecars[i].resources[k]))
-                : (type(oldSelf.sidecars[i].resources[k]) == int ? (quantity(self.sidecars[i].resources[k]).isInteger()
-                && quantity(self.sidecars[i].resources[k]).asInteger() == oldSelf.sidecars[i].resources[k])
-                : quantity(self.sidecars[i].resources[k]).compareTo(quantity(oldSelf.sidecars[i].resources[k]))
-                == 0))))))))))'
+                && (!has(self.initContainers) || self.initContainers == oldSelf.initContainers)
+                && has(self.sidecars) == has(oldSelf.sidecars) && (!has(self.sidecars)
+                || self.sidecars == oldSelf.sidecars))
             - message: roles execution fields can only change with a re-run (increment
                 spec.runID)
               rule: self.runID != oldSelf.runID || (size(self.roles) == size(oldSelf.roles)
@@ -3222,6 +3132,9 @@ spec:
                   type: object
                 maxItems: 8
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               round:
                 format: int32
                 type: integer

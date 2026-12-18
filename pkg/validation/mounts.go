@@ -103,6 +103,12 @@ func validateVolumes(
 		}
 		seenName[v.Name] = true
 
+		if len(v.MountPath) > 512 {
+			errs = append(errs, field.TooLong(vp.Child("mountPath"), v.MountPath, 512))
+		}
+		if len(v.SubPath) > 512 {
+			errs = append(errs, field.TooLong(vp.Child("subPath"), v.SubPath, 512))
+		}
 		errs = append(errs, validateRoleRefList(vp.Child("roles"), v.Roles, definedRoles)...)
 		if err := validateVolumeSubPath(v.SubPath); err != nil {
 			errs = append(errs, field.Invalid(vp.Child("subPath"), v.SubPath, err.Error()))
@@ -256,6 +262,9 @@ func validateCheckpoint(p *field.Path, ckpt *trainingv1alpha1.CheckpointSpec) fi
 	if strings.TrimSpace(ckpt.Dir) == "" {
 		return field.ErrorList{field.Required(dp, "checkpoint.dir is required")}
 	}
+	if len(ckpt.Dir) > 512 {
+		return field.ErrorList{field.TooLong(dp, ckpt.Dir, 512)}
+	}
 	if naming.HasControlOrNUL(ckpt.Dir) {
 		return field.ErrorList{field.Invalid(dp, ckpt.Dir, "must not contain control characters")}
 	}
@@ -264,6 +273,10 @@ func validateCheckpoint(p *field.Path, ckpt *trainingv1alpha1.CheckpointSpec) fi
 	}
 	if err := naming.ValidateMountPath(ckpt.Dir); err != nil {
 		return field.ErrorList{field.Invalid(dp, ckpt.Dir, err.Error())}
+	}
+	if strings.HasSuffix(ckpt.Dir, "/") || strings.Contains(ckpt.Dir, "//") || hasDotSegment(ckpt.Dir) {
+		return field.ErrorList{field.Invalid(dp, ckpt.Dir,
+			"checkpoint.dir must be a clean normalized path without trailing '/', '//', '.' or '..'")}
 	}
 	for _, forbidden := range ForbiddenMountPaths {
 		if naming.PathOverlaps(ckpt.Dir, forbidden) {
@@ -274,10 +287,29 @@ func validateCheckpoint(p *field.Path, ckpt *trainingv1alpha1.CheckpointSpec) fi
 	return nil
 }
 
-func checkpointCoveredByWritablePVC(dir string, volumes []trainingv1alpha1.TrainTaskVolume) bool {
+func checkpointCoveredByWritablePVC(
+	dir string,
+	volumes []trainingv1alpha1.TrainTaskVolume,
+	roles []trainingv1alpha1.RoleSpec,
+) bool {
+	if len(roles) == 0 {
+		return roleCoveredByWritablePVC(dir, volumes, "")
+	}
+	for i := range roles {
+		if !roleCoveredByWritablePVC(dir, volumes, roles[i].Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func roleCoveredByWritablePVC(dir string, volumes []trainingv1alpha1.TrainTaskVolume, roleName string) bool {
 	for i := range volumes {
 		v := &volumes[i]
 		if v.PersistentVolumeClaim == nil || v.ReadOnly || v.PersistentVolumeClaim.ReadOnly {
+			continue
+		}
+		if roleName != "" && !VolumeAppliesToRole(*v, roleName) {
 			continue
 		}
 		if naming.ValidateMountPath(v.MountPath) == nil && naming.IsSubPath(v.MountPath, dir) {

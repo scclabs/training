@@ -25,13 +25,13 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/adapters/nodehealth"
 	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 const testUnhealthyTaintKey = "scclabs.dev/gpu-unhealthy"
@@ -269,8 +269,8 @@ func TestParseNodeRulesRejectInvalidEntries(t *testing.T) {
 // The root-cause rank fails first; peers torn down afterwards must not hide it.
 func TestFailureSummaryPrefersEarliestFailure(t *testing.T) {
 	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	mk := func(msg string, code int32, at time.Time) corev1.Pod {
-		return corev1.Pod{Status: corev1.PodStatus{
+	mk := func(msg string, code int32, at time.Time) *corev1.Pod {
+		return &corev1.Pod{Status: corev1.PodStatus{
 			Phase: corev1.PodFailed,
 			ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{
 				Terminated: &corev1.ContainerStateTerminated{
@@ -279,7 +279,7 @@ func TestFailureSummaryPrefersEarliestFailure(t *testing.T) {
 			}}},
 		}}
 	}
-	pods := []corev1.Pod{
+	pods := []*corev1.Pod{
 		mk("NCCL watchdog timeout", 143, base.Add(30*time.Second)),
 		mk("RuntimeError: CUDA error: an illegal memory access", 1, base),
 		mk("terminated", 137, time.Time{}),
@@ -292,7 +292,7 @@ func TestFailureSummaryPrefersEarliestFailure(t *testing.T) {
 // Truncation must keep valid UTF-8 even without a newline to align on.
 func TestTruncateSummaryKeepsUTF8(t *testing.T) {
 	msg := strings.Repeat("显存不足", 600) // 3-byte runes, no newline
-	got := truncateSummary(msg)
+	got := naming.TruncateTailUTF8(msg, maxFailureSummaryLen)
 	if !utf8.ValidString(got) {
 		t.Fatal("truncated summary is not valid UTF-8")
 	}
@@ -302,8 +302,9 @@ func TestTruncateSummaryKeepsUTF8(t *testing.T) {
 }
 
 // Grey-fault communication/hardware crash on a healthy node excludes the root-cause
-// node and files a Suspected NodeReport for asynchronous diagnosis.
-func TestGreyFaultFilesSuspectedNodeReportAndExcludesNode(t *testing.T) {
+// node, classifies under ReasonNodeFailure (NodeFailureCount, not RestartCount),
+// and emits a standard SuspectedNodeFault K8s Event.
+func TestGreyFaultClassifiesNodeFailureAndEmitsSuspectedEvent(t *testing.T) {
 	tk := task("nccl-hang", 2, 0)
 	tk.Status.StartedRound = 2
 	pod0 := workerPod(tk.Name, 2, "gn-suspect")
@@ -338,7 +339,9 @@ func TestGreyFaultFilesSuspectedNodeReportAndExcludesNode(t *testing.T) {
 	js := &jobsetv1alpha2.JobSet{
 		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
+	rec := events.NewFakeRecorder(16)
 	r, c := newReconciler(t, tk, pod0, pod1, js, gpuNode("gn-suspect", 8), gpuNode("gn-peer", 8))
+	r.Recorder = rec
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -346,23 +349,19 @@ func TestGreyFaultFilesSuspectedNodeReportAndExcludesNode(t *testing.T) {
 	if len(got.Status.ExcludedNodes) != 1 || got.Status.ExcludedNodes[0] != "gn-suspect" {
 		t.Fatalf("excludedNodes = %v, want [gn-suspect]", got.Status.ExcludedNodes)
 	}
-	var reports unstructured.UnstructuredList
-	reports.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
-	if err := c.List(context.Background(), &reports); err != nil {
-		t.Fatalf("list nodereports: %v", err)
+	if got.Status.Reason != trainingv1alpha1.ReasonNodeFailure || got.Status.NodeFailureCount != 1 || got.Status.RestartCount != 0 {
+		t.Fatalf("reason=%q nf=%d restarts=%d, want NodeFailure/1/0",
+			got.Status.Reason, got.Status.NodeFailureCount, got.Status.RestartCount)
 	}
-	if len(reports.Items) != 1 {
-		t.Fatalf("nodereports count = %d, want 1", len(reports.Items))
-	}
-	spec, _, _ := unstructured.NestedMap(reports.Items[0].Object, "spec")
-	if spec["nodeName"] != "gn-suspect" || spec["severity"] != "Suspected" || spec["source"] != "training" {
-		t.Fatalf("unexpected NodeReport spec: %+v", spec)
+	evts := drainEvents(rec)
+	if countEvents(evts, "SuspectedNodeFault") != 1 {
+		t.Fatalf("expected 1 SuspectedNodeFault event, got %v", evts)
 	}
 }
 
-// Declarative spec.excludedNodes excludes the worker's node, creates NodeReport(source=user),
+// Declarative spec.excludedNodes excludes the worker's node, emits SuspectedNodeFault(source=user),
 // and reschedules under NodeFailureCount without burning RestartCount.
-func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
+func TestDeclarativeExcludedNodesExcludesNodeAndEmitsUserEvent(t *testing.T) {
 	const stragglerNode = "gn-straggler"
 	tk := task("manual-evict", 2, 0)
 	tk.Spec.ExcludedNodes = []string{stragglerNode}
@@ -373,7 +372,9 @@ func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
 	js := &jobsetv1alpha2.JobSet{
 		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
 	}
+	rec := events.NewFakeRecorder(16)
 	r, c := newReconciler(t, tk, js, pod0, pod1, gpuNode("gn-good", 8), gpuNode(stragglerNode, 8))
+	r.Recorder = rec
 
 	reconcileOnce(t, r, tk.Name)
 
@@ -387,18 +388,9 @@ func TestDeclarativeExcludedNodesExcludesNodeAndFilesUserReport(t *testing.T) {
 	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.Round != 3 {
 		t.Fatalf("phase=%q round=%d, want Recovering/3", got.Status.Phase, got.Status.Round)
 	}
-
-	var reports unstructured.UnstructuredList
-	reports.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
-	if err := c.List(context.Background(), &reports); err != nil {
-		t.Fatalf("list nodereports: %v", err)
-	}
-	if len(reports.Items) != 1 {
-		t.Fatalf("nodereports count = %d, want 1", len(reports.Items))
-	}
-	spec, _, _ := unstructured.NestedMap(reports.Items[0].Object, "spec")
-	if spec["nodeName"] != stragglerNode || spec["source"] != "user" {
-		t.Fatalf("unexpected user NodeReport spec: %+v", spec)
+	evts := drainEvents(rec)
+	if countEvents(evts, "SuspectedNodeFault") != 1 {
+		t.Fatalf("expected 1 SuspectedNodeFault event, got %v", evts)
 	}
 }
 

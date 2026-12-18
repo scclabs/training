@@ -1,53 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Regenerate charts/training/templates/rbac.yaml from controller-gen's
+# config/rbac/role.yaml with strictly minimal core permissions.
 src="config/rbac/role.yaml"
 dst="charts/training/templates/rbac.yaml"
+rules="$(sed -n '/^rules:/,$p' "$src" | tail -n +2 | sed 's/^/  /')"
 
-# Regenerate charts/training/templates/rbac.yaml from controller-gen's
-# config/rbac/role.yaml, wrapping optional external/feature API groups in Helm
-# conditionals so standalone installs grant strictly minimal core permissions.
-python3 - "$src" "$dst" <<'PYEOF'
-import sys
-
-src_path, dst_path = sys.argv[1], sys.argv[2]
-with open(src_path, "r", encoding="utf-8") as f:
-    lines = f.readlines()
-
-rules_start = next(i for i, l in enumerate(lines) if l.strip() == "rules:") + 1
-blocks = []
-cur = []
-for line in lines[rules_start:]:
-    if line.startswith("- "):
-        if cur:
-            blocks.append("".join(cur))
-        cur = [line]
-    else:
-        cur.append(line)
-if cur:
-    blocks.append("".join(cur))
-
-CONDITIONS = {
-    "nodehealth.scclabs.dev": ".Values.controller.enableNodeReporting",
-}
-
-def indent(block: str) -> str:
-    return "".join(("  " + l) if l.strip() else l for l in block.splitlines(True))
-
-rendered = []
-for blk in blocks:
-    cond = None
-    for group, expr in CONDITIONS.items():
-        if f"- {group}\n" in blk:
-            cond = expr
-            break
-    ind = indent(blk)
-    if cond:
-        rendered.append(f"  {{{{- if {cond} }}}}\n{ind}  {{{{- end }}}}\n")
-    else:
-        rendered.append(ind)
-
-header = """{{- if .Values.rbac.create }}
+{
+  cat <<'EOF'
+{{- if .Values.rbac.create }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -55,9 +17,10 @@ metadata:
   labels:
     {{- include "training.labels" . | nindent 4 }}
 rules:
-"""
-
-footer = """---
+EOF
+  printf '%s\n' "$rules"
+  cat <<'EOF'
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
@@ -104,11 +67,9 @@ subjects:
     name: {{ include "training.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
-"""
-
-with open(dst_path, "w", encoding="utf-8") as f:
-    f.write(header + "".join(rendered) + footer)
-PYEOF
+EOF
+} > "${dst}.tmp"
+mv "${dst}.tmp" "$dst"
 
 # Mirror metrics-auth TokenReview/SubjectAccessReview RBAC into Helm chart,
 # enabled only when secure metrics serving is turned on.

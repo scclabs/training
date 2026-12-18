@@ -112,6 +112,41 @@ extraNodeFaultPatterns:
 	}
 }
 
+func TestBuildRenderOptionsFailFastValidation(t *testing.T) {
+	// Valid toleration with explicit NoExecute effect must succeed.
+	valid := defaultManagerFlags()
+	valid.TolerationByResource = "nvidia.com/gpu=nvidia.com/gpu:NoExecute,amd.com/gpu=amd.com/gpu:PreferNoSchedule"
+	if _, _, err := buildRenderOptions(valid); err != nil {
+		t.Fatalf("expected valid toleration effects accepted, got %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*managerFlags)
+	}{
+		{"bad-worker-cpu", func(f *managerFlags) { f.DefaultWorkerCPU = "not-cpu" }},
+		{"zero-worker-mem", func(f *managerFlags) { f.DefaultWorkerMemory = "0Gi" }},
+		{"bad-shm-ratio-zero", func(f *managerFlags) { f.SharedMemoryRatio = 0 }},
+		{"bad-shm-ratio-high", func(f *managerFlags) { f.SharedMemoryRatio = 1.5 }},
+		{"bad-master-port", func(f *managerFlags) { f.DefaultMasterPort = 80 }},
+		{"bad-rdma-per-worker", func(f *managerFlags) { f.RDMAPerWorker = 0 }},
+		{"bad-checkpoint-grace", func(f *managerFlags) { f.DefaultCheckpointGraceSeconds = -5 }},
+		{"bad-toleration-effect", func(f *managerFlags) { f.TolerationByResource = "nvidia.com/gpu=gpu:BadEffect" }},
+		{"bad-qps", func(f *managerFlags) { f.KubeAPIQPS = 0 }},
+		{"bad-burst", func(f *managerFlags) { f.KubeAPIBurst = 0 }},
+		{"bad-concurrency", func(f *managerFlags) { f.ConcurrentTrainTaskReconciles = 0 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fl := defaultManagerFlags()
+			tc.mutate(fl)
+			if _, _, err := buildRenderOptions(fl); err == nil {
+				t.Fatalf("expected buildRenderOptions to reject %s", tc.name)
+			}
+		})
+	}
+}
+
 func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 	helmBin, err := exec.LookPath("helm")
 	if err != nil {

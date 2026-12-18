@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"time"
 
@@ -35,11 +34,13 @@ import (
 	"github.com/scclabs/training/internal/metrics"
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/pkg/naming"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 func (r *TrainTaskReconciler) reconcile(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
+	prevObservedGen int64,
 	now time.Time,
 	delta *roundMetricDelta,
 ) (ctrl.Result, error) {
@@ -50,9 +51,9 @@ func (r *TrainTaskReconciler) reconcile(
 			task.Status.Reason = trainingv1alpha1.ReasonUserStopped
 			task.Status.Message = "Stopped: user suspended execution and workers were released"
 			task.Status.CompletionTime = nil
-			r.setCondition(task, ConditionStopped, metav1.ConditionTrue, "UserStopped", "stopped by the user")
-			r.setCondition(task, ConditionWorkersReady, metav1.ConditionFalse, "Stopped", "task stopped by user")
-			meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
+			r.setCondition(task, trainingv1alpha1.ConditionStopped, metav1.ConditionTrue, "UserStopped", "stopped by the user")
+			r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionFalse, "Stopped", "task stopped by user")
+			meta.RemoveStatusCondition(&task.Status.Conditions, trainingv1alpha1.ConditionDebugHolding)
 			delta.terminalTransition(trainingv1alpha1.PhaseStopped, trainingv1alpha1.ReasonUserStopped)
 			delta.deferEvent(corev1.EventTypeNormal, "Stopped", "task stopped by user")
 		}
@@ -82,7 +83,7 @@ func (r *TrainTaskReconciler) reconcile(
 		return r.maybeCleanupTTL(ctx, task, now, delta), nil
 	}
 
-	if !r.validateDefenseInDepth(task) {
+	if !r.validateDefenseInDepth(task, prevObservedGen) {
 		return ctrl.Result{}, nil
 	}
 
@@ -162,6 +163,15 @@ func (r *TrainTaskReconciler) prepareAndStartRound(
 	task.Status.Round = round.Round
 	task.Status.RunID = task.Spec.RunID
 
+	// Self-heal any stale-round owned JobSets left behind if the controller crashed between
+	// status patch and deferred deletion. When beginRun queued post-patch stale deletion for a
+	// new runID, preserve that deferred ordering until the new status commits.
+	if !delta.deleteStaleJobSets {
+		if err := r.deleteOwnedJobSetsExcept(ctx, task, render.JobSetName(task, round)); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	if free, freeErr := r.roundNameAvailable(ctx, task, round); freeErr != nil {
 		return ctrl.Result{}, freeErr
 	} else if !free {
@@ -177,11 +187,15 @@ func (r *TrainTaskReconciler) prepareAndStartRound(
 // syncRoleSpecsFromJobSet populates status.roles[] (compute shape) and
 // status.resolvedTotalGPUs directly from the persisted JobSet (including any
 // fields injected by external Mutating Webhooks), preserving live replica counts.
+// When status.roles[] already matches the persisted JobSet, it returns with zero allocations.
 func (r *TrainTaskReconciler) syncRoleSpecsFromJobSet(
 	task *trainingv1alpha1.TrainTask,
 	js *jobsetv1alpha2.JobSet,
 ) {
 	if js == nil || len(task.Spec.Roles) == 0 {
+		return
+	}
+	if r.roleSpecsMatchJobSet(task, js) {
 		return
 	}
 	prevByName := make(map[string]trainingv1alpha1.RoleStatus, len(task.Status.Roles))
@@ -215,10 +229,10 @@ func (r *TrainTaskReconciler) syncRoleSpecsFromJobSet(
 			rs.GPUType = render.InferRoleGPUType(rj.Template.Spec.Template.Spec.NodeSelector, rs.GPUs > 0, r.Options)
 		} else if len(js.Spec.ReplicatedJobs) == 0 {
 			// Minimal stub JobSet (e.g., synthetic tests without ReplicatedJobs): fall back to spec shape.
-			mergedRes := mergeSpecResources(task.Spec.Resources, specRole.Resources)
+			mergedRes := validation.MergeResourceLists(task.Spec.Resources, specRole.Resources)
 			rs.Resources = clonePositiveResources(mergedRes)
 			rs.GPUs = render.ExtractRoleGPUs(rs.Resources, r.Options)
-			mergedNS := mergeNodeSelectors(task.Spec.NodeSelector, specRole.NodeSelector)
+			mergedNS := validation.MergeStringMaps(task.Spec.NodeSelector, specRole.NodeSelector)
 			rs.GPUType = render.InferRoleGPUType(mergedNS, rs.GPUs > 0, r.Options)
 		}
 
@@ -227,6 +241,74 @@ func (r *TrainTaskReconciler) syncRoleSpecsFromJobSet(
 	}
 	task.Status.Roles = roles
 	task.Status.ResolvedTotalGPUs = totalGPUs
+}
+
+func (r *TrainTaskReconciler) roleSpecsMatchJobSet(
+	task *trainingv1alpha1.TrainTask,
+	js *jobsetv1alpha2.JobSet,
+) bool {
+	if len(task.Status.Roles) != len(task.Spec.Roles) {
+		return false
+	}
+	var totalGPUs int32
+	for i := range task.Spec.Roles {
+		specRole := &task.Spec.Roles[i]
+		cur := &task.Status.Roles[i]
+		if cur.Name != specRole.Name {
+			return false
+		}
+		wantReplicas := max(specRole.Replicas, 1)
+		if rj := findReplicatedJob(js, specRole.Name); rj != nil {
+			if rj.Template.Spec.Completions != nil && *rj.Template.Spec.Completions > 0 {
+				wantReplicas = *rj.Template.Spec.Completions
+			}
+			if cur.Replicas != wantReplicas {
+				return false
+			}
+			res := mainContainerResources(rj.Template.Spec.Template.Spec.Containers)
+			if !positiveResourcesEqual(cur.Resources, res) {
+				return false
+			}
+			gpus := render.ExtractRoleGPUs(res, r.Options)
+			gpuType := render.InferRoleGPUType(rj.Template.Spec.Template.Spec.NodeSelector, gpus > 0, r.Options)
+			if cur.GPUs != gpus || cur.GPUType != gpuType {
+				return false
+			}
+			totalGPUs += wantReplicas * gpus
+		} else if len(js.Spec.ReplicatedJobs) == 0 {
+			if cur.Replicas != wantReplicas {
+				return false
+			}
+			// Stub JobSet without ReplicatedJobs: only fast-path when spec has no unmerged overrides.
+			if len(specRole.Resources) > 0 || len(task.Spec.Resources) > 0 ||
+				len(specRole.NodeSelector) > 0 || len(task.Spec.NodeSelector) > 0 {
+				return false
+			}
+			if len(cur.Resources) != 0 || cur.GPUs != 0 || cur.GPUType != "" {
+				return false
+			}
+		} else {
+			if cur.Replicas != wantReplicas || len(cur.Resources) != 0 || cur.GPUs != 0 || cur.GPUType != "" {
+				return false
+			}
+		}
+	}
+	return task.Status.ResolvedTotalGPUs == totalGPUs
+}
+
+func positiveResourcesEqual(cur, src corev1.ResourceList) bool {
+	var posCount int
+	for k, qty := range src {
+		if qty.Sign() <= 0 {
+			continue
+		}
+		posCount++
+		got, ok := cur[k]
+		if !ok || got.Cmp(qty) != 0 {
+			return false
+		}
+	}
+	return posCount == len(cur)
 }
 
 func findReplicatedJob(js *jobsetv1alpha2.JobSet, name string) *jobsetv1alpha2.ReplicatedJob {
@@ -273,30 +355,6 @@ func clonePositiveResources(src corev1.ResourceList) corev1.ResourceList {
 	return out
 }
 
-func mergeSpecResources(base, override corev1.ResourceList) corev1.ResourceList {
-	if len(base) == 0 && len(override) == 0 {
-		return nil
-	}
-	out := make(corev1.ResourceList, len(base)+len(override))
-	for k, v := range base {
-		out[k] = v.DeepCopy()
-	}
-	for k, v := range override {
-		out[k] = v.DeepCopy()
-	}
-	return out
-}
-
-func mergeNodeSelectors(base, override map[string]string) map[string]string {
-	if len(base) == 0 && len(override) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(base)+len(override))
-	maps.Copy(out, base)
-	maps.Copy(out, override)
-	return out
-}
-
 func (r *TrainTaskReconciler) startOrQueue(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
@@ -327,7 +385,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 		task.Status.QueuedSince = nil
 		task.Status.StartingSince = timePtr(now)
 		task.Status.Message = "Starting: waiting for worker scheduling"
-		r.setAdmittedCondition(task, metav1.ConditionTrue, ConditionReasonAdmitted, "queueing disabled")
+		r.setAdmittedCondition(task, metav1.ConditionTrue, trainingv1alpha1.ConditionReasonAdmitted, "queueing disabled")
 		requeue := minStartupTimeout(task)
 		if r.APIReader != nil && jobCreationCheckInterval < requeue {
 			requeue = jobCreationCheckInterval
@@ -337,7 +395,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 
 	task.Status.Phase = trainingv1alpha1.PhaseQueued
 	task.Status.Message = "Queued: waiting for Kueue admission"
-	r.setAdmittedCondition(task, metav1.ConditionFalse, ConditionReasonNotAdmitted, "waiting for Kueue admission")
+	r.setAdmittedCondition(task, metav1.ConditionFalse, trainingv1alpha1.ConditionReasonNotAdmitted, "waiting for Kueue admission")
 	delta.deferEvent(corev1.EventTypeNormal, "Queued",
 		"JobSet created suspended, waiting for Kueue admission")
 	return queueRequeueResult(task, now), nil
@@ -351,17 +409,17 @@ func (r *TrainTaskReconciler) recordAdmissionRejection(
 	err error,
 	delta *roundMetricDelta,
 ) ctrl.Result {
-	msg := truncateAdmissionMessage(naming.RedactSecrets(err.Error()))
-	prev := meta.FindStatusCondition(task.Status.Conditions, ConditionAdmitted)
+	msg := naming.RedactAndTruncateHead(err.Error(), maxAdmissionMessageBytes)
+	prev := meta.FindStatusCondition(task.Status.Conditions, trainingv1alpha1.ConditionAdmitted)
 	changed := prev == nil || prev.Status != metav1.ConditionFalse ||
-		prev.Reason != ConditionReasonAdmissionRejected || prev.Message != msg
+		prev.Reason != trainingv1alpha1.ConditionReasonAdmissionRejected || prev.Message != msg
 
 	task.Status.Phase = trainingv1alpha1.PhaseQueued
 	task.Status.Message = "Admission rejected: " + msg
-	r.setAdmittedCondition(task, metav1.ConditionFalse, ConditionReasonAdmissionRejected, msg)
+	r.setAdmittedCondition(task, metav1.ConditionFalse, trainingv1alpha1.ConditionReasonAdmissionRejected, msg)
 	if changed {
 		delta.admissionRejection(admissionErrorReason(err))
-		delta.deferEvent(corev1.EventTypeWarning, ConditionReasonAdmissionRejected, msg)
+		delta.deferEvent(corev1.EventTypeWarning, trainingv1alpha1.ConditionReasonAdmissionRejected, msg)
 	}
 	log.FromContext(ctx).Info("TrainTask round rejected by admission",
 		"trainTask", task.Name, "round", round.Round, "error", msg)
@@ -371,13 +429,6 @@ func (r *TrainTaskReconciler) recordAdmissionRejection(
 		requeue = qRes.RequeueAfter
 	}
 	return ctrl.Result{RequeueAfter: requeue}
-}
-
-func truncateAdmissionMessage(msg string) string {
-	if len(msg) <= maxAdmissionMessageBytes {
-		return msg
-	}
-	return msg[:maxAdmissionMessageBytes-3] + "..."
 }
 
 func (r *TrainTaskReconciler) startRound(
@@ -477,22 +528,25 @@ func (r *TrainTaskReconciler) observeQueuedRound(
 		}
 		task.Status.Phase = trainingv1alpha1.PhaseQueued
 		task.Status.Message = "Queued: waiting for Kueue admission"
-		r.setAdmittedCondition(task, metav1.ConditionFalse, ConditionReasonNotAdmitted, "waiting for Kueue admission")
+		r.setAdmittedCondition(task, metav1.ConditionFalse, trainingv1alpha1.ConditionReasonNotAdmitted, "waiting for Kueue admission")
 		return queueRequeueResult(task, now), true
 	}
-	if task.Status.QueuedSince != nil {
-		qName := render.QueueName(task, r.Options)
-		if qName == "" {
-			qName = "none"
-		}
-		delta.observeQueueWait(qName, max(now.Sub(task.Status.QueuedSince.Time).Seconds(), 0))
-	}
+
+	qName := render.QueueName(task, r.Options)
 	task.Status.Phase = trainingv1alpha1.PhaseStarting
-	task.Status.QueuedSince = nil
 	if task.Status.StartingSince == nil {
 		task.Status.StartingSince = timePtr(now)
 	}
-	r.setAdmittedCondition(task, metav1.ConditionTrue, ConditionReasonAdmitted, "admitted by Kueue")
+	if qName == "" {
+		task.Status.QueuedSince = nil
+		r.setAdmittedCondition(task, metav1.ConditionTrue, trainingv1alpha1.ConditionReasonAdmitted, "queueing disabled")
+		return ctrl.Result{}, false
+	}
+	if task.Status.QueuedSince != nil {
+		delta.observeQueueWait(qName, max(now.Sub(task.Status.QueuedSince.Time).Seconds(), 0))
+	}
+	task.Status.QueuedSince = nil
+	r.setAdmittedCondition(task, metav1.ConditionTrue, trainingv1alpha1.ConditionReasonAdmitted, "admitted by Kueue")
 	delta.deferEvent(corev1.EventTypeNormal, "Admitted", "Kueue admitted the JobSet")
 	return ctrl.Result{}, false
 }
@@ -514,7 +568,7 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	task *trainingv1alpha1.TrainTask,
 	h roundJobSet,
 	round render.Round,
-	pods []corev1.Pod,
+	pods []*corev1.Pod,
 	now time.Time,
 	delta *roundMetricDelta,
 ) ctrl.Result {
@@ -532,7 +586,10 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	}
 	if readyToRun {
 		if task.Status.StartingSince != nil {
-			delta.observeStartup(metrics.StartupGPUTypeLabel(task), max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0))
+			delta.observeStartup(
+				metrics.StartupGPUTypeLabel(task, r.EffectiveGPUResourceNames()...),
+				max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0),
+			)
 		}
 		r.markRunning(task, now)
 		eventMsg := "all workers are running"
@@ -540,7 +597,7 @@ func (r *TrainTaskReconciler) observeStartingRound(
 			eventMsg = "all startup roles are running"
 		}
 		delta.deferEvent(corev1.EventTypeNormal, "Running", eventMsg)
-		return r.runningRequeueResult(ctx, task, h, pods, now)
+		return r.runningRequeueResult(ctx, task, h, pods, now, 0, 0)
 	}
 	holdPod, holdWait := detectDebugHoldPod(task, pods, now)
 	if holdPod != nil {
@@ -548,12 +605,13 @@ func (r *TrainTaskReconciler) observeStartingRound(
 		return r.enterDebugHolding(task, holdPod, now, delta)
 	}
 	r.updateStartingStep(task, pods)
-	if stepFailed := r.detectStartupFailure(ctx, task, h, round, pods, now, delta); stepFailed != "" {
+	stepFailed, eventDelay := r.detectStartupFailure(ctx, task, h, round, pods, now, delta)
+	if stepFailed != "" {
 		return r.finishRound(ctx, task, round, now, stepFailed, "", delta)
 	}
 	res := startingRequeueResult(task, pods, now)
-	if len(pods) < wantStartupWorkers && r.APIReader != nil && (res.RequeueAfter == 0 || jobCreationCheckInterval < res.RequeueAfter) {
-		res.RequeueAfter = jobCreationCheckInterval
+	if len(pods) < wantStartupWorkers && eventDelay > 0 && (res.RequeueAfter == 0 || eventDelay < res.RequeueAfter) {
+		res.RequeueAfter = eventDelay
 	}
 	if holdWait > 0 && (res.RequeueAfter == 0 || holdWait < res.RequeueAfter) {
 		res.RequeueAfter = holdWait
@@ -561,7 +619,7 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	return res
 }
 
-func startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now time.Time) ctrl.Result {
+func startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod, now time.Time) ctrl.Result {
 	var minRem time.Duration
 	hasDeps := hasRoleDependencies(task)
 	for i := range task.Spec.Roles {
@@ -576,11 +634,11 @@ func startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, 
 			earliest = task.Status.StartingSince.Time
 			hasRef = true
 		}
-		for j := range pods {
-			if !podMatchesRole(task, &pods[j], role.Name) {
+		for _, p := range pods {
+			if !podMatchesRole(task, p, role.Name) {
 				continue
 			}
-			if st := pods[j].Status.StartTime; st != nil && (!hasRef || st.Time.Before(earliest)) {
+			if st := p.Status.StartTime; st != nil && (!hasRef || st.Time.Before(earliest)) {
 				earliest = st.Time
 				hasRef = true
 			}
@@ -606,8 +664,10 @@ func (r *TrainTaskReconciler) runningRequeueResult(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	h roundJobSet,
-	pods []corev1.Pod,
+	pods []*corev1.Pod,
 	now time.Time,
+	dsEventDelay time.Duration,
+	unknownWait time.Duration,
 ) ctrl.Result {
 	var requeue time.Duration
 	if limit := task.Spec.EffectiveMaxRuntimeSeconds(); limit > 0 {
@@ -615,9 +675,12 @@ func (r *TrainTaskReconciler) runningRequeueResult(
 		requeue = time.Duration(max(limit-liveSec, 1)) * time.Second
 	}
 	if hasRoleDependencies(task) {
-		if dsRem := r.downstreamRequeueDuration(ctx, task, h, pods, now); dsRem > 0 && (requeue == 0 || dsRem < requeue) {
+		if dsRem := r.downstreamRequeueDuration(ctx, task, h, pods, now, dsEventDelay); dsRem > 0 && (requeue == 0 || dsRem < requeue) {
 			requeue = dsRem
 		}
+	}
+	if unknownWait > 0 && (requeue == 0 || unknownWait < requeue) {
+		requeue = unknownWait
 	}
 	if requeue > 0 {
 		return ctrl.Result{RequeueAfter: requeue}
@@ -650,6 +713,6 @@ func (r *TrainTaskReconciler) resetForContinue(task *trainingv1alpha1.TrainTask,
 	task.Status.StartingSince = nil
 	task.Status.NextRoundAfter = nil
 	task.Status.DebugHoldUntil = nil
-	r.setCondition(task, ConditionStopped, metav1.ConditionFalse, condReason, condMsg)
-	meta.RemoveStatusCondition(&task.Status.Conditions, ConditionDebugHolding)
+	r.setCondition(task, trainingv1alpha1.ConditionStopped, metav1.ConditionFalse, condReason, condMsg)
+	meta.RemoveStatusCondition(&task.Status.Conditions, trainingv1alpha1.ConditionDebugHolding)
 }

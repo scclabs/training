@@ -24,6 +24,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func makeHeavyNode(i int) *corev1.Node {
@@ -149,6 +151,43 @@ func BenchmarkCacheTransformPod(b *testing.B) {
 	var retainedBytes int64
 	for b.Loop() {
 		out, err := transform(pod.DeepCopy())
+		if err != nil {
+			b.Fatal(err)
+		}
+		if retainedBytes == 0 {
+			raw, _ := json.Marshal(out)
+			retainedBytes = int64(len(raw))
+		}
+	}
+	b.ReportMetric(float64(retainedBytes), "retained-bytes/obj")
+}
+
+func BenchmarkCacheTransformTrainTask(b *testing.B) {
+	transform := managerCacheOptions().DefaultTransform
+	tk := &trainingv1alpha1.TrainTask{
+		Name:      "heavy-task",
+		Namespace: "bench-ns",
+		Annotations: map[string]string{
+			lastAppliedConfigAnnotation: strings.Repeat(`{"apiVersion":"training.scclabs.dev/v1alpha1"}`, 200),
+			"kueue.x-k8s.io/priority":   "high",
+		},
+		ManagedFields: []metav1.ManagedFieldsEntry{{
+			Manager:    "kubectl",
+			Operation:  metav1.ManagedFieldsOperationApply,
+			APIVersion: "training.scclabs.dev/v1alpha1",
+		}},
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:  "pytorch/pytorch:2.4",
+			Script: "torchrun train.py",
+			RunID:  1,
+			Roles:  []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 8}},
+		},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var retainedBytes int64
+	for b.Loop() {
+		out, err := transform(tk.DeepCopy())
 		if err != nil {
 			b.Fatal(err)
 		}

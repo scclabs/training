@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"path"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -125,4 +126,48 @@ func PathOverlaps(a, b string) bool {
 		return true
 	}
 	return ca == cb || strings.HasPrefix(ca, cb+"/") || strings.HasPrefix(cb, ca+"/")
+}
+
+// TruncateTailUTF8 keeps up to limit trailing bytes of msg on a valid UTF-8 rune
+// boundary (aligning to the next newline when possible) and prefixes "..." when truncated.
+func TruncateTailUTF8(msg string, limit int) string {
+	if limit <= 0 || len(msg) <= limit {
+		return msg
+	}
+	cut := len(msg) - limit
+	for cut < len(msg) && !utf8.RuneStart(msg[cut]) {
+		cut++
+	}
+	msg = msg[cut:]
+	if idx := strings.IndexByte(msg, '\n'); idx >= 0 && idx < len(msg)-1 {
+		msg = msg[idx+1:]
+	}
+	return "..." + msg
+}
+
+// TruncateHeadUTF8 keeps up to limit leading bytes (including the "..." suffix)
+// on a valid UTF-8 rune boundary.
+func TruncateHeadUTF8(msg string, limit int) string {
+	if limit <= 0 || len(msg) <= limit {
+		return msg
+	}
+	if limit <= 3 {
+		return "..."[:limit]
+	}
+	cut := limit - 3
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + "..."
+}
+
+// RedactAndTruncateTail redacts credentials BEFORE UTF-8 safe tail truncation
+// so partial secrets at boundaries can never survive into status or events.
+func RedactAndTruncateTail(msg string, limit int) string {
+	return TruncateTailUTF8(RedactSecrets(msg), limit)
+}
+
+// RedactAndTruncateHead redacts credentials BEFORE UTF-8 safe head truncation.
+func RedactAndTruncateHead(msg string, limit int) string {
+	return TruncateHeadUTF8(RedactSecrets(msg), limit)
 }
