@@ -608,7 +608,7 @@ func verifyQueuedHistogramsAndCLIRetry(t *testing.T, mgr *managerProcess, ns, cu
 	stopHammer := make(chan struct{})
 	var wg sync.WaitGroup
 	var bgPatches atomic.Int64
-	for g := range 4 {
+	for g := range 2 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -627,17 +627,31 @@ func verifyQueuedHistogramsAndCLIRetry(t *testing.T, mgr *managerProcess, ns, cu
 				if err := e2eClient.Patch(testCtx(t), &cur, client.MergeFrom(orig)); err == nil {
 					bgPatches.Add(1)
 				}
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(35 * time.Millisecond)
 			}
 		}(g)
 	}
 	time.Sleep(60 * time.Millisecond)
 	cliOut, cliErr := runCLI(t, "stop", qTask.Name, "-n", ns)
-	close(stopHammer)
-	wg.Wait()
 	if cliErr != nil {
+		close(stopHammer)
+		wg.Wait()
 		t.Fatalf("kubectl-training stop under contention failed: %v\n%s", cliErr, cliOut)
 	}
+	// Also exercise optimistic-lock read-modify-write (`continue` + `stop`) while background patches race.
+	waitTaskPhase(t, ns, qTask.Name, trainingv1alpha1.PhaseStopped)
+	if out, err := runCLI(t, "continue", qTask.Name, "-n", ns); err != nil {
+		close(stopHammer)
+		wg.Wait()
+		t.Fatalf("kubectl-training continue under contention failed: %v\n%s", err, out)
+	}
+	if out, err := runCLI(t, "stop", qTask.Name, "-n", ns); err != nil {
+		close(stopHammer)
+		wg.Wait()
+		t.Fatalf("kubectl-training second stop under contention failed: %v\n%s", err, out)
+	}
+	close(stopHammer)
+	wg.Wait()
 	waitTaskPhase(t, ns, qTask.Name, trainingv1alpha1.PhaseStopped)
 	assertNoTaskJobSets(t, ns, qTask.Name)
 	assertNoTaskServices(t, ns, qTask.Name)

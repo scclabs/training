@@ -36,6 +36,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/clientcmd"
@@ -346,14 +347,23 @@ func displayTaskGPUs(t *trainingv1alpha1.TrainTask) int32 {
 	return total
 }
 
+var cliConflictBackoff = wait.Backoff{
+	Steps:    15,
+	Duration: 10 * time.Millisecond,
+	Factor:   1.2,
+	Jitter:   0.5,
+	Cap:      100 * time.Millisecond,
+}
+
 func patchTaskWithRetry(
 	ctx context.Context,
 	c client.Client,
 	namespace, name string,
+	optimisticLock bool,
 	mutate func(*trainingv1alpha1.TrainTask) bool,
 ) (*trainingv1alpha1.TrainTask, error) {
 	var latest trainingv1alpha1.TrainTask
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err := retry.RetryOnConflict(cliConflictBackoff, func() error {
 		var task trainingv1alpha1.TrainTask
 		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 			return err
@@ -363,7 +373,13 @@ func patchTaskWithRetry(
 			latest = task
 			return nil
 		}
-		if err := c.Patch(ctx, &task, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
+		var patch client.Patch
+		if optimisticLock {
+			patch = client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})
+		} else {
+			patch = client.MergeFrom(orig)
+		}
+		if err := c.Patch(ctx, &task, patch); err != nil {
 			return err
 		}
 		latest = task
@@ -373,7 +389,7 @@ func patchTaskWithRetry(
 }
 
 func cmdStop(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
-	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, false, func(task *trainingv1alpha1.TrainTask) bool {
 		task.Spec.Suspend = true
 		return true
 	}); err != nil {
@@ -384,7 +400,7 @@ func cmdStop(ctx context.Context, c client.Client, namespace, name string, out i
 }
 
 func cmdContinue(ctx context.Context, c client.Client, namespace, name, token string, out io.Writer) error {
-	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, true, func(task *trainingv1alpha1.TrainTask) bool {
 		task.Spec.Suspend = false
 		if task.Status.Phase.IsTerminal() && task.Status.Phase != trainingv1alpha1.PhaseStopped {
 			task.Spec.ResumeToken = token
@@ -398,7 +414,7 @@ func cmdContinue(ctx context.Context, c client.Client, namespace, name, token st
 }
 
 func cmdRerun(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
-	updated, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
+	updated, err := patchTaskWithRetry(ctx, c, namespace, name, true, func(task *trainingv1alpha1.TrainTask) bool {
 		task.Spec.Suspend = false
 		task.Spec.RunID = max(task.Spec.RunID, task.Status.RunID) + 1
 		return true
@@ -411,7 +427,7 @@ func cmdRerun(ctx context.Context, c client.Client, namespace, name string, out 
 }
 
 func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name, token string, out io.Writer) error {
-	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, false, func(task *trainingv1alpha1.TrainTask) bool {
 		if task.Spec.Debug == nil {
 			task.Spec.Debug = &trainingv1alpha1.DebugSpec{}
 		}
@@ -425,7 +441,7 @@ func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name, toke
 }
 
 func cmdExcludeNode(ctx context.Context, c client.Client, namespace, name, nodeName string, out io.Writer) error {
-	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, true, func(task *trainingv1alpha1.TrainTask) bool {
 		if slices.Contains(task.Spec.ExcludedNodes, nodeName) {
 			return false
 		}
