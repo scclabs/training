@@ -4,6 +4,28 @@ All notable changes to `training` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.11.0] - 2026-12-18
+
+### Added
+- **Built-in pure-Go `ssh`/`sshd` runtime (`training-runtime`)** (#115):
+  - Bundled a static, zero-OpenSSH pure-Go helper binary (`/training-runtime`, `CGO_ENABLED=0`, built on `golang.org/x/crypto/ssh`) into the operator image (`--runtime-image`, defaulting to the operator image via Helm `controller.runtimeImage`).
+  - `training-bootstrap` now materializes `hostfile`, `topology.json`, `ssh/config`, and `sshd_config` in pure Go and installs `/var/run/training/bin/training-runtime` + `ssh` symlink into a 32Mi EmptyDir volume, eliminating any OpenSSH requirement in user container images.
+  - `serverRoles` run pure-Go `sshd` in-process inside the main container (`training-runtime run-with-sshd`) for both `script` and native `command` roles—sharing GPU/RDMA/`/dev/shm` and cgroups with zero extra Linux capabilities (PSA `restricted` / `runAsNonRoot` compatible)—while falling back to a zero-privilege pure-Go `training-sshd` native sidecar for `args`-only roles and preserving custom OpenSSH sidecars when `spec.ssh.image` or `--sshd-image` is configured.
+  - `clientRoles` receive `/var/run/training/bin` on `PATH` and pre-wired launcher environment variables (`OMPI_MCA_plm_rsh_agent`, `PRTE_MCA_plm_ssh_agent`, `HYDRA_LAUNCHER_EXEC`, `I_MPI_HYDRA_BOOTSTRAP_EXEC`, `PDSH_RCMD_TYPE`), with OpenMPI/MPICH/Intel MPI/DeepSpeed/`pdsh` flag compatibility, stdin half-close (EOF), `SendEnv`/`AcceptEnv` allowlisting, and remote exit code / signal propagation.
+- **Auto-generated immutable SSH Secrets with write-only RBAC** (#115):
+  - Made `spec.ssh.secretName` optional; when omitted, the controller generates an ephemeral Ed25519 keypair in memory (`id_rsa`, `id_ed25519`, `authorized_keys`, `ssh_host_ed25519_key`) and creates an `Immutable: true` per-task Secret carrying a short UID hash suffix and `OwnerReference` (`BlockOwnerDeletion: false`) for automatic garbage collection.
+  - Enforced strict least-privilege RBAC: `secrets` grants **blind write-only `create`** (no `get`/`list`/`watch`/`update`/`patch`/`delete`), toggleable via Helm `rbac.autoSSHSecret` and `controller.autoSSHSecret` (`--auto-ssh-secret`, default `true`) and guarded by contract tests.
+- **Dynamic `--default-env-by-resource` fallback for external Mutating Webhooks** (#114):
+  - When `spec.roles[].resources` is omitted for external webhook expansion (`defaultWorkerCPU=""` / `defaultWorkerMemory=""`), `script` roles receive a lightweight POSIX startup preamble that probes allocated NVIDIA/AMD/Ascend accelerators at runtime and exports configured `--default-env-by-resource` defaults (e.g. `TORCH_NCCL_ASYNC_ERROR_HANDLING=1`) without overriding explicit `env`/`envFrom`/webhook variables or falsely triggering on CPU pods using CUDA base images.
+- **Kueue TAS `spreadPolicy: Required` admission warning** (#114):
+  - Added a non-fatal ValidatingWebhook warning when a Kueue-queued multi-replica role configures `spreadPolicy: Required`, alerting operators to potential hostname bin-packing deadlocks under Kueue Topology-Aware Scheduling (TAS) and recommending default `spreadPolicy: Preferred`.
+
+### Fixed
+- **Live E2E `targetRoles` log collection race** (#117): Updated `test/e2e/verify.sh` (`logs_have`) to filter by `training.scclabs.dev/role` for `targetRoles` scenarios (`s12_mechanisms`, `s13_builtin_ssh`) and read `-c node` logs per pod so asynchronous JobSet termination of non-target pods never triggers a false `pipefail` failure.
+- **Webhook default queue wiring & Workspace documentation** (#114, #115): Wired `--default-queue-name` into `TrainTaskWebhook`, expanded `docs/crd.md`, `docs/deployment.md`, `docs/architecture.md`, and `docs/quickstart.md` with built-in SSH runtime, auto SSH Secret, Workspace RDMA, and TAS guidance, and added live-cluster verification scenario `examples/verification/13-builtin-ssh.yaml` plus unit/contract/envtest E2E coverage.
+
+---
+
 ## [v0.10.0] - 2026-12-18
 
 ### Breaking Changes
@@ -51,6 +73,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [v0.8.0] - 2026-12-17
 - Pure training kernel improvements, multi-role foundations, debug hold-on-failure, and security hardening.
 
+[v0.11.0]: https://github.com/scclabs/training/compare/v0.10.0...v0.11.0
 [v0.10.0]: https://github.com/scclabs/training/compare/v0.9.0...v0.10.0
 [v0.9.0]: https://github.com/scclabs/training/compare/v0.8.2...v0.9.0
 [v0.8.2]: https://github.com/scclabs/training/compare/v0.8.1...v0.8.2
