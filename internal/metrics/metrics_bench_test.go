@@ -66,3 +66,31 @@ func BenchmarkStoreCollectAggregateOnly(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkMetricsStoreUpsertNoop(b *testing.B) {
+	st := NewStore()
+	tk := &trainingv1alpha1.TrainTask{
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			RunID: 1,
+			Roles: []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 2}},
+		},
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase:             trainingv1alpha1.PhaseRunning,
+			RunID:             1,
+			ResolvedTotalGPUs: 16,
+			Roles: []trainingv1alpha1.RoleStatus{
+				{Name: testRoleWorker, Replicas: 2, GPUs: 8, GPUType: "H100"},
+			},
+			ExcludedNodes: []string{"gn-bad-1"},
+		},
+	}
+	tk.Name = "steady-task"
+	tk.Namespace = "ns-0"
+	st.Upsert(tk)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		st.Upsert(tk)
+	}
+}

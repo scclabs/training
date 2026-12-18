@@ -30,12 +30,22 @@ import (
 	"github.com/scclabs/training/pkg/naming"
 )
 
+// WorkerPodSpec extracts the first role's rendered PodSpec for unit tests.
+func WorkerPodSpec(task *trainingv1alpha1.TrainTask, r Round, opts Options) corev1.PodSpec {
+	js := JobSet(task, r, opts)
+	if len(js.Spec.ReplicatedJobs) == 0 {
+		return corev1.PodSpec{}
+	}
+	return js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+}
+
 const (
 	testQueueGPU                = "gpu-q"
 	testDataClaim               = "data"
 	testPriorityClassAnnotation = "kueue.x-k8s.io/workload-priority-class"
 	testExternalTenantLabel     = "tenant.example.com/team"
 	testTrainScript             = "train.py"
+	testMPIImage                = "example/mpi:v1"
 	testRoleWorker              = "worker"
 	testRoleActor               = "actor"
 	testRoleHead                = "head"
@@ -407,7 +417,7 @@ func TestBootstrapHostfileSSHReadyCheckAndDNS1035Budget(t *testing.T) {
 		Name:      "very-long-distributed-mpi-training-task-name-exceeding-limit",
 		Namespace: "ml",
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image: "example/mpi:v1",
+			Image: testMPIImage,
 			Hostfile: &trainingv1alpha1.HostfileSpec{
 				Format: trainingv1alpha1.HostfileFormatBoth,
 				Roles:  []string{testLongPoolRole},
@@ -493,7 +503,7 @@ func TestBootstrapHostfileSSHReadyCheckAndDNS1035Budget(t *testing.T) {
 func TestSSHServerInContainerAndSecurityContext(t *testing.T) {
 	baseMPI := &trainingv1alpha1.TrainTask{
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image: "example/mpi:v1",
+			Image: testMPIImage,
 			SSH: &trainingv1alpha1.SSHSpec{
 				SecretName:  "mpi-ssh-key",
 				Port:        2222,
@@ -533,8 +543,10 @@ func TestSSHServerInContainerAndSecurityContext(t *testing.T) {
 	}
 	if mainC.SecurityContext == nil || mainC.SecurityContext.Privileged == nil || *mainC.SecurityContext.Privileged ||
 		mainC.SecurityContext.AllowPrivilegeEscalation == nil || *mainC.SecurityContext.AllowPrivilegeEscalation ||
-		mainC.SecurityContext.Capabilities != nil {
-		t.Fatalf("default root in-container sshd should keep non-privileged PSA-baseline caps, got %+v", mainC.SecurityContext)
+		mainC.SecurityContext.Capabilities == nil ||
+		!slices.Contains(mainC.SecurityContext.Capabilities.Drop, corev1.Capability("ALL")) ||
+		!slices.Contains(mainC.SecurityContext.Capabilities.Add, corev1.Capability("SYS_CHROOT")) {
+		t.Fatalf("default root in-container sshd must drop ALL and add only minimal privsep caps, got %+v", mainC.SecurityContext)
 	}
 
 	// 2. Non-root PodSecurityContext drops ALL capabilities (PSA restricted) on SSH server roles.
@@ -560,8 +572,10 @@ func TestSSHServerInContainerAndSecurityContext(t *testing.T) {
 	if sshdC == nil {
 		t.Fatal("expected training-sshd native sidecar when spec.ssh.image is set")
 	}
-	if sshdC.SecurityContext == nil || sshdC.SecurityContext.Capabilities != nil {
-		t.Fatalf("default root training-sshd should retain PSA-baseline default caps, got %+v", sshdC.SecurityContext)
+	if sshdC.SecurityContext == nil || sshdC.SecurityContext.Capabilities == nil ||
+		!slices.Contains(sshdC.SecurityContext.Capabilities.Drop, corev1.Capability("ALL")) ||
+		len(sshdC.SecurityContext.Capabilities.Add) != 4 {
+		t.Fatalf("default root training-sshd must drop ALL and keep only 4 minimal privsep caps, got %+v", sshdC.SecurityContext)
 	}
 	if envMap(sshdC.Env)["NVIDIA_VISIBLE_DEVICES"].Value != "void" {
 		t.Fatalf("training-sshd sidecar must set NVIDIA_VISIBLE_DEVICES=void to prevent host GPU leakage")
@@ -580,5 +594,81 @@ func TestTaskServicesAndEndpointsRoleQualified(t *testing.T) {
 	}
 	if svcs[0].Name != "train-job-worker-svc" || svcs[1].Name != "train-job-worker-all-svc" {
 		t.Fatalf("unexpected service names: %s, %s", svcs[0].Name, svcs[1].Name)
+	}
+}
+
+func TestHardeningRenderRegressions(t *testing.T) {
+	// A8: tolerationByResource supports explicit NoExecute / PreferNoSchedule effects.
+	tkTol := baseTask(1, 4)
+	opts := Options{
+		TolerationByResource: map[string]string{
+			string(GPUKey): "gpu-taint:NoExecute",
+		},
+	}
+	opts.Compile()
+	pod := WorkerPodSpec(tkTol, Round{RunID: 1, Round: 1}, opts)
+	foundTol := false
+	for _, tol := range pod.Tolerations {
+		if tol.Key == "gpu-taint" && tol.Effect == corev1.TaintEffectNoExecute {
+			foundTol = true
+		}
+	}
+	if !foundTol {
+		t.Fatalf("expected gpu-taint:NoExecute toleration, got %+v", pod.Tolerations)
+	}
+
+	// S3 & E2: training-bootstrap only mounts runtime+ssh-key (not user secret volumes),
+	// sshd_config narrows AcceptEnv (no wildcard '*'), and user port named "ssh" avoids duplicate port name.
+	tkSSH := &trainingv1alpha1.TrainTask{
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: testMPIImage,
+			RunID: 1,
+			Volumes: []trainingv1alpha1.TrainTaskVolume{{
+				Name:      "biz-secret",
+				MountPath: "/etc/biz",
+				Secret:    &corev1.SecretVolumeSource{SecretName: "business-creds"},
+			}},
+			SSH: &trainingv1alpha1.SSHSpec{
+				SecretName:  "mpi-ssh",
+				Port:        2222,
+				ServerRoles: []string{testRoleWorker},
+			},
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     testRoleWorker,
+				Replicas: 2,
+				Script:   "sleep infinity",
+				Ports:    []trainingv1alpha1.ContainerPortSpec{{Name: "ssh", ContainerPort: 2200}},
+			}},
+		},
+	}
+	tkSSH.Name = "ssh-hardened"
+	tkSSH.Namespace = "ml"
+	js := JobSet(tkSSH, Round{RunID: 1, Round: 1}, Options{})
+	sshPod := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+
+	var bootC *corev1.Container
+	for i := range sshPod.InitContainers {
+		if sshPod.InitContainers[i].Name == naming.ReservedContainerBootstrap {
+			bootC = &sshPod.InitContainers[i]
+		}
+	}
+	if bootC == nil {
+		t.Fatal("expected training-bootstrap initContainer")
+	}
+	for _, vm := range bootC.VolumeMounts {
+		if vm.Name == "biz-secret" {
+			t.Fatalf("training-bootstrap must NOT mount user secret volume biz-secret: %+v", bootC.VolumeMounts)
+		}
+	}
+	if len(bootC.Command) < 3 || strings.Contains(bootC.Command[2], "AcceptEnv *") || !strings.Contains(bootC.Command[2], "AcceptEnv OMPI_*") {
+		t.Fatalf("sshd_config should narrow AcceptEnv instead of wildcard '*': %v", bootC.Command)
+	}
+	mainPorts := sshPod.Containers[0].Ports
+	portNames := map[string]int{}
+	for _, p := range mainPorts {
+		portNames[p.Name]++
+	}
+	if portNames["ssh"] != 1 || portNames["training-ssh"] != 1 {
+		t.Fatalf("expected deduplicated port names ssh + training-ssh, got %+v", mainPorts)
 	}
 }

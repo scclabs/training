@@ -51,9 +51,48 @@ func IsAcceleratorResourceName(key corev1.ResourceName, configured []string) boo
 	}
 	lower := strings.ToLower(ks)
 	return strings.HasSuffix(lower, "/gpu") ||
+		strings.HasPrefix(lower, "nvidia.com/mig-") ||
 		strings.Contains(lower, "ascend") ||
 		strings.HasPrefix(lower, "habana.ai/") ||
 		strings.HasPrefix(lower, "google.com/tpu")
+}
+
+// MergeResourceLists merges override onto base, returning a fresh map with deep-copied quantities.
+func MergeResourceLists(base, override corev1.ResourceList) corev1.ResourceList {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(corev1.ResourceList, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v.DeepCopy()
+	}
+	for k, v := range override {
+		out[k] = v.DeepCopy()
+	}
+	return out
+}
+
+// MergeStringMaps merges override onto base, returning nil when both are empty.
+func MergeStringMaps(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(override))
+	maps.Copy(out, base)
+	maps.Copy(out, override)
+	return out
+}
+
+func allRolesDisableRendezvous(roles []trainingv1alpha1.RoleSpec) bool {
+	if len(roles) == 0 {
+		return false
+	}
+	for i := range roles {
+		if roles[i].RendezvousScope != trainingv1alpha1.RendezvousScopeNone {
+			return false
+		}
+	}
+	return true
 }
 
 // IsRDMAResourceName reports whether key identifies an RDMA extended resource.
@@ -144,6 +183,12 @@ func validateExecutionSpec(
 
 func validateCoreEnumsAndLimits(p *field.Path, spec *trainingv1alpha1.TrainTaskSpec) field.ErrorList {
 	var errs field.ErrorList
+	if len(spec.Description) > 200 {
+		errs = append(errs, field.TooLong(p.Child("description"), spec.Description, 200))
+	}
+	if len(spec.ResumeToken) > 64 {
+		errs = append(errs, field.TooLong(p.Child("resumeToken"), spec.ResumeToken, 64))
+	}
 	if spec.SpreadPolicy != "" {
 		errs = append(errs, validateSpreadPolicyEnum(p.Child("spreadPolicy"), spec.SpreadPolicy)...)
 	}
@@ -289,9 +334,11 @@ func validateRoleBody(
 	}
 	if err := naming.ValidateWorkingDir(role.WorkingDir); err != nil {
 		errs = append(errs, field.Invalid(rp.Child("workingDir"), role.WorkingDir, err.Error()))
+	} else if len(role.WorkingDir) > 512 {
+		errs = append(errs, field.TooLong(rp.Child("workingDir"), role.WorkingDir, 512))
 	}
 
-	mergedRes := mergeResourceLists(spec.Resources, role.Resources)
+	mergedRes := MergeResourceLists(spec.Resources, role.Resources)
 	effRDMA := role.RDMA
 	if effRDMA == nil {
 		effRDMA = spec.RDMA
@@ -303,11 +350,15 @@ func validateRoleBody(
 
 	allowRendezvous := role.RendezvousScope == trainingv1alpha1.RendezvousScopeNone
 	errs = append(errs, validateRoleMechanisms(rp, role, spec, mergedRes, effRDMA, opts)...)
-	errs = append(errs, validateEnv(rp.Child("env"), role.Env, allowRendezvous)...)
-	errs = append(errs, validateEnvFrom(rp.Child("envFrom"), role.EnvFrom)...)
+	errs = append(errs, validateEnv(rp.Child("env"), role.Env, allowRendezvous, 128)...)
+	errs = append(errs, validateEnvFrom(rp.Child("envFrom"), role.EnvFrom, 32)...)
 	errs = append(errs, validatePodLabels(rp.Child("podLabels"), role.PodLabels)...)
 	errs = append(errs, validatePodAnnotations(rp.Child("podAnnotations"), role.PodAnnotations)...)
-	errs = append(errs, validatePorts(rp.Child("ports"), role.Ports)...)
+	errs = append(errs, validateNodeSelector(rp.Child("nodeSelector"), role.NodeSelector)...)
+	if len(role.Tolerations) > 32 {
+		errs = append(errs, field.TooMany(rp.Child("tolerations"), len(role.Tolerations), 32))
+	}
+	errs = append(errs, validatePorts(rp.Child("ports"), role.Ports, 16)...)
 	errs = append(errs, validateTopology(rp.Child("topology"), role.Topology)...)
 	errs = append(errs, validatePreStop(rp.Child("preStopCommand"), role.PreStopCommand)...)
 	errs = append(errs, validateReadyCheck(rp.Child("readyCheck"), role.ReadyCheck)...)
@@ -371,16 +422,6 @@ func effectiveRDMAEnabled(explicit *bool, res corev1.ResourceList, configuredRDM
 		}
 	}
 	return false
-}
-
-func mergeResourceLists(base, override corev1.ResourceList) corev1.ResourceList {
-	if len(base) == 0 && len(override) == 0 {
-		return nil
-	}
-	out := make(corev1.ResourceList, len(base)+len(override))
-	maps.Copy(out, base)
-	maps.Copy(out, override)
-	return out
 }
 
 func validateLeaderAndSuccessPolicy(
@@ -676,6 +717,10 @@ func validateSSH(
 	var errs field.ErrorList
 	if err := naming.ValidateResourceName(ssh.SecretName); err != nil {
 		errs = append(errs, field.Invalid(p.Child("secretName"), ssh.SecretName, err.Error()))
+	} else if len(ssh.SecretName) > 253 {
+		errs = append(errs, field.TooLong(p.Child("secretName"), ssh.SecretName, 253))
+	} else if nameErrs := k8svalidation.IsDNS1123Subdomain(ssh.SecretName); len(nameErrs) > 0 {
+		errs = append(errs, field.Invalid(p.Child("secretName"), ssh.SecretName, strings.Join(nameErrs, "; ")))
 	}
 	if ssh.Port != 0 && (ssh.Port < 1024 || ssh.Port > 65535) {
 		errs = append(errs, field.Invalid(p.Child("port"), ssh.Port, "must be between 1024 and 65535"))
@@ -695,9 +740,8 @@ func validateSSH(
 		if val == "" {
 			return
 		}
-		if err := naming.ValidateRelativeKeyPath(val); err != nil || strings.Contains(val, "/") {
-			errs = append(errs, field.Invalid(p.Child(name), val,
-				"must be a single safe filename without '/' or '..'"))
+		if err := naming.ValidateSafeFilename(val); err != nil {
+			errs = append(errs, field.Invalid(p.Child(name), val, err.Error()))
 		}
 	}
 	checkKeyFile("privateKeyFile", ssh.PrivateKeyFile)
@@ -723,14 +767,19 @@ func validateRoleRefList(p *field.Path, refs []string, definedRoles map[string]b
 	return errs
 }
 
-func validatePorts(p *field.Path, ports []trainingv1alpha1.ContainerPortSpec) field.ErrorList {
+func validatePorts(p *field.Path, ports []trainingv1alpha1.ContainerPortSpec, maxItems int) field.ErrorList {
 	var errs field.ErrorList
+	if len(ports) > maxItems {
+		errs = append(errs, field.TooMany(p, len(ports), maxItems))
+	}
 	seenName := make(map[string]bool, len(ports))
 	seenNum := make(map[string]bool, len(ports))
 	for i, cp := range ports {
 		ip := p.Index(i)
-		if err := naming.ValidateResourceName(cp.Name); err != nil {
-			errs = append(errs, field.Invalid(ip.Child("name"), cp.Name, err.Error()))
+		if len(cp.Name) > 15 {
+			errs = append(errs, field.TooLong(ip.Child("name"), cp.Name, 15))
+		} else if nameErrs := k8svalidation.IsDNS1123Label(cp.Name); len(nameErrs) > 0 {
+			errs = append(errs, field.Invalid(ip.Child("name"), cp.Name, strings.Join(nameErrs, "; ")))
 		} else if seenName[cp.Name] {
 			errs = append(errs, field.Duplicate(ip.Child("name"), cp.Name))
 		}
@@ -797,21 +846,25 @@ func auxContainerAppliesToRole(roles []string, leaderOnly bool, roleName string,
 }
 
 func validateCrossContainerExposedPorts(root *field.Path, spec *trainingv1alpha1.TrainTaskSpec) field.ErrorList {
-	if len(spec.Sidecars) == 0 {
-		return nil
-	}
 	leaderName := spec.EffectiveLeaderRole()
 	var errs field.ErrorList
+	seenSvcSuffix := make(map[string]string, len(spec.Roles)*2)
 	for i := range spec.Roles {
 		role := &spec.Roles[i]
 		isLeader := role.Name == leaderName
 		seenName := make(map[string]bool, len(role.Ports)+len(spec.Sidecars))
 		seenNum := make(map[string]bool, len(role.Ports)+len(spec.Sidecars))
+		var hasLeaderExpose, hasAllExpose bool
 		for _, cp := range role.Ports {
 			if !cp.Expose {
 				continue
 			}
 			target := cp.EffectiveExposeTarget()
+			if target == trainingv1alpha1.PortExposeTargetAll {
+				hasAllExpose = true
+			} else {
+				hasLeaderExpose = true
+			}
 			seenName[string(target)+"/"+cp.Name] = true
 			seenNum[fmt.Sprintf("%s/%s/%d", target, normalizeProtocol(cp.Protocol), cp.ContainerPort)] = true
 		}
@@ -825,6 +878,11 @@ func validateCrossContainerExposedPorts(root *field.Path, spec *trainingv1alpha1
 				}
 				pp := root.Child("sidecars").Index(si).Child("ports").Index(pi)
 				target := cp.EffectiveExposeTarget()
+				if target == trainingv1alpha1.PortExposeTargetAll {
+					hasAllExpose = true
+				} else {
+					hasLeaderExpose = true
+				}
 				nameKey := string(target) + "/" + cp.Name
 				if seenName[nameKey] {
 					errs = append(errs, field.Duplicate(pp.Child("name"), cp.Name))
@@ -836,6 +894,19 @@ func validateCrossContainerExposedPorts(root *field.Path, spec *trainingv1alpha1
 				}
 				seenNum[numKey] = true
 			}
+		}
+		checkSuffix := func(suffix string) {
+			if prev, exists := seenSvcSuffix[suffix]; exists {
+				errs = append(errs, field.Invalid(root.Child("roles").Index(i).Child("name"), role.Name,
+					fmt.Sprintf("exposed Service suffix %q collides with role %q", suffix, prev)))
+			}
+			seenSvcSuffix[suffix] = role.Name
+		}
+		if hasLeaderExpose {
+			checkSuffix(role.Name + "-svc")
+		}
+		if hasAllExpose {
+			checkSuffix(role.Name + "-all-svc")
 		}
 	}
 	return errs
@@ -849,6 +920,9 @@ func validateSidecars(
 	opts Options,
 ) field.ErrorList {
 	errs := make(field.ErrorList, 0, len(sidecars))
+	if len(sidecars) > 4 {
+		errs = append(errs, field.TooMany(p, len(sidecars), 4))
+	}
 	seen := make(map[string]bool, len(sidecars)+len(inits))
 	for _, ic := range inits {
 		seen[ic.Name] = true
@@ -860,7 +934,7 @@ func validateSidecars(
 			sc.Resources, sc.Env, sc.EnvFrom, sc.LeaderOnly, sc.Roles,
 			seen, definedRoles, opts, "sidecar",
 		)...)
-		errs = append(errs, validatePorts(sp.Child("ports"), sc.Ports)...)
+		errs = append(errs, validatePorts(sp.Child("ports"), sc.Ports, 8)...)
 		errs = append(errs, validateReadyCheck(sp.Child("readyCheck"), sc.ReadyCheck)...)
 	}
 	return errs
@@ -873,6 +947,9 @@ func validateInitContainers(
 	opts Options,
 ) field.ErrorList {
 	errs := make(field.ErrorList, 0, len(inits))
+	if len(inits) > 4 {
+		errs = append(errs, field.TooMany(p, len(inits), 4))
+	}
 	seen := make(map[string]bool, len(inits))
 	for i, ic := range inits {
 		ip := p.Index(i)
@@ -919,8 +996,8 @@ func validateAuxContainerCommon(
 			kind+".leaderOnly and "+kind+".roles are mutually exclusive"))
 	}
 	errs = append(errs, validateRoleRefList(cp.Child("roles"), roles, definedRoles)...)
-	errs = append(errs, validateEnv(cp.Child("env"), env, false)...)
-	errs = append(errs, validateEnvFrom(cp.Child("envFrom"), envFrom)...)
+	errs = append(errs, validateEnv(cp.Child("env"), env, false, 64)...)
+	errs = append(errs, validateEnvFrom(cp.Child("envFrom"), envFrom, 16)...)
 	return errs
 }
 
@@ -944,7 +1021,7 @@ func validateDebug(
 	if len(d.ReleaseToken) > 64 {
 		errs = append(errs, field.TooLong(p.Child("releaseToken"), d.ReleaseToken, 64))
 	}
-	if d.RetainOnFailureSeconds > 0 && !d.Release {
+	if d.RetainOnFailureSeconds > 0 {
 		for i := range spec.Roles {
 			role := &spec.Roles[i]
 			if role.EffectiveRestartPolicy() == trainingv1alpha1.RoleRestartPolicyPod {
@@ -974,6 +1051,9 @@ func effectiveRoleExec(
 
 func validateExcludedNodes(p *field.Path, nodes []string) field.ErrorList {
 	var errs field.ErrorList
+	if len(nodes) > 32 {
+		errs = append(errs, field.TooMany(p, len(nodes), 32))
+	}
 	for i, n := range nodes {
 		if err := naming.ValidateResourceName(n); err != nil {
 			errs = append(errs, field.Invalid(p.Index(i), n, err.Error()))
@@ -982,8 +1062,11 @@ func validateExcludedNodes(p *field.Path, nodes []string) field.ErrorList {
 	return errs
 }
 
-func validateEnv(envPath *field.Path, env []corev1.EnvVar, allowRendezvous bool) field.ErrorList {
+func validateEnv(envPath *field.Path, env []corev1.EnvVar, allowRendezvous bool, maxItems int) field.ErrorList {
 	var errs field.ErrorList
+	if len(env) > maxItems {
+		errs = append(errs, field.TooMany(envPath, len(env), maxItems))
+	}
 	seen := make(map[string]bool, len(env))
 	for i, e := range env {
 		idx := envPath.Index(i).Child("name")
@@ -1006,16 +1089,16 @@ func validateEnv(envPath *field.Path, env []corev1.EnvVar, allowRendezvous bool)
 		if e.ValueFrom != nil {
 			vfPath := envPath.Index(i).Child("valueFrom")
 			if ref := e.ValueFrom.SecretKeyRef; ref != nil {
-				if strings.TrimSpace(ref.Name) == "" {
-					errs = append(errs, field.Required(vfPath.Child("secretKeyRef", "name"), "name is required"))
+				if err := naming.ValidateResourceName(ref.Name); err != nil {
+					errs = append(errs, field.Invalid(vfPath.Child("secretKeyRef", "name"), ref.Name, err.Error()))
 				}
 				if strings.TrimSpace(ref.Key) == "" {
 					errs = append(errs, field.Required(vfPath.Child("secretKeyRef", "key"), "key is required"))
 				}
 			}
 			if ref := e.ValueFrom.ConfigMapKeyRef; ref != nil {
-				if strings.TrimSpace(ref.Name) == "" {
-					errs = append(errs, field.Required(vfPath.Child("configMapKeyRef", "name"), "name is required"))
+				if err := naming.ValidateResourceName(ref.Name); err != nil {
+					errs = append(errs, field.Invalid(vfPath.Child("configMapKeyRef", "name"), ref.Name, err.Error()))
 				}
 				if strings.TrimSpace(ref.Key) == "" {
 					errs = append(errs, field.Required(vfPath.Child("configMapKeyRef", "key"), "key is required"))
@@ -1026,8 +1109,11 @@ func validateEnv(envPath *field.Path, env []corev1.EnvVar, allowRendezvous bool)
 	return errs
 }
 
-func validateEnvFrom(efPath *field.Path, envFrom []corev1.EnvFromSource) field.ErrorList {
+func validateEnvFrom(efPath *field.Path, envFrom []corev1.EnvFromSource, maxItems int) field.ErrorList {
 	var errs field.ErrorList
+	if len(envFrom) > maxItems {
+		errs = append(errs, field.TooMany(efPath, len(envFrom), maxItems))
+	}
 	for i, src := range envFrom {
 		hasCM := src.ConfigMapRef != nil
 		hasSec := src.SecretRef != nil
@@ -1038,12 +1124,16 @@ func validateEnvFrom(efPath *field.Path, envFrom []corev1.EnvFromSource) field.E
 		case hasCM && hasSec:
 			errs = append(errs, field.Invalid(efPath.Index(i), "",
 				"cannot set both configMapRef and secretRef"))
-		case hasCM && strings.TrimSpace(src.ConfigMapRef.Name) == "":
-			errs = append(errs, field.Required(efPath.Index(i).Child("configMapRef", "name"),
-				"configMapRef.name is required"))
-		case hasSec && strings.TrimSpace(src.SecretRef.Name) == "":
-			errs = append(errs, field.Required(efPath.Index(i).Child("secretRef", "name"),
-				"secretRef.name is required"))
+		case hasCM:
+			if err := naming.ValidateResourceName(src.ConfigMapRef.Name); err != nil {
+				errs = append(errs, field.Invalid(efPath.Index(i).Child("configMapRef", "name"),
+					src.ConfigMapRef.Name, err.Error()))
+			}
+		case hasSec:
+			if err := naming.ValidateResourceName(src.SecretRef.Name); err != nil {
+				errs = append(errs, field.Invalid(efPath.Index(i).Child("secretRef", "name"),
+					src.SecretRef.Name, err.Error()))
+			}
 		}
 		if src.Prefix != "" && strings.ContainsAny(src.Prefix, "= \t\n\r") {
 			errs = append(errs, field.Invalid(efPath.Index(i).Child("prefix"), src.Prefix,
@@ -1055,9 +1145,12 @@ func validateEnvFrom(efPath *field.Path, envFrom []corev1.EnvFromSource) field.E
 
 func validateImagePullSecrets(p *field.Path, secrets []corev1.LocalObjectReference) field.ErrorList {
 	var errs field.ErrorList
+	if len(secrets) > 16 {
+		errs = append(errs, field.TooMany(p, len(secrets), 16))
+	}
 	for i, s := range secrets {
-		if strings.TrimSpace(s.Name) == "" {
-			errs = append(errs, field.Required(p.Index(i).Child("name"), "name is required"))
+		if err := naming.ValidateResourceName(s.Name); err != nil {
+			errs = append(errs, field.Invalid(p.Index(i).Child("name"), s.Name, err.Error()))
 		}
 	}
 	return errs
@@ -1106,9 +1199,13 @@ func validatePodAnnotations(p *field.Path, anns map[string]string) field.ErrorLi
 		errs = append(errs, field.TooMany(p, len(anns), 32))
 	}
 	for k, v := range anns {
-		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, TrainingPrefix) {
-			errs = append(errs, field.Forbidden(p.Key(k),
-				"reserved kueue.x-k8s.io/ and training.scclabs.dev/ prefixes are forbidden in podAnnotations"))
+		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, TrainingPrefix) ||
+			strings.HasPrefix(k, JobSetPrefix) {
+			errs = append(errs, field.Forbidden(
+				p.Key(k),
+				"reserved kueue.x-k8s.io/, training.scclabs.dev/, and jobset.sigs.k8s.io/ "+
+					"prefixes are forbidden in podAnnotations",
+			))
 			continue
 		}
 		if keyErrs := k8svalidation.IsQualifiedName(k); len(keyErrs) > 0 {
@@ -1116,6 +1213,25 @@ func validatePodAnnotations(p *field.Path, anns map[string]string) field.ErrorLi
 		}
 		if strings.ContainsRune(v, '\x00') {
 			errs = append(errs, field.Invalid(p.Key(k), "", "annotation value must not contain NUL bytes"))
+		}
+	}
+	return errs
+}
+
+func validateNodeSelector(p *field.Path, ns map[string]string) field.ErrorList {
+	if len(ns) == 0 {
+		return nil
+	}
+	var errs field.ErrorList
+	if len(ns) > 32 {
+		errs = append(errs, field.TooMany(p, len(ns), 32))
+	}
+	for k, v := range ns {
+		if keyErrs := k8svalidation.IsQualifiedName(k); len(keyErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Key(k), k, strings.Join(keyErrs, "; ")))
+		}
+		if valErrs := k8svalidation.IsValidLabelValue(v); len(valErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Key(k), v, strings.Join(valErrs, "; ")))
 		}
 	}
 	return errs
@@ -1142,11 +1258,15 @@ func validateTopology(p *field.Path, topo *trainingv1alpha1.TopologySpec) field.
 	if topo.Required != "" {
 		if err := naming.ValidateTopologyKey(topo.Required); err != nil {
 			errs = append(errs, field.Invalid(p.Child("required"), topo.Required, err.Error()))
+		} else if keyErrs := k8svalidation.IsQualifiedName(topo.Required); len(keyErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Child("required"), topo.Required, strings.Join(keyErrs, "; ")))
 		}
 	}
 	if topo.Preferred != "" {
 		if err := naming.ValidateTopologyKey(topo.Preferred); err != nil {
 			errs = append(errs, field.Invalid(p.Child("preferred"), topo.Preferred, err.Error()))
+		} else if keyErrs := k8svalidation.IsQualifiedName(topo.Preferred); len(keyErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Child("preferred"), topo.Preferred, strings.Join(keyErrs, "; ")))
 		}
 	}
 	return errs
@@ -1176,12 +1296,18 @@ func validateSchedulingAndIdentity(
 		if nameErrs := k8svalidation.IsDNS1123Label(spec.SchedulerName); len(nameErrs) > 0 {
 			errs = append(errs, field.Invalid(p.Child("schedulerName"), spec.SchedulerName,
 				strings.Join(nameErrs, "; ")))
+		} else if len(opts.AllowedSchedulers) > 0 && !slices.Contains(opts.AllowedSchedulers, spec.SchedulerName) {
+			errs = append(errs, field.Forbidden(p.Child("schedulerName"),
+				fmt.Sprintf("schedulerName %q is not in operator allowed list", spec.SchedulerName)))
 		}
 	}
 	if spec.PriorityClassName != "" {
 		if nameErrs := k8svalidation.IsDNS1123Subdomain(spec.PriorityClassName); len(nameErrs) > 0 {
 			errs = append(errs, field.Invalid(p.Child("priorityClassName"), spec.PriorityClassName,
 				strings.Join(nameErrs, "; ")))
+		} else if slices.Contains(opts.DeniedPriorityClasses, spec.PriorityClassName) {
+			errs = append(errs, field.Forbidden(p.Child("priorityClassName"),
+				fmt.Sprintf("priorityClassName %q is forbidden by operator policy", spec.PriorityClassName)))
 		}
 	}
 	if sc := spec.SecurityContext; sc != nil {
@@ -1195,9 +1321,22 @@ func validateSchedulingAndIdentity(
 		if sc.FSGroup != nil && *sc.FSGroup < 0 {
 			errs = append(errs, field.Invalid(scp.Child("fsGroup"), *sc.FSGroup, "must be >= 0"))
 		}
+		if opts.RequireNonRoot {
+			if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
+				errs = append(errs, field.Forbidden(scp.Child("runAsNonRoot"),
+					"runAsNonRoot=true is required by operator policy"))
+			}
+			if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
+				errs = append(errs, field.Forbidden(scp.Child("runAsUser"),
+					"runAsUser=0 is forbidden when non-root policy is enforced"))
+			}
+		}
+	} else if opts.RequireNonRoot {
+		errs = append(errs, field.Forbidden(p.Child("securityContext", "runAsNonRoot"),
+			"securityContext.runAsNonRoot=true is required by operator policy"))
 	}
 	errs = append(errs, validateServiceAccount(p.Child("serviceAccountName"), spec.ServiceAccountName, opts)...)
-	errs = append(errs, validateRuntimeClass(p.Child("runtimeClassName"), spec.RuntimeClassName)...)
+	errs = append(errs, validateRuntimeClass(p.Child("runtimeClassName"), spec.RuntimeClassName, opts)...)
 	return errs
 }
 
@@ -1215,12 +1354,16 @@ func validateServiceAccount(p *field.Path, sa string, opts Options) field.ErrorL
 	return nil
 }
 
-func validateRuntimeClass(p *field.Path, rc string) field.ErrorList {
+func validateRuntimeClass(p *field.Path, rc string, opts Options) field.ErrorList {
 	if rc == "" {
 		return nil
 	}
 	if err := naming.ValidateResourceName(rc); err != nil {
 		return field.ErrorList{field.Invalid(p, rc, err.Error())}
+	}
+	if len(opts.AllowedRuntimeClasses) > 0 && !slices.Contains(opts.AllowedRuntimeClasses, rc) {
+		return field.ErrorList{field.Forbidden(p,
+			fmt.Sprintf("runtimeClassName %q is not in operator allowed list", rc))}
 	}
 	return nil
 }

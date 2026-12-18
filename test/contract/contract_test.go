@@ -71,7 +71,6 @@ func run(m *testing.M) int {
 
 	crdPaths := []string{
 		filepath.Join("..", "..", "config", "crd", "bases"),
-		filepath.Join("testdata"),
 		jobSetCRD,
 	}
 	env := &envtest.Environment{
@@ -612,7 +611,7 @@ func TestRenderedFeaturesPassRealJobSetCRDAndZeroExternalRBAC(t *testing.T) {
 			Image:             "rayproject/ray:2.40.0",
 			LeaderRole:        "head",
 			SchedulerName:     "default-scheduler",
-			PriorityClassName: "system-node-critical",
+			PriorityClassName: "high-priority",
 			SpreadPolicy:      trainingv1alpha1.SpreadPolicyPreferred,
 			PreStopCommand:    "echo flushing checkpoint",
 			SecurityContext: &trainingv1alpha1.PodSecurityContextSpec{
@@ -757,29 +756,103 @@ func TestRenderedFeaturesPassRealJobSetCRDAndZeroExternalRBAC(t *testing.T) {
 	}
 }
 
-// TestNodeReportContract verifies that unstructured NodeReport objects created by
-// training pass the synced NodeReport CRD schema.
-func TestNodeReportContract(t *testing.T) {
-	report := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "nodehealth.scclabs.dev/v1alpha1",
-		"kind":       "NodeReport",
-		"metadata": map[string]any{
-			"name": "contract-suspected-report",
-			"labels": map[string]any{
-				render.ManagedByLabel: render.ManagedByValue,
-				render.TaskLabel:      "sample-task",
+// TestHardenedCRDCELRejectsBypassInputs verifies the hardened CEL rules in TrainTask CRD
+// against a real kube-apiserver (quantity() zero-bypass, jobset podAnnotations ban,
+// workingDir/checkpoint normalization, SSH filename traversal, and rendezvousScope=None spec.env).
+func TestHardenedCRDCELRejectsBypassInputs(t *testing.T) {
+	badCases := []struct {
+		name string
+		spec map[string]any
+	}{
+		{
+			name: "cel-zero-cpu-0m",
+			spec: map[string]any{
+				"image":  "busybox:1.36",
+				"script": "echo hi",
+				"roles": []any{map[string]any{
+					"name": "worker", "replicas": int64(1),
+					"resources": map[string]any{"cpu": "0m"},
+				}},
 			},
 		},
-		"spec": map[string]any{
-			"nodeName": "gn-contract-1",
-			"severity": "Suspected",
-			"source":   "training",
-			"taskRef":  testNamespace + "/sample-task",
-			"reason":   "SuspectedGreyFault",
-			"evidence": "NCCL watchdog timeout on rank 0",
+		{
+			name: "cel-zero-mem-float",
+			spec: map[string]any{
+				"image":  "busybox:1.36",
+				"script": "echo hi",
+				"resources": map[string]any{
+					"memory": "0.0Gi",
+				},
+				"roles": []any{map[string]any{"name": "worker", "replicas": int64(1)}},
+			},
 		},
-	}}
-	if err := k8sClient.Create(ctx(t), report); err != nil {
-		t.Fatalf("unstructured NodeReport rejected by synced NodeReport CRD: %v", err)
+		{
+			name: "cel-podann-jobset",
+			spec: map[string]any{
+				"image":          "busybox:1.36",
+				"script":         "echo hi",
+				"podAnnotations": map[string]any{"jobset.sigs.k8s.io/exclusive-topology": "rack"},
+				"roles":          []any{map[string]any{"name": "worker", "replicas": int64(1)}},
+			},
+		},
+		{
+			name: "cel-workdir-dotdot",
+			spec: map[string]any{
+				"image":      "busybox:1.36",
+				"script":     "echo hi",
+				"workingDir": "/workspace/../etc",
+				"roles":      []any{map[string]any{"name": "worker", "replicas": int64(1)}},
+			},
+		},
+		{
+			name: "cel-ckpt-doubleslash",
+			spec: map[string]any{
+				"image":      "busybox:1.36",
+				"script":     "echo hi",
+				"checkpoint": map[string]any{"dir": "/ckpt//run1"},
+				"roles":      []any{map[string]any{"name": "worker", "replicas": int64(1)}},
+			},
+		},
+		{
+			name: "cel-ssh-traversal",
+			spec: map[string]any{
+				"image":  "busybox:1.36",
+				"script": "echo hi",
+				"ssh": map[string]any{
+					"secretName":     "my-ssh",
+					"privateKeyFile": "../id_rsa",
+					"serverRoles":    []any{"worker"},
+				},
+				"roles": []any{map[string]any{"name": "worker", "replicas": int64(1)}},
+			},
+		},
 	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := newTrainTask(tc.name, tc.spec)
+			err := k8sClient.Create(ctx(t), obj)
+			if err == nil {
+				_ = k8sClient.Delete(ctx(t), obj)
+				t.Fatalf("expected CRD CEL to reject %s, but Create succeeded", tc.name)
+			}
+			if !apierrors.IsInvalid(err) {
+				t.Fatalf("expected Invalid error for %s, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// spec.env MASTER_ADDR must be accepted when all roles disable rendezvous.
+	allowEnv := newTrainTask("cel-rdzv-none-env", map[string]any{
+		"image":  "busybox:1.36",
+		"script": "echo hi",
+		"env":    []any{map[string]any{"name": "MASTER_ADDR", "value": "custom.local"}},
+		"roles": []any{map[string]any{
+			"name": "worker", "replicas": int64(1), "rendezvousScope": "None",
+		}},
+	})
+	if err := k8sClient.Create(ctx(t), allowEnv); err != nil {
+		t.Fatalf("expected spec.env MASTER_ADDR allowed when all roles have rendezvousScope=None, got %v", err)
+	}
+	_ = k8sClient.Delete(ctx(t), allowEnv)
 }

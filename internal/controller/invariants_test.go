@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"context"
 	"testing"
 
 	"k8s.io/client-go/tools/events"
@@ -25,19 +24,18 @@ import (
 	"github.com/scclabs/training/internal/render"
 )
 
-func TestDecoupledFaultSinkOptionalStillEmitsStandardEvent(t *testing.T) {
+func TestReportSuspectedNodeEmitsStandardEvent(t *testing.T) {
 	tk := task("decoupled", 1, 0)
 	rec := events.NewFakeRecorder(8)
 	r := &TrainTaskReconciler{
-		Recorder:  rec,
-		FaultSink: nil, // optional external adapter disabled
+		Recorder: rec,
 	}
 	delta := &roundMetricDelta{}
-	r.reportSuspectedNode(tk, render.Round{RunID: 1, Round: 1}, "gn-1", "training", "XidError", "Xid 79", delta)
-	delta.apply(context.Background(), r, tk)
+	r.reportSuspectedNode(render.Round{RunID: 1, Round: 1}, "gn-1", "training", "XidError", "Xid 79", delta)
+	delta.apply(r, tk)
 
 	evts := drainEvents(rec)
 	if countEvents(evts, "SuspectedNodeFault") != 1 {
-		t.Fatalf("expected 1 standard SuspectedNodeFault event with nil FaultSink, got %v", evts)
+		t.Fatalf("expected 1 standard SuspectedNodeFault event, got %v", evts)
 	}
 }

@@ -18,16 +18,83 @@ limitations under the License.
 package metrics
 
 import (
+	"maps"
 	"sync"
+	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/validation"
 )
 
-const labelReason = "reason"
+const (
+	labelReason         = "reason"
+	labelNamespace      = "namespace"
+	unknownLabel        = "unknown"
+	otherLabel          = "other"
+	noneLabel           = "none"
+	maxLabelCardinality = 64
+	defaultGPUResource  = corev1.ResourceName("nvidia.com/gpu")
+)
+
+type boundedLabelSet struct {
+	mu     sync.Mutex
+	limit  int
+	capped atomic.Bool
+	values atomic.Pointer[map[string]struct{}]
+}
+
+func newBoundedLabelSet(limit int, initial ...string) *boundedLabelSet {
+	m := make(map[string]struct{}, max(len(initial), 8))
+	for _, v := range initial {
+		if v != "" {
+			m[v] = struct{}{}
+		}
+	}
+	s := &boundedLabelSet{limit: max(limit, 1)}
+	s.values.Store(&m)
+	if len(m) >= s.limit {
+		s.capped.Store(true)
+	}
+	return s
+}
+
+// sanitize returns val verbatim while the distinct cardinality is within limit,
+// collapsing overflow values to "other" with lock-free steady-state reads.
+func (s *boundedLabelSet) sanitize(val string) string {
+	if val == "" {
+		return otherLabel
+	}
+	if cur := s.values.Load(); cur != nil {
+		if _, ok := (*cur)[val]; ok {
+			return val
+		}
+	}
+	if s.capped.Load() {
+		return otherLabel
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := *s.values.Load()
+	if _, ok := cur[val]; ok {
+		return val
+	}
+	if len(cur) >= s.limit {
+		s.capped.Store(true)
+		return otherLabel
+	}
+	next := make(map[string]struct{}, len(cur)+1)
+	maps.Copy(next, cur)
+	next[val] = struct{}{}
+	s.values.Store(&next)
+	if len(next) >= s.limit {
+		s.capped.Store(true)
+	}
+	return val
+}
 
 var (
 	// RoundTerminationsTotal counts ended rounds by end reason.
@@ -62,14 +129,27 @@ var (
 		Help: "Total number of TrainTask rounds rejected by Kubernetes admission webhooks.",
 	}, []string{labelReason})
 
-	// NodeReportsTotal counts suspected NodeReport submissions by source and outcome.
-	NodeReportsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "training_node_reports_total",
-		Help: "Total number of suspected NodeReport submissions partitioned by source and result.",
-	}, []string{"source", "result"})
+	queueLabelSet   = newBoundedLabelSet(maxLabelCardinality, noneLabel, otherLabel)
+	gpuTypeLabelSet = newBoundedLabelSet(maxLabelCardinality, "cpu", "mixed", unknownLabel, otherLabel)
 
 	registerOnce sync.Once
 )
+
+// ObserveQueueWait records a bounded-cardinality queue wait observation.
+func ObserveQueueWait(queue string, seconds float64) {
+	if queue == "" {
+		queue = noneLabel
+	}
+	QueueWaitSeconds.WithLabelValues(queueLabelSet.sanitize(queue)).Observe(seconds)
+}
+
+// ObserveStartup records a bounded-cardinality startup duration observation.
+func ObserveStartup(gpuType string, seconds float64) {
+	if gpuType == "" {
+		gpuType = unknownLabel
+	}
+	StartupSeconds.WithLabelValues(gpuTypeLabelSet.sanitize(gpuType)).Observe(seconds)
+}
 
 // RegisterWithCollector registers counters, histograms, and the O(1) incremental
 // metrics Store on the controller-runtime Prometheus registry.
@@ -81,7 +161,6 @@ func RegisterWithCollector(collector prometheus.Collector) {
 			QueueWaitSeconds,
 			StartupSeconds,
 			AdmissionRejectionsTotal,
-			NodeReportsTotal,
 		)
 		if collector != nil {
 			ctrlmetrics.Registry.MustRegister(collector)
@@ -89,7 +168,7 @@ func RegisterWithCollector(collector prometheus.Collector) {
 	})
 }
 
-var allPhases = []trainingv1alpha1.TrainTaskPhase{
+var allPhases = [9]trainingv1alpha1.TrainTaskPhase{
 	trainingv1alpha1.PhaseQueued,
 	trainingv1alpha1.PhaseStarting,
 	trainingv1alpha1.PhaseRunning,
@@ -101,7 +180,30 @@ var allPhases = []trainingv1alpha1.TrainTaskPhase{
 	trainingv1alpha1.PhaseInterrupted,
 }
 
-const labelNamespace = "namespace"
+func phaseIndex(p trainingv1alpha1.TrainTaskPhase) uint8 {
+	switch p {
+	case trainingv1alpha1.PhaseQueued:
+		return 0
+	case trainingv1alpha1.PhaseStarting:
+		return 1
+	case trainingv1alpha1.PhaseRunning:
+		return 2
+	case trainingv1alpha1.PhaseDebugHolding:
+		return 3
+	case trainingv1alpha1.PhaseRecovering:
+		return 4
+	case trainingv1alpha1.PhaseSucceeded:
+		return 5
+	case trainingv1alpha1.PhaseFailed:
+		return 6
+	case trainingv1alpha1.PhaseStopped:
+		return 7
+	case trainingv1alpha1.PhaseInterrupted:
+		return 8
+	default:
+		return 0
+	}
+}
 
 var (
 	tasksDesc = prometheus.NewDesc(
@@ -111,7 +213,7 @@ var (
 	)
 	activeGPUsDesc = prometheus.NewDesc(
 		"training_active_gpus",
-		"Total GPUs allocated to currently Running TrainTasks.",
+		"Total GPUs allocated to currently Running and DebugHolding TrainTasks.",
 		nil, nil,
 	)
 	excludedNodesDesc = prometheus.NewDesc(
@@ -121,12 +223,33 @@ var (
 	)
 	activeGPUsByNamespaceDesc = prometheus.NewDesc(
 		"training_active_gpus_by_namespace",
-		"Total GPUs allocated to currently Running TrainTasks partitioned by namespace and GPU type.",
+		"Total GPUs allocated to currently Running and DebugHolding TrainTasks partitioned by namespace and GPU type.",
 		[]string{labelNamespace, "gpu_type"}, nil,
 	)
 )
 
-func taskActiveGPUs(t *trainingv1alpha1.TrainTask) int64 {
+func extractRoleGPUs(res corev1.ResourceList, gpuResourceNames []string) int32 {
+	if len(res) == 0 {
+		return 0
+	}
+	if len(gpuResourceNames) > 0 {
+		for _, name := range gpuResourceNames {
+			if qty, ok := res[corev1.ResourceName(name)]; ok && qty.Sign() > 0 {
+				return int32(qty.Value())
+			}
+		}
+	} else if qty, ok := res[defaultGPUResource]; ok && qty.Sign() > 0 {
+		return int32(qty.Value())
+	}
+	for k, qty := range res {
+		if qty.Sign() > 0 && validation.IsAcceleratorResourceName(k, gpuResourceNames) {
+			return int32(qty.Value())
+		}
+	}
+	return 0
+}
+
+func taskActiveGPUs(t *trainingv1alpha1.TrainTask, gpuResourceNames []string) int64 {
 	if t.Status.ResolvedTotalGPUs > 0 {
 		return int64(t.Status.ResolvedTotalGPUs)
 	}
@@ -143,21 +266,19 @@ func taskActiveGPUs(t *trainingv1alpha1.TrainTask) int64 {
 	var total int64
 	for i := range t.Spec.Roles {
 		r := &t.Spec.Roles[i]
-		g := render.ExtractRoleGPUs(r.Resources, render.Options{})
+		g := extractRoleGPUs(r.Resources, gpuResourceNames)
 		if g == 0 && len(r.Resources) == 0 {
-			g = render.ExtractRoleGPUs(t.Spec.Resources, render.Options{})
+			g = extractRoleGPUs(t.Spec.Resources, gpuResourceNames)
 		}
 		total += int64(max(r.Replicas, 1)) * int64(g)
 	}
 	return total
 }
 
-const unknownLabel = "unknown"
-
 // StartupGPUTypeLabel computes a bounded, zero-coupling gpu_type label for StartupSeconds:
 // "cpu" when 0 GPUs, the single GPU model when homogeneous, "mixed" when heterogeneous, or "unknown".
-func StartupGPUTypeLabel(t *trainingv1alpha1.TrainTask) string {
-	if taskActiveGPUs(t) == 0 {
+func StartupGPUTypeLabel(t *trainingv1alpha1.TrainTask, gpuResourceNames ...string) string {
+	if taskActiveGPUs(t, gpuResourceNames) == 0 {
 		return "cpu"
 	}
 	var single string

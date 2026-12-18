@@ -75,40 +75,39 @@ func taskTerminal(phase trainingv1alpha1.TrainTaskPhase, reason string) float64 
 	return testutil.ToFloat64(metrics.TaskTerminalTotal.WithLabelValues(string(phase), reason))
 }
 
+// onceConflictInterceptor returns client interceptors that fail the first
+// TrainTask status update/patch with an injected Conflict error.
+func onceConflictInterceptor(conflicted *bool) interceptor.Funcs {
+	return interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string,
+			obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !*conflicted {
+				*conflicted = true
+				return apierrors.NewConflict(
+					schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+					obj.GetName(), errors.New("injected conflict"))
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, cl client.Client, sub string,
+			obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !*conflicted {
+				*conflicted = true
+				return apierrors.NewConflict(
+					schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
+					obj.GetName(), errors.New("injected conflict"))
+			}
+			return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	}
+}
+
 // conflictClient builds a fake client whose first TrainTask status write fails
 // with a Conflict, as another writer bumping the resourceVersion would cause.
 func conflictClient(t *testing.T, objs ...client.Object) client.Client {
 	t.Helper()
 	ownRoundJobs(objs)
-	s := testScheme(t)
-	var conflicted bool
-	return withControllerIndexes(fake.NewClientBuilder().
-		WithScheme(s).
-		WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
-		WithObjects(objs...)).
-		WithInterceptorFuncs(interceptor.Funcs{
-			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string,
-				obj client.Object, opts ...client.SubResourceUpdateOption) error {
-				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
-					conflicted = true
-					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
-						obj.GetName(), errors.New("injected conflict"))
-				}
-				return cl.SubResource(sub).Update(ctx, obj, opts...)
-			},
-			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string,
-				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
-					conflicted = true
-					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
-						obj.GetName(), errors.New("injected conflict"))
-				}
-				return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
-			},
-		}).
-		Build()
+	return injectOneStatusConflict(t, testScheme(t), objs...)
 }
 
 // reconcilerFor wires a reconciler onto an existing client.
@@ -208,26 +207,7 @@ func TestFailedRoundStatusConflictDoesNotSettleTwice(t *testing.T) {
 		WithScheme(s).
 		WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
 		WithObjects(tk, pod, js, gpuNode("gn-a", 8))).
-		WithInterceptorFuncs(interceptor.Funcs{
-			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
-					conflicted = true
-					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
-						obj.GetName(), errors.New("injected conflict"))
-				}
-				return cl.SubResource(sub).Update(ctx, obj, opts...)
-			},
-			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
-					conflicted = true
-					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
-						obj.GetName(), errors.New("injected conflict"))
-				}
-				return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
-			},
-		}).
+		WithInterceptorFuncs(onceConflictInterceptor(&conflicted)).
 		Build()
 	r, _ := newReconciler(t)
 	r.Client = c
@@ -419,26 +399,7 @@ func injectOneStatusConflict(t *testing.T, s *runtime.Scheme, objs ...client.Obj
 		WithScheme(s).
 		WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
 		WithObjects(objs...)).
-		WithInterceptorFuncs(interceptor.Funcs{
-			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
-					conflicted = true
-					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
-						obj.GetName(), errors.New("injected conflict"))
-				}
-				return cl.SubResource(sub).Update(ctx, obj, opts...)
-			},
-			SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-				if _, ok := obj.(*trainingv1alpha1.TrainTask); ok && !conflicted {
-					conflicted = true
-					return apierrors.NewConflict(
-						schema.GroupResource{Group: trainingv1alpha1.GroupVersion.Group, Resource: trainTaskResource},
-						obj.GetName(), errors.New("injected conflict"))
-				}
-				return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
-			},
-		}).
+		WithInterceptorFuncs(onceConflictInterceptor(&conflicted)).
 		Build()
 }
 

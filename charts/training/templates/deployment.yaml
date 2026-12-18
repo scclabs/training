@@ -80,6 +80,16 @@ spec:
             - --allow-host-network={{ if hasKey .Values.controller "allowHostNetwork" }}{{ .Values.controller.allowHostNetwork }}{{ else }}true{{ end }}
             - --allow-rdma-ipc-lock={{ if hasKey .Values.controller "allowRDMAIPCLock" }}{{ .Values.controller.allowRDMAIPCLock }}{{ else }}true{{ end }}
             - --strict-worker-security={{ if hasKey .Values.controller "strictWorkerSecurity" }}{{ .Values.controller.strictWorkerSecurity }}{{ else }}true{{ end }}
+            - --require-non-root={{ .Values.controller.requireNonRoot | default false }}
+            {{- if hasKey .Values.controller "deniedPriorityClasses" }}
+            - {{ printf "--denied-priority-classes=%s" .Values.controller.deniedPriorityClasses | quote }}
+            {{- end }}
+            {{- if .Values.controller.allowedRuntimeClasses }}
+            - {{ printf "--allowed-runtime-classes=%s" .Values.controller.allowedRuntimeClasses | quote }}
+            {{- end }}
+            {{- if .Values.controller.allowedSchedulers }}
+            - {{ printf "--allowed-schedulers=%s" .Values.controller.allowedSchedulers | quote }}
+            {{- end }}
             {{- if .Values.controller.passthroughLabelPrefixes }}
             - {{ printf "--passthrough-label-prefixes=%s" .Values.controller.passthroughLabelPrefixes | quote }}
             {{- end }}
@@ -87,11 +97,19 @@ spec:
             - --rdma-per-worker={{ .Values.controller.rdmaPerWorker }}
             - --default-master-port={{ .Values.controller.defaultMasterPort }}
             - --default-checkpoint-grace-seconds={{ .Values.controller.defaultCheckpointGraceSeconds | default 120 }}
-            {{- if ge (int .Values.controller.defaultTTLSecondsAfterFinished) 0 }}
-            - --default-ttl-seconds-after-finished={{ .Values.controller.defaultTTLSecondsAfterFinished }}
+            {{- $defaultTTL := -1 }}
+            {{- if and (hasKey .Values.controller "defaultTTLSecondsAfterFinished") (not (kindIs "invalid" .Values.controller.defaultTTLSecondsAfterFinished)) }}
+            {{- $defaultTTL = int .Values.controller.defaultTTLSecondsAfterFinished }}
             {{- end }}
-            {{- if ge (int (.Values.controller.deleteFinishedTasksAfterSeconds | default -1)) 0 }}
-            - --delete-finished-tasks-after-seconds={{ .Values.controller.deleteFinishedTasksAfterSeconds }}
+            {{- if ge $defaultTTL 0 }}
+            - --default-ttl-seconds-after-finished={{ $defaultTTL }}
+            {{- end }}
+            {{- $deleteFinished := -1 }}
+            {{- if and (hasKey .Values.controller "deleteFinishedTasksAfterSeconds") (not (kindIs "invalid" .Values.controller.deleteFinishedTasksAfterSeconds)) }}
+            {{- $deleteFinished = int .Values.controller.deleteFinishedTasksAfterSeconds }}
+            {{- end }}
+            {{- if ge $deleteFinished 0 }}
+            - --delete-finished-tasks-after-seconds={{ $deleteFinished }}
             {{- end }}
             {{- if .Values.controller.unhealthyNodeConditions }}
             - {{ printf "--unhealthy-node-conditions=%s" .Values.controller.unhealthyNodeConditions | quote }}
@@ -102,7 +120,6 @@ spec:
             {{- if .Values.controller.extraNodeFaultPatterns }}
             - {{ printf "--extra-node-fault-patterns=%s" (toJson .Values.controller.extraNodeFaultPatterns) | quote }}
             {{- end }}
-            - --enable-node-reporting={{ .Values.controller.enableNodeReporting | default false }}
             {{- if .Values.controller.watchNamespaces }}
             - {{ printf "--watch-namespaces=%s" .Values.controller.watchNamespaces | quote }}
             {{- end }}
@@ -112,6 +129,9 @@ spec:
             {{- if .Values.metrics.enabled }}
             - --metrics-bind-address=:{{ .Values.metrics.port }}
             - --metrics-secure={{ .Values.metrics.secure }}
+            {{- if and .Values.metrics.secure .Values.metrics.certManager.enabled }}
+            - --metrics-cert-path={{ .Values.metrics.certDir }}
+            {{- end }}
             {{- else }}
             - --metrics-bind-address=0
             {{- end }}
@@ -163,6 +183,11 @@ spec:
               mountPath: {{ .Values.webhook.certDir }}
               readOnly: true
             {{- end }}
+            {{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.certManager.enabled }}
+            - name: metrics-certs
+              mountPath: {{ .Values.metrics.certDir }}
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
             {{- with .Values.extraVolumeMounts }}
@@ -175,6 +200,12 @@ spec:
             secretName: {{ include "training.webhookCertName" . }}
             # 0444 read-only (no write/exec bits); K8s Secret volumes are always root:root
             # and ignore fsGroup, so nonroot UID 65532 requires world-read permission.
+            defaultMode: 292
+        {{- end }}
+        {{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.certManager.enabled }}
+        - name: metrics-certs
+          secret:
+            secretName: {{ include "training.metricsCertName" . }}
             defaultMode: 292
         {{- end }}
         - name: tmp

@@ -17,8 +17,6 @@ limitations under the License.
 package render
 
 import (
-	"strings"
-
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -29,9 +27,9 @@ import (
 // sharedMemoryVolume builds /dev/shm. When memory is positive, SizeLimit is memory * ratio.
 // When memory is nil or <= 0 (e.g. resources left empty for an external mutating webhook),
 // fallbackSize supplies a positive SizeLimit for admission policies that reject unbounded
-// Memory emptyDir volumes; when fallbackSize is empty, SizeLimit is omitted so tmpfs is
+// Memory emptyDir volumes; when fallbackSize is nil, SizeLimit is omitted so tmpfs is
 // bounded by the container's final cgroup memory limit.
-func sharedMemoryVolume(memory *resource.Quantity, ratio float64, fallbackSize string) corev1.Volume {
+func sharedMemoryVolume(memory *resource.Quantity, ratio float64, fallbackSize *resource.Quantity) corev1.Volume {
 	ed := &corev1.EmptyDirVolumeSource{
 		Medium: corev1.StorageMediumMemory,
 	}
@@ -40,10 +38,9 @@ func sharedMemoryVolume(memory *resource.Quantity, ratio float64, fallbackSize s
 			ratio = DefaultSharedMemoryRatio
 		}
 		ed.SizeLimit = resource.NewQuantity(int64(float64(memory.Value())*ratio), resource.BinarySI)
-	} else if s := strings.TrimSpace(fallbackSize); s != "" {
-		if q, err := resource.ParseQuantity(s); err == nil && q.Sign() > 0 {
-			ed.SizeLimit = &q
-		}
+	} else if fallbackSize != nil && fallbackSize.Sign() > 0 {
+		q := *fallbackSize
+		ed.SizeLimit = &q
 	}
 	return corev1.Volume{
 		Name:     SharedMemoryVolumeName,

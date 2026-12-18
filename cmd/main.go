@@ -39,9 +39,7 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	nodehealthadapter "github.com/scclabs/training/internal/adapters/nodehealth"
 	"github.com/scclabs/training/internal/controller"
-	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/metrics"
 	webhookv1alpha1 "github.com/scclabs/training/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
@@ -72,6 +70,31 @@ func main() {
 		setupLog.Error(err, "Failed to load manager config")
 		os.Exit(1)
 	}
+
+	unhealthyConditionRules, err := controller.ParseNodeConditionRules(splitList(f.UnhealthyNodeConditions))
+	if err != nil {
+		setupLog.Error(err, "Invalid flag", "flag", "unhealthy-node-conditions")
+		os.Exit(1)
+	}
+	unhealthyTaintRules, err := controller.ParseNodeTaintRules(splitList(f.UnhealthyNodeTaints))
+	if err != nil {
+		setupLog.Error(err, "Invalid flag", "flag", "unhealthy-node-taints")
+		os.Exit(1)
+	}
+	extraFaultPatterns, err := controller.ParseNodeFaultPatterns(f.ExtraNodeFaultPatterns)
+	if err != nil {
+		setupLog.Error(err, "Invalid flag", "flag", "extra-node-fault-patterns")
+		os.Exit(1)
+	}
+	renderOpts, enforceQueue, err := buildRenderOptions(f)
+	if err != nil {
+		setupLog.Error(err, "Invalid render configuration")
+		os.Exit(1)
+	}
+
+	deniedPriorityClasses := splitList(f.DeniedPriorityClasses)
+	allowedRuntimeClasses := splitList(f.AllowedRuntimeClasses)
+	allowedSchedulers := splitList(f.AllowedSchedulers)
 
 	tlsOpts := []func(*tls.Config){
 		func(c *tls.Config) {
@@ -110,15 +133,11 @@ func main() {
 		metricsServerOptions.KeyName = f.MetricsCertKey
 	}
 
-	cacheOpts := buildManagerCacheOptions(splitList(f.WatchNamespaces))
+	cacheOpts := buildManagerCacheOptions(splitList(f.WatchNamespaces), renderOpts.EffectiveGPULabels())
 
 	restCfg := ctrl.GetConfigOrDie()
-	if f.KubeAPIQPS > 0 {
-		restCfg.QPS = float32(f.KubeAPIQPS)
-	}
-	if f.KubeAPIBurst > 0 {
-		restCfg.Burst = f.KubeAPIBurst
-	}
+	restCfg.QPS = float32(f.KubeAPIQPS)
+	restCfg.Burst = f.KubeAPIBurst
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                        scheme,
@@ -137,7 +156,19 @@ func main() {
 		os.Exit(1)
 	}
 
-	metricsStore := metrics.NewStore()
+	signalCtx := ctrl.SetupSignalHandler()
+
+	metricsStore := metrics.NewStore(renderOpts.EffectiveGPUResourceNames()...)
+	if f.EnableLeaderElection {
+		metricsStore.SetLeader(false)
+		go func() {
+			select {
+			case <-mgr.Elected():
+				metricsStore.SetLeader(true)
+			case <-signalCtx.Done():
+			}
+		}()
+	}
 	metrics.RegisterWithCollector(metricsStore)
 
 	taskInformer, infErr := mgr.GetCache().GetInformer(context.Background(), &trainingv1alpha1.TrainTask{})
@@ -161,43 +192,20 @@ func main() {
 		deleteFinishedPtr = &v
 	}
 
-	unhealthyConditionRules, err := controller.ParseNodeConditionRules(splitList(f.UnhealthyNodeConditions))
-	if err != nil {
-		setupLog.Error(err, "Invalid flag", "flag", "unhealthy-node-conditions")
-		os.Exit(1)
-	}
-	unhealthyTaintRules, err := controller.ParseNodeTaintRules(splitList(f.UnhealthyNodeTaints))
-	if err != nil {
-		setupLog.Error(err, "Invalid flag", "flag", "unhealthy-node-taints")
-		os.Exit(1)
-	}
-	extraFaultPatterns, err := controller.ParseNodeFaultPatterns(f.ExtraNodeFaultPatterns)
-	if err != nil {
-		setupLog.Error(err, "Invalid flag", "flag", "extra-node-fault-patterns")
-		os.Exit(1)
-	}
-	renderOpts, enforceQueue, err := buildRenderOptions(f)
-	if err != nil {
-		setupLog.Error(err, "Invalid render configuration")
-		os.Exit(1)
-	}
-
-	var faultSink core.FaultSink = core.NoopFaultSink{}
-	if f.EnableNodeReporting {
-		faultSink = &nodehealthadapter.Sink{Client: mgr.GetClient()}
-	}
-
 	if err := (&controller.TrainTaskReconciler{
 		Client:                          mgr.GetClient(),
 		APIReader:                       mgr.GetAPIReader(),
 		Scheme:                          mgr.GetScheme(),
 		Options:                         renderOpts,
+		RequireNonRoot:                  f.RequireNonRoot,
+		DeniedPriorityClasses:           deniedPriorityClasses,
+		AllowedRuntimeClasses:           allowedRuntimeClasses,
+		AllowedSchedulers:               allowedSchedulers,
 		DefaultTTLSecondsAfterFinished:  defaultTTLPtr,
 		DeleteFinishedTasksAfterSeconds: deleteFinishedPtr,
 		UnhealthyNodeConditions:         unhealthyConditionRules,
 		UnhealthyNodeTaints:             unhealthyTaintRules,
 		ExtraNodeFaultPatterns:          extraFaultPatterns,
-		FaultSink:                       faultSink,
 		MaxConcurrentReconciles:         f.ConcurrentTrainTaskReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "traintask")
@@ -209,6 +217,10 @@ func main() {
 			EnforceDefaultQueue:       enforceQueue,
 			AllowCustomServiceAccount: f.AllowCustomServiceAccount,
 			AllowHostNetwork:          f.AllowHostNetwork,
+			RequireNonRoot:            f.RequireNonRoot,
+			DeniedPriorityClasses:     deniedPriorityClasses,
+			AllowedRuntimeClasses:     allowedRuntimeClasses,
+			AllowedSchedulers:         allowedSchedulers,
 			GPUResourceNames:          renderOpts.EffectiveGPUResourceNames(),
 			RDMAResourceName:          renderOpts.RDMAResourceName,
 		}); err != nil {
@@ -234,7 +246,7 @@ func main() {
 	}
 
 	setupLog.Info("Starting manager", "gpuLabels", f.GPULabels, "webhook", f.EnableWebhook)
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(signalCtx); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}

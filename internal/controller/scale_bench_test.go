@@ -34,6 +34,7 @@ import (
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
@@ -256,8 +257,8 @@ func BenchmarkEqualStatus(b *testing.B) {
 			Round:        1,
 			StartedRound: 1,
 			Conditions: []metav1.Condition{
-				{Type: ConditionAdmitted, Status: metav1.ConditionTrue, Reason: ConditionReasonAdmitted, LastTransitionTime: now},
-				{Type: ConditionWorkersReady, Status: metav1.ConditionTrue, Reason: "AllRunning", LastTransitionTime: now},
+				{Type: trainingv1alpha1.ConditionAdmitted, Status: metav1.ConditionTrue, Reason: trainingv1alpha1.ConditionReasonAdmitted, LastTransitionTime: now},
+				{Type: trainingv1alpha1.ConditionWorkersReady, Status: metav1.ConditionTrue, Reason: "AllRunning", LastTransitionTime: now},
 			},
 			WorkerSummary: &trainingv1alpha1.WorkerSummary{Total: 2, Running: 2, Ready: 2},
 		}
@@ -269,6 +270,161 @@ func BenchmarkEqualStatus(b *testing.B) {
 	for b.Loop() {
 		if !equalStatus(s1, s2) {
 			b.Fatal("expected equal")
+		}
+	}
+}
+
+func BenchmarkUnhealthyNodeCheck(b *testing.B) {
+	r := &TrainTaskReconciler{}
+	pods := make([]*corev1.Pod, 0, 256)
+	for i := range 256 {
+		nodeName := fmt.Sprintf("gpu-node-%03d", i)
+		r.upsertNodeHealth(&corev1.Node{
+			Name: nodeName,
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		})
+		pods = append(pods, &corev1.Pod{
+			Name:      fmt.Sprintf("pod-%03d", i),
+			Namespace: testBenchNS,
+			Spec:      corev1.PodSpec{NodeName: nodeName},
+		})
+	}
+	tk := &trainingv1alpha1.TrainTask{Name: "bench-256", Namespace: testBenchNS}
+	ctx := context.Background()
+	now := time.Now()
+	delta := &roundMetricDelta{}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		unhealthy, _ := r.excludeUnhealthyPodNodes(ctx, tk, pods, now, delta)
+		if unhealthy {
+			b.Fatal("expected all nodes healthy")
+		}
+	}
+}
+
+func BenchmarkRoundPods256(b *testing.B) {
+	s := benchScheme()
+	objs := make([]client.Object, 0, 256)
+	for i := range 256 {
+		pod := &corev1.Pod{
+			Name:      fmt.Sprintf("big-task-worker-0-%03d", i),
+			Namespace: testBenchNS,
+			Labels: map[string]string{
+				render.TaskLabel:  "big-task",
+				render.RoundLabel: "1",
+				render.RunIDLabel: "1",
+				render.RoleLabel:  testRoleWorker,
+			},
+			Spec:   corev1.PodSpec{NodeName: fmt.Sprintf("gpu-node-%03d", i)},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		objs = append(objs, pod)
+	}
+	base := fake.NewClientBuilder().WithScheme(s).Build()
+	ic := newIndexedCacheClient(base)
+	ic.addIndexer(&corev1.Pod{}, toolscache.Indexers{
+		PodTaskRoundIndexField: wrapWithIndex(ExtractPodTaskRound),
+	}, objs)
+	r := &TrainTaskReconciler{Client: ic, Scheme: s}
+	tk := &trainingv1alpha1.TrainTask{Name: "big-task", Namespace: testBenchNS}
+	round := render.Round{RunID: 1, Round: 1}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		pods, err := r.roundPods(ctx, tk, "", round)
+		if err != nil || len(pods) != 256 {
+			b.Fatalf("pods=%d err=%v", len(pods), err)
+		}
+	}
+}
+
+func BenchmarkReconcileRunningSteady(b *testing.B) {
+	s := benchScheme()
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	tk := &trainingv1alpha1.TrainTask{
+		Name:       "steady-task",
+		Namespace:  testBenchNS,
+		UID:        "uid-steady",
+		Generation: 1,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image:  testTrainImage,
+			Script: testTrainCommand,
+			RunID:  1,
+			Roles:  []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 2}},
+		},
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase:              trainingv1alpha1.PhaseRunning,
+			Message:            "Running",
+			RunID:              1,
+			Round:              1,
+			StartedRound:       1,
+			CurrentWorkers:     2,
+			ObservedGeneration: 1,
+			Roles:              []trainingv1alpha1.RoleStatus{{Name: testRoleWorker, Replicas: 2, Running: 2, Ready: 2}},
+			WorkerSummary:      &trainingv1alpha1.WorkerSummary{Total: 2, Running: 2, Ready: 2},
+		},
+	}
+	js := &jobsetv1alpha2.JobSet{
+		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 1}),
+		Namespace: testBenchNS,
+		UID:       "uid-js-steady",
+		Labels:    render.ObjectLabels(tk.Name, render.Round{RunID: 1, Round: 1}),
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: trainingv1alpha1.GroupVersion.String(),
+			Kind:       "TrainTask",
+			Name:       tk.Name,
+			UID:        tk.UID,
+			Controller: new(true),
+		}},
+	}
+	pod0 := &corev1.Pod{
+		Name:      "steady-w-0",
+		Namespace: testBenchNS,
+		Labels: map[string]string{
+			render.TaskLabel:  tk.Name,
+			render.RunIDLabel: "1",
+			render.RoundLabel: "1",
+			render.RoleLabel:  testRoleWorker,
+		},
+		Spec: corev1.PodSpec{NodeName: "gn-0"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	pod1 := pod0.DeepCopy()
+	pod1.Name = "steady-w-1"
+	pod1.Spec.NodeName = "gn-1"
+
+	base := withControllerIndexes(fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&trainingv1alpha1.TrainTask{}).
+		WithObjects(tk, js, pod0, pod1)).Build()
+	r := &TrainTaskReconciler{
+		Client: base,
+		Scheme: s,
+		Now:    func() time.Time { return now },
+	}
+	for _, n := range []string{"gn-0", "gn-1"} {
+		r.upsertNodeHealth(&corev1.Node{
+			Name:   n,
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		})
+	}
+	req := reconcile.Request{Namespace: testBenchNS, Name: tk.Name}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

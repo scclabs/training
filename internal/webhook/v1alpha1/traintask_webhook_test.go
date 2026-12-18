@@ -90,18 +90,53 @@ func TestWebhookCreateAndUpdateImmutability(t *testing.T) {
 	}
 }
 
-func TestWebhookWarnings(t *testing.T) {
+func TestWebhookWarningsAndPolicyGuardrails(t *testing.T) {
 	ctx := context.Background()
-	w := &TrainTaskWebhook{}
+	w := &TrainTaskWebhook{
+		RequireNonRoot:        true,
+		DeniedPriorityClasses: []string{"system-cluster-critical", "system-node-critical"},
+		AllowedRuntimeClasses: []string{"nvidia"},
+		AllowedSchedulers:     []string{"volcano"},
+	}
 
 	tk := validTask()
 	tk.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: "/checkpoints/run1"}
-	tk.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300, Release: true}
+	tk.Spec.SecurityContext = &trainingv1alpha1.PodSecurityContextSpec{RunAsNonRoot: new(true)}
+	tk.Spec.RuntimeClassName = "nvidia"
+	tk.Spec.SchedulerName = "volcano"
 	warnings, err := w.ValidateCreate(ctx, tk)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(warnings) < 2 {
-		t.Fatalf("expected warnings for local checkpoint and deprecated debug.release, got %v", warnings)
+	if len(warnings) < 1 {
+		t.Fatalf("expected warning for local checkpoint without writable PVC, got %v", warnings)
+	}
+
+	// Denied PriorityClassName rejected.
+	badPC := tk.DeepCopy()
+	badPC.Spec.PriorityClassName = "system-node-critical"
+	if _, err := w.ValidateCreate(ctx, badPC); err == nil {
+		t.Fatal("expected denied priorityClassName to be rejected")
+	}
+
+	// Root user rejected under RequireNonRoot.
+	badRoot := tk.DeepCopy()
+	badRoot.Spec.SecurityContext = &trainingv1alpha1.PodSecurityContextSpec{RunAsUser: new(int64(0))}
+	if _, err := w.ValidateCreate(ctx, badRoot); err == nil {
+		t.Fatal("expected runAsUser=0 rejected under RequireNonRoot")
+	}
+
+	// Disallowed RuntimeClassName rejected.
+	badRT := tk.DeepCopy()
+	badRT.Spec.RuntimeClassName = "kata"
+	if _, err := w.ValidateCreate(ctx, badRT); err == nil {
+		t.Fatal("expected disallowed runtimeClassName rejected")
+	}
+
+	// Disallowed SchedulerName rejected.
+	badSched := tk.DeepCopy()
+	badSched.Spec.SchedulerName = "rogue-scheduler"
+	if _, err := w.ValidateCreate(ctx, badSched); err == nil {
+		t.Fatal("expected disallowed schedulerName rejected")
 	}
 }

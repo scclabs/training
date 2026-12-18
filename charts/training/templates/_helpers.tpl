@@ -58,3 +58,7 @@ control-plane: controller-manager
 {{- define "training.webhookCertName" -}}
 {{- printf "%s-webhook-cert" (include "training.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
+
+{{- define "training.metricsCertName" -}}
+{{- printf "%s-metrics-cert" (include "training.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}

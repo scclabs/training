@@ -45,12 +45,6 @@ fmt: ## Run go fmt against code.
 example-multi-node: ## Regenerate examples/nccl-multi-node.yaml from the embedded CUDA source.
 	./hack/gen-multi-node-example.sh
 
-NODEHEALTH_REPO ?= ../nodehealth
-.PHONY: sync-nodehealth-crd
-sync-nodehealth-crd: ## Copy the upstream nodehealth NodeReport CRD into test/contract/testdata/.
-	mkdir -p test/contract/testdata
-	cp "$(NODEHEALTH_REPO)/config/crd/bases/nodehealth.scclabs.dev_nodereports.yaml" test/contract/testdata/nodehealth.scclabs.dev_nodereports.yaml
-
 CHART_DIR ?= charts/training
 CHART_VERSION ?= $(shell sed -n 's/^version: *\([^ ]*\)/\1/p' charts/training/Chart.yaml | head -n1)
 
@@ -73,8 +67,8 @@ vet: ## Run go vet against code.
 	go vet ./...
 
 .PHONY: test
-test: manifests generate fmt vet ## Run unit tests.
-	go test ./... -coverprofile cover.out
+test: manifests generate fmt vet ## Run unit tests with race detector.
+	go test -race ./... -coverprofile cover.out
 
 .PHONY: test-contract
 test-contract: manifests setup-envtest ## Run envtest contract tests against a real apiserver.
@@ -107,6 +101,10 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager ./cmd
+
+.PHONY: build-cli
+build-cli: ## Build kubectl-training CLI plugin binary.
+	go build -trimpath -ldflags="-s -w" -o bin/kubectl-training ./cmd/kubectl-training
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.

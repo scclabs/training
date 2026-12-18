@@ -29,7 +29,7 @@ controller:
   gpuNodeLabels: nvidia.com/gpu.product
   # Comma-separated extended accelerator resource names.
   gpuResourceNames: nvidia.com/gpu
-  # Comma-separated resourceName=taintKey pairs injected only on roles requesting that resource.
+  # Comma-separated resourceName=taintKey[:NoSchedule|PreferNoSchedule|NoExecute] pairs injected on roles requesting that resource.
   tolerationByResource: nvidia.com/gpu=nvidia.com/gpu
   # Resource-keyed default environment variables injected only on roles requesting that resource.
   defaultEnvByResource:
@@ -56,7 +56,7 @@ controller:
   defaultQueueName: ""
   # When true and defaultQueueName is set, reject kueue.x-k8s.io/queue-name=none opt-out.
   enforceDefaultQueue: false
-  # Allow worker pods to enable hostNetwork when RDMA mode is HostNetwork.
+  # Allow hostNetwork for RDMA worker pods.
   allowHostNetwork: true
   # Add IPC_LOCK capability to RDMA worker containers; set false on PSA baseline clusters
   # where memlock is provided via node RLIMIT_MEMLOCK.
@@ -64,6 +64,14 @@ controller:
   # Drop all container capabilities (preserving IPC_LOCK when RDMA is enabled and allowed) and
   # set allowPrivilegeEscalation=false on worker containers.
   strictWorkerSecurity: true
+  # Require worker, init, and sidecar containers to run as non-root.
+  requireNonRoot: false
+  # Comma-separated PriorityClassNames disallowed on TrainTasks.
+  deniedPriorityClasses: system-cluster-critical,system-node-critical
+  # Optional comma-separated RuntimeClassName allowlist for TrainTasks (empty allows any).
+  allowedRuntimeClasses: ""
+  # Optional comma-separated schedulerName allowlist for TrainTasks (empty allows any).
+  allowedSchedulers: ""
   # Comma-separated non-Kueue label prefixes propagated to child objects.
   passthroughLabelPrefixes: ""
   # Optional RDMA extended resource name auto-filled when rdma: true (empty disables auto-fill).
@@ -85,8 +93,6 @@ controller:
   unhealthyNodeTaints: ""
   # Optional extra regex patterns triggering suspected node isolation and SuspectedNodeFault events.
   extraNodeFaultPatterns: []
-  # Optional external nodehealth.scclabs.dev NodeReport submission (disabled by default).
-  enableNodeReporting: false
   # Optional comma-separated namespace filter for unitized multi-tenant deployments.
   watchNamespaces: ""
   # Kubernetes API client rate limits and controller concurrency.
@@ -99,6 +105,13 @@ metrics:
   enabled: true
   secure: false
   port: 8080
+  certDir: /tmp/k8s-metrics-server/serving-certs
+  certManager:
+    # Disabled by default for standalone zero-dependency installs; enabled in values-production.yaml.
+    enabled: false
+    issuerRef:
+      name: selfsigned-cluster-issuer
+      kind: ClusterIssuer
   serviceMonitor:
     enabled: false
     interval: 30s
@@ -159,7 +172,7 @@ tolerations:
 affinity: {}
 topologySpreadConstraints: []
 
-# Optional extra volumes and volumeMounts (e.g. for Prometheus CA/token secrets or --config YAML).
+# Optional extra volumes and volumeMounts (e.g. for --config YAML or custom TLS certificates).
 extraVolumes: []
 extraVolumeMounts: []
 

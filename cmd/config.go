@@ -63,6 +63,10 @@ type managerFlags struct {
 	AllowHostNetwork                bool                         `json:"allowHostNetwork,omitempty"`
 	AllowRDMAIPCLock                bool                         `json:"allowRDMAIPCLock,omitempty"`
 	StrictWorkerSecurity            bool                         `json:"strictWorkerSecurity,omitempty"`
+	RequireNonRoot                  bool                         `json:"requireNonRoot,omitempty"`
+	DeniedPriorityClasses           string                       `json:"deniedPriorityClasses,omitempty"`
+	AllowedRuntimeClasses           string                       `json:"allowedRuntimeClasses,omitempty"`
+	AllowedSchedulers               string                       `json:"allowedSchedulers,omitempty"`
 	PassthroughLabelPrefixes        string                       `json:"passthroughLabelPrefixes,omitempty"`
 	RDMAResourceName                string                       `json:"rdmaResourceName,omitempty"`
 	RDMAPerWorker                   int                          `json:"rdmaPerWorker,omitempty"`
@@ -73,7 +77,6 @@ type managerFlags struct {
 	UnhealthyNodeConditions         string                       `json:"unhealthyNodeConditions,omitempty"`
 	UnhealthyNodeTaints             string                       `json:"unhealthyNodeTaints,omitempty"`
 	ExtraNodeFaultPatterns          []string                     `json:"extraNodeFaultPatterns,omitempty"`
-	EnableNodeReporting             bool                         `json:"enableNodeReporting,omitempty"`
 	WatchNamespaces                 string                       `json:"watchNamespaces,omitempty"`
 	EnableWebhook                   bool                         `json:"enableWebhook,omitempty"`
 	KubeAPIQPS                      float64                      `json:"kubeAPIQPS,omitempty"`
@@ -103,6 +106,8 @@ func defaultManagerFlags() *managerFlags {
 		AllowHostNetwork:                true,
 		AllowRDMAIPCLock:                true,
 		StrictWorkerSecurity:            true,
+		RequireNonRoot:                  false,
+		DeniedPriorityClasses:           "system-cluster-critical,system-node-critical",
 		RDMAResourceName:                "",
 		RDMAPerWorker:                   1,
 		DefaultMasterPort:               29500,
@@ -215,7 +220,8 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 	fs.StringVar(&f.GPUResourceNames, "gpu-resource-names", f.GPUResourceNames,
 		"Comma-separated extended accelerator resource names.")
 	fs.StringVar(&f.TolerationByResource, "toleration-by-resource", f.TolerationByResource,
-		"Comma-separated resourceName=taintKey pairs injected only on roles requesting that resource.")
+		"Comma-separated resourceName=taintKey[:NoSchedule|PreferNoSchedule|NoExecute] "+
+			"pairs injected on roles requesting that resource.")
 	fs.Var(&envByResourceFlag{target: &f.DefaultEnvByResource}, "default-env-by-resource",
 		"JSON map of resourceName -> {ENV: value} defaults injected on roles requesting that resource.")
 	fs.StringVar(&f.DefaultWorkerCPU, "default-worker-cpu", f.DefaultWorkerCPU,
@@ -229,7 +235,7 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 	fs.StringVar(&f.SSHDImage, "sshd-image", f.SSHDImage,
 		"Optional default image for the system training-sshd native sidecar (empty reuses role image).")
 	fs.Float64Var(&f.SharedMemoryRatio, "shared-memory-ratio", f.SharedMemoryRatio,
-		"Fraction of memory limit mounted as /dev/shm.")
+		"Fraction of memory limit mounted as /dev/shm (0 < ratio <= 1).")
 	fs.StringVar(&f.DefaultSharedMemorySize, "default-shared-memory-size", f.DefaultSharedMemorySize,
 		"Fallback /dev/shm sizeLimit when role memory is unset (e.g. '8Gi' for external webhooks; empty omits sizeLimit).")
 	fs.StringVar(&f.WorkerServiceAccount, "worker-service-account", f.WorkerServiceAccount,
@@ -241,11 +247,19 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 	fs.BoolVar(&f.EnforceDefaultQueue, "enforce-default-queue", f.EnforceDefaultQueue,
 		"Reject kueue.x-k8s.io/queue-name=none opt-out when --default-queue-name is set.")
 	fs.BoolVar(&f.AllowHostNetwork, "allow-host-network", f.AllowHostNetwork,
-		"Allow hostNetwork when RDMA mode is HostNetwork.")
+		"Allow hostNetwork for RDMA worker pods.")
 	fs.BoolVar(&f.AllowRDMAIPCLock, "allow-rdma-ipc-lock", f.AllowRDMAIPCLock,
 		"Add IPC_LOCK capability to RDMA worker containers (disable under PSA baseline).")
 	fs.BoolVar(&f.StrictWorkerSecurity, "strict-worker-security", f.StrictWorkerSecurity,
 		"Drop all capabilities (keeping IPC_LOCK for RDMA when allowed) and disallow privilege escalation.")
+	fs.BoolVar(&f.RequireNonRoot, "require-non-root", f.RequireNonRoot,
+		"Require worker, init, and sidecar containers to run as non-root.")
+	fs.StringVar(&f.DeniedPriorityClasses, "denied-priority-classes", f.DeniedPriorityClasses,
+		"Comma-separated PriorityClassNames disallowed on TrainTasks.")
+	fs.StringVar(&f.AllowedRuntimeClasses, "allowed-runtime-classes", f.AllowedRuntimeClasses,
+		"Optional comma-separated RuntimeClassName allowlist for TrainTasks (empty allows any).")
+	fs.StringVar(&f.AllowedSchedulers, "allowed-schedulers", f.AllowedSchedulers,
+		"Optional comma-separated schedulerName allowlist for TrainTasks (empty allows any).")
 	fs.StringVar(&f.PassthroughLabelPrefixes, "passthrough-label-prefixes", f.PassthroughLabelPrefixes,
 		"Comma-separated non-Kueue label key prefixes propagated to rendered child objects.")
 	fs.StringVar(&f.RDMAResourceName, "rdma-resource-name", f.RDMAResourceName,
@@ -266,8 +280,6 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Comma-separated Node taint keys or key=value pairs marking a node unhealthy.")
 	fs.Var(&patternListFlag{target: &f.ExtraNodeFaultPatterns}, "extra-node-fault-patterns",
 		"Extra regex patterns (repeatable or JSON array) triggering suspected node isolation.")
-	fs.BoolVar(&f.EnableNodeReporting, "enable-node-reporting", f.EnableNodeReporting,
-		"Enable optional external nodehealth.scclabs.dev NodeReport submission.")
 	fs.StringVar(&f.WatchNamespaces, "watch-namespaces", f.WatchNamespaces,
 		"Optional comma-separated namespace list restricting informer watches for unitized deployments.")
 	fs.BoolVar(&f.EnableWebhook, "enable-webhook", f.EnableWebhook,
@@ -329,18 +341,51 @@ func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
 	if err != nil {
 		return render.Options{}, false, fmt.Errorf("invalid --toleration-by-resource: %w", err)
 	}
+	defaultWorkerCPU, err := parseOptionalPositiveQuantity(f.DefaultWorkerCPU)
+	if err != nil {
+		return render.Options{}, false, fmt.Errorf("invalid --default-worker-cpu: %w", err)
+	}
+	defaultWorkerMemory, err := parseOptionalPositiveQuantity(f.DefaultWorkerMemory)
+	if err != nil {
+		return render.Options{}, false, fmt.Errorf("invalid --default-worker-memory: %w", err)
+	}
 	defaultShmSize, err := parseOptionalPositiveQuantity(f.DefaultSharedMemorySize)
 	if err != nil {
 		return render.Options{}, false, fmt.Errorf("invalid --default-shared-memory-size: %w", err)
 	}
+	if f.SharedMemoryRatio <= 0 || f.SharedMemoryRatio > 1 {
+		return render.Options{}, false, fmt.Errorf("invalid --shared-memory-ratio %v: must be in (0, 1]", f.SharedMemoryRatio)
+	}
+	if f.DefaultMasterPort < 1024 || f.DefaultMasterPort > 65535 {
+		return render.Options{}, false, fmt.Errorf(
+			"invalid --default-master-port %d: must be in [1024, 65535]", f.DefaultMasterPort)
+	}
+	if f.RDMAPerWorker < 1 {
+		return render.Options{}, false, fmt.Errorf("invalid --rdma-per-worker %d: must be >= 1", f.RDMAPerWorker)
+	}
+	if f.DefaultCheckpointGraceSeconds < 0 {
+		return render.Options{}, false, fmt.Errorf(
+			"invalid --default-checkpoint-grace-seconds %d: must be >= 0", f.DefaultCheckpointGraceSeconds)
+	}
+	if f.KubeAPIQPS <= 0 {
+		return render.Options{}, false, fmt.Errorf("invalid --kube-api-qps %v: must be > 0", f.KubeAPIQPS)
+	}
+	if f.KubeAPIBurst <= 0 {
+		return render.Options{}, false, fmt.Errorf("invalid --kube-api-burst %d: must be > 0", f.KubeAPIBurst)
+	}
+	if f.ConcurrentTrainTaskReconciles < 1 {
+		return render.Options{}, false, fmt.Errorf(
+			"invalid --concurrent-traintask-reconciles %d: must be >= 1", f.ConcurrentTrainTaskReconciles)
+	}
+
 	enforceQueue := f.EnforceDefaultQueue && f.DefaultQueueName != "" && f.DefaultQueueName != render.NoQueue
-	return render.Options{
+	opts := render.Options{
 		GPULabels:                     splitList(f.GPULabels),
 		GPUResourceNames:              splitList(f.GPUResourceNames),
 		TolerationByResource:          tolerationMap,
 		DefaultEnvByResource:          f.DefaultEnvByResource,
-		DefaultWorkerCPU:              strings.TrimSpace(f.DefaultWorkerCPU),
-		DefaultWorkerMemory:           strings.TrimSpace(f.DefaultWorkerMemory),
+		DefaultWorkerCPU:              defaultWorkerCPU,
+		DefaultWorkerMemory:           defaultWorkerMemory,
 		DefaultSchedulerName:          strings.TrimSpace(f.DefaultSchedulerName),
 		BootstrapImage:                strings.TrimSpace(f.BootstrapImage),
 		SSHDImage:                     strings.TrimSpace(f.SSHDImage),
@@ -358,7 +403,9 @@ func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
 		DisallowRDMAIPCLock:           !f.AllowRDMAIPCLock,
 		RelaxedWorkerSecurity:         !f.StrictWorkerSecurity,
 		PassthroughLabelPrefixes:      splitList(f.PassthroughLabelPrefixes),
-	}, enforceQueue, nil
+	}
+	opts.Compile()
+	return opts, enforceQueue, nil
 }
 
 func parseOptionalPositiveQuantity(v string) (string, error) {
@@ -383,20 +430,20 @@ func parseResourceTolerationMap(v string) (map[string]string, error) {
 	}
 	out := make(map[string]string, len(entries))
 	for _, entry := range entries {
-		resKey, taintKey, hasEq := strings.Cut(entry, "=")
+		resKey, taintTarget, hasEq := strings.Cut(entry, "=")
 		resKey = strings.TrimSpace(resKey)
 		if resKey == "" {
 			return nil, fmt.Errorf("toleration mapping %q has empty resource key", entry)
 		}
 		if !hasEq {
-			out[resKey] = resKey
-			continue
+			taintTarget = resKey
+		} else {
+			taintTarget = strings.TrimSpace(taintTarget)
 		}
-		taintKey = strings.TrimSpace(taintKey)
-		if taintKey == "" {
-			return nil, fmt.Errorf("toleration mapping %q has empty taint key", entry)
+		if _, _, err := render.ParseTolerationTarget(taintTarget); err != nil {
+			return nil, fmt.Errorf("toleration mapping %q: %w", entry, err)
 		}
-		out[resKey] = taintKey
+		out[resKey] = taintTarget
 	}
 	return out, nil
 }

@@ -82,26 +82,19 @@ func roleNodeSelector(selector map[string]string) map[string]string {
 	return maps.Clone(selector)
 }
 
-// roleTolerations injects NoSchedule tolerations ONLY for resources actually requested by the role
-// (matched via opts.TolerationByResource), so pure-CPU roles never tolerate GPU node taints.
+// roleTolerations injects tolerations ONLY for resources actually requested by the role
+// (matched via pre-compiled TolerationByResource), so pure-CPU roles never tolerate GPU node taints.
 func roleTolerations(
 	res corev1.ResourceList,
 	userTols []corev1.Toleration,
-	opts Options,
+	compiled *compiledOptions,
 ) []corev1.Toleration {
 	var auto []corev1.Toleration
-	if len(res) > 0 && len(opts.TolerationByResource) > 0 {
-		for _, resKey := range sortedKeys(opts.TolerationByResource) {
-			taintKey := opts.TolerationByResource[resKey]
-			if taintKey == "" {
-				continue
-			}
-			if qty, ok := res[corev1.ResourceName(resKey)]; ok && qty.Sign() > 0 {
-				auto = append(auto, corev1.Toleration{
-					Key:      taintKey,
-					Operator: corev1.TolerationOpExists,
-					Effect:   corev1.TaintEffectNoSchedule,
-				})
+	if len(res) > 0 && len(compiled.tolerations) > 0 {
+		for i := range compiled.tolerations {
+			entry := &compiled.tolerations[i]
+			if qty, ok := res[entry.resName]; ok && qty.Sign() > 0 {
+				auto = append(auto, entry.tol)
 			}
 		}
 	}

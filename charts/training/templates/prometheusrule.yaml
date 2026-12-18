@@ -30,11 +30,27 @@ spec:
             summary: "Training P95 queue wait exceeds 6 hours"
             description: "Queue {{ "{{ $labels.queue }}" }} P95 admission wait time exceeds 6h."
         - alert: TrainingExcludedNodesHigh
-          expr: training_excluded_nodes >= 4
+          expr: max(training_excluded_nodes) >= 4
           for: 10m
           labels:
             severity: warning
           annotations:
             summary: "Training has 4 or more excluded nodes"
-            description: "Active TrainTasks are excluding {{ "{{ $value }}" }} nodes; inspect SuspectedNodeFault events or optional NodeReports."
+            description: "Active TrainTasks are excluding {{ "{{ $value }}" }} nodes; inspect SuspectedNodeFault Kubernetes Events."
+        - alert: TrainingAdmissionRejections
+          expr: sum(increase(training_admission_rejections_total[15m])) >= 5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Training round admission rejections elevated"
+            description: "More than 5 TrainTask rounds were rejected by Kubernetes admission in the past 15m."
+        - alert: TrainingReconcileErrorsHigh
+          expr: sum(rate(controller_runtime_reconcile_errors_total{controller="traintask"}[5m])) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "TrainTask controller reconcile error rate elevated"
+            description: "TrainTask reconciler is returning sustained errors; inspect controller manager logs."
 {{- end }}

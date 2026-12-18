@@ -18,9 +18,7 @@ package controller
 
 import (
 	"context"
-	"slices"
 	"strconv"
-	"strings"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -44,7 +42,7 @@ func indexedListOpts(namespace, field, fieldVal string) []client.ListOption {
 
 func (r *TrainTaskReconciler) listTaskJobSets(ctx context.Context, task *trainingv1alpha1.TrainTask) ([]jobsetv1alpha2.JobSet, error) {
 	var list jobsetv1alpha2.JobSetList
-	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
+	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, TaskLabelIndexKey(task.Namespace, task.Name))...); err != nil {
 		return nil, err
 	}
 	return list.Items, nil
@@ -52,7 +50,7 @@ func (r *TrainTaskReconciler) listTaskJobSets(ctx context.Context, task *trainin
 
 func (r *TrainTaskReconciler) listTaskServices(ctx context.Context, task *trainingv1alpha1.TrainTask) ([]corev1.Service, error) {
 	var list corev1.ServiceList
-	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, task.Name)...); err != nil {
+	if err := r.List(ctx, &list, indexedListOpts(task.Namespace, TaskLabelIndexField, TaskLabelIndexKey(task.Namespace, task.Name))...); err != nil {
 		return nil, err
 	}
 	return list.Items, nil
@@ -60,7 +58,7 @@ func (r *TrainTaskReconciler) listTaskServices(ctx context.Context, task *traini
 
 func (r *TrainTaskReconciler) listJobSetJobs(ctx context.Context, namespace, jobSetName string) ([]batchv1.Job, error) {
 	var list batchv1.JobList
-	if err := r.List(ctx, &list, indexedListOpts(namespace, JobSetNameIndexField, jobSetName)...); err != nil {
+	if err := r.List(ctx, &list, indexedListOpts(namespace, JobSetNameIndexField, JobSetNameIndexKey(namespace, jobSetName))...); err != nil {
 		return nil, err
 	}
 	return list.Items, nil
@@ -71,14 +69,17 @@ func (r *TrainTaskReconciler) roundPods(
 	task *trainingv1alpha1.TrainTask,
 	currentJobSet types.UID,
 	round render.Round,
-) ([]corev1.Pod, error) {
-	roundStr := strconv.Itoa(int(round.Round))
+) ([]*corev1.Pod, error) {
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods, indexedListOpts(task.Namespace, PodTaskRoundIndexField, task.Name+"/"+roundStr)...); err != nil {
+	if err := r.List(ctx, &pods, indexedListOpts(
+		task.Namespace,
+		PodTaskRoundIndexField,
+		PodTaskRoundIndexKey(task.Namespace, task.Name, round.Round),
+	)...); err != nil {
 		return nil, err
 	}
 	wantRun := strconv.Itoa(int(round.RunID))
-	out := pods.Items[:0]
+	out := make([]*corev1.Pod, 0, len(pods.Items))
 	for i := range pods.Items {
 		p := &pods.Items[i]
 		if v, ok := p.Labels[render.RunIDLabel]; ok && v != wantRun {
@@ -90,10 +91,9 @@ func (r *TrainTaskReconciler) roundPods(
 			}
 		}
 		if p.Labels[render.RoleLabel] != "" {
-			out = append(out, *p)
+			out = append(out, p)
 		}
 	}
-	slices.SortFunc(out, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
 }
 
@@ -106,9 +106,12 @@ func (r *TrainTaskReconciler) taskHasPodOnNode(
 	if nodeName == "" || task.Status.Phase.IsTerminal() {
 		return false
 	}
-	roundStr := strconv.Itoa(int(round.Round))
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods, indexedListOpts(task.Namespace, PodTaskRoundIndexField, task.Name+"/"+roundStr)...); err != nil {
+	if err := r.List(ctx, &pods, indexedListOpts(
+		task.Namespace,
+		PodTaskRoundIndexField,
+		PodTaskRoundIndexKey(task.Namespace, task.Name, round.Round),
+	)...); err != nil {
 		return false
 	}
 	wantRun := strconv.Itoa(int(round.RunID))

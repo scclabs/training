@@ -2,7 +2,7 @@
   "title": "Training Overview",
   "uid": "training-overview",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "panels": [
     {
@@ -10,35 +10,35 @@
       "type": "stat",
       "title": "Active GPUs",
       "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
-      "targets": [{ "expr": "training_active_gpus", "refId": "A" }]
+      "targets": [{ "expr": "max(training_active_gpus)", "refId": "A" }]
     },
     {
       "id": 2,
       "type": "stat",
       "title": "Running Tasks",
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
-      "targets": [{ "expr": "training_tasks{phase=\"Running\"}", "refId": "A" }]
+      "targets": [{ "expr": "max(training_tasks{phase=\"Running\"})", "refId": "A" }]
     },
     {
       "id": 3,
       "type": "stat",
       "title": "Queued Tasks",
       "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
-      "targets": [{ "expr": "training_tasks{phase=\"Queued\"}", "refId": "A" }]
+      "targets": [{ "expr": "max(training_tasks{phase=\"Queued\"})", "refId": "A" }]
     },
     {
       "id": 4,
       "type": "stat",
       "title": "Excluded Nodes",
       "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
-      "targets": [{ "expr": "training_excluded_nodes", "refId": "A" }]
+      "targets": [{ "expr": "max(training_excluded_nodes)", "refId": "A" }]
     },
     {
       "id": 5,
       "type": "timeseries",
       "title": "Active GPUs by Namespace & GPU Type",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
-      "targets": [{ "expr": "training_active_gpus_by_namespace", "legendFormat": "{{namespace}} ({{gpu_type}})", "refId": "A" }]
+      "targets": [{ "expr": "max by (namespace, gpu_type) (training_active_gpus_by_namespace)", "legendFormat": "{{namespace}} ({{gpu_type}})", "refId": "A" }]
     },
     {
       "id": 6,
@@ -60,6 +60,20 @@
       "title": "Startup Duration P95 (seconds)",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
       "targets": [{ "expr": "histogram_quantile(0.95, sum by (le, gpu_type) (rate(training_startup_seconds_bucket[15m])))", "legendFormat": "{{gpu_type}}", "refId": "A" }]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Admission Rejections by Reason (rate/5m)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "targets": [{ "expr": "sum by (reason) (rate(training_admission_rejections_total[5m]))", "legendFormat": "{{reason}}", "refId": "A" }]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Controller Reconcile Errors (rate/5m)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "targets": [{ "expr": "sum(rate(controller_runtime_reconcile_errors_total{controller=\"traintask\"}[5m]))", "legendFormat": "errors/s", "refId": "A" }]
     }
   ]
 }

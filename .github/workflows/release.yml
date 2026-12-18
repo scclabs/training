@@ -32,6 +32,7 @@ jobs:
       - name: Running Tests
         run: |
           go mod tidy
+          git diff --exit-code go.mod go.sum
           make test
 
   image:
@@ -113,6 +114,21 @@ jobs:
             VERSION=${VERSION} \
             CHART_VERSION=${VERSION}
 
+      - name: Build kubectl-training CLI release binaries
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist/cli
+          for pair in "linux/amd64" "linux/arm64" "darwin/amd64" "darwin/arm64"; do
+            goos="${pair%/*}"
+            goarch="${pair#*/}"
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath -ldflags="-s -w" \
+              -o "dist/cli/kubectl-training-${goos}-${goarch}" \
+              ./cmd/kubectl-training
+          done
+          (cd dist/cli && sha256sum kubectl-training-* > SHA256SUMS)
+
       # Publish the GitHub release alongside the artifacts, so the Releases page
       # never drifts behind the tags. Notes are generated from the merged PRs.
       - name: Create GitHub release
@@ -127,9 +143,9 @@ jobs:
             exit 0
           fi
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
-            gh release create "$tag" --verify-tag --title "$tag" --generate-notes
+            gh release create "$tag" dist/cli/* --verify-tag --title "$tag" --generate-notes
           else
             # workflow_dispatch runs from main without a tag; create one at the
             # commit this run built and published.
-            gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes
+            gh release create "$tag" dist/cli/* --target "$GITHUB_SHA" --title "$tag" --generate-notes
           fi

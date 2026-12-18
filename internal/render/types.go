@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/pkg/naming"
@@ -40,6 +41,8 @@ const (
 	appComponentLabel = "app.kubernetes.io/component"
 	posixShell        = "/bin/sh"
 	capIPCLock        = corev1.Capability("IPC_LOCK")
+	sshPortName       = "ssh"
+	sshPortFallback   = "training-ssh"
 
 	// NodeContainerName is the container name rendered for training worker pods.
 	NodeContainerName = naming.ReservedContainerNode
@@ -119,7 +122,29 @@ const (
 	DefaultCheckpointGraceSeconds int64 = 120
 )
 
+type compiledToleration struct {
+	resName corev1.ResourceName
+	tol     corev1.Toleration
+}
+
+type compiledResourceEnv struct {
+	resName corev1.ResourceName
+	envs    []corev1.EnvVar
+}
+
+type compiledOptions struct {
+	defaultWorkerCPU        *resource.Quantity
+	defaultWorkerMemory     *resource.Quantity
+	defaultSharedMemorySize *resource.Quantity
+	tolerations             []compiledToleration
+	defaultEnvs             []compiledResourceEnv
+	gpuResourceNames        []string
+	gpuLabels               []string
+}
+
 // Options carries operator-wide defaults injected into rendered workloads.
+// Call Compile() once after constructing Options to pre-parse quantities and
+// pre-sort resource maps for zero-allocation hot-path rendering.
 type Options struct {
 	GPULabels                     []string
 	GPUResourceNames              []string
@@ -144,6 +169,112 @@ type Options struct {
 	DisallowRDMAIPCLock           bool
 	RelaxedWorkerSecurity         bool
 	PassthroughLabelPrefixes      []string
+
+	compiled *compiledOptions
+}
+
+// ParseTolerationTarget parses a "taintKey[:NoSchedule|PreferNoSchedule|NoExecute]" value.
+func ParseTolerationTarget(raw string) (string, corev1.TaintEffect, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", fmt.Errorf("empty taint target")
+	}
+	key, effStr, hasColon := strings.Cut(trimmed, ":")
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return "", "", fmt.Errorf("toleration target %q has empty taint key", raw)
+	}
+	if !hasColon {
+		return key, corev1.TaintEffectNoSchedule, nil
+	}
+	switch corev1.TaintEffect(strings.TrimSpace(effStr)) {
+	case corev1.TaintEffectNoSchedule:
+		return key, corev1.TaintEffectNoSchedule, nil
+	case corev1.TaintEffectPreferNoSchedule:
+		return key, corev1.TaintEffectPreferNoSchedule, nil
+	case corev1.TaintEffectNoExecute:
+		return key, corev1.TaintEffectNoExecute, nil
+	default:
+		return "", "", fmt.Errorf("toleration target %q: effect must be NoSchedule, PreferNoSchedule, or NoExecute", raw)
+	}
+}
+
+// Compile pre-parses static quantities and sorts resource maps once for hot-path reuse.
+func (o *Options) Compile() *Options {
+	if o == nil {
+		return nil
+	}
+	o.compiled = compileOptions(o)
+	return o
+}
+
+func (o Options) getCompiled() *compiledOptions {
+	if o.compiled != nil {
+		return o.compiled
+	}
+	return compileOptions(&o)
+}
+
+func compileOptions(o *Options) *compiledOptions {
+	c := &compiledOptions{
+		gpuResourceNames: o.EffectiveGPUResourceNames(),
+		gpuLabels:        o.EffectiveGPULabels(),
+	}
+	if s := strings.TrimSpace(o.DefaultWorkerCPU); s != "" {
+		if q, err := resource.ParseQuantity(s); err == nil && q.Sign() > 0 {
+			c.defaultWorkerCPU = &q
+		}
+	}
+	if s := strings.TrimSpace(o.DefaultWorkerMemory); s != "" {
+		if q, err := resource.ParseQuantity(s); err == nil && q.Sign() > 0 {
+			c.defaultWorkerMemory = &q
+		}
+	}
+	if s := strings.TrimSpace(o.DefaultSharedMemorySize); s != "" {
+		if q, err := resource.ParseQuantity(s); err == nil && q.Sign() > 0 {
+			c.defaultSharedMemorySize = &q
+		}
+	}
+	if len(o.TolerationByResource) > 0 {
+		c.tolerations = make([]compiledToleration, 0, len(o.TolerationByResource))
+		for _, resKey := range sortedKeys(o.TolerationByResource) {
+			taintKey, effect, err := ParseTolerationTarget(o.TolerationByResource[resKey])
+			if err != nil {
+				continue
+			}
+			c.tolerations = append(c.tolerations, compiledToleration{
+				resName: corev1.ResourceName(resKey),
+				tol: corev1.Toleration{
+					Key:      taintKey,
+					Operator: corev1.TolerationOpExists,
+					Effect:   effect,
+				},
+			})
+		}
+	}
+	if len(o.DefaultEnvByResource) > 0 {
+		c.defaultEnvs = make([]compiledResourceEnv, 0, len(o.DefaultEnvByResource))
+		for _, resKey := range sortedKeys(o.DefaultEnvByResource) {
+			envMap := o.DefaultEnvByResource[resKey]
+			if len(envMap) == 0 {
+				continue
+			}
+			envs := make([]corev1.EnvVar, 0, len(envMap))
+			for _, k := range sortedKeys(envMap) {
+				if naming.IsCoreReservedEnv(k) {
+					continue
+				}
+				envs = append(envs, corev1.EnvVar{Name: k, Value: envMap[k]})
+			}
+			if len(envs) > 0 {
+				c.defaultEnvs = append(c.defaultEnvs, compiledResourceEnv{
+					resName: corev1.ResourceName(resKey),
+					envs:    envs,
+				})
+			}
+		}
+	}
+	return c
 }
 
 // EffectiveGPUResourceNames returns configured accelerator resource names or the default ["nvidia.com/gpu"].
@@ -162,16 +293,10 @@ func (o Options) EffectiveGPULabels() []string {
 	return []string{GPULabel}
 }
 
-// IsAllowedKueueLabel reports whether label key k may be supplied by users.
-func IsAllowedKueueLabel(k string) bool { return validation.IsAllowedKueueLabel(k) }
-
-// IsAllowedKueueAnnotation reports whether annotation key k may be supplied by users.
-func IsAllowedKueueAnnotation(k string) bool { return validation.IsAllowedKueueAnnotation(k) }
-
 // IsAllowedPassthroughLabel reports whether label key k may be forwarded to child objects.
 func IsAllowedPassthroughLabel(k string, prefixes []string) bool {
 	if strings.HasPrefix(k, KueuePrefix) {
-		return IsAllowedKueueLabel(k)
+		return validation.IsAllowedKueueLabel(k)
 	}
 	if strings.HasPrefix(k, validation.TrainingPrefix) {
 		return false
@@ -309,30 +434,6 @@ func TotalWorkersForRound(task *trainingv1alpha1.TrainTask) int32 {
 func topologyGroupHash(topoKey string) string {
 	sum := sha256.Sum256([]byte(topoKey))
 	return hex.EncodeToString(sum[:4])
-}
-
-func mergeStringMaps(base, override map[string]string) map[string]string {
-	if len(base) == 0 && len(override) == 0 {
-		return nil
-	}
-	merged := make(map[string]string, len(base)+len(override))
-	maps.Copy(merged, base)
-	maps.Copy(merged, override)
-	return merged
-}
-
-func mergeResourceLists(base, override corev1.ResourceList) corev1.ResourceList {
-	if len(base) == 0 && len(override) == 0 {
-		return nil
-	}
-	merged := make(corev1.ResourceList, len(base)+len(override))
-	for k, v := range base {
-		merged[k] = v.DeepCopy()
-	}
-	for k, v := range override {
-		merged[k] = v.DeepCopy()
-	}
-	return merged
 }
 
 func mergeTolerations(base, existing []corev1.Toleration) []corev1.Toleration {

@@ -17,10 +17,13 @@ limitations under the License.
 package metrics
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
@@ -111,5 +114,60 @@ func TestStoreHeterogeneousMultiRoleActiveGPUsByNamespace(t *testing.T) {
 	}
 	if StartupGPUTypeLabel(failed) != "cpu" {
 		t.Fatalf("StartupGPUTypeLabel(cpu) = %q, want cpu", StartupGPUTypeLabel(failed))
+	}
+}
+
+func TestStoreHALeaderGateCardinalityCapAndCustomGPU(t *testing.T) {
+	st := NewStore("huawei.com/Ascend910")
+	tk := &trainingv1alpha1.TrainTask{
+		Name: "ascend-job", Namespace: testMetricsNS,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			RunID: 1,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      testRoleWorker,
+				Replicas:  2,
+				Resources: corev1.ResourceList{"huawei.com/Ascend910": resource.MustParse("8")},
+			}},
+		},
+		Status: trainingv1alpha1.TrainTaskStatus{
+			Phase: trainingv1alpha1.PhaseRunning,
+			RunID: 1,
+		},
+	}
+	st.Upsert(tk)
+	if got := StartupGPUTypeLabel(tk, "huawei.com/Ascend910"); got != "unknown" {
+		t.Fatalf("StartupGPUTypeLabel with custom GPU = %q, want unknown (not cpu)", got)
+	}
+
+	// Standby HA replica emits zero cluster-wide gauges.
+	st.SetLeader(false)
+	if got := gatherMetrics(t, st); len(got) != 0 {
+		t.Fatalf("non-leader Collect should emit 0 metrics, got %v", got)
+	}
+
+	// Elected leader resumes emitting exact gauges.
+	st.SetLeader(true)
+	got := gatherMetrics(t, st)
+	if got["training_active_gpus"] != 16 {
+		t.Fatalf("leader training_active_gpus = %v, want 16", got["training_active_gpus"])
+	}
+
+	// Transition Running -> Succeeded -> Running exercises activeTasks <-> terminalTasks cleanly.
+	tkTerm := tk.DeepCopy()
+	tkTerm.Status.Phase = trainingv1alpha1.PhaseSucceeded
+	st.Upsert(tkTerm)
+	st.Upsert(tkTerm) // no-op terminal fast path
+	got = gatherMetrics(t, st)
+	if got["training_active_gpus"] != 0 || got["training_tasks|phase=Succeeded"] != 1 {
+		t.Fatalf("after terminal transition: %v", got)
+	}
+
+	// Bounded label set caps distinct values at 64 and collapses overflow to "other".
+	bs := newBoundedLabelSet(4, "unknown", "other")
+	for i := range 10 {
+		v := bs.sanitize(fmt.Sprintf("gpu-model-%d", i))
+		if i >= 2 && v != otherLabel {
+			t.Fatalf("expected overflow label %d to collapse to %q, got %q", i, otherLabel, v)
+		}
 	}
 }

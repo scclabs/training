@@ -86,7 +86,7 @@ func TestEqualStatusCoversAllFields(t *testing.T) {
 			case reflect.TypeFor[[]trainingv1alpha1.RoleStatus]():
 				fv.Set(reflect.ValueOf([]trainingv1alpha1.RoleStatus{{Name: testRoleHead, Replicas: 1}}))
 			case reflect.TypeFor[[]metav1.Condition]():
-				fv.Set(reflect.ValueOf([]metav1.Condition{{Type: ConditionAdmitted, Status: metav1.ConditionTrue}}))
+				fv.Set(reflect.ValueOf([]metav1.Condition{{Type: trainingv1alpha1.ConditionAdmitted, Status: metav1.ConditionTrue}}))
 			default:
 				t.Fatalf("unhandled slice field %s (%s) in TrainTaskStatus", f.Name, fv.Type())
 			}
@@ -424,7 +424,7 @@ func TestWorkerSummaryAndRoleCountersUpdatedInSinglePass(t *testing.T) {
 	tk := task("summary-task", 2, 0)
 	tk.Status.Roles = []trainingv1alpha1.RoleStatus{{Name: testRoleWorker, Replicas: 2}}
 
-	pods := []corev1.Pod{
+	pods := []*corev1.Pod{
 		{
 			Labels: map[string]string{render.RoleLabel: testRoleWorker},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},

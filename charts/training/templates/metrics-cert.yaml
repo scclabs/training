@@ -1,0 +1,25 @@
+{{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.certManager.enabled }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "training.metricsCertName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "training.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "training.metricsCertName" . }}
+  duration: 8760h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - server auth
+  dnsNames:
+    - {{ include "training.metricsServiceName" . }}
+    - {{ include "training.metricsServiceName" . }}.{{ .Release.Namespace }}
+    - {{ include "training.metricsServiceName" . }}.{{ .Release.Namespace }}.svc
+    - {{ include "training.metricsServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local
+  issuerRef:
+    {{- toYaml .Values.metrics.certManager.issuerRef | nindent 4 }}
+{{- end }}

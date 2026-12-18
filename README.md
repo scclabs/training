@@ -1,19 +1,19 @@
 # Training
 
-基于原生 **JobSet** 的零外部平台耦合、可独立运行的云原生分布式训练任务编排内核（API Group：`training.scclabs.dev/v1alpha1`）。不绑定特定 AI 框架（PyTorch / Ray / MPI / RLHF），也不绑定任何外部平台 CRD——仅提供可组合的通用分布式机制，开箱即用；可选联动 Kueue（成组排队与 TAS）及 [`scclabs/nodehealth`](https://github.com/scclabs/nodehealth)（节点故障诊断上报）。
+基于原生 **JobSet** 的零外部平台耦合、可独立运行的云原生分布式训练任务编排内核（API Group：`training.scclabs.dev/v1alpha1`）。不绑定特定 AI 框架（PyTorch / Ray / MPI / RLHF），也不绑定任何外部平台 CRD——仅提供可组合的通用分布式机制，开箱即用；可选联动 Kueue（成组排队与 TAS），疑似节点故障统一通过标准 Kubernetes Warning Event（`SuspectedNodeFault`）对外暴露。
 
 ## 核心能力与 CRD
 
 | CRD | API Group | 作用域 | 说明 |
 | --- | --- | --- | --- |
-| `TrainTask` | `training.scclabs.dev/v1alpha1` | Namespace | 分布式训练任务：纯原生 `JobSet` 执行、统一 `spec.roles[]` 异构拓扑、K8s 原生 `ResourceList` 与 `command`/`args`/`script`、可组合通用机制（`dependsOn`/`readyCheck`/`hostfile`/`ssh`/`restartPolicy: Pod`/`successPolicy`/`fastFailExitCodes`）、Kueue 成组排队与 TAS、三本独立容错预算、节点灰故障隔离与失败保留现场 |
+| `TrainTask` | `training.scclabs.dev/v1alpha1` | Namespace | 分布式训练任务：纯原生 `JobSet` 执行、统一 `spec.roles[]` 异构拓扑、K8s 原生 `ResourceList` 与 `command`/`args`/`script`、可组合通用机制（`dependsOn`/`readyCheck`/`hostfile`/`ssh`/`restartPolicy: Pod`/`successPolicy`/`fastFailExitCodes`）、Kueue 成组排队与 TAS、三预算容错隔离、灰故障隔离与失败保留现场 |
 
 关键特性：
-- **统一角色拓扑与框架无关可组合机制**：全部单角色/多角色作业统一通过 `spec.roles[]`（1–8 个角色）声明；资源直接使用 K8s 原生 `ResourceList`（支持 `nvidia.com/gpu`、`amd.com/gpu`、`huawei.com/Ascend910`、自定义 RDMA 资源名等），`command`/`args` 保持原生 exec argv、`script` 运行 POSIX shell 脚本。按需组合 `successPolicy`（`All|Any` + `targetRoles`）、`dependsOn`（`Ready|Complete`）、`readyCheck`（独立 `startupProbe`）、`rendezvousScope`（`Task|Role|None`）、`restartPolicy: Round|Pod`（分层爆炸半径）、零 ConfigMap `hostfile` 与零 Secret RBAC `ssh`（`training-bootstrap` + 非特权 `training-sshd` 原生 Sidecar）。
-- **零外部平台耦合，兼容任意 Mutating Webhook**：核心不包含任何外部平台 CRD（无 `InstanceType` / `ModelCache` 依赖）；需要对接外部机型展开或模型卷注入平台时，仅需在 `spec.podLabels` / `roles[].podLabels` 写入选择器标签，控制器自动从落盘的 `JobSet` 回读最终有效资源与 GPU 型号到 `status.roles[]` 与 `status.resolvedTotalGPUs`。
-- **成组排队、拓扑感知与三本独立容错预算**：可选对接 Kueue（通过 `kueue.x-k8s.io/queue-name` / `priority-class` 标签与 `spec.topology` TAS 注解，无 Kueue 自动降级为独立 `PodAffinity`），支持 `spec.schedulerName`（Volcano/YuniKorn 等）与 `spec.priorityClassName`；提供 `maxRestarts` / `maxPreemptions` / `maxNodeFailures` 三类独立预算、`fastFailExitCodes` 快速失败、可配置 `extraNodeFaultPatterns` 灰故障识别与标准 K8s Warning Event（`SuspectedNodeFault`）+ 可选 `NodeReport` 脱敏上报。
+- **统一角色拓扑与框架无关可组合机制**：全部单角色/多角色作业统一通过 `spec.roles[]`（1–8 个角色）声明；资源直接使用 K8s 原生 `ResourceList`（支持 `nvidia.com/gpu`、`nvidia.com/mig-*`、`amd.com/gpu`、`huawei.com/Ascend910`、自定义 RDMA 资源名等），`command`/`args` 保持原生 exec argv、`script` 运行 POSIX shell 脚本。按需组合 `successPolicy`（`All|Any` + `targetRoles`）、`dependsOn`（`Ready|Complete`）、`readyCheck`（独立 `startupProbe`）、`rendezvousScope`（`Task|Role|None`）、`restartPolicy: Round|Pod`（分层爆炸半径）、零 ConfigMap `hostfile` 与零 Secret RBAC `ssh`（`training-bootstrap` + 最小权限 `training-sshd` 原生 Sidecar）。
+- **零外部平台耦合，兼容任意 Mutating Webhook**：核心不包含任何外部平台 CRD（无 `InstanceType` / `ModelCache` / `NodeReport` 依赖）；需要对接外部机型展开或模型卷注入平台时，仅需在 `spec.podLabels` / `roles[].podLabels` 写入选择器标签，控制器自动从落盘的 `JobSet` 回读最终有效资源与 GPU 型号到 `status.roles[]` 与 `status.resolvedTotalGPUs`。
+- **成组排队、拓扑感知与三本独立容错预算**：可选对接 Kueue（通过 `kueue.x-k8s.io/queue-name` / `priority-class` 标签与 `spec.topology` TAS 注解，无 Kueue 自动降级为独立 `PodAffinity`），支持 `spec.schedulerName`（Volcano/YuniKorn 等）与 `spec.priorityClassName`；提供 `maxRestarts` / `maxPreemptions` / `maxNodeFailures` 三类独立预算、`fastFailExitCodes` 快速失败、可配置 `extraNodeFaultPatterns` 灰故障自动隔离（归入 `NodeFailure` 预算，不被 `fastFailExitCodes` 误杀）与标准 K8s Warning Event（`SuspectedNodeFault`，携带 `Related: Node`）。
 - **失败保留现场、受控端口暴露与原生 Sidecar**：支持 `spec.debug.retainOnFailureSeconds` 进入 `DebugHolding`（独立 `readinessProbe`，与 `readyCheck` 的 `startupProbe` 正交）及边沿触发 `spec.debug.releaseToken` 提前释放；支持 `roles[].ports[]` / `sidecars[].ports[]` 自动创建 `Leader`/`All` ClusterIP Service 并回填 `status.endpoints[]`，任务终态自动回收。
-- **独立开箱安装与极简最小权限**：默认 Helm `values.yaml` 零前置依赖（仅需 JobSet，无需 cert-manager / Prometheus / Kueue），生产环境叠加 `values-production.yaml` 启用高可用、Fail-closed Webhook 与 TLS Metrics；控制器始终无 `secrets`、`configmaps`、`pods/log`、`networking.k8s.io` 权限。
+- **独立开箱安装、策略护栏与极简最小权限**：默认 Helm `values.yaml` 零前置依赖（仅需 JobSet，无需 cert-manager / Prometheus / Kueue），生产环境叠加 `values-production.yaml` 启用高可用、Fail-closed Webhook 与 cert-manager TLS Metrics；内置 `requireNonRoot`、`deniedPriorityClasses`、`allowedRuntimeClasses`、`allowedSchedulers` 安全护栏；控制器始终无 `secrets`、`configmaps`、`pods/log`、`networking.k8s.io` 权限。
 
 ## 快速开始
 
@@ -24,7 +24,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
   --namespace training-system --create-namespace
 ```
 
-生产环境（启用 2 副本高可用、cert-manager TLS Webhook、受保护 Metrics、PDB）：
+生产环境（启用 2 副本高可用、cert-manager TLS Webhook、cert-manager HTTPS Metrics、PDB）：
 
 ```bash
 helm upgrade --install training oci://ghcr.io/scclabs/charts/training \

@@ -171,7 +171,7 @@ func TestEqualStatusSemanticAndConditionChurn(t *testing.T) {
 		Phase:             trainingv1alpha1.PhaseRunning,
 		ResolvedTotalGPUs: 8,
 		Conditions: []metav1.Condition{{
-			Type:               ConditionWorkersReady,
+			Type:               trainingv1alpha1.ConditionWorkersReady,
 			Status:             metav1.ConditionTrue,
 			Reason:             "AllRunning",
 			Message:            "ok",
@@ -426,8 +426,8 @@ func TestAdmittedConditionPolarityAndMultiRoleStatusRoles(t *testing.T) {
 	got := getTask(t, c, tk.Name)
 
 	// Queued -> Admitted=False (NotAdmitted), and no legacy "Queued" condition.
-	if cond := meta.FindStatusCondition(got.Status.Conditions, ConditionAdmitted); cond == nil ||
-		cond.Status != metav1.ConditionFalse || cond.Reason != ConditionReasonNotAdmitted {
+	if cond := meta.FindStatusCondition(got.Status.Conditions, trainingv1alpha1.ConditionAdmitted); cond == nil ||
+		cond.Status != metav1.ConditionFalse || cond.Reason != trainingv1alpha1.ConditionReasonNotAdmitted {
 		t.Fatalf("Admitted condition while queued = %+v, want False/NotAdmitted", cond)
 	}
 	if legacy := meta.FindStatusCondition(got.Status.Conditions, "Queued"); legacy != nil {

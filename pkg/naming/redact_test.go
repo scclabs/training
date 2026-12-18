@@ -67,6 +67,51 @@ func TestRedactSecrets(t *testing.T) {
 	}
 }
 
+func TestRedactSecretsJSONNewPrefixesAndSignalPreservation(t *testing.T) {
+	in := `{"api_key": "sk-json-secret-value", "token": "tok_json_999"} ` +
+		`gh=github_pat_11ABCDEFGH0123456789abcdef ` +
+		`ngc=nvapi-AbCdEf0123456789_xyz123456 ` +
+		`py=pypi-AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTA ` +
+		`Process terminated with sig=11`
+	out := RedactSecrets(in)
+	for _, leaked := range []string{
+		"sk-json-secret-value",
+		"tok_json_999",
+		"github_pat_11ABCDEFGH0123456789abcdef",
+		"nvapi-AbCdEf0123456789_xyz123456",
+		"pypi-AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTA",
+	} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("RedactSecrets leaked %q in %q", leaked, out)
+		}
+	}
+	if !strings.Contains(out, "Process terminated with sig=11") {
+		t.Fatalf("RedactSecrets falsely redacted process exit signal in %q", out)
+	}
+}
+
+func TestUTF8TruncationAndSafeFilename(t *testing.T) {
+	zh := strings.Repeat("显存溢出测试", 40)
+	head := TruncateHeadUTF8(zh, 64)
+	if len(head) > 64 || !strings.HasSuffix(head, "...") {
+		t.Fatalf("TruncateHeadUTF8 invalid: len=%d val=%q", len(head), head)
+	}
+	tail := TruncateTailUTF8(zh, 64)
+	if len(tail) > 67 || !strings.HasPrefix(tail, "...") {
+		t.Fatalf("TruncateTailUTF8 invalid: len=%d val=%q", len(tail), tail)
+	}
+	for _, valid := range []string{"id_ed25519", "authorized_keys", "ssh_host_ecdsa_key.pub"} {
+		if err := ValidateSafeFilename(valid); err != nil {
+			t.Fatalf("ValidateSafeFilename(%q) unexpected error: %v", valid, err)
+		}
+	}
+	for _, bad := range []string{"", ".", "..", "../id_rsa", "dir/key", "a b", "key;rm"} {
+		if err := ValidateSafeFilename(bad); err == nil {
+			t.Fatalf("ValidateSafeFilename(%q) succeeded, want error", bad)
+		}
+	}
+}
+
 func FuzzValidateMountPath(f *testing.F) {
 	f.Add("/data")
 	f.Add("/")

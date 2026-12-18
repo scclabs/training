@@ -97,7 +97,7 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		}
 	}
 
-	// Gate 4: Helm rbac.yaml least-privilege, zero workspace/modelhub coupling, and conditional nodehealth guard.
+	// Gate 4: Helm rbac.yaml least-privilege and zero external CRD coupling (including nodehealth).
 	rbacBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "rbac.yaml"))
 	if err != nil {
 		t.Fatalf("read helm rbac.yaml: %v", err)
@@ -112,16 +112,11 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		"trainer.kubeflow.org",
 		"workspace.scclabs.dev",
 		"modelhub.scclabs.dev",
+		"nodehealth.scclabs.dev",
+		"nodereports",
 	} {
 		if strings.Contains(rbacText, forbidden) {
 			t.Errorf("Gate 4: charts/training/templates/rbac.yaml contains forbidden rule %q", strings.TrimSpace(forbidden))
-		}
-	}
-	for _, condGuard := range []string{
-		"enableNodeReporting",
-	} {
-		if !strings.Contains(rbacText, condGuard) {
-			t.Errorf("Gate 4: charts/training/templates/rbac.yaml missing conditional guard %q", condGuard)
 		}
 	}
 	metricsAuthBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "metrics-auth-rbac.yaml"))

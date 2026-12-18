@@ -27,22 +27,21 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/adapters/nodehealth"
 	"github.com/scclabs/training/internal/render"
 )
 
 // TestE2E_GreyFaults_And_NodeHealthTransitions verifies:
 //   - Grey-fault auto-isolation (Xid/NCCL + custom extraNodeFaultPatterns) excludes the bad node
-//     and files redacted NodeReport, while false-positive guard ignores ordinary Python errors
-//     mentioning nccl_utils.py
+//     and emits redacted SuspectedNodeFault Events, while false-positive guard ignores ordinary
+//     Python errors mentioning nccl_utils.py
 //   - Real Node watch transitions for custom --unhealthy-node-conditions and --unhealthy-node-taints
 //     using the Pod spec.nodeName index (PodNodeNameIndexField).
 func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
@@ -51,7 +50,6 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 		watchNamespaces:         []string{ns},
 		enableWebhook:           true,
 		webhookNamespace:        ns,
-		enableNodeReporting:     true,
 		unhealthyNodeConditions: []string{"GPUXidError=True"},
 		unhealthyNodeTaints:     []string{"scclabs.dev/gpu-broken=true"},
 		extraNodeFaultPatterns:  []string{"HBM_ECC_FATAL"},
@@ -71,9 +69,8 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 	if err := e2eClient.Create(testCtx(t), greyTask); err != nil {
 		t.Fatalf("create greyTask: %v", err)
 	}
-	cleanupNodeReportsForTask(t, greyTask.Name)
 
-	// Round 1: real Xid 79 hardware fault -> excludes xidNode & files redacted NodeReport.
+	// Round 1: real Xid 79 hardware fault -> excludes xidNode, charges NodeFailureCount, & emits redacted SuspectedNodeFault Event.
 	gR1 := roundName(greyTask, 1, 1)
 	gJS1 := waitJobSet(t, ns, gR1)
 	upsertWorkerPod(t, podSpecInput{
@@ -96,7 +93,7 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 			}},
 		},
 	})
-	assertRedactedNodeReport(t, greyTask.Name, xidNode, "secret-xid-tok")
+	assertRedactedSuspectedNodeEvent(t, ns, greyTask.Name, xidNode, "secret-xid-tok")
 
 	// Round 2: ordinary Python KeyError mentioning "nccl_utils.py" on healthy e2eNode1 -> MUST NOT exclude e2eNode1.
 	gR2 := roundName(greyTask, 1, 2)
@@ -136,8 +133,9 @@ func TestE2E_GreyFaults_And_NodeHealthTransitions(t *testing.T) {
 	if !slices.Contains(gDone.Status.ExcludedNodes, xidNode) || slices.Contains(gDone.Status.ExcludedNodes, e2eNode1) {
 		t.Fatalf("expected only xidNode excluded (not e2eNode1), got %v", gDone.Status.ExcludedNodes)
 	}
-	if gDone.Status.RestartCount != 2 {
-		t.Fatalf("expected restartCount=2 across two ExitCode rounds, got %d", gDone.Status.RestartCount)
+	if gDone.Status.NodeFailureCount != 1 || gDone.Status.RestartCount != 1 {
+		t.Fatalf("expected nodeFailureCount=1 (Xid) and restartCount=1 (Python KeyError), got nf=%d restarts=%d",
+			gDone.Status.NodeFailureCount, gDone.Status.RestartCount)
 	}
 
 	// --- B. Node health Watch transitions: custom NodeCondition + custom Taint ---
@@ -714,24 +712,25 @@ func assertNodeExcludedInAffinity(t *testing.T, js *jobsetv1alpha2.JobSet, nodeN
 	t.Fatalf("JobSet %s NodeAffinity did not exclude %s: %+v", js.Name, nodeName, aff.NodeAffinity)
 }
 
-func assertRedactedNodeReport(t *testing.T, taskName, wantNode, forbiddenSubstr string) {
+func assertRedactedSuspectedNodeEvent(t *testing.T, ns, taskName, wantNode, forbiddenSubstr string) {
 	t.Helper()
-	var reports unstructured.UnstructuredList
-	reports.SetGroupVersionKind(nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"))
-	waitFor(t, fmt.Sprintf("redacted NodeReport for %s on %s", taskName, wantNode), func() (bool, error) {
-		if err := e2eClient.List(testCtx(t), &reports, client.MatchingLabels{render.TaskLabel: taskName}); err != nil {
+	var evList eventsv1.EventList
+	waitFor(t, fmt.Sprintf("redacted SuspectedNodeFault event for %s/%s on %s", ns, taskName, wantNode), func() (bool, error) {
+		if err := e2eClient.List(testCtx(t), &evList, client.InNamespace(ns)); err != nil {
 			return false, err
 		}
-		for i := range reports.Items {
-			node, _, _ := unstructured.NestedString(reports.Items[i].Object, "spec", "nodeName")
-			if node == wantNode {
-				ev, _, _ := unstructured.NestedString(reports.Items[i].Object, "spec", "evidence")
-				if forbiddenSubstr != "" && strings.Contains(ev, forbiddenSubstr) {
-					return false, fmt.Errorf("secret %q leaked into NodeReport evidence: %s", forbiddenSubstr, ev)
+		for i := range evList.Items {
+			ev := &evList.Items[i]
+			if ev.Reason != "SuspectedNodeFault" || ev.Regarding.Name != taskName {
+				continue
+			}
+			if ev.Related != nil && ev.Related.Name == wantNode {
+				if forbiddenSubstr != "" && strings.Contains(ev.Note, forbiddenSubstr) {
+					return false, fmt.Errorf("secret %q leaked into SuspectedNodeFault event: %s", forbiddenSubstr, ev.Note)
 				}
 				return true, nil
 			}
 		}
-		return false, fmt.Errorf("no NodeReport yet for %s on %s", taskName, wantNode)
+		return false, fmt.Errorf("no SuspectedNodeFault event yet for %s/%s on %s", ns, taskName, wantNode)
 	})
 }

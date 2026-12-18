@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"maps"
+	"strconv"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -28,33 +29,51 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 const (
-	// PodNodeNameIndexField indexes managed Pods by spec.nodeName for O(1) node-failure fan-out.
+	// PodNodeNameIndexField indexes non-terminal managed Pods by spec.nodeName for O(1) node-failure fan-out.
 	PodNodeNameIndexField = "spec.nodeName"
 
-	// PodTaskRoundIndexField indexes Pods by "<task>/<round>".
+	// PodTaskRoundIndexField indexes Pods by "<namespace>/<task>/<round>".
 	PodTaskRoundIndexField = "metadata.labels.task-round"
 
-	// TaskLabelIndexField indexes JobSets and Services by task label.
+	// TaskLabelIndexField indexes JobSets and Services by "<namespace>/<task>".
 	TaskLabelIndexField = "metadata.labels.task"
 
-	// JobSetNameIndexField indexes batch Jobs by jobset-name label.
+	// JobSetNameIndexField indexes batch Jobs by "<namespace>/<jobset-name>".
 	JobSetNameIndexField = "metadata.labels.jobset-name"
 )
 
-// ExtractPodNodeName returns the scheduled node name of a managed Pod.
+// PodTaskRoundIndexKey builds the namespace-isolated field index key for Pods of a round.
+func PodTaskRoundIndexKey(namespace, taskName string, round int32) string {
+	return namespace + "/" + taskName + "/" + strconv.Itoa(int(round))
+}
+
+// TaskLabelIndexKey builds the namespace-isolated field index key for objects belonging to a task.
+func TaskLabelIndexKey(namespace, taskName string) string {
+	return namespace + "/" + taskName
+}
+
+// JobSetNameIndexKey builds the namespace-isolated field index key for child Jobs of a JobSet.
+func JobSetNameIndexKey(namespace, jobSetName string) string {
+	return namespace + "/" + jobSetName
+}
+
+// ExtractPodNodeName returns the scheduled node name of an active (non-terminal) managed Pod.
 func ExtractPodNodeName(rawObj client.Object) []string {
 	pod, ok := rawObj.(*corev1.Pod)
 	if !ok || pod.Spec.NodeName == "" {
 		return nil
 	}
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return nil
+	}
 	return []string{pod.Spec.NodeName}
 }
 
-// ExtractPodTaskRound indexes a Pod by "<task>/<round>".
+// ExtractPodTaskRound indexes a Pod by "<namespace>/<task>/<round>".
 func ExtractPodTaskRound(rawObj client.Object) []string {
 	labels := rawObj.GetLabels()
 	taskName := labels[taskLabel]
@@ -62,21 +81,21 @@ func ExtractPodTaskRound(rawObj client.Object) []string {
 	if taskName == "" || roundStr == "" {
 		return nil
 	}
-	return []string{taskName + "/" + roundStr}
+	return []string{rawObj.GetNamespace() + "/" + taskName + "/" + roundStr}
 }
 
-// ExtractTaskLabel indexes an object by its training.scclabs.dev/task label.
+// ExtractTaskLabel indexes an object by "<namespace>/<task>".
 func ExtractTaskLabel(rawObj client.Object) []string {
 	if taskName := rawObj.GetLabels()[taskLabel]; taskName != "" {
-		return []string{taskName}
+		return []string{rawObj.GetNamespace() + "/" + taskName}
 	}
 	return nil
 }
 
-// ExtractJobSetName indexes a batch Job by its jobset.sigs.k8s.io/jobset-name label.
+// ExtractJobSetName indexes a batch Job by "<namespace>/<jobset-name>".
 func ExtractJobSetName(rawObj client.Object) []string {
-	if name := rawObj.GetLabels()["jobset.sigs.k8s.io/jobset-name"]; name != "" {
-		return []string{name}
+	if name := rawObj.GetLabels()[jobsetv1alpha2.JobSetNameKey]; name != "" {
+		return []string{rawObj.GetNamespace() + "/" + name}
 	}
 	return nil
 }
@@ -129,12 +148,12 @@ func trainTaskEventPredicate() predicate.Predicate {
 
 func kueueAnnotationsChanged(oldAnn, newAnn map[string]string) bool {
 	for k, v := range oldAnn {
-		if render.IsAllowedKueueAnnotation(k) && newAnn[k] != v {
+		if validation.IsAllowedKueueAnnotation(k) && newAnn[k] != v {
 			return true
 		}
 	}
 	for k, v := range newAnn {
-		if render.IsAllowedKueueAnnotation(k) && oldAnn[k] != v {
+		if validation.IsAllowedKueueAnnotation(k) && oldAnn[k] != v {
 			return true
 		}
 	}
@@ -161,10 +180,26 @@ func jobSetEventPredicate() predicate.Predicate {
 			if !equalConditions(oldJS.Status.Conditions, newJS.Status.Conditions) {
 				return true
 			}
-			return len(oldJS.Status.ReplicatedJobsStatus) != len(newJS.Status.ReplicatedJobsStatus)
+			return !equalReplicatedJobsStatus(oldJS.Status.ReplicatedJobsStatus, newJS.Status.ReplicatedJobsStatus)
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}
+}
+
+func equalReplicatedJobsStatus(a, b []jobsetv1alpha2.ReplicatedJobStatus) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			a[i].Ready != b[i].Ready ||
+			a[i].Succeeded != b[i].Succeeded ||
+			a[i].Failed != b[i].Failed ||
+			a[i].Active != b[i].Active {
+			return false
+		}
+	}
+	return true
 }
 
 func equalConditions(a, b []metav1.Condition) bool {

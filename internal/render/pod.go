@@ -17,6 +17,7 @@ limitations under the License.
 package render
 
 import (
+	"maps"
 	"strconv"
 	"strings"
 
@@ -50,23 +51,18 @@ func jobCompletionIndexEnvSource() *corev1.EnvVarSource {
 func resolveMainContainerResources(
 	rr resolvedRole,
 	opts Options,
+	compiled *compiledOptions,
 ) (corev1.ResourceRequirements, corev1.ResourceList, *resource.Quantity, bool) {
 	final := make(corev1.ResourceList, len(rr.resources)+3)
-	for k, v := range rr.resources {
-		final[k] = v.DeepCopy()
-	}
+	maps.Copy(final, rr.resources)
 
 	// Fill operator default CPU/memory when configured (empty strings disable defaults so
-	// external mutating webhooks such as Workspace can inject resources cleanly).
-	if _, hasCPU := final[corev1.ResourceCPU]; !hasCPU && strings.TrimSpace(opts.DefaultWorkerCPU) != "" {
-		if q, err := resource.ParseQuantity(strings.TrimSpace(opts.DefaultWorkerCPU)); err == nil && q.Sign() > 0 {
-			final[corev1.ResourceCPU] = q
-		}
+	// external mutating webhooks can inject resources cleanly).
+	if _, hasCPU := final[corev1.ResourceCPU]; !hasCPU && compiled.defaultWorkerCPU != nil {
+		final[corev1.ResourceCPU] = *compiled.defaultWorkerCPU
 	}
-	if _, hasMem := final[corev1.ResourceMemory]; !hasMem && strings.TrimSpace(opts.DefaultWorkerMemory) != "" {
-		if q, err := resource.ParseQuantity(strings.TrimSpace(opts.DefaultWorkerMemory)); err == nil && q.Sign() > 0 {
-			final[corev1.ResourceMemory] = q
-		}
+	if _, hasMem := final[corev1.ResourceMemory]; !hasMem && compiled.defaultWorkerMemory != nil {
+		final[corev1.ResourceMemory] = *compiled.defaultWorkerMemory
 	}
 
 	hasExplicitRDMARes := false
@@ -87,7 +83,7 @@ func resolveMainContainerResources(
 
 	var memPtr *resource.Quantity
 	if mem, ok := final[corev1.ResourceMemory]; ok && mem.Sign() > 0 {
-		m := mem.DeepCopy()
+		m := mem
 		memPtr = &m
 	}
 
@@ -96,7 +92,7 @@ func resolveMainContainerResources(
 	}
 	return corev1.ResourceRequirements{
 		Requests: final,
-		Limits:   final.DeepCopy(),
+		Limits:   maps.Clone(final),
 	}, final, memPtr, rdmaOn
 }
 
@@ -108,25 +104,27 @@ func rolePodSpec(
 	allRoles []resolvedRole,
 	totalWorkers int32,
 	opts Options,
+	compiled *compiledOptions,
 ) corev1.PodSpec {
 	spec := &task.Spec
-	resReqs, finalRes, memPtr, rdmaOn := resolveMainContainerResources(rr, opts)
+	resReqs, finalRes, memPtr, rdmaOn := resolveMainContainerResources(rr, opts, compiled)
 
 	volumes := make([]corev1.Volume, 1, 1+len(spec.Volumes)+2)
-	volumes[0] = sharedMemoryVolume(memPtr, opts.SharedMemoryRatio, opts.DefaultSharedMemorySize)
+	volumes[0] = sharedMemoryVolume(memPtr, opts.SharedMemoryRatio, compiled.defaultSharedMemorySize)
 	mounts := make([]corev1.VolumeMount, 1, 1+len(spec.Volumes)+2)
 	mounts[0] = corev1.VolumeMount{
 		Name:      SharedMemoryVolumeName,
 		MountPath: naming.PlatformShmPath,
 	}
 	volumes, mounts = appendRoleVolumes(volumes, mounts, spec.Volumes, rr.name)
-	volumes, mounts = appendDiscoveryVolumes(spec, rr.name, volumes, mounts)
+	var discoveryMounts []corev1.VolumeMount
+	volumes, mounts, discoveryMounts = appendDiscoveryVolumes(spec, rr.name, volumes, mounts)
 
-	baseEnv := rolePlatformEnv(task, r, roundName, rr, allRoles, totalWorkers, finalRes, opts)
+	baseEnv := rolePlatformEnv(task, r, roundName, rr, allRoles, totalWorkers, finalRes, opts, compiled)
 	allowRendezvous := rr.rendezvousScope == trainingv1alpha1.RendezvousScopeNone
 	env := mergeEnv(baseEnv, rr.env, allowRendezvous)
 
-	debugHoldActive := spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 && !spec.Debug.Release &&
+	debugHoldActive := spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 &&
 		rr.restartPolicy != trainingv1alpha1.RoleRestartPolicyPod
 	needsDynamicNproc := rr.rendezvousScope != trainingv1alpha1.RendezvousScopeNone && len(finalRes) == 0
 	inContainerSSHD := usesInContainerSSHD(spec, rr, opts)
@@ -150,15 +148,22 @@ func rolePodSpec(
 	if inContainerSSHD {
 		sshPort := effectiveSSHPort(spec.SSH)
 		hasPort := false
+		sshNameTaken := false
 		for _, p := range ports {
 			if p.ContainerPort == sshPort {
 				hasPort = true
-				break
+			}
+			if p.Name == sshPortName {
+				sshNameTaken = true
 			}
 		}
 		if !hasPort {
+			portName := sshPortName
+			if sshNameTaken {
+				portName = sshPortFallback
+			}
 			ports = append(ports, corev1.ContainerPort{
-				Name:          "ssh",
+				Name:          portName,
 				ContainerPort: sshPort,
 				Protocol:      corev1.ProtocolTCP,
 			})
@@ -199,7 +204,7 @@ func rolePodSpec(
 	}
 
 	initContainers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Sidecars)+2)
-	if boot := renderBootstrapInitContainer(task, roundName, rr, allRoles, mounts, opts); boot != nil {
+	if boot := renderBootstrapInitContainer(task, roundName, rr, allRoles, discoveryMounts, opts); boot != nil {
 		initContainers = append(initContainers, *boot)
 	}
 	initContainers = append(initContainers, renderInitContainers(spec, rr.name, rr.isLeader, rr.workingDir, mounts, baseEnv, opts)...)
@@ -232,7 +237,7 @@ func rolePodSpec(
 		Volumes:                       volumes,
 		Affinity:                      affinity(task, r, rr, totalWorkers, QueueName(task, opts) != "", useHostNetwork),
 		NodeSelector:                  roleNodeSelector(rr.nodeSelector),
-		Tolerations:                   roleTolerations(finalRes, rr.tolerations, opts),
+		Tolerations:                   roleTolerations(finalRes, rr.tolerations, compiled),
 	}
 	schedName := spec.SchedulerName
 	if schedName == "" {
@@ -353,18 +358,16 @@ func buildStartupProbe(rc *trainingv1alpha1.ReadyCheckSpec) *corev1.Probe {
 
 func buildAuxResources(user corev1.ResourceList, defCPU, defMem resource.Quantity) corev1.ResourceRequirements {
 	res := make(corev1.ResourceList, max(len(user), 2))
-	for k, v := range user {
-		res[k] = v.DeepCopy()
-	}
+	maps.Copy(res, user)
 	if _, ok := res[corev1.ResourceCPU]; !ok {
-		res[corev1.ResourceCPU] = defCPU.DeepCopy()
+		res[corev1.ResourceCPU] = defCPU
 	}
 	if _, ok := res[corev1.ResourceMemory]; !ok {
-		res[corev1.ResourceMemory] = defMem.DeepCopy()
+		res[corev1.ResourceMemory] = defMem
 	}
 	return corev1.ResourceRequirements{
 		Requests: res,
-		Limits:   res.DeepCopy(),
+		Limits:   maps.Clone(res),
 	}
 }
 
@@ -484,6 +487,7 @@ func rolePlatformEnv(
 	totalWorkers int32,
 	finalRes corev1.ResourceList,
 	opts Options,
+	compiled *compiledOptions,
 ) []corev1.EnvVar {
 	leaderRole := EffectiveLeaderRole(task)
 	leaderAddr := RoleHostAddr(roundName, leaderRole, 0)
@@ -528,18 +532,11 @@ func rolePlatformEnv(
 		}
 	}
 
-	if len(finalRes) > 0 && len(opts.DefaultEnvByResource) > 0 {
-		for _, resKey := range sortedKeys(opts.DefaultEnvByResource) {
-			qty, ok := finalRes[corev1.ResourceName(resKey)]
-			if !ok || qty.Sign() <= 0 {
-				continue
-			}
-			envMap := opts.DefaultEnvByResource[resKey]
-			for _, k := range sortedKeys(envMap) {
-				if naming.IsCoreReservedEnv(k) {
-					continue
-				}
-				env = append(env, corev1.EnvVar{Name: k, Value: envMap[k]})
+	if len(finalRes) > 0 && len(compiled.defaultEnvs) > 0 {
+		for i := range compiled.defaultEnvs {
+			entry := &compiled.defaultEnvs[i]
+			if qty, ok := finalRes[entry.resName]; ok && qty.Sign() > 0 {
+				env = append(env, entry.envs...)
 			}
 		}
 	}
@@ -581,6 +578,26 @@ func mergeEnv(base, user []corev1.EnvVar, allowRendezvous bool) []corev1.EnvVar 
 	out := make([]corev1.EnvVar, len(base), len(base)+len(user))
 	copy(out, base)
 	if len(user) == 0 {
+		return out
+	}
+	// Fast path for small user slices avoids allocating an index map.
+	if len(user) <= 8 && len(base) <= 32 {
+		for _, e := range user {
+			if naming.IsCoreReservedEnv(e.Name) || (!allowRendezvous && naming.IsRendezvousReservedEnv(e.Name)) {
+				continue
+			}
+			replaced := false
+			for i := range out {
+				if out[i].Name == e.Name {
+					out[i] = e
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				out = append(out, e)
+			}
+		}
 		return out
 	}
 	indexByName := make(map[string]int, len(out))

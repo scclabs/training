@@ -361,3 +361,73 @@ func TestValidateDependsOnDAGReadyCheckRendezvousAndHostfileSSH(t *testing.T) {
 		t.Fatal("Memory emptyDir without sizeLimit must be rejected")
 	}
 }
+
+func TestHardeningValidationRegressions(t *testing.T) {
+	// E2: Cross-role exposed Service suffix collision ("worker" All vs "worker-all" Leader).
+	svcCollide := baseTask()
+	svcCollide.Spec.Roles = []trainingv1alpha1.RoleSpec{
+		{
+			Name: testRoleWorker, Replicas: 1,
+			Ports: []trainingv1alpha1.ContainerPortSpec{{
+				Name: "http", ContainerPort: 8080, Expose: true, ExposeTarget: trainingv1alpha1.PortExposeTargetAll,
+			}},
+		},
+		{
+			Name: "worker-all", Replicas: 1,
+			Ports: []trainingv1alpha1.ContainerPortSpec{{
+				Name: "api", ContainerPort: 8081, Expose: true, ExposeTarget: trainingv1alpha1.PortExposeTargetLeader,
+			}},
+		},
+	}
+	if errs := ValidateTrainTaskCreate(svcCollide, Options{}); len(errs) == 0 {
+		t.Fatal("expected cross-role exposed Service suffix collision to be rejected")
+	}
+
+	// E2: Port name > 15 chars rejected.
+	longPort := baseTask()
+	longPort.Spec.Roles[0].Ports = []trainingv1alpha1.ContainerPortSpec{{
+		Name: "port-name-too-long-16", ContainerPort: 8080,
+	}}
+	if errs := ValidateTrainTaskCreate(longPort, Options{}); len(errs) == 0 {
+		t.Fatal("expected port name > 15 chars to be rejected")
+	}
+
+	// E5: Role-aware checkpointCoveredByWritablePVC warns when PVC only mounts on non-leader role.
+	rolePVC := baseTask()
+	rolePVC.Spec.Roles = []trainingv1alpha1.RoleSpec{
+		{Name: "head", Replicas: 1},
+		{Name: testRoleWorker, Replicas: 1},
+	}
+	rolePVC.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: "/ckpt/run1"}
+	rolePVC.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+		Name: "ckpt", MountPath: "/ckpt", Roles: []string{testRoleWorker},
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ckpt-pvc"},
+	}}
+	if warns := CollectWarnings(rolePVC); len(warns) == 0 {
+		t.Fatal("expected warning when checkpoint PVC is not mounted on all roles / leader role")
+	}
+
+	// MIG accelerator resource recognition.
+	if !IsAcceleratorResourceName("nvidia.com/mig-1g.5gb", nil) {
+		t.Fatal("expected nvidia.com/mig-1g.5gb to be recognized as an accelerator resource")
+	}
+
+	// SSH filename traversal rejected.
+	badSSH := baseTask()
+	badSSH.Spec.SSH = &trainingv1alpha1.SSHSpec{
+		SecretName:     "ssh-sec",
+		PrivateKeyFile: "../id_rsa",
+		ServerRoles:    []string{testRoleWorker},
+	}
+	if errs := ValidateTrainTaskCreate(badSSH, Options{}); len(errs) == 0 {
+		t.Fatal("expected SSH key file path traversal to be rejected")
+	}
+
+	// spec.env MASTER_ADDR allowed when all roles set rendezvousScope=None.
+	rdzvNone := baseTask()
+	rdzvNone.Spec.Roles[0].RendezvousScope = trainingv1alpha1.RendezvousScopeNone
+	rdzvNone.Spec.Env = []corev1.EnvVar{{Name: "MASTER_ADDR", Value: "custom.svc"}}
+	if errs := ValidateTrainTaskCreate(rdzvNone, Options{}); len(errs) != 0 {
+		t.Fatalf("expected MASTER_ADDR in spec.env allowed when all roles set rendezvousScope=None, got %v", errs)
+	}
+}

@@ -87,21 +87,24 @@ func appendDiscoveryVolumes(
 	roleName string,
 	volumes []corev1.Volume,
 	mounts []corev1.VolumeMount,
-) ([]corev1.Volume, []corev1.VolumeMount) {
+) ([]corev1.Volume, []corev1.VolumeMount, []corev1.VolumeMount) {
 	if !needsRuntimeDiscovery(spec, roleName) {
-		return volumes, mounts
+		return volumes, mounts, nil
 	}
-	lim := runtimeEmptyDirLimit.DeepCopy()
+	lim := runtimeEmptyDirLimit
 	volumes = append(volumes, corev1.Volume{
 		Name: naming.RuntimeVolumeName,
 		EmptyDir: &corev1.EmptyDirVolumeSource{
 			SizeLimit: &lim,
 		},
 	})
-	mounts = append(mounts, corev1.VolumeMount{
+	runtimeMount := corev1.VolumeMount{
 		Name:      naming.RuntimeVolumeName,
 		MountPath: naming.PlatformRuntimePath,
-	})
+	}
+	mounts = append(mounts, runtimeMount)
+	bootstrapMounts := make([]corev1.VolumeMount, 1, 2)
+	bootstrapMounts[0] = runtimeMount
 
 	if isSSHServerRole(spec, roleName) || isSSHClientRole(spec, roleName) {
 		mode := int32(0o400)
@@ -112,13 +115,15 @@ func appendDiscoveryVolumes(
 				DefaultMode: &mode,
 			},
 		})
-		mounts = append(mounts, corev1.VolumeMount{
+		sshMount := corev1.VolumeMount{
 			Name:      naming.SSHKeyVolumeName,
 			MountPath: runtimeSSHKeysDir,
 			ReadOnly:  true,
-		})
+		}
+		mounts = append(mounts, sshMount)
+		bootstrapMounts = append(bootstrapMounts, sshMount)
 	}
-	return volumes, mounts
+	return volumes, mounts, bootstrapMounts
 }
 
 func discoveryEnv(spec *trainingv1alpha1.TrainTaskSpec, roleName string) []corev1.EnvVar {
@@ -301,7 +306,7 @@ func writeSSHServerBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) 
 	b.WriteString("KbdInteractiveAuthentication no\n")
 	b.WriteString("PubkeyAuthentication yes\n")
 	b.WriteString("PermitRootLogin prohibit-password\n")
-	b.WriteString("AcceptEnv *\n")
+	b.WriteString("AcceptEnv OMPI_* PMIX_* NCCL_* RCCL_* HCCL_* CUDA_* NVIDIA_* ROCR_* ASCEND_* PET_* MASTER_* ROLE_* TASK_* RUN_* RESTART_COUNT CHECKPOINT_DIR TRAINING_* PATH LD_LIBRARY_PATH\n")
 	b.WriteString("Subsystem sftp internal-sftp\n")
 	b.WriteString("LogLevel ERROR\n")
 	b.WriteString("EOF\n")
@@ -330,27 +335,25 @@ func podRunsNonRoot(sc *trainingv1alpha1.PodSecurityContextSpec) bool {
 }
 
 // sshdSecurityContext keeps SSH server containers non-privileged with
-// allowPrivilegeEscalation=false. When the pod explicitly runs as non-root
-// (PSA restricted), OpenSSH skips privilege separation and all capabilities are
-// dropped. When running as UID 0 (standard CUDA/MPI images), runtime default
-// PSA-baseline capabilities are retained (without Capabilities.Add) so OpenSSH
-// privsep (chroot/setuid/setgid) succeeds under both PSA baseline and strict
-// admission webhooks.
+// allowPrivilegeEscalation=false and always drops ALL Linux capabilities.
+// When the pod explicitly runs as non-root (PSA restricted), OpenSSH skips
+// privilege separation and no capabilities are added. When running as UID 0
+// (standard CUDA/MPI images), only the minimal capabilities required by OpenSSH
+// privsep (SYS_CHROOT, SETUID, SETGID, DAC_OVERRIDE) are added back.
 func sshdSecurityContext(spec *trainingv1alpha1.TrainTaskSpec, opts Options, rdmaOn bool) *corev1.SecurityContext {
 	secCtx := &corev1.SecurityContext{
 		Privileged: new(false),
 	}
 	if !opts.RelaxedWorkerSecurity {
 		secCtx.AllowPrivilegeEscalation = new(false)
-		if podRunsNonRoot(spec.SecurityContext) {
-			caps := &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}
-			if rdmaOn && !opts.DisallowRDMAIPCLock {
-				caps.Add = []corev1.Capability{capIPCLock}
-			}
-			secCtx.Capabilities = caps
-		} else if rdmaOn && !opts.DisallowRDMAIPCLock {
-			secCtx.Capabilities = &corev1.Capabilities{Add: []corev1.Capability{capIPCLock}}
+		caps := &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}
+		if !podRunsNonRoot(spec.SecurityContext) {
+			caps.Add = append(caps.Add, "SYS_CHROOT", "SETUID", "SETGID", "DAC_OVERRIDE")
 		}
+		if rdmaOn && !opts.DisallowRDMAIPCLock {
+			caps.Add = append(caps.Add, capIPCLock)
+		}
+		secCtx.Capabilities = caps
 	}
 	return secCtx
 }
@@ -360,6 +363,7 @@ func inContainerSSHDPreamble() string {
   echo "training: /usr/sbin/sshd not found in worker image; install openssh-server or set spec.ssh.image" >&2
   exit 127
 fi
+mkdir -p /run/sshd 2>/dev/null || true
 cp ` + runtimeSSHDConfigPath + ` ` + runtimeSSHDRuntimeConfigPath + `
 _tr_setenv=""
 if [ -n "${PATH:-}" ]; then
@@ -373,7 +377,7 @@ fi
 if [ -n "$_tr_setenv" ]; then
   printf 'SetEnv %s\n' "$_tr_setenv" >> ` + runtimeSSHDRuntimeConfigPath + `
 fi
-/usr/sbin/sshd -e -f ` + runtimeSSHDRuntimeConfigPath + `
+/usr/sbin/sshd -e -f ` + runtimeSSHDRuntimeConfigPath + ` || exit $?
 `
 }
 
@@ -414,7 +418,7 @@ func renderSSHDSidecar(
 		Env:             sidecarEnv,
 		EnvFrom:         rr.envFrom,
 		Ports: []corev1.ContainerPort{{
-			Name:          "ssh",
+			Name:          sshPortName,
 			ContainerPort: port,
 			Protocol:      corev1.ProtocolTCP,
 		}},

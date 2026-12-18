@@ -69,14 +69,14 @@ func resolveRoles(task *trainingv1alpha1.TrainTask) []resolvedRole {
 			replicas:        max(src.Replicas, 1),
 			image:           src.Image,
 			workingDir:      src.WorkingDir,
-			resources:       mergeResourceLists(task.Spec.Resources, src.Resources),
+			resources:       validation.MergeResourceLists(task.Spec.Resources, src.Resources),
 			rdma:            src.RDMA,
 			ports:           src.Ports,
 			env:             mergeEnv(task.Spec.Env, src.Env, allowRendezvous),
 			envFrom:         mergeEnvFrom(task.Spec.EnvFrom, src.EnvFrom),
-			podLabels:       mergeStringMaps(task.Spec.PodLabels, src.PodLabels),
-			podAnnotations:  mergeStringMaps(task.Spec.PodAnnotations, src.PodAnnotations),
-			nodeSelector:    mergeStringMaps(task.Spec.NodeSelector, src.NodeSelector),
+			podLabels:       validation.MergeStringMaps(task.Spec.PodLabels, src.PodLabels),
+			podAnnotations:  validation.MergeStringMaps(task.Spec.PodAnnotations, src.PodAnnotations),
+			nodeSelector:    validation.MergeStringMaps(task.Spec.NodeSelector, src.NodeSelector),
 			tolerations:     mergeTolerations(task.Spec.Tolerations, src.Tolerations),
 			topology:        src.Topology,
 			spreadPolicy:    src.SpreadPolicy,
@@ -214,8 +214,9 @@ func buildJobSetSpec(
 		totalWorkers += rr.replicas
 	}
 
+	compiled := opts.getCompiled()
 	queueEnabled := QueueName(task, opts) != ""
-	debugHoldEnabled := task.Spec.Debug != nil && task.Spec.Debug.RetainOnFailureSeconds > 0 && !task.Spec.Debug.Release
+	debugHoldEnabled := task.Spec.Debug != nil && task.Spec.Debug.RetainOnFailureSeconds > 0
 
 	replicatedJobs := make([]jobsetv1alpha2.ReplicatedJob, 0, len(orderedRoles))
 	for _, rr := range orderedRoles {
@@ -241,7 +242,7 @@ func buildJobSetSpec(
 					Labels:      podLabels,
 					Annotations: podAnnotations,
 				},
-				Spec: rolePodSpec(task, r, roundName, rr, declaredRoles, totalWorkers, opts),
+				Spec: rolePodSpec(task, r, roundName, rr, declaredRoles, totalWorkers, opts, compiled),
 			},
 		}
 
@@ -313,9 +314,8 @@ func rolePodLabels(
 	queueEnabled bool,
 ) map[string]string {
 	out := make(map[string]string, len(baseLabels)+len(rr.podLabels)+2)
-	// Base passthrough labels first, then user podLabels, then platform control labels last
-	// so user podLabels can never spoof platform ownership or role identity.
-	maps.Copy(out, baseLabels)
+	// User podLabels first (excluding reserved prefixes), then baseLabels (passthrough +
+	// operator control labels) so user podLabels can never overwrite platform identity.
 	for k, v := range rr.podLabels {
 		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, validation.TrainingPrefix) ||
 			strings.HasPrefix(k, validation.AppKubernetesPrefix) || strings.HasPrefix(k, validation.JobSetPrefix) {
@@ -323,11 +323,7 @@ func rolePodLabels(
 		}
 		out[k] = v
 	}
-	for k, v := range baseLabels {
-		if strings.HasPrefix(k, validation.TrainingPrefix) || strings.HasPrefix(k, validation.AppKubernetesPrefix) {
-			out[k] = v
-		}
-	}
+	maps.Copy(out, baseLabels)
 	out[RoleLabel] = rr.name
 	if !queueEnabled {
 		if topoKey, _, unconstrained := effectiveTopology(task, rr); topoKey != "" && !unconstrained {
@@ -352,7 +348,8 @@ func rolePodAnnotations(
 	if len(rr.podAnnotations) > 0 {
 		ensureMap()
 		for k, v := range rr.podAnnotations {
-			if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, validation.TrainingPrefix) {
+			if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, validation.TrainingPrefix) ||
+				strings.HasPrefix(k, validation.JobSetPrefix) {
 				continue
 			}
 			podAnnotations[k] = v
@@ -380,16 +377,6 @@ func rolePodAnnotations(
 		}
 	}
 	return podAnnotations
-}
-
-// WorkerPodSpec builds the pod template for the first role of a TrainTask (primarily for unit tests).
-func WorkerPodSpec(task *trainingv1alpha1.TrainTask, r Round, opts Options) corev1.PodSpec {
-	roles := resolveRoles(task)
-	var total int32
-	for _, rr := range roles {
-		total += rr.replicas
-	}
-	return rolePodSpec(task, r, JobSetName(task, r), roles[0], roles, total, opts)
 }
 
 func applyQueueMetadata(
@@ -428,7 +415,7 @@ func propagatedAnnotations(task *trainingv1alpha1.TrainTask) map[string]string {
 	}
 	var out map[string]string
 	for k, v := range task.Annotations {
-		if IsAllowedKueueAnnotation(k) {
+		if validation.IsAllowedKueueAnnotation(k) {
 			if out == nil {
 				out = map[string]string{}
 			}

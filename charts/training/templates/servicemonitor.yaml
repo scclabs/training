@@ -26,11 +26,18 @@ spec:
         insecureSkipVerify: {{ if hasKey .Values.metrics.serviceMonitor "insecureSkipVerify" }}{{ .Values.metrics.serviceMonitor.insecureSkipVerify }}{{ else }}true{{ end }}
         {{- if .Values.metrics.serviceMonitor.serverName }}
         serverName: {{ .Values.metrics.serviceMonitor.serverName | quote }}
+        {{- else if .Values.metrics.certManager.enabled }}
+        serverName: {{ printf "%s.%s.svc" (include "training.metricsServiceName" .) .Release.Namespace | quote }}
         {{- end }}
-        {{- with .Values.metrics.serviceMonitor.caSecret }}
+        {{- if .Values.metrics.serviceMonitor.caSecret }}
         ca:
           secret:
-            {{- toYaml . | nindent 12 }}
+            {{- toYaml .Values.metrics.serviceMonitor.caSecret | nindent 12 }}
+        {{- else if .Values.metrics.certManager.enabled }}
+        ca:
+          secret:
+            name: {{ include "training.metricsCertName" . }}
+            key: ca.crt
         {{- end }}
       {{- else }}
       scheme: http

@@ -113,11 +113,13 @@ type TopologySpec struct {
 	// e.g. "topology.kubernetes.io/zone" or "cloud.provider.com/topology-block".
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`
 	Required string `json:"required,omitempty"`
 
 	// Preferred expresses a soft preference for co-location within a topology domain.
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`
 	Preferred string `json:"preferred,omitempty"`
 
 	// Unconstrained explicitly opts a role out of topology placement constraints (both Kueue TAS and standalone PodAffinity).
@@ -248,6 +250,7 @@ type SSHSpec struct {
 	// SecretName names an existing Secret in the same namespace containing SSH keys (mounted read-only 0400).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
 	SecretName string `json:"secretName"`
 
 	// Port is the non-privileged sshd listening port (default 2222).
@@ -278,18 +281,21 @@ type SSHSpec struct {
 	// +optional
 	// +kubebuilder:default="id_rsa"
 	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]+$`
 	PrivateKeyFile string `json:"privateKeyFile,omitempty"`
 
 	// AuthorizedKeysFile names the authorized_keys file inside SecretName (default "authorized_keys").
 	// +optional
 	// +kubebuilder:default="authorized_keys"
 	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]+$`
 	AuthorizedKeysFile string `json:"authorizedKeysFile,omitempty"`
 
 	// HostKeyFile optionally names a pre-generated SSH host key inside SecretName;
 	// when omitted, training-bootstrap generates an ephemeral ed25519 host key.
 	// +optional
 	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]+$`
 	HostKeyFile string `json:"hostKeyFile,omitempty"`
 }
 
@@ -352,10 +358,10 @@ func (p ContainerPortSpec) EffectiveExposeTarget() PortExposeTarget {
 // RoleSpec defines one role inside a TrainTask (single-role or heterogeneous multi-role).
 // +kubebuilder:validation:XValidation:rule="self.name != 'role' && self.name != 'pet' && !self.name.startsWith('pet-')",message="role.name cannot collide with reserved platform environment prefixes (role, pet, pet-*)"
 // +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="role.script is mutually exclusive with role.command and role.args"
-// +kubebuilder:validation:XValidation:rule="!has(self.workingDir) || size(self.workingDir) == 0 || (self.workingDir.startsWith('/') && !self.workingDir.contains('..'))",message="role.workingDir must be an absolute path without '..'"
-// +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : (!self.resources[k].startsWith('-') && !(self.resources[k] in ['0','+0','0.0','0m','0k','0M','0G','0Ki','0Mi','0Gi','0Ti']))))",message="role.resources entries must be > 0 and cannot request hugepages-*"
+// +kubebuilder:validation:XValidation:rule="!has(self.workingDir) || size(self.workingDir) == 0 || (self.workingDir.startsWith('/') && !self.workingDir.split('/').exists(seg, seg == '..'))",message="role.workingDir must be an absolute path without '..'"
+// +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-'))",message="role.resources cannot request hugepages-*"
 // +kubebuilder:validation:XValidation:rule="!has(self.podLabels) || self.podLabels.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('training.scclabs.dev/') && !k.startsWith('app.kubernetes.io/') && !k.startsWith('jobset.sigs.k8s.io/'))",message="role.podLabels cannot use reserved kueue.x-k8s.io/, training.scclabs.dev/, app.kubernetes.io/, or jobset.sigs.k8s.io/ prefixes"
-// +kubebuilder:validation:XValidation:rule="!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('training.scclabs.dev/'))",message="role.podAnnotations cannot use reserved kueue.x-k8s.io/ or training.scclabs.dev/ prefixes"
+// +kubebuilder:validation:XValidation:rule="!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('training.scclabs.dev/') && !k.startsWith('jobset.sigs.k8s.io/'))",message="role.podAnnotations cannot use reserved kueue.x-k8s.io/, training.scclabs.dev/, or jobset.sigs.k8s.io/ prefixes"
 // +kubebuilder:validation:XValidation:rule="!has(self.dependsOn) || self.dependsOn.all(d, d.role != self.name)",message="role cannot depend on itself"
 // +kubebuilder:validation:XValidation:rule="!has(self.maxPodFailures) || (has(self.restartPolicy) && self.restartPolicy == 'Pod')",message="role.maxPodFailures is only allowed when role.restartPolicy is Pod"
 // +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN','TRAINING_HOSTFILE','TRAINING_TOPOLOGY_FILE','TRAINING_SSH_CONFIG']))",message="role.env cannot override reserved platform variables"
@@ -447,6 +453,7 @@ type RoleSpec struct {
 
 	// NodeSelector merges role-specific node selector constraints (e.g. nvidia.com/gpu.product).
 	// +optional
+	// +kubebuilder:validation:MaxProperties=32
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
 	// Tolerations appends role-specific tolerations.
@@ -535,7 +542,7 @@ func (r RoleSpec) HasExecutionSpec() bool {
 // +kubebuilder:validation:XValidation:rule="!(has(self.leaderOnly) && self.leaderOnly && has(self.roles) && size(self.roles) > 0)",message="sidecar.leaderOnly and sidecar.roles are mutually exclusive"
 // +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="sidecar.script is mutually exclusive with sidecar.command and sidecar.args"
 // +kubebuilder:validation:XValidation:rule="(has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0) || (has(self.script) && size(self.script) > 0)",message="sidecar requires at least one of command, args, or script"
-// +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : (!self.resources[k].startsWith('-') && !(self.resources[k] in ['0','+0','0.0','0m','0k','0M','0G','0Ki','0Mi','0Gi','0Ti']))))",message="sidecar.resources entries must be > 0 and cannot request hugepages-*"
+// +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity('0')) > 0))",message="sidecar.resources entries must be > 0 and cannot request hugepages-*"
 // +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN','TRAINING_HOSTFILE','TRAINING_TOPOLOGY_FILE','TRAINING_SSH_CONFIG']) && !e.name.startsWith('PET_'))",message="sidecar.env cannot override reserved platform variables or PET_* variables"
 // +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each sidecar.envFrom entry must set exactly one of configMapRef or secretRef"
 type SidecarSpec struct {
@@ -611,7 +618,7 @@ type SidecarSpec struct {
 // +kubebuilder:validation:XValidation:rule="!(has(self.leaderOnly) && self.leaderOnly && has(self.roles) && size(self.roles) > 0)",message="initContainer.leaderOnly and initContainer.roles are mutually exclusive"
 // +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="initContainer.script is mutually exclusive with initContainer.command and initContainer.args"
 // +kubebuilder:validation:XValidation:rule="(has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0) || (has(self.script) && size(self.script) > 0)",message="initContainer requires at least one of command, args, or script"
-// +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : (!self.resources[k].startsWith('-') && !(self.resources[k] in ['0','+0','0.0','0m','0k','0M','0G','0Ki','0Mi','0Gi','0Ti']))))",message="initContainer.resources entries must be > 0 and cannot request hugepages-*"
+// +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity('0')) > 0))",message="initContainer.resources entries must be > 0 and cannot request hugepages-*"
 // +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN','TRAINING_HOSTFILE','TRAINING_TOPOLOGY_FILE','TRAINING_SSH_CONFIG']) && !e.name.startsWith('PET_'))",message="initContainer.env cannot override reserved platform variables or PET_* variables"
 // +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each initContainer.envFrom entry must set exactly one of configMapRef or secretRef"
 type InitContainerSpec struct {
@@ -687,11 +694,6 @@ type DebugSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=64
 	ReleaseToken string `json:"releaseToken,omitempty"`
-
-	// Release ends an active DebugHolding window early (deprecated: prefer releaseToken so
-	// subsequent auto-restarted rounds continue to retain on failure).
-	// +optional
-	Release bool `json:"release,omitempty"`
 }
 
 // TrainTaskVolume defines a controlled volume mount attached to all roles or scoped to specific roles.
@@ -756,7 +758,7 @@ type TrainTaskVolume struct {
 }
 
 // CheckpointSpec coordinates CHECKPOINT_DIR injection and extended graceful shutdown windows.
-// +kubebuilder:validation:XValidation:rule="(self.dir.startsWith('/') && self.dir != '/' && !self.dir.contains('..') && !['/dev/shm', '/var/run/training', '/proc', '/sys', '/dev'].exists(p, self.dir == p || self.dir.startsWith(p + '/'))) || self.dir.matches('^(s3|oss|gs|cos|az)://[^ \\t\\n\\r]+$')",message="checkpoint.dir must be a clean non-root local path outside reserved paths or an object storage URI (s3/oss/gs/cos/az://...)"
+// +kubebuilder:validation:XValidation:rule="(self.dir.startsWith('/') && self.dir != '/' && !self.dir.endsWith('/') && !self.dir.contains('//') && !self.dir.split('/').exists(seg, seg == '.' || seg == '..') && !['/dev/shm', '/var/run/training', '/proc', '/sys', '/dev'].exists(p, self.dir == p || self.dir.startsWith(p + '/'))) || self.dir.matches('^(s3|oss|gs|cos|az)://[^ \\t\\n\\r]+$')",message="checkpoint.dir must be a clean non-root local path outside reserved paths or an object storage URI (s3/oss/gs/cos/az://...)"
 type CheckpointSpec struct {
 	// Dir is the checkpoint directory path or object storage URI injected as CHECKPOINT_DIR.
 	// +kubebuilder:validation:MinLength=1
@@ -908,13 +910,14 @@ type TrainTaskSpec struct {
 	PodLabels map[string]string `json:"podLabels,omitempty"`
 
 	// PodAnnotations adds shared custom annotations to all rendered worker pods.
-	// Reserved prefixes (kueue.x-k8s.io/, training.scclabs.dev/) are forbidden.
+	// Reserved prefixes (kueue.x-k8s.io/, training.scclabs.dev/, jobset.sigs.k8s.io/) are forbidden.
 	// +optional
 	// +kubebuilder:validation:MaxProperties=32
 	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`
 
 	// NodeSelector is merged into every role's pod nodeSelector.
 	// +optional
+	// +kubebuilder:validation:MaxProperties=32
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
 	// Tolerations are applied to every worker pod.

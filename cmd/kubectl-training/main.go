@@ -23,7 +23,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/signal"
 	"slices"
@@ -45,6 +44,7 @@ import (
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 func main() {
@@ -62,6 +62,7 @@ type cliOptions struct {
 	allNS      bool
 	rank       int
 	role       string
+	container  string
 	follow     bool
 	tailLines  int64
 }
@@ -102,6 +103,8 @@ func parseSubcmdFlags(subcmd string, args []string, stderr io.Writer) (cliOption
 	if subcmd == "logs" {
 		fs.IntVar(&opts.rank, "rank", 0, "Worker rank index to read logs from")
 		fs.StringVar(&opts.role, "role", "", "Role name to read logs from (for multi-role tasks)")
+		fs.StringVar(&opts.container, "c", render.NodeContainerName, "Container name to read logs from")
+		fs.StringVar(&opts.container, "container", render.NodeContainerName, "Container name to read logs from")
 		fs.BoolVar(&opts.follow, "f", false, "Follow log stream")
 		fs.Int64Var(&opts.tailLines, "tail", 200, "Number of lines from the end of logs")
 	}
@@ -130,6 +133,11 @@ func dispatchSubcmd(
 			ns = ""
 		}
 		return cmdList(ctx, c, ns, stdout, time.Now())
+	case "status":
+		if len(pos) < 1 {
+			return fmt.Errorf("usage: kubectl training status <name> [-n namespace]")
+		}
+		return cmdStatus(ctx, c, ns, pos[0], stdout, time.Now())
 	case "stop":
 		if len(pos) < 1 {
 			return fmt.Errorf("usage: kubectl training stop <name> [-n namespace]")
@@ -169,10 +177,12 @@ func dispatchSubcmd(
 	case "logs":
 		if len(pos) < 1 {
 			return fmt.Errorf(
-				"usage: kubectl training logs <name> [--role name] [--rank 0] [-f] [-n namespace]",
+				"usage: kubectl training logs <name> [--role name] [--rank 0] [-c container] [-f] [-n namespace]",
 			)
 		}
-		return cmdLogs(ctx, c, kubeClient, ns, pos[0], opts.role, opts.rank, opts.follow, opts.tailLines, stdout)
+		return cmdLogs(
+			ctx, c, kubeClient, ns, pos[0], opts.role, opts.rank, opts.container, opts.follow, opts.tailLines, stdout,
+		)
 	default:
 		return fmt.Errorf("unknown subcommand %q (run with --help for usage)", subcmd)
 	}
@@ -240,6 +250,82 @@ func cmdList(ctx context.Context, c client.Client, namespace string, out io.Writ
 	return tw.Flush()
 }
 
+func cmdStatus(ctx context.Context, c client.Client, namespace, name string, out io.Writer, now time.Time) error {
+	var t trainingv1alpha1.TrainTask
+	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &t); err != nil {
+		return err
+	}
+	workers := t.Status.CurrentWorkers
+	if workers <= 0 {
+		workers = t.Spec.DesiredTotalWorkers()
+	}
+	queue := strings.TrimSpace(t.Labels[render.QueueNameLabel])
+	if queue == "" {
+		queue = "-"
+	}
+	_, _ = fmt.Fprintf(out, "Name:\t%s/%s\n", t.Namespace, t.Name)
+	_, _ = fmt.Fprintf(out, "Phase:\t%s", t.Status.Phase)
+	if t.Status.Reason != "" {
+		_, _ = fmt.Fprintf(out, " (%s)", t.Status.Reason)
+	}
+	_, _ = fmt.Fprintln(out)
+	if t.Status.Message != "" {
+		_, _ = fmt.Fprintf(out, "Message:\t%s\n", t.Status.Message)
+	}
+	_, _ = fmt.Fprintf(out, "Queue:\t%s\n", queue)
+	_, _ = fmt.Fprintf(out, "Run/Round:\t%d/%d (started=%d)\n", t.Spec.RunID, t.Status.Round, t.Status.StartedRound)
+	_, _ = fmt.Fprintf(out, "Workers/GPUs:\t%d workers, %d GPUs\n", workers, displayTaskGPUs(&t))
+	_, _ = fmt.Fprintf(out, "Counters:\trestarts=%d/%d preempts=%d/%d nodeFails=%d/%d\n",
+		t.Status.RestartCount, t.Spec.EffectiveMaxRestarts(),
+		t.Status.PreemptionCount, t.Spec.EffectiveMaxPreemptions(),
+		t.Status.NodeFailureCount, t.Spec.EffectiveMaxNodeFailures())
+	_, _ = fmt.Fprintf(out, "Runtime:\t%ds\n", t.Status.LiveMeteredSeconds(now))
+	if len(t.Status.ExcludedNodes) > 0 {
+		_, _ = fmt.Fprintf(out, "ExcludedNodes:\t%s\n", strings.Join(t.Status.ExcludedNodes, ", "))
+	}
+	if len(t.Status.Endpoints) > 0 {
+		eps := make([]string, 0, len(t.Status.Endpoints))
+		for i := range t.Status.Endpoints {
+			ep := &t.Status.Endpoints[i]
+			if ep.URL != "" {
+				eps = append(eps, ep.Name+"="+ep.URL)
+			} else {
+				eps = append(eps, fmt.Sprintf("%s=%s:%d", ep.Name, ep.ServiceName, ep.Port))
+			}
+		}
+		_, _ = fmt.Fprintf(out, "Endpoints:\t%s\n", strings.Join(eps, ", "))
+	}
+	if t.Status.LastFailureSummary != "" {
+		_, _ = fmt.Fprintf(out, "LastFailure:\t%s\n", t.Status.LastFailureSummary)
+	}
+	if len(t.Status.Roles) > 0 {
+		_, _ = fmt.Fprintln(out, "\nRoles:")
+		tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "  ROLE\tREPLICAS\tGPUS\tGPU_TYPE\tPENDING\tRUNNING\tREADY\tSUCCEEDED\tFAILED")
+		for i := range t.Status.Roles {
+			r := &t.Status.Roles[i]
+			gt := r.GPUType
+			if gt == "" {
+				gt = "-"
+			}
+			_, _ = fmt.Fprintf(tw, "  %s\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d\n",
+				r.Name, r.Replicas, r.GPUs, gt, r.Pending, r.Running, r.Ready, r.Succeeded, r.Failed)
+		}
+		_ = tw.Flush()
+	}
+	if len(t.Status.Conditions) > 0 {
+		_, _ = fmt.Fprintln(out, "\nConditions:")
+		tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "  TYPE\tSTATUS\tREASON\tMESSAGE")
+		for i := range t.Status.Conditions {
+			cond := &t.Status.Conditions[i]
+			_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", cond.Type, cond.Status, cond.Reason, cond.Message)
+		}
+		_ = tw.Flush()
+	}
+	return nil
+}
+
 func displayTaskGPUs(t *trainingv1alpha1.TrainTask) int32 {
 	if t.Status.ResolvedTotalGPUs > 0 {
 		return t.Status.ResolvedTotalGPUs
@@ -254,22 +340,43 @@ func displayTaskGPUs(t *trainingv1alpha1.TrainTask) int32 {
 	var total int32
 	for i := range t.Spec.Roles {
 		role := &t.Spec.Roles[i]
-		merged := make(corev1.ResourceList, len(t.Spec.Resources)+len(role.Resources))
-		maps.Copy(merged, t.Spec.Resources)
-		maps.Copy(merged, role.Resources)
+		merged := validation.MergeResourceLists(t.Spec.Resources, role.Resources)
 		total += max(role.Replicas, 1) * render.ExtractRoleGPUs(merged, render.Options{})
 	}
 	return total
 }
 
+func patchTaskWithRetry(
+	ctx context.Context,
+	c client.Client,
+	namespace, name string,
+	mutate func(*trainingv1alpha1.TrainTask) bool,
+) (*trainingv1alpha1.TrainTask, error) {
+	var latest trainingv1alpha1.TrainTask
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var task trainingv1alpha1.TrainTask
+		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
+			return err
+		}
+		orig := task.DeepCopy()
+		if !mutate(&task) {
+			latest = task
+			return nil
+		}
+		if err := c.Patch(ctx, &task, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		latest = task
+		return nil
+	})
+	return &latest, err
+}
+
 func cmdStop(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
-	var task trainingv1alpha1.TrainTask
-	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
-		return err
-	}
-	orig := task.DeepCopy()
-	task.Spec.Suspend = true
-	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
+		task.Spec.Suspend = true
+		return true
+	}); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s suspended\n", name)
@@ -277,16 +384,13 @@ func cmdStop(ctx context.Context, c client.Client, namespace, name string, out i
 }
 
 func cmdContinue(ctx context.Context, c client.Client, namespace, name, token string, out io.Writer) error {
-	var task trainingv1alpha1.TrainTask
-	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
-		return err
-	}
-	orig := task.DeepCopy()
-	task.Spec.Suspend = false
-	if task.Status.Phase.IsTerminal() && task.Status.Phase != trainingv1alpha1.PhaseStopped {
-		task.Spec.ResumeToken = token
-	}
-	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
+		task.Spec.Suspend = false
+		if task.Status.Phase.IsTerminal() && task.Status.Phase != trainingv1alpha1.PhaseStopped {
+			task.Spec.ResumeToken = token
+		}
+		return true
+	}); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s continued\n", name)
@@ -294,35 +398,26 @@ func cmdContinue(ctx context.Context, c client.Client, namespace, name, token st
 }
 
 func cmdRerun(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
-	var task trainingv1alpha1.TrainTask
-	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
+	updated, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
+		task.Spec.Suspend = false
+		task.Spec.RunID = max(task.Spec.RunID, task.Status.RunID) + 1
+		return true
+	})
+	if err != nil {
 		return err
 	}
-	orig := task.DeepCopy()
-	task.Spec.Suspend = false
-	task.Spec.RunID = max(task.Spec.RunID, task.Status.RunID) + 1
-	if task.Spec.Debug != nil {
-		task.Spec.Debug.Release = false
-	}
-	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
-		return err
-	}
-	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s rerun scheduled (runID=%d)\n", name, task.Spec.RunID)
+	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s rerun scheduled (runID=%d)\n", name, updated.Spec.RunID)
 	return nil
 }
 
 func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name, token string, out io.Writer) error {
-	var task trainingv1alpha1.TrainTask
-	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
-		return err
-	}
-	orig := task.DeepCopy()
-	if task.Spec.Debug == nil {
-		task.Spec.Debug = &trainingv1alpha1.DebugSpec{}
-	}
-	task.Spec.Debug.ReleaseToken = token
-	task.Spec.Debug.Release = false
-	if err := c.Patch(ctx, &task, client.MergeFrom(orig)); err != nil {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
+		if task.Spec.Debug == nil {
+			task.Spec.Debug = &trainingv1alpha1.DebugSpec{}
+		}
+		task.Spec.Debug.ReleaseToken = token
+		return true
+	}); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(out, "traintask.training.scclabs.dev/%s debug hold released\n", name)
@@ -330,17 +425,12 @@ func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name, toke
 }
 
 func cmdExcludeNode(ctx context.Context, c client.Client, namespace, name, nodeName string, out io.Writer) error {
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var task trainingv1alpha1.TrainTask
-		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
-			return err
-		}
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
 		if slices.Contains(task.Spec.ExcludedNodes, nodeName) {
-			return nil
+			return false
 		}
-		orig := task.DeepCopy()
 		task.Spec.ExcludedNodes = append(task.Spec.ExcludedNodes, nodeName)
-		return c.Patch(ctx, &task, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
+		return true
 	}); err != nil {
 		return err
 	}
@@ -368,16 +458,14 @@ func isNewerPod(candidate, current *corev1.Pod) bool {
 	return candidate.Name > current.Name
 }
 
-func findWorkerPod(
+func findWorkerPodForRound(
 	ctx context.Context,
 	c client.Client,
 	task *trainingv1alpha1.TrainTask,
 	role string,
 	rank int,
+	round int32,
 ) (*corev1.Pod, error) {
-	if role == "" {
-		role = render.EffectiveLeaderRole(task)
-	}
 	var pods corev1.PodList
 	match := client.MatchingLabels{render.TaskLabel: task.Name}
 	if role != "" {
@@ -386,8 +474,8 @@ func findWorkerPod(
 	if task.Status.RunID > 0 {
 		match[render.RunIDLabel] = strconv.Itoa(int(task.Status.RunID))
 	}
-	if task.Status.Round > 0 {
-		match[render.RoundLabel] = strconv.Itoa(int(task.Status.Round))
+	if round > 0 {
+		match[render.RoundLabel] = strconv.Itoa(int(round))
 	}
 	if err := c.List(ctx, &pods, client.InNamespace(task.Namespace), match); err != nil {
 		return nil, err
@@ -415,6 +503,27 @@ func findWorkerPod(
 	return nil, nil
 }
 
+func findWorkerPod(
+	ctx context.Context,
+	c client.Client,
+	task *trainingv1alpha1.TrainTask,
+	role string,
+	rank int,
+	fallbackPreviousRound bool,
+) (*corev1.Pod, error) {
+	if role == "" {
+		role = render.EffectiveLeaderRole(task)
+	}
+	pod, err := findWorkerPodForRound(ctx, c, task, role, rank, task.Status.Round)
+	if err != nil || pod != nil {
+		return pod, err
+	}
+	if fallbackPreviousRound && task.Status.Phase == trainingv1alpha1.PhaseRecovering && task.Status.Round > 1 {
+		return findWorkerPodForRound(ctx, c, task, role, rank, task.Status.Round-1)
+	}
+	return nil, nil
+}
+
 func cmdReportWorker(
 	ctx context.Context, c client.Client, namespace, name, role string, workerIndex int, out io.Writer,
 ) error {
@@ -422,7 +531,7 @@ func cmdReportWorker(
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
-	pod, err := findWorkerPod(ctx, c, &task, role, workerIndex)
+	pod, err := findWorkerPod(ctx, c, &task, role, workerIndex, false)
 	if err != nil {
 		return err
 	}
@@ -437,21 +546,24 @@ func cmdReportWorker(
 
 func cmdLogs(
 	ctx context.Context, c client.Client, kc kubernetes.Interface,
-	namespace, name, role string, rank int, follow bool, tailLines int64, out io.Writer,
+	namespace, name, role string, rank int, container string, follow bool, tailLines int64, out io.Writer,
 ) error {
 	var task trainingv1alpha1.TrainTask
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
-	pod, err := findWorkerPod(ctx, c, &task, role, rank)
+	pod, err := findWorkerPod(ctx, c, &task, role, rank, true)
 	if err != nil {
 		return err
 	}
 	if pod == nil {
 		return fmt.Errorf("no worker pod found for TrainTask %s/%s role=%q rank=%d", namespace, name, role, rank)
 	}
+	if container == "" {
+		container = render.NodeContainerName
+	}
 	opts := &corev1.PodLogOptions{
-		Container: render.NodeContainerName,
+		Container: container,
 		Follow:    follow,
 	}
 	if tailLines > 0 {
@@ -472,13 +584,14 @@ func printUsage(out io.Writer) {
 		"",
 		"Usage:",
 		"  kubectl training list [-n namespace | -A]",
+		"  kubectl training status <name> [-n namespace]",
 		"  kubectl training stop <name> [-n namespace]",
 		"  kubectl training continue <name> [-n namespace]",
 		"  kubectl training rerun <name> [-n namespace]",
 		"  kubectl training release-debug <name> [-n namespace]",
 		"  kubectl training exclude-node <name> <node-name> [-n namespace]",
 		"  kubectl training report-worker <name> <worker-index> [--role name] [-n namespace]",
-		"  kubectl training logs <name> [--role name] [--rank 0] [-f] [--tail 200] [-n namespace]",
+		"  kubectl training logs <name> [--role name] [--rank 0] [-c container] [-f] [--tail 200] [-n namespace]",
 	}
 	_, _ = fmt.Fprintln(out, strings.Join(lines, "\n"))
 }
