@@ -23,6 +23,7 @@ import (
 	"os"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/yaml"
 
 	"github.com/scclabs/training/internal/render"
@@ -54,6 +55,7 @@ type managerFlags struct {
 	BootstrapImage                  string                       `json:"bootstrapImage,omitempty"`
 	SSHDImage                       string                       `json:"sshdImage,omitempty"`
 	SharedMemoryRatio               float64                      `json:"sharedMemoryRatio,omitempty"`
+	DefaultSharedMemorySize         string                       `json:"defaultSharedMemorySize,omitempty"`
 	WorkerServiceAccount            string                       `json:"workerServiceAccount,omitempty"`
 	AllowCustomServiceAccount       bool                         `json:"allowCustomServiceAccount,omitempty"`
 	DefaultQueueName                string                       `json:"defaultQueueName,omitempty"`
@@ -228,6 +230,8 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Optional default image for the system training-sshd native sidecar (empty reuses role image).")
 	fs.Float64Var(&f.SharedMemoryRatio, "shared-memory-ratio", f.SharedMemoryRatio,
 		"Fraction of memory limit mounted as /dev/shm.")
+	fs.StringVar(&f.DefaultSharedMemorySize, "default-shared-memory-size", f.DefaultSharedMemorySize,
+		"Fallback /dev/shm sizeLimit when role memory is unset (e.g. '8Gi' for external webhooks; empty omits sizeLimit).")
 	fs.StringVar(&f.WorkerServiceAccount, "worker-service-account", f.WorkerServiceAccount,
 		"Default ServiceAccount for worker pods.")
 	fs.BoolVar(&f.AllowCustomServiceAccount, "allow-custom-service-account", f.AllowCustomServiceAccount,
@@ -318,6 +322,58 @@ func splitList(v string) []string {
 		}
 	}
 	return out
+}
+
+func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
+	tolerationMap, err := parseResourceTolerationMap(f.TolerationByResource)
+	if err != nil {
+		return render.Options{}, false, fmt.Errorf("invalid --toleration-by-resource: %w", err)
+	}
+	defaultShmSize, err := parseOptionalPositiveQuantity(f.DefaultSharedMemorySize)
+	if err != nil {
+		return render.Options{}, false, fmt.Errorf("invalid --default-shared-memory-size: %w", err)
+	}
+	enforceQueue := f.EnforceDefaultQueue && f.DefaultQueueName != "" && f.DefaultQueueName != render.NoQueue
+	return render.Options{
+		GPULabels:                     splitList(f.GPULabels),
+		GPUResourceNames:              splitList(f.GPUResourceNames),
+		TolerationByResource:          tolerationMap,
+		DefaultEnvByResource:          f.DefaultEnvByResource,
+		DefaultWorkerCPU:              strings.TrimSpace(f.DefaultWorkerCPU),
+		DefaultWorkerMemory:           strings.TrimSpace(f.DefaultWorkerMemory),
+		DefaultSchedulerName:          strings.TrimSpace(f.DefaultSchedulerName),
+		BootstrapImage:                strings.TrimSpace(f.BootstrapImage),
+		SSHDImage:                     strings.TrimSpace(f.SSHDImage),
+		SharedMemoryRatio:             f.SharedMemoryRatio,
+		DefaultSharedMemorySize:       defaultShmSize,
+		ServiceAccountName:            f.WorkerServiceAccount,
+		AllowCustomServiceAccount:     f.AllowCustomServiceAccount,
+		DefaultQueueName:              f.DefaultQueueName,
+		EnforceDefaultQueue:           enforceQueue,
+		RDMAResourceName:              strings.TrimSpace(f.RDMAResourceName),
+		RDMAPerWorker:                 int32(f.RDMAPerWorker),
+		DefaultMasterPort:             int32(f.DefaultMasterPort),
+		DefaultCheckpointGraceSeconds: f.DefaultCheckpointGraceSeconds,
+		DisallowHostNetwork:           !f.AllowHostNetwork,
+		DisallowRDMAIPCLock:           !f.AllowRDMAIPCLock,
+		RelaxedWorkerSecurity:         !f.StrictWorkerSecurity,
+		PassthroughLabelPrefixes:      splitList(f.PassthroughLabelPrefixes),
+	}, enforceQueue, nil
+}
+
+func parseOptionalPositiveQuantity(v string) (string, error) {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return "", nil
+	}
+	q, err := resource.ParseQuantity(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("parse quantity %q: %w", trimmed, err)
+	}
+	if q.Sign() <= 0 {
+		return "", fmt.Errorf("quantity %q must be positive", trimmed)
+	}
+	return trimmed, nil
 }
 
 func parseResourceTolerationMap(v string) (map[string]string, error) {

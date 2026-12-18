@@ -937,12 +937,13 @@ func extractFirstFailure(
 	include func(*corev1.Pod) bool,
 ) (string, string, int32, bool) {
 	var (
-		best     string
-		bestNode string
-		bestCode int32
-		bestTime time.Time
-		found    bool
-		hasCode  bool
+		best       string
+		bestReason string
+		bestNode   string
+		bestCode   int32
+		bestTime   time.Time
+		found      bool
+		hasCode    bool
 	)
 	for i := range pods {
 		p := &pods[i]
@@ -969,11 +970,19 @@ func extractFirstFailure(
 			if found && (finished.IsZero() || (!bestTime.IsZero() && !finished.Before(bestTime))) {
 				continue
 			}
-			best, bestNode, bestCode, bestTime, found = msg, p.Spec.NodeName, term.ExitCode, finished, true
+			best, bestReason, bestNode, bestCode, bestTime, found = msg, term.Reason, p.Spec.NodeName, term.ExitCode, finished, true
 			hasCode = term.ExitCode != 0
 		}
 	}
-	return redactAndTruncate(best), bestNode, bestCode, hasCode
+	summary := redactAndTruncate(best)
+	if bestReason == "OOMKilled" && summary != "" && !strings.Contains(strings.ToLower(summary), "oomkilled") {
+		prefix := fmt.Sprintf("OOMKilled (exit code %d): ", bestCode)
+		if len(prefix)+len(summary) > maxFailureSummaryLen {
+			summary = truncateSummaryTo(summary, max(maxFailureSummaryLen-len(prefix)-3, 1))
+		}
+		summary = prefix + summary
+	}
+	return summary, bestNode, bestCode, hasCode
 }
 
 // greyFaultPatterns require hardware/collective error context to avoid false
@@ -1011,10 +1020,14 @@ func (r *TrainTaskReconciler) isSuspectedHardwareOrCommFault(summary string) boo
 }
 
 func truncateSummary(msg string) string {
-	if len(msg) <= maxFailureSummaryLen {
+	return truncateSummaryTo(msg, maxFailureSummaryLen)
+}
+
+func truncateSummaryTo(msg string, limit int) string {
+	if limit <= 0 || len(msg) <= limit {
 		return msg
 	}
-	cut := len(msg) - maxFailureSummaryLen
+	cut := len(msg) - limit
 	for cut < len(msg) && !utf8.RuneStart(msg[cut]) {
 		cut++
 	}

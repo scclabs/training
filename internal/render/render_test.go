@@ -40,6 +40,7 @@ const (
 	testRoleActor               = "actor"
 	testRoleHead                = "head"
 	testRoleSandbox             = "sandbox"
+	testRoleLauncher            = "launcher"
 	testLongPoolRole            = "compute-worker-pool-01"
 	testTeamA                   = "team-a"
 	testHighPrio                = "high-prio"
@@ -267,7 +268,14 @@ func TestNoImplicitRDMAExactTolerationsAndResourceEnv(t *testing.T) {
 	}
 	if podWH.Volumes[0].EmptyDir == nil || podWH.Volumes[0].EmptyDir.Medium != corev1.StorageMediumMemory ||
 		podWH.Volumes[0].EmptyDir.SizeLimit != nil {
-		t.Fatalf("expected unbounded Memory /dev/shm when memory limit is empty, got %+v", podWH.Volumes[0].EmptyDir)
+		t.Fatalf("expected unbounded Memory /dev/shm when memory limit and fallback are empty, got %+v", podWH.Volumes[0].EmptyDir)
+	}
+	optsWithFallbackShm := opts
+	optsWithFallbackShm.DefaultSharedMemorySize = "8Gi"
+	podWHFallback := WorkerPodSpec(tkWebhook, Round{RunID: 1, Round: 1}, optsWithFallbackShm)
+	if podWHFallback.Volumes[0].EmptyDir == nil || podWHFallback.Volumes[0].EmptyDir.SizeLimit == nil ||
+		podWHFallback.Volumes[0].EmptyDir.SizeLimit.String() != "8Gi" {
+		t.Fatalf("expected fallback 8Gi /dev/shm sizeLimit when DefaultSharedMemorySize=8Gi, got %+v", podWHFallback.Volumes[0].EmptyDir)
 	}
 	if _, hasStatic := envMap(podWH.Containers[0].Env)["PET_NPROC_PER_NODE"]; hasStatic {
 		t.Fatal("webhook-expanded empty resources should not statically hardcode PET_NPROC_PER_NODE=1")
@@ -420,7 +428,7 @@ func TestBootstrapHostfileSSHReadyCheckAndDNS1035Budget(t *testing.T) {
 					},
 				},
 				{
-					Name:            "launcher",
+					Name:            testRoleLauncher,
 					Replicas:        1,
 					RendezvousScope: trainingv1alpha1.RendezvousScopeNone,
 					Command:         []string{"mpirun", "app"},
@@ -475,8 +483,88 @@ func TestBootstrapHostfileSSHReadyCheckAndDNS1035Budget(t *testing.T) {
 		t.Fatalf("expected only training-bootstrap on launcher, got %+v", launcherPod.InitContainers)
 	}
 	lEnv := envMap(launcherPod.Containers[0].Env)
-	if lEnv["TRAINING_HOSTFILE"].Value != runtimeHostfilePath || lEnv["TRAINING_SSH_CONFIG"].Value != runtimeSSHConfigPath {
+	if lEnv["TRAINING_HOSTFILE"].Value != runtimeHostfilePath ||
+		lEnv["TRAINING_SSH_CONFIG"].Value != runtimeSSHConfigPath ||
+		lEnv["OMPI_MCA_orte_keep_fqdn_hostnames"].Value != "1" {
 		t.Fatalf("launcher missing discovery env vars: %+v", lEnv)
+	}
+}
+
+func TestSSHServerInContainerAndSecurityContext(t *testing.T) {
+	baseMPI := &trainingv1alpha1.TrainTask{
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: "example/mpi:v1",
+			SSH: &trainingv1alpha1.SSHSpec{
+				SecretName:  "mpi-ssh-key",
+				Port:        2222,
+				ServerRoles: []string{testRoleWorker},
+				ClientRoles: []string{testRoleLauncher},
+			},
+			Roles: []trainingv1alpha1.RoleSpec{
+				{
+					Name:     testRoleWorker,
+					Replicas: 2,
+					Script:   "sleep infinity",
+				},
+				{
+					Name:            testRoleLauncher,
+					Replicas:        1,
+					RendezvousScope: trainingv1alpha1.RendezvousScopeNone,
+					Script:          "mpirun app",
+				},
+			},
+		},
+	}
+
+	// 1. Script-based SSH server role reusing worker image starts sshd in-container.
+	baseMPI.Name = "mpi-job"
+	baseMPI.Namespace = "ml"
+	jsScript := JobSet(baseMPI, Round{RunID: 1, Round: 1}, Options{})
+	wPodScript := jsScript.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	if slices.ContainsFunc(wPodScript.InitContainers, func(c corev1.Container) bool { return c.Name == naming.ReservedContainerSSHD }) {
+		t.Fatal("script-based SSH server role reusing worker image should run sshd in-container, not as a separate sidecar")
+	}
+	mainC := wPodScript.Containers[0]
+	if len(mainC.Command) < 4 || !strings.Contains(mainC.Command[3], "/usr/sbin/sshd -e -f ") {
+		t.Fatalf("expected in-container sshd preamble in worker script, got %v", mainC.Command)
+	}
+	if mainC.StartupProbe == nil || mainC.StartupProbe.TCPSocket == nil || mainC.StartupProbe.TCPSocket.Port.IntVal != 2222 {
+		t.Fatalf("expected TCP 2222 startupProbe on in-container sshd worker, got %+v", mainC.StartupProbe)
+	}
+	if mainC.SecurityContext == nil || mainC.SecurityContext.Privileged == nil || *mainC.SecurityContext.Privileged ||
+		mainC.SecurityContext.AllowPrivilegeEscalation == nil || *mainC.SecurityContext.AllowPrivilegeEscalation ||
+		mainC.SecurityContext.Capabilities != nil {
+		t.Fatalf("default root in-container sshd should keep non-privileged PSA-baseline caps, got %+v", mainC.SecurityContext)
+	}
+
+	// 2. Non-root PodSecurityContext drops ALL capabilities (PSA restricted) on SSH server roles.
+	tkNonRoot := baseMPI.DeepCopy()
+	tkNonRoot.Spec.SecurityContext = &trainingv1alpha1.PodSecurityContextSpec{RunAsNonRoot: new(true), RunAsUser: new(int64(1000))}
+	nrSecCtx := JobSet(tkNonRoot, Round{RunID: 1, Round: 1}, Options{}).
+		Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0].SecurityContext
+	if nrSecCtx == nil || nrSecCtx.Capabilities == nil || !slices.Contains(nrSecCtx.Capabilities.Drop, corev1.Capability("ALL")) {
+		t.Fatalf("non-root SSH server must drop ALL capabilities for PSA restricted, got %+v", nrSecCtx)
+	}
+
+	// 3. Explicit ssh.image (or pure argv command) keeps training-sshd native sidecar with GPU isolation.
+	tkSidecar := baseMPI.DeepCopy()
+	tkSidecar.Spec.SSH.Image = "example/sshd:v1"
+	sidecarPod := JobSet(tkSidecar, Round{RunID: 1, Round: 1}, Options{}).
+		Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	var sshdC *corev1.Container
+	for i := range sidecarPod.InitContainers {
+		if sidecarPod.InitContainers[i].Name == naming.ReservedContainerSSHD {
+			sshdC = &sidecarPod.InitContainers[i]
+		}
+	}
+	if sshdC == nil {
+		t.Fatal("expected training-sshd native sidecar when spec.ssh.image is set")
+	}
+	if sshdC.SecurityContext == nil || sshdC.SecurityContext.Capabilities != nil {
+		t.Fatalf("default root training-sshd should retain PSA-baseline default caps, got %+v", sshdC.SecurityContext)
+	}
+	if envMap(sshdC.Env)["NVIDIA_VISIBLE_DEVICES"].Value != "void" {
+		t.Fatalf("training-sshd sidecar must set NVIDIA_VISIBLE_DEVICES=void to prevent host GPU leakage")
 	}
 }
 

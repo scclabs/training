@@ -39,6 +39,7 @@ const (
 	appNameValue      = "training"
 	appComponentLabel = "app.kubernetes.io/component"
 	posixShell        = "/bin/sh"
+	capIPCLock        = corev1.Capability("IPC_LOCK")
 
 	// NodeContainerName is the container name rendered for training worker pods.
 	NodeContainerName = naming.ReservedContainerNode
@@ -130,6 +131,7 @@ type Options struct {
 	BootstrapImage                string
 	SSHDImage                     string
 	SharedMemoryRatio             float64
+	DefaultSharedMemorySize       string
 	ServiceAccountName            string
 	AllowCustomServiceAccount     bool
 	DefaultQueueName              string

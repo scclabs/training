@@ -185,17 +185,17 @@ func TestE2E_Volumes_Checkpoint_PETEnv_Hostfile_SSH_And_MultiRole(t *testing.T) 
 	assertEnvEquals(t, headPodSpec.Containers[0].Env, "TRAINING_HOSTFILE", naming.PlatformRuntimePath+"/hostfile")
 	assertEnvEquals(t, headPodSpec.Containers[0].Env, "TRAINING_SSH_CONFIG", naming.PlatformRuntimePath+"/ssh/config")
 
-	// training-bootstrap initContainer on both roles; training-sshd native sidecar on worker only.
+	// training-bootstrap initContainer on both roles; script-based worker runs sshd in-container
+	// (with TCP 2222 startupProbe) so mpirun inherits worker GPUs & memory.
 	if !slices.ContainsFunc(headPodSpec.InitContainers, func(c corev1.Container) bool { return c.Name == naming.ReservedContainerBootstrap }) {
 		t.Fatalf("head missing %s initContainer", naming.ReservedContainerBootstrap)
 	}
 	if slices.ContainsFunc(headPodSpec.InitContainers, func(c corev1.Container) bool { return c.Name == naming.ReservedContainerSSHD }) {
 		t.Fatalf("head (clientRole only) must not run %s sidecar", naming.ReservedContainerSSHD)
 	}
-	if !slices.ContainsFunc(workerPodSpec.InitContainers, func(c corev1.Container) bool {
-		return c.Name == naming.ReservedContainerSSHD && c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways
-	}) {
-		t.Fatalf("worker missing %s native sidecar", naming.ReservedContainerSSHD)
+	if workerPodSpec.Containers[0].StartupProbe == nil || workerPodSpec.Containers[0].StartupProbe.TCPSocket == nil ||
+		workerPodSpec.Containers[0].StartupProbe.TCPSocket.Port.IntVal != 2222 {
+		t.Fatalf("script-based SSH server worker missing TCP 2222 startupProbe: %+v", workerPodSpec.Containers[0].StartupProbe)
 	}
 
 	workerEnv := workerPodSpec.Containers[0].Env

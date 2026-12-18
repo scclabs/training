@@ -46,6 +46,8 @@ controller:
   sshdImage: ""
   # Fraction of a worker's memory limit mounted as /dev/shm.
   sharedMemoryRatio: 0.5
+  # Fallback /dev/shm sizeLimit when role memory is unset (e.g. "8Gi" for external webhooks requiring positive Memory emptyDir sizeLimit; empty omits sizeLimit).
+  defaultSharedMemorySize: ""
   # ServiceAccount for worker pods; empty uses the namespace default.
   workerServiceAccount: ""
   # Allow TrainTasks to specify a custom spec.serviceAccountName.

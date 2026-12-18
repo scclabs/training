@@ -66,6 +66,9 @@ spec:
             - {{ printf "--sshd-image=%s" .Values.controller.sshdImage | quote }}
             {{- end }}
             - --shared-memory-ratio={{ .Values.controller.sharedMemoryRatio }}
+            {{- if .Values.controller.defaultSharedMemorySize }}
+            - {{ printf "--default-shared-memory-size=%s" .Values.controller.defaultSharedMemorySize | quote }}
+            {{- end }}
             {{- if .Values.controller.workerServiceAccount }}
             - --worker-service-account={{ .Values.controller.workerServiceAccount }}
             {{- end }}

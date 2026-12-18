@@ -43,7 +43,6 @@ import (
 	"github.com/scclabs/training/internal/controller"
 	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/metrics"
-	"github.com/scclabs/training/internal/render"
 	webhookv1alpha1 "github.com/scclabs/training/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
@@ -138,7 +137,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	enforceQueue := f.EnforceDefaultQueue && f.DefaultQueueName != "" && f.DefaultQueueName != render.NoQueue
 	metricsStore := metrics.NewStore()
 	metrics.RegisterWithCollector(metricsStore)
 
@@ -178,44 +176,15 @@ func main() {
 		setupLog.Error(err, "Invalid flag", "flag", "extra-node-fault-patterns")
 		os.Exit(1)
 	}
-	tolerationMap, err := parseResourceTolerationMap(f.TolerationByResource)
+	renderOpts, enforceQueue, err := buildRenderOptions(f)
 	if err != nil {
-		setupLog.Error(err, "Invalid flag", "flag", "toleration-by-resource")
+		setupLog.Error(err, "Invalid render configuration")
 		os.Exit(1)
 	}
 
 	var faultSink core.FaultSink = core.NoopFaultSink{}
 	if f.EnableNodeReporting {
 		faultSink = &nodehealthadapter.Sink{Client: mgr.GetClient()}
-	}
-
-	gpuResourceNames := splitList(f.GPUResourceNames)
-	gpuLabels := splitList(f.GPULabels)
-	passthroughPrefixes := splitList(f.PassthroughLabelPrefixes)
-
-	renderOpts := render.Options{
-		GPULabels:                     gpuLabels,
-		GPUResourceNames:              gpuResourceNames,
-		TolerationByResource:          tolerationMap,
-		DefaultEnvByResource:          f.DefaultEnvByResource,
-		DefaultWorkerCPU:              strings.TrimSpace(f.DefaultWorkerCPU),
-		DefaultWorkerMemory:           strings.TrimSpace(f.DefaultWorkerMemory),
-		DefaultSchedulerName:          strings.TrimSpace(f.DefaultSchedulerName),
-		BootstrapImage:                strings.TrimSpace(f.BootstrapImage),
-		SSHDImage:                     strings.TrimSpace(f.SSHDImage),
-		SharedMemoryRatio:             f.SharedMemoryRatio,
-		ServiceAccountName:            f.WorkerServiceAccount,
-		AllowCustomServiceAccount:     f.AllowCustomServiceAccount,
-		DefaultQueueName:              f.DefaultQueueName,
-		EnforceDefaultQueue:           enforceQueue,
-		RDMAResourceName:              strings.TrimSpace(f.RDMAResourceName),
-		RDMAPerWorker:                 int32(f.RDMAPerWorker),
-		DefaultMasterPort:             int32(f.DefaultMasterPort),
-		DefaultCheckpointGraceSeconds: f.DefaultCheckpointGraceSeconds,
-		DisallowHostNetwork:           !f.AllowHostNetwork,
-		DisallowRDMAIPCLock:           !f.AllowRDMAIPCLock,
-		RelaxedWorkerSecurity:         !f.StrictWorkerSecurity,
-		PassthroughLabelPrefixes:      passthroughPrefixes,
 	}
 
 	if err := (&controller.TrainTaskReconciler{
