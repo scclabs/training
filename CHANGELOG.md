@@ -4,6 +4,15 @@ All notable changes to `training` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.11.1] - 2026-12-18
+
+### Added
+- **Zero-flag MPI default hostfile & strict-security binding policy env vars** (#116):
+  - When `spec.hostfile` is configured, automatically inject `OMPI_MCA_orte_default_hostfile` and `PRTE_MCA_prte_default_hostfile` (`/var/run/training/hostfile`), plus `HYDRA_HOST_FILE` and `I_MPI_HYDRA_HOST_FILE` for `Plain` (`/var/run/training/hostfile`) and `Both` (`/var/run/training/hostfile.plain`) formats—omitted for `OpenMPI` (`slots=N`) format so MPICH/Intel MPI never fail parsing.
+  - Under strict worker security (`!RelaxedWorkerSecurity`, where `RuntimeDefault` seccomp blocks `mbind`/`set_mempolicy`), automatically inject `OMPI_MCA_hwloc_base_binding_policy=none` and `PRTE_MCA_hwloc_default_binding_policy=none` when `spec.hostfile` is set or for SSH client roles, eliminating spurious hwloc NUMA memory-binding warnings while remaining overridable via `spec.env`, `roles[].env`, or CLI flags.
+
+---
+
 ## [v0.11.0] - 2026-12-18
 
 ### Added
@@ -73,6 +82,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [v0.8.0] - 2026-12-17
 - Pure training kernel improvements, multi-role foundations, debug hold-on-failure, and security hardening.
 
+[v0.11.1]: https://github.com/scclabs/training/compare/v0.11.0...v0.11.1
 [v0.11.0]: https://github.com/scclabs/training/compare/v0.10.0...v0.11.0
 [v0.10.0]: https://github.com/scclabs/training/compare/v0.9.0...v0.10.0
 [v0.9.0]: https://github.com/scclabs/training/compare/v0.8.2...v0.9.0
