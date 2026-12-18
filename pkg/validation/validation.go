@@ -74,6 +74,7 @@ func IsAllowedKueueAnnotation(k string) bool { return allowedKueueAnnotations[k]
 
 // Options carries operator policy knobs enforced during validation.
 type Options struct {
+	DefaultQueueName          string
 	EnforceDefaultQueue       bool
 	AllowCustomServiceAccount bool
 	AllowHostNetwork          bool
@@ -375,8 +376,9 @@ func ValidateTrainTaskSpec(
 }
 
 // CollectWarnings returns non-fatal admission warnings highlighting local checkpoint paths
-// not backed by a writable PVC or external-webhook command roles without PET_NPROC_PER_NODE detection.
-func CollectWarnings(task *trainingv1alpha1.TrainTask) []string {
+// not backed by a writable PVC, external-webhook command roles without runtime accelerator probing,
+// or Kueue-queued multi-replica roles using spreadPolicy=Required (which can deadlock under Kueue TAS).
+func CollectWarnings(task *trainingv1alpha1.TrainTask, opts ...Options) []string {
 	if task == nil {
 		return nil
 	}
@@ -402,10 +404,39 @@ func CollectWarnings(task *trainingv1alpha1.TrainTask) []string {
 			if script == "" {
 				warnings = append(warnings, fmt.Sprintf(
 					"role %q omits resources and uses native command/args with rendezvousScope=%s; "+
-						"PET_NPROC_PER_NODE will not be auto-injected (pass --nproc_per_node=gpu or inject via external webhook)",
+						"PET_NPROC_PER_NODE and operator defaultEnvByResource will not be auto-injected "+
+						"(pass --nproc_per_node=gpu or inject via external webhook)",
 					role.Name, role.EffectiveRendezvousScope(),
 				))
 				break
+			}
+		}
+	}
+
+	var defaultQueue string
+	if len(opts) > 0 {
+		defaultQueue = strings.TrimSpace(opts[0].DefaultQueueName)
+	}
+	queueLabel := strings.TrimSpace(task.Labels[QueueNameLabel])
+	queueActive := (queueLabel != "" && queueLabel != NoQueue) || (queueLabel == "" && defaultQueue != "")
+	if queueActive {
+		for i := range spec.Roles {
+			role := &spec.Roles[i]
+			if role.Replicas <= 1 {
+				continue
+			}
+			spread := role.SpreadPolicy
+			if spread == "" {
+				spread = spec.SpreadPolicy
+			}
+			if spread == trainingv1alpha1.SpreadPolicyRequired {
+				warnings = append(warnings, fmt.Sprintf(
+					"role %q sets spreadPolicy=Required with replicas=%d on a Kueue-queued task; "+
+						"under Kueue Topology-Aware Scheduling (TAS), sub-node replicas bin-packed onto the same host "+
+						"will deadlock against hard PodAntiAffinity "+
+						"(prefer default spreadPolicy=Preferred unless each replica consumes a full node)",
+					role.Name, role.Replicas,
+				))
 			}
 		}
 	}

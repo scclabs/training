@@ -165,7 +165,7 @@ spec:
 
 ### 5. 与外部 Mutating Webhook 协作（例如 Workspace 机型展开）
 
-需要外部平台按机型模板自动注入资源、GPU 节点选择或 RDMA 时，在角色 `podLabels` 写入选择器标签并留空 `resources`（部署叠加 `charts/training/values-workspace.yaml` 关闭默认 CPU/Mem 填充）。控制器将自动从持久化后的 `JobSet` 回读最终资源与 GPU 型号到 `status.roles[]` 与 `status.resolvedTotalGPUs`：
+需要外部平台按机型模板自动注入资源、GPU 节点选择或 RDMA 时，在角色 `podLabels` 写入选择器标签并留空 `resources`（部署叠加 `charts/training/values-workspace.yaml` 关闭默认 CPU/Mem 填充）。控制器将自动从持久化后的 `JobSet` 回读最终资源与 GPU 型号到 `status.roles[]` 与 `status.resolvedTotalGPUs`；对于使用 `script` 的角色，控制器同时在容器入口按实际分配的加速器动态推导 `PET_NPROC_PER_NODE` 与 `--default-env-by-resource`（如 `TORCH_NCCL_ASYNC_ERROR_HANDLING=1`，且不覆盖用户显式设置的 `env`）：
 
 ```yaml
 spec:
@@ -174,8 +174,14 @@ spec:
       replicas: 2
       podLabels:
         workspace.scclabs.dev/instance-type: gpu-h100-8x
+        workspace.scclabs.dev/rdma: "true"   # 多机（≥2 副本）按需触发外部 Webhook 注入 Multus RDMA；单机切勿携带
       script: torchrun ...
 ```
+
+> **Workspace 环境注意事项**：
+> - **多机 RDMA**：需配合支持 RDMA 的满节点机型与 ≥2 副本并显式标注 `workspace.scclabs.dev/rdma: "true"`，外部 Webhook 才会注入 RDMA 扩展资源与 Multus 网络注解。
+> - **镜像仓库白名单策略**：若命名空间启用了镜像准入策略（如 `workspace-workload-image-policy`），`image` 必须使用允许的完整仓库前缀（如 `docker.io/library/busybox:1.36` 而非裸 `busybox:1.36`）；被下游 VAP 拒绝时，控制器会捕获 `JobCreationFailed` 快速失败并在 `status.lastFailureSummary` 中回显拒绝原因。
+> - **Kueue TAS 与 `spreadPolicy`**：当队列关联的 `ResourceFlavor` 开启 Kueue 拓扑感知调度（TAS，含 `kubernetes.io/hostname` 层级）时，非满卡多副本角色应保持默认 `spreadPolicy: Preferred`（或 `None`），避免 TAS 主机级 bin-packing 与 `spreadPolicy: Required` 硬反亲和发生调度死锁；准入 Webhook 也会在检测到队列任务显式声明 `spreadPolicy: Required` 时输出告警。
 
 ### 6. 统一卷挂载、Checkpoint 与失败保留现场
 
@@ -231,7 +237,7 @@ spec:
 | `hostfile` | `*HostfileSpec` | — | `{format: OpenMPI\|Plain\|Both, roles: []string}`，通过 `training-bootstrap` initContainer 写入 `/var/run/training/hostfile` 与 `topology.json` |
 | `ssh` | `*SSHSpec` | — | `{secretName, port(1024-65535, 默认 2222), serverRoles, clientRoles, privateKeyFile, authorizedKeysFile, hostKeyFile}`（文件名仅限 `[A-Za-z0-9._-]`，禁止路径穿越） |
 | `topology` | `*TopologySpec` | — | `{required \| preferred \| unconstrained}`（Kueue TAS 注解，无队列降级为 `podAffinity`） |
-| `spreadPolicy` | enum | `Preferred` | `Preferred` / `Required` / `None`（主机级反亲和打散策略） |
+| `spreadPolicy` | enum | `Preferred` | `Preferred` / `Required` / `None`（主机级反亲和打散策略；在开启 Kueue TAS 的队列中，非满节点多副本角色请保持 `Preferred` 或 `None`，避免与 TAS 主机级 bin-packing 死锁） |
 | `checkpoint` / `preStopCommand` | struct / string | — | `checkpoint.dir` 注入 `CHECKPOINT_DIR`（非可写 PVC 本地路径在准入时返回 Warning），两者均将默认宽限期提升至 `120s` |
 | `rdma` | `*bool` | — | `true` 按 `--rdma-resource-name`/`--rdma-per-worker` 补齐设备资源与 `IPC_LOCK`；`false` 显式关闭 |
 | `debug` | `*DebugSpec` | — | `{retainOnFailureSeconds, releaseToken}`，失败保留现场（`retainOnFailureSeconds` 同 `runID` 冻结，`releaseToken` 边沿触发可变） |

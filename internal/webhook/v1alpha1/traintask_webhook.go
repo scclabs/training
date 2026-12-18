@@ -32,6 +32,7 @@ import (
 
 // TrainTaskWebhook validates TrainTask objects using the shared pkg/validation rules.
 type TrainTaskWebhook struct {
+	DefaultQueueName          string
 	EnforceDefaultQueue       bool
 	AllowCustomServiceAccount bool
 	AllowHostNetwork          bool
@@ -59,6 +60,7 @@ func SetupTrainTaskWebhookWithValidator(mgr ctrl.Manager, validator *TrainTaskWe
 
 func (w *TrainTaskWebhook) options() validation.Options {
 	return validation.Options{
+		DefaultQueueName:          w.DefaultQueueName,
 		EnforceDefaultQueue:       w.EnforceDefaultQueue,
 		AllowCustomServiceAccount: w.AllowCustomServiceAccount,
 		AllowHostNetwork:          w.AllowHostNetwork,
@@ -77,13 +79,14 @@ func (w *TrainTaskWebhook) ValidateCreate(
 	task *trainingv1alpha1.TrainTask,
 ) (admission.Warnings, error) {
 	traintasklog.V(1).Info("Validating TrainTask create", "trainTask", task.Name)
-	if errs := validation.ValidateTrainTaskCreate(task, w.options()); len(errs) > 0 {
+	opts := w.options()
+	if errs := validation.ValidateTrainTaskCreate(task, opts); len(errs) > 0 {
 		return nil, apierrors.NewInvalid(schema.GroupKind{
 			Group: trainingv1alpha1.GroupVersion.Group,
 			Kind:  "TrainTask",
 		}, task.Name, errs)
 	}
-	return validation.CollectWarnings(task), nil
+	return validation.CollectWarnings(task, opts), nil
 }
 
 // ValidateUpdate implements admission.Validator.
@@ -91,13 +94,14 @@ func (w *TrainTaskWebhook) ValidateUpdate(
 	_ context.Context,
 	oldTask, newTask *trainingv1alpha1.TrainTask,
 ) (admission.Warnings, error) {
-	if errs := validation.ValidateTrainTaskUpdate(oldTask, newTask, w.options()); len(errs) > 0 {
+	opts := w.options()
+	if errs := validation.ValidateTrainTaskUpdate(oldTask, newTask, opts); len(errs) > 0 {
 		return nil, apierrors.NewInvalid(schema.GroupKind{
 			Group: trainingv1alpha1.GroupVersion.Group,
 			Kind:  "TrainTask",
 		}, newTask.Name, errs)
 	}
-	return validation.CollectWarnings(newTask), nil
+	return validation.CollectWarnings(newTask, opts), nil
 }
 
 // ValidateDelete implements admission.Validator.

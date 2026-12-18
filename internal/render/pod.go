@@ -128,7 +128,9 @@ func rolePodSpec(
 		rr.restartPolicy != trainingv1alpha1.RoleRestartPolicyPod
 	needsDynamicNproc := rr.rendezvousScope != trainingv1alpha1.RendezvousScopeNone && len(finalRes) == 0
 	inContainerSSHD := usesInContainerSSHD(spec, rr, opts)
-	command, args, readinessProbe := buildMainContainerExec(spec, rr, debugHoldActive, needsDynamicNproc, inContainerSSHD)
+	command, args, readinessProbe := buildMainContainerExec(
+		spec, rr, debugHoldActive, needsDynamicNproc, len(finalRes) == 0, compiled.defaultEnvs, inContainerSSHD,
+	)
 
 	grace := int64(30)
 	if spec.Checkpoint != nil || rr.preStopCommand != "" {
@@ -272,10 +274,15 @@ func rolePodSpec(
 func buildMainContainerExec(
 	spec *trainingv1alpha1.TrainTaskSpec,
 	rr resolvedRole,
-	debugHoldActive, needsDynamicNproc, inContainerSSHD bool,
+	debugHoldActive, needsDynamicNproc, emptyResources bool,
+	defaultEnvs []compiledResourceEnv,
+	inContainerSSHD bool,
 ) ([]string, []string, *corev1.Probe) {
 	if rr.script != "" {
 		script := rr.script
+		if emptyResources && len(defaultEnvs) > 0 {
+			script = dynamicDefaultEnvScriptPreamble(defaultEnvs, rr.env) + script
+		}
 		if needsDynamicNproc {
 			script = dynamicPETNprocScriptPreamble() + script
 		}
