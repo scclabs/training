@@ -2055,14 +2055,14 @@ spec:
                   authorizedKeysFile:
                     default: authorized_keys
                     description: AuthorizedKeysFile names the authorized_keys file
-                      inside SecretName (default "authorized_keys").
+                      inside the SSH Secret (default "authorized_keys").
                     maxLength: 128
                     pattern: ^[A-Za-z0-9._-]+$
                     type: string
                   clientRoles:
                     description: |-
-                      ClientRoles lists roles receiving /var/run/training/ssh/config; empty defaults to all roles in spec.roles[]
-                      (supporting both launcher->worker and symmetric worker-0->worker-N MPI topologies).
+                      ClientRoles lists roles receiving /var/run/training/ssh/config and SSH client integration;
+                      empty defaults to all roles in spec.roles[] (supporting both launcher->worker and symmetric worker-0->worker-N topologies).
                     items:
                       type: string
                     maxItems: 8
@@ -2070,14 +2070,15 @@ spec:
                     x-kubernetes-list-type: set
                   hostKeyFile:
                     description: |-
-                      HostKeyFile optionally names a pre-generated SSH host key inside SecretName;
-                      when omitted, training-bootstrap generates an ephemeral ed25519 host key.
+                      HostKeyFile optionally names a pre-generated SSH host key inside the SSH Secret;
+                      when omitted, an ephemeral ed25519 host key is generated automatically.
                     maxLength: 128
                     pattern: ^[A-Za-z0-9._-]+$
                     type: string
                   image:
-                    description: Image optionally overrides the sshd sidecar image
-                      (falls back to --sshd-image, then the role's own image).
+                    description: |-
+                      Image optionally overrides the sshd sidecar image (falls back to --sshd-image; when both are
+                      unset and --runtime-image is configured, the built-in pure-Go ssh/sshd helper is injected).
                     type: string
                   port:
                     default: 2222
@@ -2089,21 +2090,23 @@ spec:
                     type: integer
                   privateKeyFile:
                     default: id_rsa
-                    description: PrivateKeyFile names the private key file inside
-                      SecretName (default "id_rsa").
+                    description: |-
+                      PrivateKeyFile names the private key file inside the SSH Secret (default "id_rsa";
+                      auto-generated Secrets provide both "id_rsa" and "id_ed25519").
                     maxLength: 128
                     pattern: ^[A-Za-z0-9._-]+$
                     type: string
                   secretName:
-                    description: SecretName names an existing Secret in the same namespace
-                      containing SSH keys (mounted read-only 0400).
+                    description: |-
+                      SecretName optionally names an existing Secret in the same namespace containing SSH keys.
+                      When omitted, the controller auto-generates an immutable Ed25519 keypair Secret for the task.
                     maxLength: 253
-                    minLength: 1
                     pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
                     type: string
                   serverRoles:
-                    description: ServerRoles lists roles running the non-privileged
-                      sshd native sidecar.
+                    description: |-
+                      ServerRoles lists roles running sshd (in-process inside the main container when using the
+                      built-in runtime or script mode, or as a non-privileged native sidecar when an external sshd image is set).
                     items:
                       type: string
                     maxItems: 8
@@ -2111,7 +2114,6 @@ spec:
                     type: array
                     x-kubernetes-list-type: set
                 required:
-                - secretName
                 - serverRoles
                 type: object
               successPolicy:

@@ -97,14 +97,20 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		}
 	}
 
-	// Gate 4: Helm rbac.yaml least-privilege and zero external CRD coupling (including nodehealth).
+	// Gate 4: Helm rbac.yaml & config/rbac/role.yaml least-privilege and zero external CRD coupling.
+	// Write-only secrets create (for auto-generated SSH Secrets) is permitted and guarded by
+	// .Values.rbac.autoSSHSecret; reading, listing, watching, mutating, or deleting Secrets is forbidden.
 	rbacBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "rbac.yaml"))
 	if err != nil {
 		t.Fatalf("read helm rbac.yaml: %v", err)
 	}
 	rbacText := string(rbacBytes)
+	roleBytes, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+	if err != nil {
+		t.Fatalf("read config/rbac/role.yaml: %v", err)
+	}
+	roleText := string(roleBytes)
 	for _, forbidden := range []string{
-		"- secrets\n",
 		"finalizers",
 		"- configmaps\n",
 		"pods/log",
@@ -118,6 +124,14 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		if strings.Contains(rbacText, forbidden) {
 			t.Errorf("Gate 4: charts/training/templates/rbac.yaml contains forbidden rule %q", strings.TrimSpace(forbidden))
 		}
+		if strings.Contains(roleText, forbidden) {
+			t.Errorf("Gate 4: config/rbac/role.yaml contains forbidden rule %q", strings.TrimSpace(forbidden))
+		}
+	}
+	assertWriteOnlySecretsRBAC(t, "config/rbac/role.yaml", roleText)
+	assertWriteOnlySecretsRBAC(t, "charts/training/templates/rbac.yaml", rbacText)
+	if !strings.Contains(rbacText, ".Values.rbac.autoSSHSecret") {
+		t.Errorf("Gate 4: charts/training/templates/rbac.yaml must guard secrets create RBAC with .Values.rbac.autoSSHSecret")
 	}
 	metricsAuthBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "metrics-auth-rbac.yaml"))
 	if err != nil {
@@ -153,5 +167,39 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 	}
 	if strings.Contains(string(leBytes), "configmaps") {
 		t.Errorf("Gate 5: config/rbac/leader_election_role.yaml must not grant configmaps permission")
+	}
+}
+
+func assertWriteOnlySecretsRBAC(t *testing.T, label, text string) {
+	t.Helper()
+	// Split rules at "- apiGroups:" boundaries and verify any rule mentioning secrets
+	// grants ONLY "create" (never get/list/watch/update/patch/delete/*).
+	blocks := strings.Split(text, "- apiGroups:")
+	for _, blk := range blocks[1:] {
+		if !strings.Contains(blk, "- secrets\n") {
+			continue
+		}
+		verbsIdx := strings.Index(blk, "verbs:")
+		if verbsIdx < 0 {
+			t.Errorf("Gate 4: %s secrets rule missing verbs section", label)
+			continue
+		}
+		verbsPart := blk[verbsIdx:]
+		if endIdx := strings.Index(verbsPart, "---"); endIdx >= 0 {
+			verbsPart = verbsPart[:endIdx]
+		}
+		if endIdx := strings.Index(verbsPart, "{{- end }}"); endIdx >= 0 {
+			verbsPart = verbsPart[:endIdx]
+		}
+		for _, line := range strings.Split(verbsPart, "\n")[1:] {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || !strings.HasPrefix(trimmed, "-") {
+				continue
+			}
+			verb := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+			if verb != "create" {
+				t.Errorf("Gate 4: %s grants forbidden verb %q on secrets (only write-only 'create' is allowed)", label, verb)
+			}
+		}
 	}
 }

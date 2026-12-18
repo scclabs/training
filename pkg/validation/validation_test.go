@@ -426,6 +426,26 @@ func TestHardeningValidationRegressions(t *testing.T) {
 		t.Fatal("expected SSH key file path traversal to be rejected")
 	}
 
+	// Auto-generated SSH secret (secretName omitted) allowed by default, rejected when disabled.
+	autoSSH := baseTask()
+	autoSSH.Spec.SSH = &trainingv1alpha1.SSHSpec{
+		ServerRoles: []string{testRoleWorker},
+	}
+	if errs := ValidateTrainTaskCreate(autoSSH, Options{}); len(errs) != 0 {
+		t.Fatalf("expected auto-generated SSH secret (empty secretName) to be allowed by default, got %v", errs)
+	}
+	if errs := ValidateTrainTaskCreate(autoSSH, Options{DisableAutoSSHSecret: true}); len(errs) == 0 {
+		t.Fatal("expected empty spec.ssh.secretName to be rejected when DisableAutoSSHSecret is true")
+	}
+	autoSSHCustomKey := baseTask()
+	autoSSHCustomKey.Spec.SSH = &trainingv1alpha1.SSHSpec{
+		ServerRoles:    []string{testRoleWorker},
+		PrivateKeyFile: "custom_key",
+	}
+	if errs := ValidateTrainTaskCreate(autoSSHCustomKey, Options{}); len(errs) == 0 {
+		t.Fatal("expected custom privateKeyFile with auto-generated SSH secret to be rejected")
+	}
+
 	// spec.env MASTER_ADDR allowed when all roles set rendezvousScope=None.
 	rdzvNone := baseTask()
 	rdzvNone.Spec.Roles[0].RendezvousScope = trainingv1alpha1.RendezvousScopeNone

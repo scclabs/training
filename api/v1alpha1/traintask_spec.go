@@ -244,14 +244,18 @@ type HostfileSpec struct {
 	Roles []string `json:"roles,omitempty"`
 }
 
-// SSHSpec enables zero-Secret-RBAC SSH connectivity using a user-supplied Secret,
-// non-privileged sshd native sidecar on ServerRoles, and ssh_config on ClientRoles.
+// SSHSpec enables inter-pod SSH connectivity across roles. When SecretName is omitted,
+// the controller automatically generates a per-task immutable Ed25519 Secret (owned by
+// the TrainTask via garbage collection) using write-only secrets create RBAC. When Image
+// and --sshd-image are unset and --runtime-image is configured, the operator injects a
+// pure-Go static ssh/sshd helper so user images need not pre-install OpenSSH.
 type SSHSpec struct {
-	// SecretName names an existing Secret in the same namespace containing SSH keys (mounted read-only 0400).
-	// +kubebuilder:validation:MinLength=1
+	// SecretName optionally names an existing Secret in the same namespace containing SSH keys.
+	// When omitted, the controller auto-generates an immutable Ed25519 keypair Secret for the task.
+	// +optional
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
-	SecretName string `json:"secretName"`
+	SecretName string `json:"secretName,omitempty"`
 
 	// Port is the non-privileged sshd listening port (default 2222).
 	// +optional
@@ -260,39 +264,42 @@ type SSHSpec struct {
 	// +kubebuilder:validation:Maximum=65535
 	Port int32 `json:"port,omitempty"`
 
-	// ServerRoles lists roles running the non-privileged sshd native sidecar.
+	// ServerRoles lists roles running sshd (in-process inside the main container when using the
+	// built-in runtime or script mode, or as a non-privileged native sidecar when an external sshd image is set).
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=8
 	// +listType=set
 	ServerRoles []string `json:"serverRoles"`
 
-	// ClientRoles lists roles receiving /var/run/training/ssh/config; empty defaults to all roles in spec.roles[]
-	// (supporting both launcher->worker and symmetric worker-0->worker-N MPI topologies).
+	// ClientRoles lists roles receiving /var/run/training/ssh/config and SSH client integration;
+	// empty defaults to all roles in spec.roles[] (supporting both launcher->worker and symmetric worker-0->worker-N topologies).
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=8
 	ClientRoles []string `json:"clientRoles,omitempty"`
 
-	// Image optionally overrides the sshd sidecar image (falls back to --sshd-image, then the role's own image).
+	// Image optionally overrides the sshd sidecar image (falls back to --sshd-image; when both are
+	// unset and --runtime-image is configured, the built-in pure-Go ssh/sshd helper is injected).
 	// +optional
 	Image string `json:"image,omitempty"`
 
-	// PrivateKeyFile names the private key file inside SecretName (default "id_rsa").
+	// PrivateKeyFile names the private key file inside the SSH Secret (default "id_rsa";
+	// auto-generated Secrets provide both "id_rsa" and "id_ed25519").
 	// +optional
 	// +kubebuilder:default="id_rsa"
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]+$`
 	PrivateKeyFile string `json:"privateKeyFile,omitempty"`
 
-	// AuthorizedKeysFile names the authorized_keys file inside SecretName (default "authorized_keys").
+	// AuthorizedKeysFile names the authorized_keys file inside the SSH Secret (default "authorized_keys").
 	// +optional
 	// +kubebuilder:default="authorized_keys"
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]+$`
 	AuthorizedKeysFile string `json:"authorizedKeysFile,omitempty"`
 
-	// HostKeyFile optionally names a pre-generated SSH host key inside SecretName;
-	// when omitted, training-bootstrap generates an ephemeral ed25519 host key.
+	// HostKeyFile optionally names a pre-generated SSH host key inside the SSH Secret;
+	// when omitted, an ephemeral ed25519 host key is generated automatically.
 	// +optional
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]+$`

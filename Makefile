@@ -106,6 +106,10 @@ build: manifests generate fmt vet ## Build manager binary.
 build-cli: ## Build kubectl-training CLI plugin binary.
 	go build -trimpath -ldflags="-s -w" -o bin/kubectl-training ./cmd/kubectl-training
 
+.PHONY: build-runtime
+build-runtime: ## Build pure-Go training-runtime helper binary (bootstrap, sshd, ssh client).
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/training-runtime ./cmd/training-runtime
+
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run ./cmd

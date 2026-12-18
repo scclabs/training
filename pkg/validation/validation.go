@@ -79,6 +79,7 @@ type Options struct {
 	AllowCustomServiceAccount bool
 	AllowHostNetwork          bool
 	RequireNonRoot            bool
+	DisableAutoSSHSecret      bool
 	DeniedPriorityClasses     []string
 	AllowedRuntimeClasses     []string
 	AllowedSchedulers         []string
@@ -369,7 +370,7 @@ func ValidateTrainTaskSpec(
 	)...)
 	errs = append(errs, validateCrossContainerExposedPorts(p, spec)...)
 	errs = append(errs, validateHostfile(p.Child("hostfile"), spec.Hostfile, definedRoles)...)
-	errs = append(errs, validateSSH(p.Child("ssh"), spec.SSH, definedRoles)...)
+	errs = append(errs, validateSSH(p.Child("ssh"), spec.SSH, definedRoles, opts)...)
 	errs = append(errs, validateDebug(p.Child("debug"), spec.Debug, spec)...)
 	errs = append(errs, validateExcludedNodes(p.Child("excludedNodes"), spec.ExcludedNodes)...)
 	return errs

@@ -26,6 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
@@ -170,7 +171,18 @@ func TestE2E_Volumes_Checkpoint_PETEnv_Hostfile_SSH_And_MultiRole(t *testing.T) 
 	}
 
 	headPodSpec := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
-	workerPodSpec := js.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec
+	var workerPodSpec corev1.PodSpec
+	var foundWorker bool
+	for i := range js.Spec.ReplicatedJobs {
+		if js.Spec.ReplicatedJobs[i].Name == e2eRoleWorker {
+			workerPodSpec = js.Spec.ReplicatedJobs[i].Template.Spec.Template.Spec
+			foundWorker = true
+			break
+		}
+	}
+	if !foundWorker {
+		t.Fatalf("worker replicatedJob missing from JobSet: %+v", js.Spec.ReplicatedJobs)
+	}
 
 	// Native command + args rendered without /bin/sh -c wrapping.
 	if !slices.Equal(headPodSpec.Containers[0].Command, []string{"mpirun", "--hostfile", "/var/run/training/hostfile"}) ||
@@ -221,6 +233,127 @@ func TestE2E_Volumes_Checkpoint_PETEnv_Hostfile_SSH_And_MultiRole(t *testing.T) 
 	waitTaskPhase(t, ns, multiTask.Name, trainingv1alpha1.PhaseRunning)
 	completeJobSet(t, ns, rn, true)
 	waitTaskPhase(t, ns, multiTask.Name, trainingv1alpha1.PhaseSucceeded)
+}
+
+// TestE2E_BuiltinSSH_AutoSecret_And_PolicyToggle verifies:
+//   - Built-in pure-Go runtime SSH injection (--runtime-image) wraps worker command/script with run-with-sshd
+//   - Omitting spec.ssh.secretName automatically creates an immutable Ed25519 Secret owned by TrainTask
+//   - Disabling --auto-ssh-secret causes the admission webhook to reject empty spec.ssh.secretName.
+func TestE2E_BuiltinSSH_AutoSecret_And_PolicyToggle(t *testing.T) {
+	ns := newTestNamespace(t, "builtin-ssh")
+	const testRuntimeImg = "ghcr.io/scclabs/training:e2e-runtime"
+
+	startManager(t, managerOpts{
+		watchNamespaces:  []string{ns},
+		enableWebhook:    true,
+		webhookNamespace: ns,
+		runtimeImage:     testRuntimeImg,
+	})
+
+	autoTask := &trainingv1alpha1.TrainTask{
+		Name:      "auto-ssh-mpi",
+		Namespace: ns,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: "busybox:1.36",
+			Hostfile: &trainingv1alpha1.HostfileSpec{
+				Format: trainingv1alpha1.HostfileFormatOpenMPI,
+				Roles:  []string{e2eRoleWorker},
+			},
+			SSH: &trainingv1alpha1.SSHSpec{
+				ServerRoles: []string{e2eRoleWorker},
+				ClientRoles: []string{e2eRoleHead},
+			},
+			SuccessPolicy: &trainingv1alpha1.SuccessPolicySpec{
+				Operator:    trainingv1alpha1.SuccessPolicyOperatorAll,
+				TargetRoles: []string{e2eRoleHead},
+			},
+			Roles: []trainingv1alpha1.RoleSpec{
+				{
+					Name:            e2eRoleHead,
+					Replicas:        1,
+					Script:          `ssh -n "${WORKER_HOST}" hostname`,
+					RendezvousScope: trainingv1alpha1.RendezvousScopeNone,
+					DependsOn:       []trainingv1alpha1.RoleDependencySpec{{Role: e2eRoleWorker, Status: trainingv1alpha1.RoleDependencyReady}},
+					Resources:       e2eRes("1", "1Gi", 0),
+				},
+				{
+					Name:      e2eRoleWorker,
+					Replicas:  2,
+					Command:   []string{"/bin/sleep", "300"},
+					Resources: e2eRes("1", "1Gi", 0),
+				},
+			},
+		},
+	}
+	if err := e2eClient.Create(testCtx(t), autoTask); err != nil {
+		t.Fatalf("create auto-ssh TrainTask: %v", err)
+	}
+
+	rn := roundName(autoTask, 1, 1)
+	js := waitJobSet(t, ns, rn)
+
+	wantSecret := naming.AutoSSHSecretName(autoTask.Name, string(autoTask.UID))
+	var sec corev1.Secret
+	if err := e2eClient.Get(testCtx(t), client.ObjectKey{Namespace: ns, Name: wantSecret}, &sec); err != nil {
+		t.Fatalf("expected auto-generated SSH Secret %q: %v", wantSecret, err)
+	}
+	if sec.Immutable == nil || !*sec.Immutable {
+		t.Fatalf("auto SSH Secret must be immutable")
+	}
+	if len(sec.Data["id_rsa"]) == 0 || len(sec.Data["id_ed25519"]) == 0 || len(sec.Data["authorized_keys"]) == 0 {
+		t.Fatalf("auto SSH Secret missing expected key data keys: %v", sec.Data)
+	}
+	if len(sec.OwnerReferences) != 1 || sec.OwnerReferences[0].UID != autoTask.UID {
+		t.Fatalf("auto SSH Secret missing TrainTask OwnerReference: %+v", sec.OwnerReferences)
+	}
+
+	var workerPodSpec corev1.PodSpec
+	var foundWorker bool
+	for i := range js.Spec.ReplicatedJobs {
+		if js.Spec.ReplicatedJobs[i].Name == e2eRoleWorker {
+			workerPodSpec = js.Spec.ReplicatedJobs[i].Template.Spec.Template.Spec
+			foundWorker = true
+			break
+		}
+	}
+	if !foundWorker {
+		t.Fatalf("worker replicatedJob missing from JobSet: %+v", js.Spec.ReplicatedJobs)
+	}
+	if len(workerPodSpec.InitContainers) != 1 ||
+		workerPodSpec.InitContainers[0].Name != naming.ReservedContainerBootstrap ||
+		workerPodSpec.InitContainers[0].Image != testRuntimeImg {
+		t.Fatalf("expected pure-Go training-bootstrap using runtimeImage %q, got %+v",
+			testRuntimeImg, workerPodSpec.InitContainers)
+	}
+	workerCmd := workerPodSpec.Containers[0].Command
+	if len(workerCmd) < 4 || workerCmd[0] != "/var/run/training/bin/training-runtime" || workerCmd[1] != "run-with-sshd" {
+		t.Fatalf("expected worker wrapped with pure-Go run-with-sshd, got %v", workerCmd)
+	}
+	if len(workerPodSpec.Containers[0].SecurityContext.Capabilities.Add) != 0 {
+		t.Fatalf("pure-Go run-with-sshd must require zero Linux capabilities, got %+v", workerPodSpec.Containers[0].SecurityContext)
+	}
+	assertHasVolume(t, workerPodSpec.Volumes, func(v corev1.Volume) bool {
+		return v.Name == naming.SSHKeyVolumeName && v.Secret != nil &&
+			v.Secret.SecretName == wantSecret && v.Secret.DefaultMode != nil && *v.Secret.DefaultMode == 0o444
+	}, "auto SSH Secret volume mounted 0444")
+
+	// Second isolated namespace with --auto-ssh-secret=false rejects missing spec.ssh.secretName at webhook.
+	nsStrict := newTestNamespace(t, "no-auto-ssh")
+	disabled := false
+	startManager(t, managerOpts{
+		watchNamespaces:  []string{nsStrict},
+		enableWebhook:    true,
+		webhookNamespace: nsStrict,
+		autoSSHSecret:    &disabled,
+	})
+	strictTask := autoTask.DeepCopy()
+	strictTask.Name = "strict-ssh-rejected"
+	strictTask.Namespace = nsStrict
+	strictTask.ResourceVersion = ""
+	strictTask.UID = ""
+	if err := e2eClient.Create(testCtx(t), strictTask); err == nil {
+		t.Fatal("expected webhook to reject empty spec.ssh.secretName when --auto-ssh-secret=false")
+	}
 }
 
 // TestE2E_HardeningFlags_RDMA_TAS_SpreadPolicy_And_PerRoleResources verifies:

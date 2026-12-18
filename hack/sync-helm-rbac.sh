@@ -3,9 +3,43 @@ set -euo pipefail
 
 # Regenerate charts/training/templates/rbac.yaml from controller-gen's
 # config/rbac/role.yaml with strictly minimal core permissions.
+# Write-only secrets create (for auto-generated SSH keypair Secrets) is isolated
+# behind .Values.rbac.autoSSHSecret so strict clusters can opt out cleanly.
 src="config/rbac/role.yaml"
 dst="charts/training/templates/rbac.yaml"
-rules="$(sed -n '/^rules:/,$p' "$src" | tail -n +2 | sed 's/^/  /')"
+
+extract_rules() {
+  local want_secrets="$1"
+  awk -v want="$want_secrets" '
+    /^rules:/ { in_rules=1; next }
+    !in_rules { next }
+    /^- apiGroups:/ {
+      if (buf != "") {
+        is_sec = (buf ~ /\n  - secrets\n/) ? 1 : 0
+        if (is_sec == want) printf "%s", buf
+      }
+      buf = $0 "\n"
+      next
+    }
+    { buf = buf $0 "\n" }
+    END {
+      if (buf != "") {
+        is_sec = (buf ~ /\n  - secrets\n/) ? 1 : 0
+        if (is_sec == want) printf "%s", buf
+      }
+    }
+  ' "$src" | sed 's/^/  /'
+}
+
+core_rules="$(extract_rules 0)"
+secret_rules="$(extract_rules 1)"
+
+if [ -n "$secret_rules" ]; then
+  if printf '%s\n' "$secret_rules" | grep -Eq '^\s*-\s*(get|list|watch|update|patch|delete|\*)\s*$'; then
+    echo "ERROR: config/rbac/role.yaml grants forbidden non-create verb on secrets" >&2
+    exit 1
+  fi
+fi
 
 {
   cat <<'EOF'
@@ -18,7 +52,16 @@ metadata:
     {{- include "training.labels" . | nindent 4 }}
 rules:
 EOF
-  printf '%s\n' "$rules"
+  printf '%s\n' "$core_rules"
+  if [ -n "$secret_rules" ]; then
+    cat <<'EOF'
+  {{- if .Values.rbac.autoSSHSecret }}
+EOF
+    printf '%s\n' "$secret_rules"
+    cat <<'EOF'
+  {{- end }}
+EOF
+  fi
   cat <<'EOF'
 ---
 apiVersion: rbac.authorization.k8s.io/v1

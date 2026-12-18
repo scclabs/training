@@ -37,6 +37,7 @@ type TrainTaskWebhook struct {
 	AllowCustomServiceAccount bool
 	AllowHostNetwork          bool
 	RequireNonRoot            bool
+	DisableAutoSSHSecret      bool
 	DeniedPriorityClasses     []string
 	AllowedRuntimeClasses     []string
 	AllowedSchedulers         []string
@@ -65,6 +66,7 @@ func (w *TrainTaskWebhook) options() validation.Options {
 		AllowCustomServiceAccount: w.AllowCustomServiceAccount,
 		AllowHostNetwork:          w.AllowHostNetwork,
 		RequireNonRoot:            w.RequireNonRoot,
+		DisableAutoSSHSecret:      w.DisableAutoSSHSecret,
 		DeniedPriorityClasses:     w.DeniedPriorityClasses,
 		AllowedRuntimeClasses:     w.AllowedRuntimeClasses,
 		AllowedSchedulers:         w.AllowedSchedulers,

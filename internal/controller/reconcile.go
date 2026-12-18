@@ -73,6 +73,7 @@ type TrainTaskReconciler struct {
 
 	// Cluster policy guardrails enforced in defense-in-depth validation (mirroring webhook options).
 	RequireNonRoot        bool
+	DisableAutoSSHSecret  bool
 	DeniedPriorityClasses []string
 	AllowedRuntimeClasses []string
 	AllowedSchedulers     []string
@@ -105,6 +106,7 @@ type TrainTaskReconciler struct {
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=create
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=get;list;create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -191,6 +193,7 @@ func (r *TrainTaskReconciler) validationOptions() validation.Options {
 		AllowCustomServiceAccount: r.AllowCustomServiceAccount,
 		AllowHostNetwork:          !r.DisallowHostNetwork,
 		RequireNonRoot:            r.RequireNonRoot,
+		DisableAutoSSHSecret:      r.DisableAutoSSHSecret,
 		DeniedPriorityClasses:     r.DeniedPriorityClasses,
 		AllowedRuntimeClasses:     r.AllowedRuntimeClasses,
 		AllowedSchedulers:         r.AllowedSchedulers,

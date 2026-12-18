@@ -422,6 +422,8 @@ type managerOpts struct {
 	allowHostNetwork         *bool
 	allowRDMAIPCLock         *bool
 	requireNonRoot           bool
+	runtimeImage             string
+	autoSSHSecret            *bool
 	deniedPriorityClasses    []string
 	allowedRuntimeClasses    []string
 	allowedSchedulers        []string
@@ -456,6 +458,7 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 		{"--config", opts.configFile},
 		{"--watch-namespaces", strings.Join(opts.watchNamespaces, ",")},
 		{"--default-queue-name", opts.defaultQueueName},
+		{"--runtime-image", opts.runtimeImage},
 		{"--rdma-resource-name", opts.rdmaResourceName},
 		{"--gpu-node-labels", strings.Join(opts.gpuLabels, ",")},
 		{"--toleration-by-resource", opts.tolerationByResource},
@@ -489,6 +492,7 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 	}{
 		{"--allow-host-network", opts.allowHostNetwork},
 		{"--allow-rdma-ipc-lock", opts.allowRDMAIPCLock},
+		{"--auto-ssh-secret", opts.autoSSHSecret},
 	} {
 		if pair.val != nil {
 			args = append(args, fmt.Sprintf("%s=%t", pair.flag, *pair.val))

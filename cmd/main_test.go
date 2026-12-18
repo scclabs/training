@@ -254,12 +254,15 @@ func TestRBACLeastPrivilegeAndZeroExternalCoupling(t *testing.T) {
 	}
 	text := string(raw)
 	for _, forbidden := range []string{
-		"finalizers", "- secrets", "- configmaps", testPodsLogResource, testNetworkingAPIGroup, testTrainerAPIGroup,
+		"finalizers", "- configmaps", testPodsLogResource, testNetworkingAPIGroup, testTrainerAPIGroup,
 		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev", "nodereports",
 	} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("helm rbac.yaml still contains forbidden rule %q", forbidden)
 		}
+	}
+	if !strings.Contains(text, ".Values.rbac.autoSSHSecret") {
+		t.Fatal("helm rbac.yaml must guard write-only secrets create rule with .Values.rbac.autoSSHSecret")
 	}
 
 	helmBin, err := exec.LookPath("helm")
@@ -274,14 +277,28 @@ func TestRBACLeastPrivilegeAndZeroExternalCoupling(t *testing.T) {
 	standalone := string(standaloneOut)
 	for _, absent := range []string{
 		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev", "nodereports",
-		testNetworkingAPIGroup, testTrainerAPIGroup, testPodsLogResource, "finalizers", "secrets", "configmaps",
+		testNetworkingAPIGroup, testTrainerAPIGroup, testPodsLogResource, "finalizers", "configmaps",
 	} {
 		if strings.Contains(standalone, absent) {
 			t.Fatalf("default standalone RBAC must NOT grant %q:\n%s", absent, standalone)
 		}
 	}
+	if !strings.Contains(standalone, "- secrets\n    verbs:\n    - create\n") {
+		t.Fatalf("default standalone RBAC must grant write-only secrets create:\n%s", standalone)
+	}
 
-	// Verify deleteFinishedTasksAfterSeconds=0 and defaultTTLSecondsAfterFinished=0 render properly (non-falsy).
+	// Disabling rbac.autoSSHSecret removes the secrets rule entirely.
+	noAutoSSHOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/rbac.yaml",
+		"--set", "rbac.autoSSHSecret=false",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template rbac.autoSSHSecret=false failed: %v\n%s", err, noAutoSSHOut)
+	}
+	if strings.Contains(string(noAutoSSHOut), "secrets") {
+		t.Fatalf("rbac.autoSSHSecret=false must NOT grant any secrets RBAC:\n%s", noAutoSSHOut)
+	}
+
+	// Verify deleteFinishedTasksAfterSeconds=0, defaultTTLSecondsAfterFinished=0, runtimeImage, and autoSSHSecret flags.
 	zeroTTLOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/deployment.yaml",
 		"--set", "controller.defaultTTLSecondsAfterFinished=0",
 		"--set", "controller.deleteFinishedTasksAfterSeconds=0",
@@ -291,8 +308,22 @@ func TestRBACLeastPrivilegeAndZeroExternalCoupling(t *testing.T) {
 	}
 	zeroTTLText := string(zeroTTLOut)
 	if !strings.Contains(zeroTTLText, "--default-ttl-seconds-after-finished=0") ||
-		!strings.Contains(zeroTTLText, "--delete-finished-tasks-after-seconds=0") {
-		t.Fatalf("Helm deployment.yaml dropped explicit 0 TTL flags:\n%s", zeroTTLText)
+		!strings.Contains(zeroTTLText, "--delete-finished-tasks-after-seconds=0") ||
+		!strings.Contains(zeroTTLText, "--runtime-image=ghcr.io/scclabs/training:") ||
+		!strings.Contains(zeroTTLText, "--auto-ssh-secret=true") {
+		t.Fatalf("Helm deployment.yaml missing expected TTL/runtime/SSH flags:\n%s", zeroTTLText)
+	}
+	disabledSSHOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/deployment.yaml",
+		"--set", "controller.runtimeImage=none",
+		"--set", "controller.autoSSHSecret=false",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template disabled runtime/autoSSH failed: %v\n%s", err, disabledSSHOut)
+	}
+	disabledSSHText := string(disabledSSHOut)
+	if strings.Contains(disabledSSHText, "--runtime-image=") ||
+		!strings.Contains(disabledSSHText, "--auto-ssh-secret=false") {
+		t.Fatalf("Helm deployment.yaml failed to disable runtimeImage/autoSSHSecret:\n%s", disabledSSHText)
 	}
 }
 

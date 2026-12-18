@@ -9,7 +9,7 @@ TrainTask (training.scclabs.dev/v1alpha1)
    ▼
 JobSet (jobset.x-k8s.io/v1alpha2, failurePolicy.maxRestarts=0)
    │  每个 role 映射 1 个 Indexed ReplicatedJob（支持 dependsOn / SuccessPolicy / BackoffLimit）
-   │  按需注入 training-bootstrap (hostfile/topology/ssh_config) 与最小权限 training-sshd (原生 Sidecar)
+   │  按需注入纯 Go training-bootstrap (hostfile/topology/ssh/sshd) 与最小权限运行环境
    │  外部 Mutating Webhook（如 Workspace）可在准入阶段透明改写 PodTemplate，控制器从落盘 JobSet 回读有效规格
    │  Kueue：配额足够时整任务准入并 unsuspend；不装 Kueue 则直接调度（支持 schedulerName / priorityClassName）
    ▼
@@ -23,7 +23,7 @@ Operator 为每一轮运行直接渲染独立的原生 `JobSet`（零外部平�
 | 能力 | 实现机制 |
 | --- | --- |
 | 统一角色与可组合机制 | 所有任务通过 `spec.roles[]` 映射 `ReplicatedJob`；支持 `successPolicy`（`All\|Any` + `targetRoles`）、`dependsOn`（`Ready\|Complete` 有向无环编排）、`readyCheck`（独立 `startupProbe`）、`rendezvousScope`（`Task\|Role\|None`）、`restartPolicy: Round\|Pod`（分层故障爆炸半径）、`spreadPolicy`（`Preferred\|Required\|None`） |
-| 零 ConfigMap `hostfile` 与零 Secret RBAC `ssh` | 开启 `spec.hostfile` / `spec.ssh` 时自动挂载 16Mi `emptyDir`（`/var/run/training`）与最小权限 `training-bootstrap` initContainer（仅挂载 runtime 与 ssh-key 卷）生成确定性 `hostfile`、`topology.json` 与 `ssh/config`；`ssh.serverRoles` 按需注入最小能力集 `training-sshd` 原生 Sidecar（`Drop: ALL` + 最小 privsep 能力）并由 kubelet `0400` 只读挂载用户提供的同命名空间 Secret |
+| 零 ConfigMap `hostfile` 与内置纯 Go `ssh`/`sshd` | 开启 `spec.hostfile` / `spec.ssh` 时自动挂载 32Mi `emptyDir`（`/var/run/training`）与最小权限 `training-bootstrap` initContainer（仅挂载 runtime 与 ssh-key 卷），以纯 Go 静态二进制 `/training-runtime` 写入确定性 `hostfile`、`topology.json`、`ssh/config` 并安装 `/var/run/training/bin/ssh`；省略 `spec.ssh.secretName` 时控制器通过盲写 `secrets create` 自动创建不可变 Ed25519 Secret（带 `OwnerReference` 随任务 GC）；`ssh.serverRoles` 默认在主容器内以纯 Go 协程运行非特权 `sshd`（`Drop: ALL`，无需业务镜像预装 OpenSSH） |
 | 原生资源、外部 Webhook 兼容与自动回读 | 用户使用 K8s 原生 `ResourceList` 对称渲染 Requests == Limits；当通过 `podLabels` 对接外部 Mutating Webhook（如 Workspace 机型展开）时，控制器在调谐期自动从落盘的 `JobSet` 回读最终生效的 `resources`/`gpus`/`gpuType` 写入 `status.roles[]` 与 `status.resolvedTotalGPUs`，绝不改写用户 `spec` |
 | 排队、调度器与拓扑感知 | 有队列时打 `kueue.x-k8s.io/queue-name` 并以 `suspend: true` 创建；支持 `spec.topology`（`required\|preferred\|unconstrained` 映射 Kueue TAS 注解，无队列降级为 `podAffinity`）；独立集群支持 `spec.schedulerName` 与 `spec.priorityClassName` |
 | 三本独立容错预算与快速失败 | `maxRestarts`（默认 10）、`maxPreemptions`（默认 40）、`maxNodeFailures`（默认 20）互不侵占，支持 ±20% 抖动指数退避；命中 `faultTolerance.fastFailExitCodes` 直接进入 `Failed(FastFailExitCode)` 不消耗重试预算；`startupTimeoutSeconds` 可按大镜像自定义（覆盖 `readyCheck` 探针窗口） |

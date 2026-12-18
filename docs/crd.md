@@ -95,9 +95,11 @@ spec:
           expose: true
 ```
 
-### 3. MPI 多机任务（零 ConfigMap `hostfile` + 零 Secret RBAC `ssh`）
+### 3. MPI 多机任务（零 ConfigMap `hostfile` + 内置纯 Go `ssh`/`sshd` & 自动密钥）
 
-按需开启 `spec.hostfile` 与 `spec.ssh`：控制器自动注入 `training-bootstrap` initContainer 将确定性 hostfile、`topology.json` 与 SSH 配置写入 `/var/run/training/`，由 kubelet `0400` 只读挂载用户提供的同命名空间 Secret。对于使用 `script` 且复用角色镜像的 `serverRoles`，`sshd` 直接在主容器内启动（确保 `mpirun`/`pdsh` 派生的远程进程共享该角色的隔离 GPU、CPU/内存 cgroup、`/dev/shm` 与 RDMA）；对于原生 `command`/`args` 角色或显式指定 `ssh.image`/`--sshd-image` 的场景，则注入独立的非特权 `training-sshd` 原生 Sidecar：
+按需开启 `spec.hostfile` 与 `spec.ssh`：省略 `secretName` 时，控制器通过盲写 `secrets create` 为任务自动生成一次性不可变 Ed25519 Secret（带 `OwnerReference` 随任务 GC 自动回收，也可显式传已有 `secretName`）。默认启用 `--runtime-image` 时，`training-bootstrap` 将纯 Go 静态二进制 `/training-runtime` 注入 `/var/run/training/bin/` 并写入 `hostfile`/`topology.json`/`ssh/config`，**业务镜像无需预装 `openssh-server` 或 `openssh-client`**：
+- `serverRoles`（`script` 与原生 `command` 角色）由 `training-runtime run-with-sshd` 在主容器内以协程运行纯 Go `sshd`（零 Linux Capabilities，原生兼容 `runAsNonRoot` / PSA `restricted`，且 `mpirun`/`pdsh`/DeepSpeed 派生的远端进程直接共享主容器 GPU、RDMA、`/dev/shm` 与 cgroup）；仅使用隐式 `ENTRYPOINT`（只填 `args`）或显式指定 `ssh.image`/`--sshd-image` 时回退为原生 Sidecar。
+- `clientRoles` 自动注入 `/var/run/training/bin/ssh`（自动对接 `OMPI_MCA_plm_rsh_agent`、`PRTE_MCA_plm_ssh_agent`、`HYDRA_LAUNCHER_EXEC`、`I_MPI_HYDRA_BOOTSTRAP_EXEC`、`PDSH_RCMD_TYPE` 并在脚本中前置 `PATH`）。
 
 ```yaml
 apiVersion: training.scclabs.dev/v1alpha1
@@ -114,7 +116,7 @@ spec:
     format: OpenMPI
     roles: [worker]
   ssh:
-    secretName: mpi-ssh-key       # 控制器无 secrets RBAC，由 kubelet 0400 只读挂载
+    # secretName 留空即自动生成一次性不可变 Ed25519 Secret；也可填写已有 Secret 名称
     port: 2222
     serverRoles: [worker]
     clientRoles: [launcher]
@@ -235,7 +237,7 @@ spec:
 | `volumes` | `[]TrainTaskVolume` | — | 最多 32 项，每项一选一 `persistentVolumeClaim`/`secret`/`configMap`/`emptyDir`，支持 `roles[]` 定向挂载，禁止重叠 `/dev/shm`、`/var/run/training` 及内核路径 |
 | `initContainers` / `sidecars` | list | — | 最多各 4 个，原生 `ResourceList`（最多 6 项）与 `command`/`args`/`script`，支持 `leaderOnly` / `roles[]`；`sidecars[]` 渲染为 K8s 原生 Sidecar 且支持 `readyCheck` |
 | `hostfile` | `*HostfileSpec` | — | `{format: OpenMPI\|Plain\|Both, roles: []string}`，通过 `training-bootstrap` initContainer 写入 `/var/run/training/hostfile` 与 `topology.json` |
-| `ssh` | `*SSHSpec` | — | `{secretName, port(1024-65535, 默认 2222), serverRoles, clientRoles, privateKeyFile, authorizedKeysFile, hostKeyFile}`（文件名仅限 `[A-Za-z0-9._-]`，禁止路径穿越） |
+| `ssh` | `*SSHSpec` | — | `{secretName(可选，留空自动生成不可变 Ed25519 Secret), port(1024-65535, 默认 2222), serverRoles, clientRoles, image, privateKeyFile, authorizedKeysFile, hostKeyFile}`（文件名仅限 `[A-Za-z0-9._-]`，禁止路径穿越；默认注入纯 Go `ssh`/`sshd`，镜像无需预装 OpenSSH） |
 | `topology` | `*TopologySpec` | — | `{required \| preferred \| unconstrained}`（Kueue TAS 注解，无队列降级为 `podAffinity`） |
 | `spreadPolicy` | enum | `Preferred` | `Preferred` / `Required` / `None`（主机级反亲和打散策略；在开启 Kueue TAS 的队列中，非满节点多副本角色请保持 `Preferred` 或 `None`，避免与 TAS 主机级 bin-packing 死锁） |
 | `checkpoint` / `preStopCommand` | struct / string | — | `checkpoint.dir` 注入 `CHECKPOINT_DIR`（非可写 PVC 本地路径在准入时返回 Warning），两者均将默认宽限期提升至 `120s` |

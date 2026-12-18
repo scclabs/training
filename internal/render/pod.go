@@ -118,7 +118,7 @@ func rolePodSpec(
 	}
 	volumes, mounts = appendRoleVolumes(volumes, mounts, spec.Volumes, rr.name)
 	var discoveryMounts []corev1.VolumeMount
-	volumes, mounts, discoveryMounts = appendDiscoveryVolumes(spec, rr.name, volumes, mounts)
+	volumes, mounts, discoveryMounts = appendDiscoveryVolumes(task, rr.name, volumes, mounts, opts)
 
 	baseEnv := rolePlatformEnv(task, r, roundName, rr, allRoles, totalWorkers, finalRes, opts, compiled)
 	allowRendezvous := rr.rendezvousScope == trainingv1alpha1.RendezvousScopeNone
@@ -127,9 +127,13 @@ func rolePodSpec(
 	debugHoldActive := spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 &&
 		rr.restartPolicy != trainingv1alpha1.RoleRestartPolicyPod
 	needsDynamicNproc := rr.rendezvousScope != trainingv1alpha1.RendezvousScopeNone && len(finalRes) == 0
-	inContainerSSHD := usesInContainerSSHD(spec, rr, opts)
+	builtinInContainerSSHD := usesBuiltinInContainerSSHD(spec, rr, opts)
+	legacyInContainerSSHD := usesLegacyInContainerSSHD(spec, rr, opts)
+	inContainerSSHD := builtinInContainerSSHD || legacyInContainerSSHD
+	needsBuiltinSSHPath := usesBuiltinSSH(spec, opts) && isSSHClientRole(spec, rr.name) && !builtinInContainerSSHD
 	command, args, readinessProbe := buildMainContainerExec(
-		spec, rr, debugHoldActive, needsDynamicNproc, len(finalRes) == 0, compiled.defaultEnvs, inContainerSSHD,
+		spec, rr, debugHoldActive, needsDynamicNproc, len(finalRes) == 0, compiled.defaultEnvs,
+		builtinInContainerSSHD, legacyInContainerSSHD, needsBuiltinSSHPath,
 	)
 
 	grace := int64(30)
@@ -148,32 +152,13 @@ func rolePodSpec(
 	startupProbe := buildStartupProbe(rr.readyCheck)
 	mainSecCtx := workerSecurityContext(opts, rdmaOn)
 	if inContainerSSHD {
-		sshPort := effectiveSSHPort(spec.SSH)
-		hasPort := false
-		sshNameTaken := false
-		for _, p := range ports {
-			if p.ContainerPort == sshPort {
-				hasPort = true
-			}
-			if p.Name == sshPortName {
-				sshNameTaken = true
-			}
-		}
-		if !hasPort {
-			portName := sshPortName
-			if sshNameTaken {
-				portName = sshPortFallback
-			}
-			ports = append(ports, corev1.ContainerPort{
-				Name:          portName,
-				ContainerPort: sshPort,
-				Protocol:      corev1.ProtocolTCP,
-			})
-		}
+		ports = appendInContainerSSHDPort(ports, spec.SSH)
 		if startupProbe == nil {
 			startupProbe = sshdStartupProbe(spec.SSH)
 		}
-		mainSecCtx = sshdSecurityContext(spec, opts, rdmaOn)
+		if legacyInContainerSSHD {
+			mainSecCtx = sshdSecurityContext(spec, opts, rdmaOn)
+		}
 	}
 
 	container := corev1.Container{
@@ -271,14 +256,39 @@ func rolePodSpec(
 	return podSpec
 }
 
+func appendInContainerSSHDPort(ports []corev1.ContainerPort, ssh *trainingv1alpha1.SSHSpec) []corev1.ContainerPort {
+	sshPort := effectiveSSHPort(ssh)
+	sshNameTaken := false
+	for _, p := range ports {
+		if p.ContainerPort == sshPort {
+			return ports
+		}
+		if p.Name == sshPortName {
+			sshNameTaken = true
+		}
+	}
+	portName := sshPortName
+	if sshNameTaken {
+		portName = sshPortFallback
+	}
+	return append(ports, corev1.ContainerPort{
+		Name:          portName,
+		ContainerPort: sshPort,
+		Protocol:      corev1.ProtocolTCP,
+	})
+}
+
 func buildMainContainerExec(
 	spec *trainingv1alpha1.TrainTaskSpec,
 	rr resolvedRole,
 	debugHoldActive, needsDynamicNproc, emptyResources bool,
 	defaultEnvs []compiledResourceEnv,
-	inContainerSSHD bool,
+	builtinInContainerSSHD, legacyInContainerSSHD, needsBuiltinSSHPath bool,
 ) ([]string, []string, *corev1.Probe) {
-	if rr.script != "" {
+	var command, args []string
+	var readinessProbe *corev1.Probe
+	switch {
+	case rr.script != "":
 		script := rr.script
 		if emptyResources && len(defaultEnvs) > 0 {
 			script = dynamicDefaultEnvScriptPreamble(defaultEnvs, rr.env) + script
@@ -286,19 +296,27 @@ func buildMainContainerExec(
 		if needsDynamicNproc {
 			script = dynamicPETNprocScriptPreamble() + script
 		}
-		if inContainerSSHD {
+		if needsBuiltinSSHPath {
+			script = builtinRuntimePathPreamble() + script
+		}
+		if legacyInContainerSSHD {
 			script = inContainerSSHDPreamble() + script
 		}
 		if debugHoldActive {
-			return debugRetainScriptCommand(script, spec.Debug.RetainOnFailureSeconds), nil, debugHoldReadinessProbe()
+			command, readinessProbe = debugRetainScriptCommand(script, spec.Debug.RetainOnFailureSeconds), debugHoldReadinessProbe()
+		} else {
+			command = nonLoginShellCommand(script)
 		}
-		return nonLoginShellCommand(script), nil, nil
+	case debugHoldActive && len(rr.command) > 0:
+		command, args = debugRetainArgvCommand(rr.command, rr.args, spec.Debug.RetainOnFailureSeconds)
+		readinessProbe = debugHoldReadinessProbe()
+	default:
+		command, args = rr.command, rr.args
 	}
-	if debugHoldActive && len(rr.command) > 0 {
-		cmd, args := debugRetainArgvCommand(rr.command, rr.args, spec.Debug.RetainOnFailureSeconds)
-		return cmd, args, debugHoldReadinessProbe()
+	if builtinInContainerSSHD && len(command) > 0 {
+		command, args = wrapWithBuiltinSSHD(spec.SSH, command, args)
 	}
-	return rr.command, rr.args, nil
+	return command, args, readinessProbe
 }
 
 func debugHoldReadinessProbe() *corev1.Probe {
@@ -548,7 +566,7 @@ func rolePlatformEnv(
 		}
 	}
 
-	env = append(env, discoveryEnv(&task.Spec, rr.name)...)
+	env = append(env, discoveryEnv(&task.Spec, rr.name, opts)...)
 
 	if len(allRoles) > 1 {
 		for _, peer := range allRoles {
