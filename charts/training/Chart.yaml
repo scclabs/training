@@ -4,8 +4,8 @@ description: >-
   Training — 独立零外部耦合的云原生分布式计算与训练编排内核，基于原生 JobSet 提供统一多角色拓扑、
   可组合框架无关机制（readyCheck/dependsOn/hostfile/ssh/rendezvousScope）、三预算容错隔离与故障现场保留。
 type: application
-version: 0.10.0
-appVersion: "0.10.0"
+version: 0.11.0
+appVersion: "0.11.0"
 kubeVersion: ">=1.29.0-0"
 home: https://github.com/scclabs/training
 sources:

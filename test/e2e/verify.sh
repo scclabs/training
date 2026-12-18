@@ -22,7 +22,16 @@ has_phase() { [[ "$(field "$1" '{.status.phase}')" == "$2" ]]; }
 not_queued() { local p; p=$(field "$1" '{.status.phase}'); [[ -n "$p" && "$p" != "Queued" ]]; }
 # Not `grep -q`: it exits on the first match, which SIGPIPEs kubectl and, under
 # pipefail, turns a found line into a failed check.
-logs_have() { k logs -l "training.scclabs.dev/task=$1" --tail=-1 2>/dev/null | grep -- "$2" >/dev/null; }
+logs_have() {
+  local task=$1 pattern=$2 role=${3:-}
+  local sel="training.scclabs.dev/task=$task"
+  [[ -n "$role" ]] && sel="$sel,training.scclabs.dev/role=$role"
+  local out="" p
+  for p in $(k get pods -l "$sel" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+    out+="$(k logs "$p" -c node --tail=-1 2>/dev/null || true)"$'\n'
+  done
+  printf '%s\n' "$out" | grep -- "$pattern" >/dev/null
+}
 
 # wait_for TIMEOUT CMD...: poll CMD until it succeeds or the timeout passes.
 wait_for() {
@@ -327,8 +336,8 @@ s12_mechanisms() {
   echo "== 12 composable mechanisms: native command + dependsOn + readyCheck + hostfile + restartPolicy:Pod + fastFailExitCodes"
   k apply -f "$V/12-composable-mechanisms.yaml" >/dev/null
   if expect verify-mechanisms "Succeeded" 300 has_phase verify-mechanisms Succeeded; then
-    check "driver logs show mechanisms-ok" logs_have verify-mechanisms "mechanisms-ok"
-    check "driver logs show hostfile entry" logs_have verify-mechanisms "slots="
+    check "driver logs show mechanisms-ok" logs_have verify-mechanisms "mechanisms-ok" driver
+    check "driver logs show hostfile entry" logs_have verify-mechanisms "slots=" driver
   fi
   delete_tasks verify-mechanisms
 
@@ -369,11 +378,11 @@ s13_builtin_ssh() {
       imm=\$(kubectl -n '$NS' get secret -l 'training.scclabs.dev/task=verify-builtin-ssh' -o jsonpath='{.items[0].immutable}')
       [[ -n \"\$sec\" && \"\$imm\" == true ]]
     "
-    check "launcher used injected /var/run/training/bin/ssh" logs_have verify-builtin-ssh "ssh_bin=/var/run/training/bin/ssh"
-    check "worker-0 remote exec + non-root uid=1000 + SendEnv passed" logs_have verify-builtin-ssh "worker-0-0 uid=1000 env=builtin-ssh-env-ok"
-    check "worker-1 remote exec + non-root uid=1000 + SendEnv passed" logs_have verify-builtin-ssh "worker-0-1 uid=1000 env=builtin-ssh-env-ok"
-    check "remote exit code 42 propagated" logs_have verify-builtin-ssh "remote_exit_code=42"
-    check "builtin-ssh-ok logged" logs_have verify-builtin-ssh "builtin-ssh-ok"
+    check "launcher used injected /var/run/training/bin/ssh" logs_have verify-builtin-ssh "ssh_bin=/var/run/training/bin/ssh" launcher
+    check "worker-0 remote exec + non-root uid=1000 + SendEnv passed" logs_have verify-builtin-ssh "worker-0-0 uid=1000 env=builtin-ssh-env-ok" launcher
+    check "worker-1 remote exec + non-root uid=1000 + SendEnv passed" logs_have verify-builtin-ssh "worker-0-1 uid=1000 env=builtin-ssh-env-ok" launcher
+    check "remote exit code 42 propagated" logs_have verify-builtin-ssh "remote_exit_code=42" launcher
+    check "builtin-ssh-ok logged" logs_have verify-builtin-ssh "builtin-ssh-ok" launcher
   fi
   k delete traintask verify-builtin-ssh --wait=true --timeout=120s >/dev/null 2>&1 || true
   check "auto SSH Secret GC cleaned after task delete" wait_for 120 bash -c "
