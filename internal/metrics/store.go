@@ -35,7 +35,7 @@ type taskEntry struct {
 	namespace     string
 	phase         trainingv1alpha1.TrainTaskPhase
 	activeGPUs    int64
-	gpuType       string
+	gpuByType     map[string]int64
 	excludedNodes []string
 }
 
@@ -124,17 +124,11 @@ func buildTaskEntry(t *trainingv1alpha1.TrainTask) taskEntry {
 	if phase == "" {
 		phase = trainingv1alpha1.PhaseQueued
 	}
-	gpuType := t.Status.GPUType
-	if gpuType == "" {
-		gpuType = t.Spec.GPUType
-	}
-	if gpuType == "" {
-		gpuType = "unknown"
-	}
 
 	var activeGPUs int64
+	var gpuByType map[string]int64
 	if phase == trainingv1alpha1.PhaseRunning || phase == trainingv1alpha1.PhaseDebugHolding {
-		activeGPUs = taskActiveGPUs(t)
+		activeGPUs, gpuByType = computeRoleGPUBuckets(t)
 	}
 	var excl []string
 	if !phase.IsTerminal() && len(t.Status.ExcludedNodes) > 0 {
@@ -145,9 +139,37 @@ func buildTaskEntry(t *trainingv1alpha1.TrainTask) taskEntry {
 		namespace:     t.Namespace,
 		phase:         phase,
 		activeGPUs:    activeGPUs,
-		gpuType:       gpuType,
+		gpuByType:     gpuByType,
 		excludedNodes: excl,
 	}
+}
+
+func computeRoleGPUBuckets(t *trainingv1alpha1.TrainTask) (int64, map[string]int64) {
+	if len(t.Status.Roles) > 0 {
+		var total int64
+		buckets := make(map[string]int64, len(t.Status.Roles))
+		for i := range t.Status.Roles {
+			r := &t.Status.Roles[i]
+			if r.GPUs <= 0 {
+				continue
+			}
+			roleGPUs := int64(max(r.Replicas, 1)) * int64(r.GPUs)
+			gt := r.GPUType
+			if gt == "" {
+				gt = unknownLabel
+			}
+			buckets[gt] += roleGPUs
+			total += roleGPUs
+		}
+		if total > 0 {
+			return total, buckets
+		}
+	}
+	total := taskActiveGPUs(t)
+	if total <= 0 {
+		return 0, nil
+	}
+	return total, map[string]int64{unknownLabel: total}
 }
 
 func dedupNonEmpty(nodes []string) []string {
@@ -164,8 +186,10 @@ func dedupNonEmpty(nodes []string) []string {
 func (s *Store) addLocked(e taskEntry) {
 	s.phaseCounts[e.phase]++
 	s.activeGPUs += e.activeGPUs
-	if e.activeGPUs > 0 {
-		s.activeGPUsByNS[nsGPUKey{ns: e.namespace, gpuType: e.gpuType}] += e.activeGPUs
+	for gt, count := range e.gpuByType {
+		if count > 0 {
+			s.activeGPUsByNS[nsGPUKey{ns: e.namespace, gpuType: gt}] += count
+		}
 	}
 	for _, node := range e.excludedNodes {
 		s.excludedNodeRefs[node]++
@@ -176,11 +200,13 @@ func (s *Store) addLocked(e taskEntry) {
 func (s *Store) subtractLocked(e taskEntry) {
 	s.phaseCounts[e.phase]--
 	s.activeGPUs -= e.activeGPUs
-	if e.activeGPUs > 0 {
-		k := nsGPUKey{ns: e.namespace, gpuType: e.gpuType}
-		s.activeGPUsByNS[k] -= e.activeGPUs
-		if s.activeGPUsByNS[k] <= 0 {
-			delete(s.activeGPUsByNS, k)
+	for gt, count := range e.gpuByType {
+		if count > 0 {
+			k := nsGPUKey{ns: e.namespace, gpuType: gt}
+			s.activeGPUsByNS[k] -= count
+			if s.activeGPUsByNS[k] <= 0 {
+				delete(s.activeGPUsByNS, k)
+			}
 		}
 	}
 	for _, node := range e.excludedNodes {

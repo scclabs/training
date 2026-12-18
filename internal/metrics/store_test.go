@@ -32,14 +32,14 @@ func TestIncrementalMetricsStore(t *testing.T) {
 		Name:      "t1",
 		Namespace: "ml",
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Workers:   new(int32(2)),
-			RunID:     1,
-			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(8))},
+			RunID: 1,
+			Roles: []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 2}},
 		},
 		Status: trainingv1alpha1.TrainTaskStatus{
-			Phase:         trainingv1alpha1.PhaseRunning,
-			GPUType:       "H100",
-			ExcludedNodes: []string{"n1"},
+			Phase:             trainingv1alpha1.PhaseRunning,
+			ResolvedTotalGPUs: 16,
+			Roles:             []trainingv1alpha1.RoleStatus{{Name: testRoleWorker, Replicas: 2, GPUs: 8, GPUType: "H100"}},
+			ExcludedNodes:     []string{"n1"},
 		},
 	}
 	st.Upsert(t1)
@@ -67,8 +67,11 @@ func TestStoreExcludedNodesDeduplicatesAcrossTasks(t *testing.T) {
 		return &trainingv1alpha1.TrainTask{
 			Name:      name,
 			Namespace: "ml",
-			Spec:      trainingv1alpha1.TrainTaskSpec{Workers: new(int32(1)), RunID: 1},
-			Status:    trainingv1alpha1.TrainTaskStatus{Phase: trainingv1alpha1.PhaseRunning, ExcludedNodes: excluded},
+			Spec: trainingv1alpha1.TrainTaskSpec{
+				RunID: 1,
+				Roles: []trainingv1alpha1.RoleSpec{{Name: "worker", Replicas: 1}},
+			},
+			Status: trainingv1alpha1.TrainTaskStatus{Phase: trainingv1alpha1.PhaseRunning, ExcludedNodes: excluded},
 		}
 	}
 
@@ -76,17 +79,14 @@ func TestStoreExcludedNodesDeduplicatesAcrossTasks(t *testing.T) {
 	if st.excludedNodes != 2 {
 		t.Fatalf("excludedNodes = %d, want 2", st.excludedNodes)
 	}
-	// Second task excluding the same bad node must NOT double-count.
 	st.Upsert(makeTask("t2", []string{badNode}))
 	if st.excludedNodes != 2 {
 		t.Fatalf("excludedNodes after shared bad node = %d, want 2", st.excludedNodes)
 	}
-	// Deleting t1 releases gn-2 while gn-bad remains excluded by t2.
 	st.Delete("ml", "t1")
 	if st.excludedNodes != 1 {
 		t.Fatalf("excludedNodes after deleting t1 = %d, want 1", st.excludedNodes)
 	}
-	// Deleting t2 drops excludedNodes to 0.
 	st.Delete("ml", "t2")
 	if st.excludedNodes != 0 {
 		t.Fatalf("excludedNodes after deleting t2 = %d, want 0", st.excludedNodes)
@@ -100,9 +100,8 @@ func BenchmarkMetricsStore10000Tasks(b *testing.B) {
 			Name:      fmt.Sprintf("task-%05d", i),
 			Namespace: fmt.Sprintf("ns-%02d", i%10),
 			Spec: trainingv1alpha1.TrainTaskSpec{
-				Workers:   new(int32(1)),
-				RunID:     1,
-				Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(8))},
+				RunID: 1,
+				Roles: []trainingv1alpha1.RoleSpec{{Name: "worker", Replicas: 1}},
 			},
 			Status: trainingv1alpha1.TrainTaskStatus{
 				Phase:          trainingv1alpha1.PhaseSucceeded,

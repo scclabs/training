@@ -1,0 +1,34 @@
+# 声明式节点排除（spec.excludedNodes）故障恢复验证。
+# 期望：第 1 轮运行在某节点；用户排障将该节点加入 spec.excludedNodes 后，
+# 控制器将任务切入第 2 轮（不消耗重启预算，仅记入 nodeFailureCount）并避开该节点成功退出。
+apiVersion: training.scclabs.dev/v1alpha1
+kind: TrainTask
+metadata:
+  name: verify-node-exclude
+spec:
+  description: 声明式节点排除与故障恢复验证
+  image: busybox:1.36
+  roles:
+    - name: worker
+      replicas: 1
+      script: |
+        set -eu
+        echo "nnodes=${NNODES} subdomain=${JOBSET_DNS_SUBDOMAIN} restart=${RESTART_COUNT}"
+        case "${JOBSET_DNS_SUBDOMAIN}" in
+          *-r1-1)
+            sleep 180
+            ;;
+          *)
+            echo "rescheduled-after-node-exclusion-ok"
+            sleep 3
+            exit 0
+            ;;
+        esac
+      resources:
+        cpu: "500m"
+        memory: 512Mi
+  faultTolerance:
+    autoRestart: true
+    maxRestarts: 2
+    maxNodeFailures: 2
+    maxRuntimeSeconds: 300

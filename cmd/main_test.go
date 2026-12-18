@@ -25,12 +25,14 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 const (
@@ -86,6 +88,7 @@ func TestManagerCacheTransformsStripHeavyUnusedFields(t *testing.T) {
 	}
 
 	pod := makeHeavyPod(1)
+	pod.Status.ContainerStatuses[0].Started = new(false)
 	outPodObj, err := findTransform(func(o any) bool { _, ok := o.(*corev1.Pod); return ok })(pod)
 	if err != nil {
 		t.Fatalf("transformPod: %v", err)
@@ -99,6 +102,9 @@ func TestManagerCacheTransformsStripHeavyUnusedFields(t *testing.T) {
 		outPod.Annotations["batch.kubernetes.io/job-completion-index"] != "0" ||
 		len(outPod.Annotations) != 1 {
 		t.Fatalf("pod required fields corrupted: node=%q anns=%+v", outPod.Spec.NodeName, outPod.Annotations)
+	}
+	if outPod.Status.ContainerStatuses[0].Started == nil || *outPod.Status.ContainerStatuses[0].Started {
+		t.Fatalf("transformPod must preserve ContainerStatus.Started for startupProbe/DebugHolding separation")
 	}
 
 	job := &batchv1.Job{}
@@ -141,6 +147,50 @@ func TestManagerCacheServiceAndJobSetTransforms(t *testing.T) {
 			}
 			if v.Transform == nil {
 				t.Fatal("JobSet cache must apply transformJobSet")
+			}
+			js := &jobsetv1alpha2.JobSet{
+				Name:        "js-1",
+				Annotations: map[string]string{lastAppliedConfigAnnotation: "{}"},
+				Spec: jobsetv1alpha2.JobSetSpec{
+					Suspend: new(true),
+					ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+						Name: "worker",
+						Template: batchv1.JobTemplateSpec{
+							Spec: batchv1.JobSpec{
+								Completions: new(int32(2)),
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										NodeSelector: map[string]string{render.GPULabel: "H800"},
+										Containers: []corev1.Container{{
+											Name: render.NodeContainerName,
+											Env:  []corev1.EnvVar{{Name: "BIG", Value: strings.Repeat("x", 1024)}},
+											Resources: corev1.ResourceRequirements{
+												Limits: corev1.ResourceList{render.GPUKey: resource.MustParse("8")},
+											},
+										}},
+									},
+								},
+							},
+						},
+					}},
+				},
+				Status: jobsetv1alpha2.JobSetStatus{
+					ReplicatedJobsStatus: []jobsetv1alpha2.ReplicatedJobStatus{{Name: "worker", Ready: 1}},
+				},
+			}
+			outObj, err := v.Transform(js)
+			if err != nil {
+				t.Fatalf("transformJobSet: %v", err)
+			}
+			outJS := outObj.(*jobsetv1alpha2.JobSet)
+			if len(outJS.Spec.ReplicatedJobs) != 1 || len(outJS.Status.ReplicatedJobsStatus) != 1 {
+				t.Fatalf("transformJobSet dropped role summary or ReplicatedJobsStatus: %+v", outJS)
+			}
+			c0 := outJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0]
+			gpuQty := c0.Resources.Limits[render.GPUKey]
+			if len(c0.Env) != 0 || gpuQty.Value() != 8 ||
+				outJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.NodeSelector[render.GPULabel] != "H800" {
+				t.Fatalf("transformJobSet failed to strip env or keep limits/nodeSelector: %+v", outJS.Spec.ReplicatedJobs[0])
 			}
 		}
 	}
@@ -213,6 +263,7 @@ func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
 	}
 	for _, forbidden := range []string{
 		"finalizers", "- configmaps", testPodsLogResource, testNetworkingAPIGroup, testTrainerAPIGroup,
+		"workspace.scclabs.dev", "modelhub.scclabs.dev",
 	} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("helm rbac.yaml still contains forbidden rule %q", forbidden)
@@ -238,21 +289,14 @@ func TestRBACLeastPrivilegeAndConditionalRendering(t *testing.T) {
 		}
 	}
 
-	fullOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/rbac.yaml",
-		"--set", "controller.enableWorkspaceIntegration=true",
-		"--set", "controller.enableModelHubIntegration=true",
+	optInOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/rbac.yaml",
 		"--set", "controller.enableNodeReporting=true",
 	).CombinedOutput()
 	if err != nil {
-		t.Fatalf("helm template full rbac failed: %v\n%s", err, fullOut)
+		t.Fatalf("helm template node reporting rbac failed: %v\n%s", err, optInOut)
 	}
-	full := string(fullOut)
-	for _, present := range []string{
-		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev",
-	} {
-		if !strings.Contains(full, present) {
-			t.Fatalf("opt-in RBAC missing %q:\n%s", present, full)
-		}
+	if !strings.Contains(string(optInOut), "nodehealth.scclabs.dev") {
+		t.Fatalf("opt-in RBAC missing nodehealth.scclabs.dev:\n%s", optInOut)
 	}
 }
 

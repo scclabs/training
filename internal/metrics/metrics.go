@@ -24,6 +24,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/render"
 )
 
 const labelReason = "reason"
@@ -48,12 +49,12 @@ var (
 		Buckets: []float64{1, 5, 15, 30, 60, 180, 600, 1800, 3600, 14400, 43200, 86400},
 	}, []string{"queue"})
 
-	// StartupSeconds observes how long a round took from admission to all workers Running.
+	// StartupSeconds observes how long a round took from admission until startup roles are Running.
 	StartupSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "training_startup_seconds",
-		Help:    "Duration in seconds from admission until all workers are Running.",
+		Help:    "Duration in seconds from admission until startup roles are Running.",
 		Buckets: []float64{5, 15, 30, 60, 120, 180, 300, 600, 900},
-	}, []string{"instance_type"})
+	}, []string{"gpu_type"})
 
 	// AdmissionRejectionsTotal counts deterministic JobSet admission rejections by API error reason.
 	AdmissionRejectionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -129,25 +130,54 @@ func taskActiveGPUs(t *trainingv1alpha1.TrainTask) int64 {
 	if t.Status.ResolvedTotalGPUs > 0 {
 		return int64(t.Status.ResolvedTotalGPUs)
 	}
-	if len(t.Spec.Roles) > 0 {
+	if len(t.Status.Roles) > 0 {
 		var total int64
-		for i := range t.Spec.Roles {
-			r := &t.Spec.Roles[i]
-			g := t.Spec.Resources.EffectiveGPUsPerWorker()
-			if r.Resources != nil && r.Resources.GPUsPerWorker != nil {
-				g = *r.Resources.GPUsPerWorker
-			}
-			total += int64(max(r.Replicas, 1)) * int64(g)
+		for i := range t.Status.Roles {
+			r := &t.Status.Roles[i]
+			total += int64(max(r.Replicas, 1)) * int64(r.GPUs)
 		}
-		return total
+		if total > 0 {
+			return total
+		}
 	}
-	gpusPerWorker := t.Spec.Resources.EffectiveGPUsPerWorker()
-	if t.Status.Resources != nil {
-		gpusPerWorker = t.Status.Resources.EffectiveGPUsPerWorker()
+	var total int64
+	for i := range t.Spec.Roles {
+		r := &t.Spec.Roles[i]
+		g := render.ExtractRoleGPUs(r.Resources, render.Options{})
+		if g == 0 && len(r.Resources) == 0 {
+			g = render.ExtractRoleGPUs(t.Spec.Resources, render.Options{})
+		}
+		total += int64(max(r.Replicas, 1)) * int64(g)
 	}
-	workers := t.Status.CurrentWorkers
-	if workers <= 0 {
-		workers = t.Spec.DesiredTotalWorkers()
+	return total
+}
+
+const unknownLabel = "unknown"
+
+// StartupGPUTypeLabel computes a bounded, zero-coupling gpu_type label for StartupSeconds:
+// "cpu" when 0 GPUs, the single GPU model when homogeneous, "mixed" when heterogeneous, or "unknown".
+func StartupGPUTypeLabel(t *trainingv1alpha1.TrainTask) string {
+	if taskActiveGPUs(t) == 0 {
+		return "cpu"
 	}
-	return int64(workers) * int64(gpusPerWorker)
+	var single string
+	for i := range t.Status.Roles {
+		r := &t.Status.Roles[i]
+		if r.GPUs <= 0 {
+			continue
+		}
+		gt := r.GPUType
+		if gt == "" {
+			gt = unknownLabel
+		}
+		if single == "" {
+			single = gt
+		} else if single != gt {
+			return "mixed"
+		}
+	}
+	if single != "" {
+		return single
+	}
+	return unknownLabel
 }

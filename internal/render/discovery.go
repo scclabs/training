@@ -1,0 +1,372 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package render
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/intstr"
+
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/naming"
+)
+
+const (
+	runtimeHostfilePath     = naming.PlatformRuntimePath + "/hostfile"
+	runtimeHostfilePlain    = naming.PlatformRuntimePath + "/hostfile.plain"
+	runtimeTopologyJSONPath = naming.PlatformRuntimePath + "/topology.json"
+	runtimeSSHDir           = naming.PlatformRuntimePath + "/ssh"
+	runtimeSSHConfigPath    = runtimeSSHDir + "/config"
+	runtimeSSHDConfigPath   = runtimeSSHDir + "/sshd_config"
+	runtimeSSHKeysDir       = naming.PlatformRuntimePath + "/ssh-keys"
+)
+
+var (
+	runtimeEmptyDirLimit = resource.MustParse("16Mi")
+	systemContainerCPU   = resource.MustParse("100m")
+	systemContainerMem   = resource.MustParse("128Mi")
+)
+
+func effectiveSSHPort(ssh *trainingv1alpha1.SSHSpec) int32 {
+	if ssh != nil && ssh.Port >= 1024 {
+		return ssh.Port
+	}
+	return 2222
+}
+
+func isSSHServerRole(spec *trainingv1alpha1.TrainTaskSpec, roleName string) bool {
+	return spec.SSH != nil && slices.Contains(spec.SSH.ServerRoles, roleName)
+}
+
+func isSSHClientRole(spec *trainingv1alpha1.TrainTaskSpec, roleName string) bool {
+	if spec.SSH == nil {
+		return false
+	}
+	if len(spec.SSH.ClientRoles) == 0 {
+		return true
+	}
+	return slices.Contains(spec.SSH.ClientRoles, roleName)
+}
+
+func needsRuntimeDiscovery(spec *trainingv1alpha1.TrainTaskSpec, roleName string) bool {
+	return spec.Hostfile != nil || isSSHServerRole(spec, roleName) || isSSHClientRole(spec, roleName)
+}
+
+func appendDiscoveryVolumes(
+	spec *trainingv1alpha1.TrainTaskSpec,
+	roleName string,
+	volumes []corev1.Volume,
+	mounts []corev1.VolumeMount,
+) ([]corev1.Volume, []corev1.VolumeMount) {
+	if !needsRuntimeDiscovery(spec, roleName) {
+		return volumes, mounts
+	}
+	lim := runtimeEmptyDirLimit.DeepCopy()
+	volumes = append(volumes, corev1.Volume{
+		Name: naming.RuntimeVolumeName,
+		EmptyDir: &corev1.EmptyDirVolumeSource{
+			SizeLimit: &lim,
+		},
+	})
+	mounts = append(mounts, corev1.VolumeMount{
+		Name:      naming.RuntimeVolumeName,
+		MountPath: naming.PlatformRuntimePath,
+	})
+
+	if isSSHServerRole(spec, roleName) || isSSHClientRole(spec, roleName) {
+		mode := int32(0o400)
+		volumes = append(volumes, corev1.Volume{
+			Name: naming.SSHKeyVolumeName,
+			Secret: &corev1.SecretVolumeSource{
+				SecretName:  spec.SSH.SecretName,
+				DefaultMode: &mode,
+			},
+		})
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      naming.SSHKeyVolumeName,
+			MountPath: runtimeSSHKeysDir,
+			ReadOnly:  true,
+		})
+	}
+	return volumes, mounts
+}
+
+func discoveryEnv(spec *trainingv1alpha1.TrainTaskSpec, roleName string) []corev1.EnvVar {
+	var env []corev1.EnvVar
+	if spec.Hostfile != nil {
+		env = append(env,
+			corev1.EnvVar{Name: "TRAINING_HOSTFILE", Value: runtimeHostfilePath},
+			corev1.EnvVar{Name: "TRAINING_TOPOLOGY_FILE", Value: runtimeTopologyJSONPath},
+		)
+	}
+	if isSSHClientRole(spec, roleName) {
+		env = append(env,
+			corev1.EnvVar{Name: "TRAINING_SSH_CONFIG", Value: runtimeSSHConfigPath},
+			corev1.EnvVar{Name: "OMPI_MCA_plm_rsh_args", Value: "-F " + runtimeSSHConfigPath},
+			corev1.EnvVar{Name: "PDSH_SSH_ARGS_APPEND", Value: "-F " + runtimeSSHConfigPath},
+		)
+	}
+	return env
+}
+
+func resolveRoleSlots(rr resolvedRole, opts Options) int32 {
+	if rr.slots != nil && *rr.slots > 0 {
+		return *rr.slots
+	}
+	if gpus := ExtractRoleGPUs(rr.resources, opts); gpus > 0 {
+		return gpus
+	}
+	if cpu, ok := rr.resources[corev1.ResourceCPU]; ok && cpu.Value() > 0 {
+		return int32(cpu.Value())
+	}
+	return 1
+}
+
+func renderBootstrapInitContainer(
+	task *trainingv1alpha1.TrainTask,
+	roundName string,
+	rr resolvedRole,
+	allRoles []resolvedRole,
+	mounts []corev1.VolumeMount,
+	opts Options,
+) *corev1.Container {
+	spec := &task.Spec
+	if !needsRuntimeDiscovery(spec, rr.name) {
+		return nil
+	}
+
+	var b strings.Builder
+	b.WriteString("set -eu\n")
+	b.WriteString("mkdir -p " + naming.PlatformRuntimePath + "\n")
+
+	if spec.Hostfile != nil {
+		writeHostfileBootstrap(&b, spec.Hostfile, roundName, allRoles, opts)
+	}
+	if isSSHClientRole(spec, rr.name) {
+		writeSSHClientBootstrap(&b, spec.SSH)
+	}
+	if isSSHServerRole(spec, rr.name) {
+		writeSSHServerBootstrap(&b, spec.SSH)
+	}
+
+	img := opts.BootstrapImage
+	if img == "" {
+		img = rr.image
+	}
+	res := corev1.ResourceList{
+		corev1.ResourceCPU:    systemContainerCPU.DeepCopy(),
+		corev1.ResourceMemory: systemContainerMem.DeepCopy(),
+	}
+	return &corev1.Container{
+		Name:            naming.ReservedContainerBootstrap,
+		Image:           img,
+		ImagePullPolicy: spec.ImagePullPolicy,
+		Command:         []string{posixShell, "-c", b.String()},
+		VolumeMounts:    mounts,
+		Resources: corev1.ResourceRequirements{
+			Requests: res,
+			Limits:   res.DeepCopy(),
+		},
+		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+		SecurityContext:          workerSecurityContext(opts, false),
+	}
+}
+
+func writeHostfileBootstrap(
+	b *strings.Builder,
+	hf *trainingv1alpha1.HostfileSpec,
+	roundName string,
+	allRoles []resolvedRole,
+	opts Options,
+) {
+	format := hf.Format
+	if format == "" {
+		format = trainingv1alpha1.HostfileFormatOpenMPI
+	}
+	included := make([]resolvedRole, 0, len(allRoles))
+	for _, r := range allRoles {
+		if len(hf.Roles) == 0 || slices.Contains(hf.Roles, r.name) {
+			included = append(included, r)
+		}
+	}
+
+	b.WriteString(": > " + runtimeHostfilePath + "\n")
+	if format == trainingv1alpha1.HostfileFormatBoth {
+		b.WriteString(": > " + runtimeHostfilePlain + "\n")
+	}
+	b.WriteString("printf '{\"jobSet\":\"%s\",\"roles\":[' '" + roundName + "' > " + runtimeTopologyJSONPath + "\n")
+	for idx, role := range included {
+		slots := resolveRoleSlots(role, opts)
+		roleFile := runtimeHostfilePath + "." + role.name
+		b.WriteString(": > " + roleFile + "\n")
+		if idx > 0 {
+			b.WriteString("printf ',' >> " + runtimeTopologyJSONPath + "\n")
+		}
+		fmt.Fprintf(b, "printf '{\"name\":\"%s\",\"replicas\":%d,\"slots\":%d,\"hosts\":[' >> %s\n",
+			role.name, role.replicas, slots, runtimeTopologyJSONPath)
+		fmt.Fprintf(b, "i=0; while [ \"$i\" -lt %d ]; do\n", role.replicas)
+		fmt.Fprintf(b, "  h=\"%s-%s-0-${i}.%s\"\n", roundName, role.name, roundName)
+		switch format {
+		case trainingv1alpha1.HostfileFormatPlain:
+			fmt.Fprintf(b, "  printf '%%s\\n' \"$h\" >> %s\n", roleFile)
+			fmt.Fprintf(b, "  printf '%%s\\n' \"$h\" >> %s\n", runtimeHostfilePath)
+		case trainingv1alpha1.HostfileFormatBoth:
+			fmt.Fprintf(b, "  printf '%%s slots=%d\\n' \"$h\" >> %s\n", slots, roleFile)
+			fmt.Fprintf(b, "  printf '%%s slots=%d\\n' \"$h\" >> %s\n", slots, runtimeHostfilePath)
+			fmt.Fprintf(b, "  printf '%%s\\n' \"$h\" >> %s\n", runtimeHostfilePlain)
+		default:
+			fmt.Fprintf(b, "  printf '%%s slots=%d\\n' \"$h\" >> %s\n", slots, roleFile)
+			fmt.Fprintf(b, "  printf '%%s slots=%d\\n' \"$h\" >> %s\n", slots, runtimeHostfilePath)
+		}
+		fmt.Fprintf(b, "  if [ \"$i\" -gt 0 ]; then printf ',' >> %s; fi\n", runtimeTopologyJSONPath)
+		fmt.Fprintf(b, "  printf '\"%%s\"' \"$h\" >> %s\n", runtimeTopologyJSONPath)
+		b.WriteString("  i=$((i + 1))\n")
+		b.WriteString("done\n")
+		b.WriteString("printf ']}' >> " + runtimeTopologyJSONPath + "\n")
+	}
+	b.WriteString("printf ']}\\n' >> " + runtimeTopologyJSONPath + "\n")
+}
+
+func writeSSHClientBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) {
+	port := effectiveSSHPort(ssh)
+	privKey := ssh.PrivateKeyFile
+	if privKey == "" {
+		privKey = "id_rsa"
+	}
+	b.WriteString("mkdir -p " + runtimeSSHDir + "\n")
+	fmt.Fprintf(b, "cat > %s <<'EOF'\n", runtimeSSHConfigPath)
+	b.WriteString("Host *\n")
+	fmt.Fprintf(b, "  Port %d\n", port)
+	fmt.Fprintf(b, "  IdentityFile %s/%s\n", runtimeSSHKeysDir, privKey)
+	b.WriteString("  StrictHostKeyChecking no\n")
+	b.WriteString("  UserKnownHostsFile /dev/null\n")
+	b.WriteString("  LogLevel ERROR\n")
+	b.WriteString("EOF\n")
+	b.WriteString("chmod 0600 " + runtimeSSHConfigPath + "\n")
+}
+
+func writeSSHServerBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) {
+	port := effectiveSSHPort(ssh)
+	authKeys := ssh.AuthorizedKeysFile
+	if authKeys == "" {
+		authKeys = "authorized_keys"
+	}
+	b.WriteString("mkdir -p " + runtimeSSHDir + "\n")
+	hostKeyPath := runtimeSSHDir + "/ssh_host_ed25519_key"
+	if ssh.HostKeyFile != "" {
+		hostKeyPath = runtimeSSHKeysDir + "/" + ssh.HostKeyFile
+	} else {
+		fmt.Fprintf(b, "if [ ! -f %s ]; then ssh-keygen -t ed25519 -N '' -f %s >/dev/null; fi\n",
+			hostKeyPath, hostKeyPath)
+	}
+	fmt.Fprintf(b, "cat > %s <<'EOF'\n", runtimeSSHDConfigPath)
+	fmt.Fprintf(b, "Port %d\n", port)
+	fmt.Fprintf(b, "HostKey %s\n", hostKeyPath)
+	fmt.Fprintf(b, "AuthorizedKeysFile %s/%s\n", runtimeSSHKeysDir, authKeys)
+	fmt.Fprintf(b, "PidFile %s/sshd.pid\n", runtimeSSHDir)
+	b.WriteString("UsePAM no\n")
+	b.WriteString("StrictModes no\n")
+	b.WriteString("PasswordAuthentication no\n")
+	b.WriteString("KbdInteractiveAuthentication no\n")
+	b.WriteString("PubkeyAuthentication yes\n")
+	b.WriteString("PermitRootLogin prohibit-password\n")
+	b.WriteString("Subsystem sftp internal-sftp\n")
+	b.WriteString("LogLevel ERROR\n")
+	b.WriteString("EOF\n")
+}
+
+func renderSSHDSidecar(
+	spec *trainingv1alpha1.TrainTaskSpec,
+	rr resolvedRole,
+	mounts []corev1.VolumeMount,
+	baseEnv []corev1.EnvVar,
+	opts Options,
+) *corev1.Container {
+	if !isSSHServerRole(spec, rr.name) {
+		return nil
+	}
+	port := effectiveSSHPort(spec.SSH)
+	img := spec.SSH.Image
+	if img == "" {
+		img = opts.SSHDImage
+	}
+	if img == "" {
+		img = rr.image
+	}
+	always := corev1.ContainerRestartPolicyAlways
+	res := corev1.ResourceList{
+		corev1.ResourceCPU:    systemContainerCPU.DeepCopy(),
+		corev1.ResourceMemory: systemContainerMem.DeepCopy(),
+	}
+	return &corev1.Container{
+		Name:            naming.ReservedContainerSSHD,
+		Image:           img,
+		ImagePullPolicy: spec.ImagePullPolicy,
+		Command:         []string{"/usr/sbin/sshd", "-D", "-e", "-f", runtimeSSHDConfigPath},
+		RestartPolicy:   &always,
+		Env:             baseEnv,
+		Ports: []corev1.ContainerPort{{
+			Name:          "ssh",
+			ContainerPort: port,
+			Protocol:      corev1.ProtocolTCP,
+		}},
+		VolumeMounts: mounts,
+		Resources: corev1.ResourceRequirements{
+			Requests: res,
+			Limits:   res.DeepCopy(),
+		},
+		StartupProbe: &corev1.Probe{
+			TCPSocket: &corev1.TCPSocketAction{
+				Port: intstr.FromInt32(port),
+			},
+			PeriodSeconds:    2,
+			TimeoutSeconds:   2,
+			FailureThreshold: 30,
+		},
+		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+		SecurityContext:          workerSecurityContext(opts, false),
+	}
+}
+
+func dynamicPETNprocScriptPreamble() string {
+	return `if [ -z "${PET_NPROC_PER_NODE:-}" ]; then
+  _n=""
+  for _v in "${NVIDIA_VISIBLE_DEVICES:-}" "${CUDA_VISIBLE_DEVICES:-}" "${ROCR_VISIBLE_DEVICES:-}" "${ASCEND_RT_VISIBLE_DEVICES:-}"; do
+    if [ -n "$_v" ] && [ "$_v" != "all" ] && [ "$_v" != "none" ] && [ "$_v" != "void" ] && [ "$_v" != "NoDevFiles" ]; then
+      _n=$(printf '%s' "$_v" | awk -F',' '{print NF}')
+      break
+    fi
+  done
+  if [ -z "$_n" ]; then
+    _c=0
+    for _d in /dev/nvidia[0-9]* /dev/davinci[0-9]*; do
+      if [ -e "$_d" ]; then _c=$((_c + 1)); fi
+    done
+    if [ "$_c" -gt 0 ]; then _n=$_c; fi
+  fi
+  if [ -z "$_n" ] && command -v nvidia-smi >/dev/null 2>&1; then
+    _n=$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')
+  fi
+  if [ -z "$_n" ] || [ "$_n" -lt 1 ] 2>/dev/null; then _n=1; fi
+  export PET_NPROC_PER_NODE="$_n"
+fi
+`
+}

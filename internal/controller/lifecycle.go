@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -28,9 +29,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/core"
+	"github.com/scclabs/training/internal/metrics"
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/pkg/naming"
 )
@@ -66,11 +68,10 @@ func (r *TrainTaskReconciler) reconcile(
 	}
 
 	round := render.Round{
-		RunID:            task.Spec.RunID,
-		Round:            max(task.Status.Round, 1),
-		RestartCount:     task.Status.RestartCount,
-		EffectiveWorkers: task.Status.CurrentWorkers,
-		ExcludedNodes:    task.Status.ExcludedNodes,
+		RunID:         task.Spec.RunID,
+		Round:         max(task.Status.Round, 1),
+		RestartCount:  task.Status.RestartCount,
+		ExcludedNodes: task.Status.ExcludedNodes,
 	}
 
 	if handled, res := r.syncSpecExcludedNodes(ctx, task, round, now, delta); handled {
@@ -85,8 +86,8 @@ func (r *TrainTaskReconciler) reconcile(
 		return ctrl.Result{}, nil
 	}
 
-	// Enforce MaxRuntimeSeconds before touching external SPI adapters so a transient
-	// InstanceType/ModelCache outage can never bypass runtime ceilings on active tasks.
+	// Enforce MaxRuntimeSeconds before touching any round workload so runtime ceilings
+	// are always respected on active tasks.
 	liveSec := task.Status.LiveMeteredSeconds(now)
 	if limit := task.Spec.EffectiveMaxRuntimeSeconds(); limit > 0 && liveSec >= limit {
 		r.endRun(task, now, trainingv1alpha1.ReasonMaxRuntimeExceeded, delta)
@@ -146,7 +147,6 @@ func (r *TrainTaskReconciler) reconcile(
 	if task.Status.StartedRound != round.Round {
 		task.Status.StartedRound = round.Round
 	}
-	r.ensureObservedResources(ctx, task, round)
 
 	return r.observeRound(ctx, task, h, round, now, delta)
 }
@@ -158,26 +158,9 @@ func (r *TrainTaskReconciler) prepareAndStartRound(
 	now time.Time,
 	delta *roundMetricDelta,
 ) (ctrl.Result, error) {
-	flavorRes, err := r.resolveFlavor(ctx, task)
-	if err != nil {
-		r.markFlavorFailed(task, err)
-		if flavorRes.usedDefaultFlavor {
-			return ctrl.Result{RequeueAfter: defaultFlavorRetryInterval}, nil
-		}
-		return ctrl.Result{}, nil
-	}
-	effective := flavorRes.effective
-	if !r.resolveModelMounts(ctx, task, effective) {
-		return ctrl.Result{}, nil
-	}
-
-	round.Flavor = flavorRes.topFlavor
-	round.RoleFlavors = flavorRes.roleFlavors
 	round.ExcludedNodes = task.Status.ExcludedNodes
 	task.Status.Round = round.Round
 	task.Status.RunID = task.Spec.RunID
-	task.Status.ResolvedTotalGPUs = render.TotalGPUsForRound(effective, round)
-	task.Status.Roles = render.RoleResourceSummaries(effective, round)
 
 	if free, freeErr := r.roundNameAvailable(ctx, task, round); freeErr != nil {
 		return ctrl.Result{}, freeErr
@@ -188,51 +171,136 @@ func (r *TrainTaskReconciler) prepareAndStartRound(
 			fmt.Sprintf("round %d name still held by leftover objects", round.Round))
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
-	return r.startOrQueue(ctx, task, effective, round, flavorRes.namespaceDefaults, now, delta)
+	return r.startOrQueue(ctx, task, round, now, delta)
 }
 
-// ensureObservedResources populates status.resources / status.resolvedTotalGPUs
-// for already-running rounds whose status was not seeded via prepareAndStartRound
-// without ever blocking observation on external SPI outages.
-func (r *TrainTaskReconciler) ensureObservedResources(
-	ctx context.Context,
+// syncRoleSpecsFromJobSet populates status.roles[] (compute shape) and
+// status.resolvedTotalGPUs directly from the persisted JobSet (including any
+// fields injected by external Mutating Webhooks), preserving live replica counts.
+func (r *TrainTaskReconciler) syncRoleSpecsFromJobSet(
 	task *trainingv1alpha1.TrainTask,
-	round render.Round,
+	js *jobsetv1alpha2.JobSet,
 ) {
-	isMultiRole := len(task.Spec.Roles) > 0
-	if (!isMultiRole && task.Status.Resources != nil && task.Status.ResolvedTotalGPUs > 0) ||
-		(isMultiRole && len(task.Status.Roles) == len(task.Spec.Roles) && task.Status.ResolvedTotalGPUs > 0) {
+	if js == nil || len(task.Spec.Roles) == 0 {
 		return
 	}
-	hasExplicitFlavor := task.Spec.InstanceTypeRef != "" || anyRoleHasFlavor(task.Spec.Roles)
-	if hasExplicitFlavor && r.FlavorResolver != nil {
-		if flavorRes, err := r.resolveFlavor(ctx, task); err == nil {
-			round.Flavor = flavorRes.topFlavor
-			round.RoleFlavors = flavorRes.roleFlavors
-			task.Status.ResolvedTotalGPUs = render.TotalGPUsForRound(flavorRes.effective, round)
-			task.Status.Roles = render.RoleResourceSummaries(flavorRes.effective, round)
-			return
+	prevByName := make(map[string]trainingv1alpha1.RoleStatus, len(task.Status.Roles))
+	for i := range task.Status.Roles {
+		prevByName[task.Status.Roles[i].Name] = task.Status.Roles[i]
+	}
+
+	roles := make([]trainingv1alpha1.RoleStatus, 0, len(task.Spec.Roles))
+	var totalGPUs int32
+	for i := range task.Spec.Roles {
+		specRole := &task.Spec.Roles[i]
+		rs := trainingv1alpha1.RoleStatus{
+			Name:     specRole.Name,
+			Replicas: max(specRole.Replicas, 1),
+		}
+		if prev, ok := prevByName[specRole.Name]; ok {
+			rs.Pending = prev.Pending
+			rs.Running = prev.Running
+			rs.Ready = prev.Ready
+			rs.Succeeded = prev.Succeeded
+			rs.Failed = prev.Failed
+		}
+
+		if rj := findReplicatedJob(js, specRole.Name); rj != nil {
+			if rj.Template.Spec.Completions != nil && *rj.Template.Spec.Completions > 0 {
+				rs.Replicas = *rj.Template.Spec.Completions
+			}
+			res := mainContainerResources(rj.Template.Spec.Template.Spec.Containers)
+			rs.Resources = clonePositiveResources(res)
+			rs.GPUs = render.ExtractRoleGPUs(rs.Resources, r.Options)
+			rs.GPUType = render.InferRoleGPUType(rj.Template.Spec.Template.Spec.NodeSelector, rs.GPUs > 0, r.Options)
+		} else if len(js.Spec.ReplicatedJobs) == 0 {
+			// Minimal stub JobSet (e.g., synthetic tests without ReplicatedJobs): fall back to spec shape.
+			mergedRes := mergeSpecResources(task.Spec.Resources, specRole.Resources)
+			rs.Resources = clonePositiveResources(mergedRes)
+			rs.GPUs = render.ExtractRoleGPUs(rs.Resources, r.Options)
+			mergedNS := mergeNodeSelectors(task.Spec.NodeSelector, specRole.NodeSelector)
+			rs.GPUType = render.InferRoleGPUType(mergedNS, rs.GPUs > 0, r.Options)
+		}
+
+		totalGPUs += rs.Replicas * rs.GPUs
+		roles = append(roles, rs)
+	}
+	task.Status.Roles = roles
+	task.Status.ResolvedTotalGPUs = totalGPUs
+}
+
+func findReplicatedJob(js *jobsetv1alpha2.JobSet, name string) *jobsetv1alpha2.ReplicatedJob {
+	for i := range js.Spec.ReplicatedJobs {
+		if js.Spec.ReplicatedJobs[i].Name == name {
+			return &js.Spec.ReplicatedJobs[i]
 		}
 	}
-	if !isMultiRole && task.Status.Resources == nil {
-		task.Status.Resources = render.EffectiveWorkerResources(task.Spec.Resources, nil)
-		if task.Status.GPUType == "" {
-			task.Status.GPUType = task.Spec.GPUType
+	return nil
+}
+
+func mainContainerResources(containers []corev1.Container) corev1.ResourceList {
+	for i := range containers {
+		if containers[i].Name == render.NodeContainerName {
+			if len(containers[i].Resources.Limits) > 0 {
+				return containers[i].Resources.Limits
+			}
+			return containers[i].Resources.Requests
 		}
 	}
-	if isMultiRole && len(task.Status.Roles) == 0 {
-		task.Status.Roles = render.RoleResourceSummaries(task, round)
+	if len(containers) > 0 {
+		if len(containers[0].Resources.Limits) > 0 {
+			return containers[0].Resources.Limits
+		}
+		return containers[0].Resources.Requests
 	}
-	if task.Status.ResolvedTotalGPUs == 0 {
-		task.Status.ResolvedTotalGPUs = render.TotalGPUsForRound(task, round)
+	return nil
+}
+
+func clonePositiveResources(src corev1.ResourceList) corev1.ResourceList {
+	if len(src) == 0 {
+		return nil
 	}
+	var out corev1.ResourceList
+	for k, qty := range src {
+		if qty.Sign() <= 0 {
+			continue
+		}
+		if out == nil {
+			out = make(corev1.ResourceList, len(src))
+		}
+		out[k] = qty.DeepCopy()
+	}
+	return out
+}
+
+func mergeSpecResources(base, override corev1.ResourceList) corev1.ResourceList {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(corev1.ResourceList, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v.DeepCopy()
+	}
+	for k, v := range override {
+		out[k] = v.DeepCopy()
+	}
+	return out
+}
+
+func mergeNodeSelectors(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(override))
+	maps.Copy(out, base)
+	maps.Copy(out, override)
+	return out
 }
 
 func (r *TrainTaskReconciler) startOrQueue(
 	ctx context.Context,
-	task, effective *trainingv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
-	nsDefaults core.NamespaceDefaults,
 	now time.Time,
 	delta *roundMetricDelta,
 ) (ctrl.Result, error) {
@@ -243,7 +311,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 		return r.maybeCleanupTTL(ctx, task, now, delta), nil
 	}
 
-	h, err := r.startRound(ctx, task, effective, round, nsDefaults)
+	h, err := r.startRound(ctx, task, round)
 	if err != nil {
 		if isAdmissionRejection(err) {
 			return r.recordAdmissionRejection(ctx, task, round, now, err, delta), nil
@@ -251,7 +319,8 @@ func (r *TrainTaskReconciler) startOrQueue(
 		return ctrl.Result{}, err
 	}
 	task.Status.StartedRound = round.Round
-	task.Status.CurrentWorkers = render.TotalWorkersForRound(effective, round)
+	task.Status.CurrentWorkers = render.TotalWorkersForRound(task)
+	r.syncRoleSpecsFromJobSet(task, h.obj)
 
 	if !h.suspended {
 		task.Status.Phase = trainingv1alpha1.PhaseStarting
@@ -259,7 +328,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 		task.Status.StartingSince = timePtr(now)
 		task.Status.Message = "Starting: waiting for worker scheduling"
 		r.setAdmittedCondition(task, metav1.ConditionTrue, ConditionReasonAdmitted, "queueing disabled")
-		requeue := startupTimeout
+		requeue := minStartupTimeout(task)
 		if r.APIReader != nil && jobCreationCheckInterval < requeue {
 			requeue = jobCreationCheckInterval
 		}
@@ -313,16 +382,11 @@ func truncateAdmissionMessage(msg string) string {
 
 func (r *TrainTaskReconciler) startRound(
 	ctx context.Context,
-	task, effective *trainingv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
-	nsDefaults core.NamespaceDefaults,
 ) (roundJobSet, error) {
-	opts := r.Options
-	if nsDefaults.QueuePriorityManaged {
-		opts.SkipDefaultPriorityClass = true
-	}
 	// Create JobSet before endpoint Services so admission rejections never leak orphan Services.
-	h, err := r.createRoundJobSet(ctx, task, effective, round, opts)
+	h, err := r.createRoundJobSet(ctx, task, round, r.Options)
 	if err != nil {
 		return roundJobSet{}, err
 	}
@@ -333,18 +397,10 @@ func (r *TrainTaskReconciler) startRound(
 }
 
 func taskHasExposedPorts(task *trainingv1alpha1.TrainTask) bool {
-	if len(task.Spec.Roles) == 0 {
-		for _, p := range task.Spec.Ports {
+	for i := range task.Spec.Roles {
+		for _, p := range task.Spec.Roles[i].Ports {
 			if p.Expose {
 				return true
-			}
-		}
-	} else {
-		for i := range task.Spec.Roles {
-			for _, p := range task.Spec.Roles[i].Ports {
-				if p.Expose {
-					return true
-				}
 			}
 		}
 	}
@@ -373,10 +429,13 @@ func (r *TrainTaskReconciler) observeRound(
 		}
 	}
 
-	pods, err := r.roundPods(ctx, task, h.uid, round)
+	r.syncRoleSpecsFromJobSet(task, h.obj)
+
+	rawPods, err := r.roundPods(ctx, task, h.uid, round)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	pods := latestPodsPerIndex(rawPods)
 
 	if res, handled := r.observeQueuedRound(ctx, task, h, now, delta); handled {
 		return res, nil
@@ -388,10 +447,9 @@ func (r *TrainTaskReconciler) observeRound(
 	}
 
 	r.refreshWorkers(task, pods)
-	wantWorkers := int(render.TotalWorkersForRound(task, round))
 
 	if task.Status.Phase == trainingv1alpha1.PhaseStarting || task.Status.Phase == trainingv1alpha1.PhaseRecovering {
-		return r.observeStartingRound(ctx, task, h, round, pods, wantWorkers, now, delta), nil
+		return r.observeStartingRound(ctx, task, h, round, pods, now, delta), nil
 	}
 	if task.Status.Phase == trainingv1alpha1.PhaseDebugHolding {
 		return r.observeDebugHoldingRound(ctx, task, h, round, pods, now, delta), nil
@@ -457,7 +515,6 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	h roundJobSet,
 	round render.Round,
 	pods []corev1.Pod,
-	wantWorkers int,
 	now time.Time,
 	delta *roundMetricDelta,
 ) ctrl.Result {
@@ -466,17 +523,24 @@ func (r *TrainTaskReconciler) observeStartingRound(
 		r.openSegmentFromPods(task, pods, now)
 		return r.concludeRound(ctx, task, round, now, reason, delta)
 	}
-	if allRunning(pods, wantWorkers) {
+	wantStartupWorkers := expectedStartupWorkers(task)
+	var readyToRun bool
+	if hasRoleDependencies(task) {
+		readyToRun = rootRolesReadyOrSucceeded(task, pods)
+	} else {
+		readyToRun = allRunning(pods, wantStartupWorkers)
+	}
+	if readyToRun {
 		if task.Status.StartingSince != nil {
-			it := task.Status.InstanceType
-			if it == "" {
-				it = "custom"
-			}
-			delta.observeStartup(it, max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0))
+			delta.observeStartup(metrics.StartupGPUTypeLabel(task), max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0))
 		}
 		r.markRunning(task, now)
-		delta.deferEvent(corev1.EventTypeNormal, "Running", "all workers are running")
-		return r.runningRequeueResult(task, now)
+		eventMsg := "all workers are running"
+		if hasRoleDependencies(task) {
+			eventMsg = "all startup roles are running"
+		}
+		delta.deferEvent(corev1.EventTypeNormal, "Running", eventMsg)
+		return r.runningRequeueResult(ctx, task, h, pods, now)
 	}
 	holdPod, holdWait := detectDebugHoldPod(task, pods, now)
 	if holdPod != nil {
@@ -484,11 +548,11 @@ func (r *TrainTaskReconciler) observeStartingRound(
 		return r.enterDebugHolding(task, holdPod, now, delta)
 	}
 	r.updateStartingStep(task, pods)
-	if stepFailed := r.detectStartupFailure(ctx, task, h, round, pods, wantWorkers, now, delta); stepFailed != "" {
+	if stepFailed := r.detectStartupFailure(ctx, task, h, round, pods, now, delta); stepFailed != "" {
 		return r.finishRound(ctx, task, round, now, stepFailed, "", delta)
 	}
 	res := startingRequeueResult(task, pods, now)
-	if len(pods) < wantWorkers && r.APIReader != nil && (res.RequeueAfter == 0 || jobCreationCheckInterval < res.RequeueAfter) {
+	if len(pods) < wantStartupWorkers && r.APIReader != nil && (res.RequeueAfter == 0 || jobCreationCheckInterval < res.RequeueAfter) {
 		res.RequeueAfter = jobCreationCheckInterval
 	}
 	if holdWait > 0 && (res.RequeueAfter == 0 || holdWait < res.RequeueAfter) {
@@ -498,33 +562,65 @@ func (r *TrainTaskReconciler) observeStartingRound(
 }
 
 func startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now time.Time) ctrl.Result {
-	earliest := now
-	hasRef := false
-	if task.Status.StartingSince != nil {
-		earliest = task.Status.StartingSince.Time
-		hasRef = true
-	}
-	for i := range pods {
-		if st := pods[i].Status.StartTime; st != nil && (!hasRef || st.Time.Before(earliest)) {
-			earliest = st.Time
+	var minRem time.Duration
+	hasDeps := hasRoleDependencies(task)
+	for i := range task.Spec.Roles {
+		role := &task.Spec.Roles[i]
+		if hasDeps && len(role.DependsOn) > 0 {
+			continue
+		}
+		timeout := roleStartupTimeout(task, role)
+		earliest := now
+		hasRef := false
+		if task.Status.StartingSince != nil {
+			earliest = task.Status.StartingSince.Time
 			hasRef = true
 		}
+		for j := range pods {
+			if !podMatchesRole(task, &pods[j], role.Name) {
+				continue
+			}
+			if st := pods[j].Status.StartTime; st != nil && (!hasRef || st.Time.Before(earliest)) {
+				earliest = st.Time
+				hasRef = true
+			}
+		}
+		rem := timeout
+		if hasRef {
+			rem = earliest.Add(timeout).Sub(now)
+			if rem <= 0 {
+				rem = time.Second
+			}
+		}
+		if minRem == 0 || rem < minRem {
+			minRem = rem
+		}
 	}
-	if !hasRef {
-		return ctrl.Result{RequeueAfter: startupTimeout}
+	if minRem == 0 {
+		minRem = minStartupTimeout(task)
 	}
-	rem := earliest.Add(startupTimeout).Sub(now)
-	if rem <= 0 {
-		return ctrl.Result{RequeueAfter: time.Second}
-	}
-	return ctrl.Result{RequeueAfter: rem}
+	return ctrl.Result{RequeueAfter: minRem}
 }
 
-func (r *TrainTaskReconciler) runningRequeueResult(task *trainingv1alpha1.TrainTask, now time.Time) ctrl.Result {
+func (r *TrainTaskReconciler) runningRequeueResult(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	h roundJobSet,
+	pods []corev1.Pod,
+	now time.Time,
+) ctrl.Result {
+	var requeue time.Duration
 	if limit := task.Spec.EffectiveMaxRuntimeSeconds(); limit > 0 {
 		liveSec := task.Status.LiveMeteredSeconds(now)
-		rem := max(limit-liveSec, 1)
-		return ctrl.Result{RequeueAfter: time.Duration(rem) * time.Second}
+		requeue = time.Duration(max(limit-liveSec, 1)) * time.Second
+	}
+	if hasRoleDependencies(task) {
+		if dsRem := r.downstreamRequeueDuration(ctx, task, h, pods, now); dsRem > 0 && (requeue == 0 || dsRem < requeue) {
+			requeue = dsRem
+		}
+	}
+	if requeue > 0 {
+		return ctrl.Result{RequeueAfter: requeue}
 	}
 	return ctrl.Result{}
 }
@@ -544,6 +640,7 @@ func (r *TrainTaskReconciler) resetForContinue(task *trainingv1alpha1.TrainTask,
 	task.Status.StartedRound = 0
 	task.Status.WorkerSummary = nil
 	task.Status.Endpoints = nil
+	task.Status.Roles = nil
 	task.Status.Phase = trainingv1alpha1.PhaseQueued
 	task.Status.Reason = ""
 	task.Status.StartingStep = ""

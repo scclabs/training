@@ -24,33 +24,75 @@ import (
 	"strings"
 )
 
-var reservedEnvNames = map[string]bool{
-	"TASK_ID":              true,
-	"RUN_ID":               true,
-	"RESTART_COUNT":        true,
-	"NNODES":               true,
-	"NODE_RANK":            true,
-	"MASTER_ADDR":          true,
-	"MASTER_PORT":          true,
-	"CHECKPOINT_DIR":       true,
-	"ROLE_NAME":            true,
-	"ROLE_INDEX":           true,
-	"ROLE_REPLICAS":        true,
-	"ROLE_LEADER_ADDR":     true,
-	"TOTAL_WORKERS":        true,
-	"LEADER_ADDR":          true,
-	"JOBSET_DNS_SUBDOMAIN": true,
+var (
+	coreReservedEnvNames = map[string]bool{
+		"TASK_ID":                true,
+		"RUN_ID":                 true,
+		"RESTART_COUNT":          true,
+		"CHECKPOINT_DIR":         true,
+		"ROLE_NAME":              true,
+		"ROLE_INDEX":             true,
+		"ROLE_REPLICAS":          true,
+		"ROLE_LEADER_ADDR":       true,
+		"TOTAL_WORKERS":          true,
+		"LEADER_ADDR":            true,
+		"JOBSET_DNS_SUBDOMAIN":   true,
+		"TRAINING_HOSTFILE":      true,
+		"TRAINING_TOPOLOGY_FILE": true,
+		"TRAINING_SSH_CONFIG":    true,
+	}
+
+	rendezvousReservedEnvNames = map[string]bool{
+		"NNODES":      true,
+		"NODE_RANK":   true,
+		"MASTER_ADDR": true,
+		"MASTER_PORT": true,
+	}
+)
+
+// CoreReservedEnvNames returns the sorted list of framework-agnostic platform env vars
+// that are always reserved across every role regardless of rendezvousScope.
+func CoreReservedEnvNames() []string {
+	return slices.Sorted(maps.Keys(coreReservedEnvNames))
 }
 
-// ReservedEnvNames returns the sorted list of exact reserved environment variable names.
+// RendezvousReservedEnvNames returns the sorted list of rendezvous env vars reserved
+// whenever a role's rendezvousScope is not None.
+func RendezvousReservedEnvNames() []string {
+	return slices.Sorted(maps.Keys(rendezvousReservedEnvNames))
+}
+
+// ReservedEnvNames returns the sorted union of all exact reserved environment variable names.
 func ReservedEnvNames() []string {
-	return slices.Sorted(maps.Keys(reservedEnvNames))
+	all := make(map[string]bool, len(coreReservedEnvNames)+len(rendezvousReservedEnvNames))
+	maps.Copy(all, coreReservedEnvNames)
+	maps.Copy(all, rendezvousReservedEnvNames)
+	return slices.Sorted(maps.Keys(all))
+}
+
+// IsCoreReservedEnv reports whether name is always reserved by the platform.
+func IsCoreReservedEnv(name string) bool {
+	return coreReservedEnvNames[name]
+}
+
+// IsRendezvousReservedEnv reports whether name belongs to the rendezvous env var set.
+func IsRendezvousReservedEnv(name string) bool {
+	return rendezvousReservedEnvNames[name] || strings.HasPrefix(name, "PET_")
 }
 
 // IsReservedEnv reports whether name is injected by the platform
-// and must not be overridden by user env specs.
+// and must not be overridden by default user env specs.
 func IsReservedEnv(name string) bool {
-	return reservedEnvNames[name] || strings.HasPrefix(name, "PET_")
+	return IsCoreReservedEnv(name) || IsRendezvousReservedEnv(name)
+}
+
+// IsReservedContainerName reports whether name collides with an operator-managed container.
+func IsReservedContainerName(name string) bool {
+	switch name {
+	case ReservedContainerNode, ReservedContainerBootstrap, ReservedContainerSSHD:
+		return true
+	}
+	return false
 }
 
 // IsReservedRoleName reports whether a multi-role name would synthesize
@@ -62,6 +104,13 @@ func IsReservedRoleName(name string) bool {
 
 // ValidateEnvName checks that name is a valid, non-reserved environment variable identifier.
 func ValidateEnvName(name string) error {
+	return ValidateEnvNameWithScope(name, false)
+}
+
+// ValidateEnvNameWithScope checks env var identifier syntax and reserved collisions.
+// When allowRendezvous is true (role.rendezvousScope == None), rendezvous variables
+// (MASTER_ADDR, MASTER_PORT, NNODES, NODE_RANK, PET_*) may be set by the user.
+func ValidateEnvNameWithScope(name string, allowRendezvous bool) error {
 	if len(name) == 0 {
 		return fmt.Errorf("env name is required")
 	}
@@ -79,7 +128,7 @@ func ValidateEnvName(name string) error {
 			return fmt.Errorf("env name %q must match [A-Za-z_][A-Za-z0-9_]*", name)
 		}
 	}
-	if IsReservedEnv(name) {
+	if IsCoreReservedEnv(name) || (!allowRendezvous && IsRendezvousReservedEnv(name)) {
 		return fmt.Errorf("env name %q is reserved by the platform and injected automatically", name)
 	}
 	return nil

@@ -21,14 +21,17 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/core"
 	"github.com/scclabs/training/internal/metrics"
 	"github.com/scclabs/training/internal/render"
 )
 
 type deferredEvent struct {
+	related   runtime.Object
 	eventType string
 	reason    string
 	message   string
@@ -40,8 +43,8 @@ type queueWaitObs struct {
 }
 
 type startupObs struct {
-	instanceType string
-	seconds      float64
+	gpuType string
+	seconds float64
 }
 
 type terminalKey struct {
@@ -59,6 +62,7 @@ type roundMetricDelta struct {
 	deleteTask          bool
 	events              []deferredEvent
 	transientEvents     []deferredEvent
+	nodeReports         []core.SuspectedNodeEvent
 	queueWaits          []queueWaitObs
 	startups            []startupObs
 }
@@ -84,6 +88,21 @@ func (d *roundMetricDelta) deferEvent(eventType, reason, message string) {
 	d.events = append(d.events, deferredEvent{eventType: eventType, reason: reason, message: message})
 }
 
+// deferRelatedEvent queues a status-bound Kubernetes Event carrying a Related object reference.
+func (d *roundMetricDelta) deferRelatedEvent(related runtime.Object, eventType, reason, message string) {
+	d.events = append(d.events, deferredEvent{
+		related:   related,
+		eventType: eventType,
+		reason:    reason,
+		message:   message,
+	})
+}
+
+// deferNodeReport queues an optional FaultSink submission emitted only after a status patch commits.
+func (d *roundMetricDelta) deferNodeReport(ev core.SuspectedNodeEvent) {
+	d.nodeReports = append(d.nodeReports, ev)
+}
+
 // deferTransientEvent queues an informational Event emitted even when status does not change
 // (e.g. waiting for leftover foreign objects to clear).
 func (d *roundMetricDelta) deferTransientEvent(eventType, reason, message string) {
@@ -94,8 +113,8 @@ func (d *roundMetricDelta) observeQueueWait(queue string, seconds float64) {
 	d.queueWaits = append(d.queueWaits, queueWaitObs{queue: queue, seconds: seconds})
 }
 
-func (d *roundMetricDelta) observeStartup(instanceType string, seconds float64) {
-	d.startups = append(d.startups, startupObs{instanceType: instanceType, seconds: seconds})
+func (d *roundMetricDelta) observeStartup(gpuType string, seconds float64) {
+	d.startups = append(d.startups, startupObs{gpuType: gpuType, seconds: seconds})
 }
 
 func (d *roundMetricDelta) roundTermination(reason string) {
@@ -119,7 +138,7 @@ func (d *roundMetricDelta) admissionRejection(reason string) {
 	d.admissionRejections[reason]++
 }
 
-func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainingv1alpha1.TrainTask) {
+func (d *roundMetricDelta) apply(ctx context.Context, r *TrainTaskReconciler, task *trainingv1alpha1.TrainTask) {
 	for reason, n := range d.roundTerminations {
 		metrics.RoundTerminationsTotal.WithLabelValues(reason).Add(float64(n))
 	}
@@ -133,22 +152,28 @@ func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainingv1alpha1.
 		metrics.QueueWaitSeconds.WithLabelValues(obs.queue).Observe(obs.seconds)
 	}
 	for _, obs := range d.startups {
-		metrics.StartupSeconds.WithLabelValues(obs.instanceType).Observe(obs.seconds)
+		metrics.StartupSeconds.WithLabelValues(obs.gpuType).Observe(obs.seconds)
 	}
 	for _, ev := range d.events {
-		r.event(task, ev.eventType, ev.reason, ev.message)
+		r.event(task, ev.related, ev.eventType, ev.reason, ev.message)
+	}
+	if r.FaultSink != nil {
+		for _, nr := range d.nodeReports {
+			_ = r.FaultSink.ReportSuspectedNode(ctx, nr)
+		}
 	}
 	clear(d.roundTerminations)
 	clear(d.taskTerminal)
 	clear(d.admissionRejections)
 	d.events = nil
+	d.nodeReports = nil
 	d.queueWaits = nil
 	d.startups = nil
 }
 
 func (d *roundMetricDelta) applyTransientEvents(r *TrainTaskReconciler, task *trainingv1alpha1.TrainTask) {
 	for _, ev := range d.transientEvents {
-		r.event(task, ev.eventType, ev.reason, ev.message)
+		r.event(task, ev.related, ev.eventType, ev.reason, ev.message)
 	}
 	d.transientEvents = nil
 }
@@ -202,9 +227,13 @@ func (r *TrainTaskReconciler) setCondition(
 	})
 }
 
-func (r *TrainTaskReconciler) event(task *trainingv1alpha1.TrainTask, eventType, reason, message string) {
+func (r *TrainTaskReconciler) event(
+	task *trainingv1alpha1.TrainTask,
+	related runtime.Object,
+	eventType, reason, message string,
+) {
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(task, nil, eventType, reason, reason, "%s", message)
+	r.Recorder.Eventf(task, related, eventType, reason, reason, "%s", message)
 }

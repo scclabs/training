@@ -8,13 +8,13 @@ metadata:
 spec:
   description: 运行超过最长时长后终止
   image: busybox:1.36
-  command:
-    - echo "start"; sleep 600
-  workers: 1
-  resources:
-    gpusPerWorker: 0
-    cpu: "1"
-    memory: 1Gi
+  roles:
+    - name: worker
+      replicas: 1
+      script: echo "start"; sleep 600
+      resources:
+        cpu: "1"
+        memory: 1Gi
   faultTolerance:
     autoRestart: true
     maxRestarts: 3

@@ -32,7 +32,7 @@ const (
 	PhaseQueued TrainTaskPhase = "Queued"
 	// PhaseStarting means resources are allocated and workers are being created.
 	PhaseStarting TrainTaskPhase = "Starting"
-	// PhaseRunning means all workers execute the startup command.
+	// PhaseRunning means all required startup roles are running.
 	PhaseRunning TrainTaskPhase = "Running"
 	// PhaseDebugHolding means a worker exited non-zero and is retained alive for live inspection.
 	PhaseDebugHolding TrainTaskPhase = "DebugHolding"
@@ -40,7 +40,7 @@ const (
 	PhaseRecovering TrainTaskPhase = "Recovering"
 	// PhaseSucceeded means the task completed successfully.
 	PhaseSucceeded TrainTaskPhase = "Succeeded"
-	// PhaseFailed means the task will not be restarted, or max runtime was reached.
+	// PhaseFailed means the task will not be restarted, fast-failed, or max runtime was reached.
 	PhaseFailed TrainTaskPhase = "Failed"
 	// PhaseStopped means the user suspended the task.
 	PhaseStopped TrainTaskPhase = "Stopped"
@@ -53,7 +53,7 @@ const (
 	// ConditionAdmitted reports whether the current round is admitted by Kueue
 	// (or queueing is disabled). True = admitted, False = waiting in queue or rejected.
 	ConditionAdmitted = "Admitted"
-	// ConditionWorkersReady reports whether all workers of the current round are running and ready.
+	// ConditionWorkersReady reports whether all required workers of the current round are running and ready.
 	ConditionWorkersReady = "WorkersReady"
 	// ConditionStopped reports whether the task is suspended by the user.
 	ConditionStopped = "Stopped"
@@ -61,10 +61,6 @@ const (
 	ConditionDebugHolding = "DebugHolding"
 	// ConditionSpecValid reports defense-in-depth spec validation state when invalid.
 	ConditionSpecValid = "SpecValid"
-	// ConditionInstanceTypeReady reports whether spec.instanceTypeRef / role instanceTypeRefs resolved.
-	ConditionInstanceTypeReady = "InstanceTypeReady"
-	// ConditionModelMountsReady reports whether spec.modelMounts resolved.
-	ConditionModelMountsReady = "ModelMountsReady"
 )
 
 // Standard status condition reasons for TrainTask.
@@ -78,6 +74,7 @@ const (
 const (
 	ReasonSucceeded             = "Succeeded"
 	ReasonExitCode              = "ExitCode"
+	ReasonFastFailExitCode      = "FastFailExitCode"
 	ReasonPreempted             = "Preempted"
 	ReasonNodeFailure           = "NodeFailure"
 	ReasonStartupCheckFailed    = "StartupCheckFailed"
@@ -98,15 +95,7 @@ const (
 	StepStartingContainers  = "StartingContainers"
 )
 
-// ResolvedModelMount records the mount coordinates a model cache resolved to.
-type ResolvedModelMount struct {
-	ModelCache string `json:"modelCache"`
-	ClaimName  string `json:"claimName"`
-	MountPath  string `json:"mountPath"`
-	SubPath    string `json:"subPath,omitempty"`
-}
-
-// WorkerSummary provides a compact count summary of worker pod states.
+// WorkerSummary provides a compact count summary of worker pod states across all roles.
 type WorkerSummary struct {
 	Total     int32 `json:"total"`
 	Pending   int32 `json:"pending,omitempty"`
@@ -116,14 +105,19 @@ type WorkerSummary struct {
 	Failed    int32 `json:"failed,omitempty"`
 }
 
-// RoleResourceSummary records the effective resolved compute shape of one role
-// in a multi-role TrainTask (bounded by the 8-role CRD limit, preserving O(1) status).
-type RoleResourceSummary struct {
-	Name         string           `json:"name"`
-	Replicas     int32            `json:"replicas"`
-	InstanceType string           `json:"instanceType,omitempty"`
-	GPUType      string           `json:"gpuType,omitempty"`
-	Resources    *WorkerResources `json:"resources,omitempty"`
+// RoleStatus records the effective compute shape (observed from the persisted JobSet)
+// and live replica counts of one role (bounded by the 8-role CRD limit, preserving O(1) status).
+type RoleStatus struct {
+	Name      string              `json:"name"`
+	Replicas  int32               `json:"replicas"`
+	GPUType   string              `json:"gpuType,omitempty"`
+	GPUs      int32               `json:"gpus,omitempty"`
+	Resources corev1.ResourceList `json:"resources,omitempty"`
+	Pending   int32               `json:"pending,omitempty"`
+	Running   int32               `json:"running,omitempty"`
+	Ready     int32               `json:"ready,omitempty"`
+	Succeeded int32               `json:"succeeded,omitempty"`
+	Failed    int32               `json:"failed,omitempty"`
 }
 
 // ServiceEndpoint describes an exposed port endpoint created for a TrainTask.
@@ -172,12 +166,8 @@ type TrainTaskStatus struct {
 	StartedAt          *metav1.Time      `json:"startedAt,omitempty"`
 	CompletionTime     *metav1.Time      `json:"completionTime,omitempty"`
 	ObservedGeneration int64             `json:"observedGeneration,omitempty"`
-	InstanceType       string            `json:"instanceType,omitempty"`
-	Resources          *WorkerResources  `json:"resources,omitempty"`
-	GPUType            string            `json:"gpuType,omitempty"`
 	// +kubebuilder:validation:MaxItems=8
-	Roles       []RoleResourceSummary `json:"roles,omitempty"`
-	ModelMounts []ResolvedModelMount  `json:"modelMounts,omitempty"`
+	Roles []RoleStatus `json:"roles,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
@@ -198,7 +188,9 @@ func (p TrainTaskPhase) IsTerminal() bool {
 func (st *TrainTaskStatus) LiveMeteredSeconds(now time.Time) int64 {
 	seconds := st.MeteredSeconds
 	if st.SegmentStartedAt != nil && !now.IsZero() {
-		seconds += max(int64(now.Sub(st.SegmentStartedAt.Time).Seconds()), 0)
+		if delta := int64(now.Sub(st.SegmentStartedAt.Time).Seconds()); delta > 0 {
+			seconds += delta
+		}
 	}
 	return seconds
 }

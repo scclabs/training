@@ -25,23 +25,21 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/controller"
 	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 )
 
-// TestE2E_Volumes_Checkpoint_PETEnv_And_MultiRole verifies:
-//   - Unified DevBox-aligned spec.volumes[] (PVC, ConfigMap, Secret 0400, memory EmptyDir),
+// TestE2E_Volumes_Checkpoint_PETEnv_Hostfile_SSH_And_MultiRole verifies:
+//   - Unified spec.volumes[] (PVC, ConfigMap, Secret 0400, memory EmptyDir),
 //     checkpoint preStop/grace, initContainers, podAnnotations, runtimeClassName
 //   - Direct JobSet rendering with PET_* + JOBSET_DNS_SUBDOMAIN + headless DNS hostnames
-//   - Slim O(1) WorkerSummary status
-//   - Multi-role JobSet rendering with per-role discovery env vars.
-func TestE2E_Volumes_Checkpoint_PETEnv_And_MultiRole(t *testing.T) {
+//   - Multi-role JobSet rendering with composable hostfile + ssh (training-bootstrap + training-sshd),
+//     native command+args, and per-role rendezvousScope.
+func TestE2E_Volumes_Checkpoint_PETEnv_Hostfile_SSH_And_MultiRole(t *testing.T) {
 	ns := newTestNamespace(t, "volumes")
 	startManager(t, managerOpts{
 		watchNamespaces:  []string{ns},
@@ -55,12 +53,15 @@ func TestE2E_Volumes_Checkpoint_PETEnv_And_MultiRole(t *testing.T) {
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:            e2eTestImage,
-			Command:          []string{e2eTestCmd},
-			Workers:          new(int32(2)),
 			RuntimeClassName: "nvidia",
 			PodAnnotations:   map[string]string{"custom.example.com/trace": "enabled"},
-			Resources:        trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: e2eQty("4"), Memory: e2eQty(e2eMem16Gi)},
-			Ports:            []trainingv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9090, Expose: true}},
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      e2eRoleWorker,
+				Replicas:  2,
+				Script:    e2eTestCmd,
+				Resources: e2eRes("4", e2eMem16Gi, 1),
+				Ports:     []trainingv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9090, Expose: true}},
+			}},
 			Volumes: []trainingv1alpha1.TrainTaskVolume{
 				{
 					Name:                  "ckpt",
@@ -87,13 +88,13 @@ func TestE2E_Volumes_Checkpoint_PETEnv_And_MultiRole(t *testing.T) {
 				},
 			},
 			Checkpoint: &trainingv1alpha1.CheckpointSpec{
-				Dir:            "/checkpoints/run1",
-				PreStopCommand: "touch /checkpoints/run1/flush.ok",
+				Dir: "/checkpoints/run1",
 			},
+			PreStopCommand: "touch /checkpoints/run1/flush.ok",
 			InitContainers: []trainingv1alpha1.InitContainerSpec{{
-				Name:    "prep-data",
-				Image:   e2eTestImage,
-				Command: []string{"echo preparing"},
+				Name:   "prep-data",
+				Image:  e2eTestImage,
+				Script: "echo preparing",
 			}},
 		},
 	}
@@ -101,7 +102,7 @@ func TestE2E_Volumes_Checkpoint_PETEnv_And_MultiRole(t *testing.T) {
 		t.Fatalf("create PyTorch task: %v", err)
 	}
 
-	ptRound := render.Names(ptTask.Name, render.Round{RunID: 1, Round: 1})
+	ptRound := roundName(ptTask, 1, 1)
 	ptJS := waitJobSet(t, ns, ptRound)
 	verifyJobSetContract(t, ptJS, ptRound)
 
@@ -120,25 +121,41 @@ func TestE2E_Volumes_Checkpoint_PETEnv_And_MultiRole(t *testing.T) {
 	waitTaskPhase(t, ns, ptTask.Name, trainingv1alpha1.PhaseSucceeded)
 	assertNoTaskServices(t, ns, ptTask.Name)
 
-	// 2. Multi-role JobSet contract verification (e.g. Ray / MPI head + worker).
+	// 2. Multi-role JobSet with hostfile + ssh (MPI pattern) + native command+args + rendezvousScope.
 	multiTask := &trainingv1alpha1.TrainTask{
-		Name:      "multi-role-dns",
+		Name:      "multi-role-mpi",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			CompletionPolicy: trainingv1alpha1.CompletionPolicyLeader,
-			Image:            e2eTestImage,
+			Image: e2eTestImage,
+			SuccessPolicy: &trainingv1alpha1.SuccessPolicySpec{
+				Operator:    trainingv1alpha1.SuccessPolicyOperatorAll,
+				TargetRoles: []string{e2eRoleHead},
+			},
+			Hostfile: &trainingv1alpha1.HostfileSpec{
+				Format: trainingv1alpha1.HostfileFormatOpenMPI,
+				Roles:  []string{e2eRoleWorker},
+			},
+			SSH: &trainingv1alpha1.SSHSpec{
+				SecretName:  "mpi-ssh-key",
+				Port:        2222,
+				ServerRoles: []string{e2eRoleWorker},
+				ClientRoles: []string{e2eRoleHead},
+			},
 			Roles: []trainingv1alpha1.RoleSpec{
 				{
-					Name:      e2eRoleHead,
-					Replicas:  1,
-					Command:   []string{e2eTestCmd},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(0)), CPU: e2eQty("2"), Memory: e2eQty(e2eMem8Gi)},
+					Name:            e2eRoleHead,
+					Replicas:        1,
+					Command:         []string{"mpirun", "--hostfile", "/var/run/training/hostfile"},
+					Args:            []string{"python", "train.py"},
+					RendezvousScope: trainingv1alpha1.RendezvousScopeNone,
+					Resources:       e2eRes("2", e2eMem8Gi, 0),
 				},
 				{
-					Name:      e2eRoleWorker,
-					Replicas:  2,
-					Command:   []string{e2eTestCmd},
-					Resources: &trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: e2eQty("2"), Memory: e2eQty(e2eMem8Gi)},
+					Name:            e2eRoleWorker,
+					Replicas:        2,
+					Script:          "sleep infinity",
+					RendezvousScope: trainingv1alpha1.RendezvousScopeRole,
+					Resources:       e2eRes("2", e2eMem8Gi, 1),
 				},
 			},
 		},
@@ -146,15 +163,45 @@ func TestE2E_Volumes_Checkpoint_PETEnv_And_MultiRole(t *testing.T) {
 	if err := e2eClient.Create(testCtx(t), multiTask); err != nil {
 		t.Fatalf("create multi-role task: %v", err)
 	}
-	rn := render.Names(multiTask.Name, render.Round{RunID: 1, Round: 1})
+	rn := roundName(multiTask, 1, 1)
 	js := waitJobSet(t, ns, rn)
 	if js.Spec.Network == nil || js.Spec.Network.EnableDNSHostnames == nil || !*js.Spec.Network.EnableDNSHostnames {
 		t.Fatal("expected JobSet EnableDNSHostnames=true")
 	}
-	workerEnv := js.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec.Containers[0].Env
+
+	headPodSpec := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	workerPodSpec := js.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec
+
+	// Native command + args rendered without /bin/sh -c wrapping.
+	if !slices.Equal(headPodSpec.Containers[0].Command, []string{"mpirun", "--hostfile", "/var/run/training/hostfile"}) ||
+		!slices.Equal(headPodSpec.Containers[0].Args, []string{"python", "train.py"}) {
+		t.Fatalf("expected direct native command+args on head, got cmd=%v args=%v",
+			headPodSpec.Containers[0].Command, headPodSpec.Containers[0].Args)
+	}
+	// rendezvousScope=None omits MASTER_ADDR on head, while worker (Role scope) gets MASTER_ADDR & hostfile/ssh env.
+	if findEnv(headPodSpec.Containers[0].Env, "MASTER_ADDR") != "" {
+		t.Fatalf("head with rendezvousScope=None must not receive MASTER_ADDR")
+	}
+	assertEnvEquals(t, headPodSpec.Containers[0].Env, "TRAINING_HOSTFILE", naming.PlatformRuntimePath+"/hostfile")
+	assertEnvEquals(t, headPodSpec.Containers[0].Env, "TRAINING_SSH_CONFIG", naming.PlatformRuntimePath+"/ssh/config")
+
+	// training-bootstrap initContainer on both roles; training-sshd native sidecar on worker only.
+	if !slices.ContainsFunc(headPodSpec.InitContainers, func(c corev1.Container) bool { return c.Name == naming.ReservedContainerBootstrap }) {
+		t.Fatalf("head missing %s initContainer", naming.ReservedContainerBootstrap)
+	}
+	if slices.ContainsFunc(headPodSpec.InitContainers, func(c corev1.Container) bool { return c.Name == naming.ReservedContainerSSHD }) {
+		t.Fatalf("head (clientRole only) must not run %s sidecar", naming.ReservedContainerSSHD)
+	}
+	if !slices.ContainsFunc(workerPodSpec.InitContainers, func(c corev1.Container) bool {
+		return c.Name == naming.ReservedContainerSSHD && c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways
+	}) {
+		t.Fatalf("worker missing %s native sidecar", naming.ReservedContainerSSHD)
+	}
+
+	workerEnv := workerPodSpec.Containers[0].Env
 	for _, envKey := range []string{
 		e2eEnvLeaderAddr, e2eEnvTotalWorkers, "JOBSET_DNS_SUBDOMAIN",
-		"ROLE_NAME", "ROLE_REPLICAS", "HEAD_REPLICAS", "WORKER_REPLICAS",
+		"ROLE_NAME", "ROLE_REPLICAS", "HEAD_REPLICAS", "WORKER_REPLICAS", "MASTER_ADDR",
 	} {
 		assertEnvNonEmpty(t, workerEnv, envKey)
 	}
@@ -176,91 +223,81 @@ func TestE2E_Volumes_Checkpoint_PETEnv_And_MultiRole(t *testing.T) {
 	waitTaskPhase(t, ns, multiTask.Name, trainingv1alpha1.PhaseSucceeded)
 }
 
-// TestE2E_HardeningFlags_RDMA_TAS_AntiAffinity_PerRoleFlavor verifies:
-//   - Kueue TAS-compatible soft PodAntiAffinity on queued non-hostNetwork multi-worker GPU tasks
-//     vs hard PodAntiAffinity on standalone GPU tasks
+// TestE2E_HardeningFlags_RDMA_TAS_SpreadPolicy_And_PerRoleResources verifies:
+//   - Kueue TAS annotations + SpreadPolicy (Preferred/Required/None) on queued vs standalone tasks
 //   - PSA baseline flags: --allow-rdma-ipc-lock=false, --allow-host-network=false
-//   - Per-role InstanceTypeRef + RDMA override precedence (spec.rdma=false overrides flavor RDMA;
-//     spec.rdma=true on non-RDMA flavor sets InstanceTypeReady=False).
-func TestE2E_HardeningFlags_RDMA_TAS_AntiAffinity_PerRoleFlavor(t *testing.T) {
+//   - Per-role native resources & RDMA override precedence (role.rdma=false suppresses RDMA).
+func TestE2E_HardeningFlags_RDMA_TAS_SpreadPolicy_And_PerRoleResources(t *testing.T) {
 	ns := newTestNamespace(t, "hardening")
 
-	rdmaFlavorName := fmt.Sprintf("gpu-rdma-%d", e2eNSSeq.Add(1))
-	noRDMAFlavorName := fmt.Sprintf("gpu-plain-%d", e2eNSSeq.Add(1))
-	rdmaIT := makeInstanceType(rdmaFlavorName, map[string]any{
-		e2eKeyCPU: "8", e2eKeyMemory: "32Gi", e2eKeyGPU: int64(2), e2eKeyGPUModel: e2eGPUModel,
-		"rdma": map[string]any{
-			"mode":      "HostNetwork",
-			"resources": map[string]any{e2eRDMAResource: "2"},
-			"env":       map[string]any{"NCCL_IB_DISABLE": "0"},
-		},
-	})
-	plainIT := makeInstanceType(noRDMAFlavorName, map[string]any{
-		e2eKeyCPU: "4", e2eKeyMemory: e2eMem16Gi, e2eKeyGPU: int64(1), e2eKeyGPUModel: e2eGPUModel,
-	})
-	if err := e2eClient.Create(testCtx(t), rdmaIT); err != nil {
-		t.Fatalf("create rdma InstanceType: %v", err)
-	}
-	t.Cleanup(func() { _ = e2eClient.Delete(testCtx(t), rdmaIT) })
-	if err := e2eClient.Create(testCtx(t), plainIT); err != nil {
-		t.Fatalf("create plain InstanceType: %v", err)
-	}
-	t.Cleanup(func() { _ = e2eClient.Delete(testCtx(t), plainIT) })
-
 	f := false
+	rdmaTwo := 2
 	startManager(t, managerOpts{
 		watchNamespaces:     []string{ns},
 		enableWebhook:       true,
 		webhookNamespace:    ns,
 		defaultQueueName:    e2eDefaultQueue,
-		enforceDefaultQueue: false, // allow queue-name=none to test standalone vs queued anti-affinity
-		enableWorkspace:     true,
+		enforceDefaultQueue: false, // allow queue-name=none to test standalone vs queued TAS/spread
+		rdmaResourceName:    e2eRDMAResource,
+		rdmaPerWorker:       &rdmaTwo,
 		allowHostNetwork:    &f,
 		allowRDMAIPCLock:    &f,
 	})
 
-	// A. Queued non-hostNetwork 2-worker GPU task -> soft PodAntiAffinity (TAS-compatible).
+	// A. Queued 2-worker GPU task with topology.preferred -> Kueue TAS annotation + soft PodAntiAffinity.
 	queuedTask := &trainingv1alpha1.TrainTask{
 		Name:      "tas-queued",
 		Namespace: ns,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:     e2eTestImage,
-			Command:   []string{e2eTestCmd},
-			Workers:   new(int32(2)),
-			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: e2eQty("2"), Memory: e2eQty(e2eMem8Gi)},
+			Image:    e2eTestImage,
+			Topology: &trainingv1alpha1.TopologySpec{Preferred: "topology.kubernetes.io/rack"},
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      e2eRoleWorker,
+				Replicas:  2,
+				Script:    e2eTestCmd,
+				Resources: e2eRes("2", e2eMem8Gi, 1),
+			}},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), queuedTask); err != nil {
 		t.Fatalf("create queuedTask: %v", err)
 	}
-	qJS := waitJobSet(t, ns, render.Names(queuedTask.Name, render.Round{RunID: 1, Round: 1}))
-	qAff := qJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Affinity
+	qJS := waitJobSet(t, ns, roundName(queuedTask, 1, 1))
+	qPodTmpl := qJS.Spec.ReplicatedJobs[0].Template.Spec.Template
+	if qPodTmpl.Annotations[render.KueuePreferredTopologyAnnotation] != "topology.kubernetes.io/rack" {
+		t.Fatalf("expected Kueue preferred topology annotation, got %+v", qPodTmpl.Annotations)
+	}
+	qAff := qPodTmpl.Spec.Affinity
 	if qAff == nil || qAff.PodAntiAffinity == nil ||
 		len(qAff.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution) != 1 ||
 		len(qAff.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0 {
-		t.Fatalf("queued non-hostNetwork task must use soft PodAntiAffinity for Kueue TAS, got %+v", qAff)
+		t.Fatalf("default spreadPolicy=Preferred must use soft PodAntiAffinity, got %+v", qAff)
 	}
 
-	// B. Standalone (queue-name=none) 2-worker GPU task -> hard PodAntiAffinity.
+	// B. Standalone (queue-name=none) 2-worker GPU task with spreadPolicy=Required -> hard PodAntiAffinity.
 	standaloneTask := &trainingv1alpha1.TrainTask{
 		Name:      "standalone-hard",
 		Namespace: ns,
 		Labels:    map[string]string{render.QueueNameLabel: render.NoQueue},
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:     e2eTestImage,
-			Command:   []string{e2eTestCmd},
-			Workers:   new(int32(2)),
-			Resources: trainingv1alpha1.WorkerResources{GPUsPerWorker: new(int32(1)), CPU: e2eQty("2"), Memory: e2eQty(e2eMem8Gi)},
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:         e2eRoleWorker,
+				Replicas:     2,
+				Script:       e2eTestCmd,
+				SpreadPolicy: trainingv1alpha1.SpreadPolicyRequired,
+				Resources:    e2eRes("2", e2eMem8Gi, 1),
+			}},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), standaloneTask); err != nil {
 		t.Fatalf("create standaloneTask: %v", err)
 	}
-	sJS := waitJobSet(t, ns, render.Names(standaloneTask.Name, render.Round{RunID: 1, Round: 1}))
+	sJS := waitJobSet(t, ns, roundName(standaloneTask, 1, 1))
 	sAff := sJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Affinity
 	if sAff == nil || sAff.PodAntiAffinity == nil ||
 		len(sAff.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 1 {
-		t.Fatalf("standalone multi-worker GPU task must use hard PodAntiAffinity, got %+v", sAff)
+		t.Fatalf("spreadPolicy=Required must use hard PodAntiAffinity, got %+v", sAff)
 	}
 
 	// C. RDMA under PSA baseline flags (--allow-rdma-ipc-lock=false, --allow-host-network=false).
@@ -269,95 +306,70 @@ func TestE2E_HardeningFlags_RDMA_TAS_AntiAffinity_PerRoleFlavor(t *testing.T) {
 		Namespace: ns,
 		Labels:    map[string]string{render.QueueNameLabel: render.NoQueue},
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:           e2eTestImage,
-			Command:         []string{e2eTestCmd},
-			Workers:         new(int32(2)),
-			InstanceTypeRef: rdmaFlavorName,
+			Image: e2eTestImage,
+			RDMA:  new(true),
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      e2eRoleWorker,
+				Replicas:  2,
+				Script:    e2eTestCmd,
+				Resources: e2eRes("8", "32Gi", 2),
+			}},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), rdmaTask); err != nil {
 		t.Fatalf("create rdmaTask: %v", err)
 	}
-	rRound := render.Names(rdmaTask.Name, render.Round{RunID: 1, Round: 1})
-	rJS := waitJobSet(t, ns, rRound)
+	rJS := waitJobSet(t, ns, roundName(rdmaTask, 1, 1))
 	rPodSpec := rJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
 	if rPodSpec.HostNetwork {
 		t.Fatal("expected HostNetwork=false when --allow-host-network=false")
 	}
 	rMain := rPodSpec.Containers[0]
 	if rMain.Resources.Limits[e2eRDMAResource] != resource.MustParse("2") {
-		t.Fatalf("expected rdma/hca=2 from flavor, got %+v", rMain.Resources.Limits)
+		t.Fatalf("expected rdma/hca=2, got %+v", rMain.Resources.Limits)
 	}
 	if rMain.SecurityContext == nil || rMain.SecurityContext.Capabilities == nil ||
 		slices.Contains(rMain.SecurityContext.Capabilities.Add, corev1.Capability("IPC_LOCK")) {
 		t.Fatalf("expected no IPC_LOCK capability when --allow-rdma-ipc-lock=false, got %+v", rMain.SecurityContext)
 	}
 
-	// D. RDMA precedence: spec.rdma=false overrides flavor RDMA; spec.rdma=true on non-RDMA flavor rejected.
-	overrideTask := &trainingv1alpha1.TrainTask{
-		Name:      "rdma-override-off",
-		Namespace: ns,
-		Labels:    map[string]string{render.QueueNameLabel: render.NoQueue},
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:           e2eTestImage,
-			Command:         []string{e2eTestCmd},
-			Workers:         new(int32(1)),
-			InstanceTypeRef: rdmaFlavorName,
-			RDMA:            new(false),
-		},
-	}
-	if err := e2eClient.Create(testCtx(t), overrideTask); err != nil {
-		t.Fatalf("create overrideTask: %v", err)
-	}
-	ovJS := waitJobSet(t, ns, render.Names(overrideTask.Name, render.Round{RunID: 1, Round: 1}))
-	ovLim := ovJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0].Resources.Limits
-	if _, hasRDMA := ovLim[e2eRDMAResource]; hasRDMA {
-		t.Fatal("spec.rdma=false must suppress flavor RDMA resource")
-	}
-
-	badRDMATask := &trainingv1alpha1.TrainTask{
-		Name:      "rdma-incompat",
-		Namespace: ns,
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:           e2eTestImage,
-			Command:         []string{e2eTestCmd},
-			Workers:         new(int32(1)),
-			InstanceTypeRef: noRDMAFlavorName,
-			RDMA:            new(true),
-		},
-	}
-	if err := e2eClient.Create(testCtx(t), badRDMATask); err != nil {
-		t.Fatalf("create badRDMATask: %v", err)
-	}
-	waitFor(t, "InstanceTypeReady=False for rdma=true on non-RDMA flavor", func() (bool, error) {
-		cur := getTask(t, ns, badRDMATask.Name)
-		cond := meta.FindStatusCondition(cur.Status.Conditions, controller.ConditionInstanceTypeReady)
-		return cond != nil && cond.Status == metav1.ConditionFalse, nil
-	})
-	assertNoTaskJobSets(t, ns, badRDMATask.Name)
-
-	// E. Heterogeneous per-role InstanceTypeRef (head uses plainIT=1 GPU, worker uses rdmaIT=2 GPUs x2 = 5 GPUs total).
+	// D. Heterogeneous per-role native resources + per-role RDMA override (head=1 GPU rdma=false, worker=2 GPUs x2 rdma=true => 5 GPUs).
 	perRoleTask := &trainingv1alpha1.TrainTask{
-		Name:      "per-role-flavor",
+		Name:      "per-role-resources",
 		Namespace: ns,
 		Labels:    map[string]string{render.QueueNameLabel: render.NoQueue},
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image: e2eTestImage,
+			RDMA:  new(true),
 			Roles: []trainingv1alpha1.RoleSpec{
-				{Name: e2eRoleHead, Replicas: 1, Command: []string{e2eTestCmd}, InstanceTypeRef: noRDMAFlavorName},
-				{Name: e2eRoleWorker, Replicas: 2, Command: []string{e2eTestCmd}, InstanceTypeRef: rdmaFlavorName},
+				{
+					Name:      e2eRoleHead,
+					Replicas:  1,
+					Script:    e2eTestCmd,
+					RDMA:      new(false),
+					Resources: e2eRes("4", e2eMem16Gi, 1),
+				},
+				{
+					Name:      e2eRoleWorker,
+					Replicas:  2,
+					Script:    e2eTestCmd,
+					Resources: e2eRes("8", "32Gi", 2),
+				},
 			},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), perRoleTask); err != nil {
 		t.Fatalf("create perRoleTask: %v", err)
 	}
-	prJS := waitJobSet(t, ns, render.Names(perRoleTask.Name, render.Round{RunID: 1, Round: 1}))
+	prJS := waitJobSet(t, ns, roundName(perRoleTask, 1, 1))
 	headLim := prJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0].Resources.Limits
 	workerLim := prJS.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec.Containers[0].Resources.Limits
 	if headLim[render.GPUKey] != resource.MustParse("1") || workerLim[render.GPUKey] != resource.MustParse("2") ||
 		workerLim[e2eRDMAResource] != resource.MustParse("2") {
-		t.Fatalf("unexpected per-role flavor limits: head=%+v worker=%+v", headLim, workerLim)
+		t.Fatalf("unexpected per-role limits: head=%+v worker=%+v", headLim, workerLim)
+	}
+	if _, hasRDMA := headLim[e2eRDMAResource]; hasRDMA {
+		t.Fatalf("role.rdma=false must suppress RDMA on head role, got %+v", headLim)
 	}
 	waitFor(t, "per-role resolvedTotalGPUs=5", func() (bool, error) {
 		cur := getTask(t, ns, perRoleTask.Name)

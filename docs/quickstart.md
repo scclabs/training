@@ -1,35 +1,34 @@
 # Training 快速入门
 
-本文提供最短路径：**安装 → CPU 冒烟 → 多角色与调试特性 → 声明式运维与排障**。字段全表见 [crd.md](crd.md)，运维细节见 [operations.md](operations.md)。
+本文提供最短路径：**安装 → CPU 冒烟 → 多角色与可组合机制 → 声明式运维与排障**。字段全表见 [crd.md](crd.md)，部署 Overlay 见 [deployment.md](deployment.md)，运维细节见 [operations.md](operations.md)。
 
 ## 1. 安装前确认
 
 ```bash
-# 必须存在：JobSet
+# 唯一必需前提：JobSet
 kubectl get crd -o name | grep 'jobset.x-k8s.io'
 
-# 可选：Kueue（成组排队，启用 jobset.x-k8s.io/jobset）与 cert-manager（Webhook TLS）
+# 可选：Kueue（成组排队，启用 jobset.x-k8s.io/jobset）与 cert-manager（生产 Webhook TLS）
 kubectl get crd -o name | grep -E 'kueue.x-k8s.io|certificates.cert-manager.io'
 ```
 
 ## 2. 安装
 
 ```bash
-# 存在 cert-manager 与 selfsigned-cluster-issuer：
+# 独立开箱安装（零外部依赖，仅需 JobSet）：
 helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
   -n training-system --create-namespace
 
-# 无 cert-manager 时（字段冻结与基础校验仍由 CRD CEL 与控制器纵深防御兜底）：
+# 生产环境（2 副本 HA + cert-manager Fail-closed Webhook + TLS Metrics）：
 helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
   -n training-system --create-namespace \
-  --set webhook.enabled=false
+  -f charts/training/values-production.yaml
 ```
 
 验证安装：
 
 ```bash
 kubectl -n training-system rollout status deploy/training
-kubectl -n training-system get lease training.scclabs.dev
 kubectl get crd traintasks.training.scclabs.dev
 ```
 
@@ -45,10 +44,10 @@ kubectl -n training-demo get traintasks -w
 
 ## 4. 进阶特性实战
 
-- **多角色 Ray / MPI / RLHF**：在 `spec.roles[]` 中定义 `head`/`launcher`（0 GPU）与 `worker`（N GPU），设 `completionPolicy: Leader`，头节点退出 0 后整个任务即成功并回收工作节点与 Sidecar（示例见 [crd.md](crd.md)）。
+- **多角色拓扑与完成策略**：在 `spec.roles[]` 中定义任意异构角色，配合 `spec.successPolicy`（`operator: All|Any`、`targetRoles`）控制完成条件（示例见 [`examples/verification/07-multirole-sidecar-endpoints.yaml`](../examples/verification/07-multirole-sidecar-endpoints.yaml) 与 [crd.md](crd.md)）。
+- **可组合通用机制**：组合原生 `command`/`args`、`dependsOn`（`Ready|Complete`）、`readyCheck`（`startupProbe`）、零 ConfigMap `hostfile`、零 Secret RBAC `ssh`、`restartPolicy: Pod` 与 `fastFailExitCodes`（示例见 [`examples/verification/12-composable-mechanisms.yaml`](../examples/verification/12-composable-mechanisms.yaml)）。
 - **失败保留现场**：设置 `spec.debug.retainOnFailureSeconds: 600`，命令异常退出后容器停留在 `DebugHolding`，可直接 `kubectl exec` 排查，完毕后执行 `kubectl training release-debug <name>` 提前释放。
-- **端口暴露与原生 Sidecar（如 TensorBoard）**：在 `spec.ports[]` 或 `spec.sidecars[].ports[]` 设 `expose: true`，控制器自动创建 ClusterIP Service 并将地址写入 `status.endpoints[]`，通过 `kubectl port-forward svc/<service-name> 6006:6006` 访问。
-- **统一卷模型**：通过 DevBox 风格的 `spec.volumes[]` 统一声明 PVC、ConfigMap、Secret 与 EmptyDir 挂载。
+- **端口暴露与原生 Sidecar（如 TensorBoard）**：在 `roles[].ports[]` 或 `spec.sidecars[].ports[]` 设 `expose: true`，控制器自动创建 ClusterIP Service 并将地址写入 `status.endpoints[]`。
 
 ## 5. 声明式干预
 

@@ -61,7 +61,8 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		}
 	}
 
-	// Gate 2: Every reserved env name in pkg/naming.ReservedEnvNames() must be enforced in CRD CEL.
+	// Gate 2: Every reserved env name in pkg/naming.ReservedEnvNames() (Core + Rendezvous)
+	// must be enforced in CRD CEL.
 	for _, envName := range naming.ReservedEnvNames() {
 		if !naming.IsReservedEnv(envName) {
 			t.Errorf("Gate 2: pkg/naming.IsReservedEnv(%q) = false, want true", envName)
@@ -96,7 +97,7 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		}
 	}
 
-	// Gate 4: Helm rbac.yaml least-privilege and conditional decoupling check.
+	// Gate 4: Helm rbac.yaml least-privilege, zero workspace/modelhub coupling, and conditional nodehealth guard.
 	rbacBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "rbac.yaml"))
 	if err != nil {
 		t.Fatalf("read helm rbac.yaml: %v", err)
@@ -109,19 +110,26 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		"pods/log",
 		"networking.k8s.io",
 		"trainer.kubeflow.org",
+		"workspace.scclabs.dev",
+		"modelhub.scclabs.dev",
 	} {
 		if strings.Contains(rbacText, forbidden) {
 			t.Errorf("Gate 4: charts/training/templates/rbac.yaml contains forbidden rule %q", strings.TrimSpace(forbidden))
 		}
 	}
 	for _, condGuard := range []string{
-		"enableWorkspaceIntegration",
-		"enableModelHubIntegration",
 		"enableNodeReporting",
 	} {
 		if !strings.Contains(rbacText, condGuard) {
 			t.Errorf("Gate 4: charts/training/templates/rbac.yaml missing conditional guard %q", condGuard)
 		}
+	}
+	metricsAuthBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "metrics-auth-rbac.yaml"))
+	if err != nil {
+		t.Fatalf("read helm metrics-auth-rbac.yaml: %v", err)
+	}
+	if !strings.Contains(string(metricsAuthBytes), ".Values.metrics.secure") {
+		t.Errorf("Gate 4: charts/training/templates/metrics-auth-rbac.yaml must guard cluster RBAC with .Values.metrics.secure")
 	}
 
 	// Gate 5: Metrics Service matches ServiceMonitor selector/port, and Kustomize leader election omits configmaps.

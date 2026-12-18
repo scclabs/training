@@ -23,6 +23,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"slices"
@@ -32,6 +33,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -216,7 +218,7 @@ func cmdList(ctx context.Context, c client.Client, namespace string, out io.Writ
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(
 		tw,
-		"NAMESPACE\tNAME\tPHASE\tTIER\tWORKERS\tGPUS\tRUN/ROUND\tRESTARTS\tPREEMPTS\tNODEFAILS\tRUNTIME",
+		"NAMESPACE\tNAME\tPHASE\tQUEUE\tWORKERS\tGPUS\tRUN/ROUND\tRESTARTS\tPREEMPTS\tNODEFAILS\tRUNTIME",
 	)
 	for i := range list.Items {
 		t := &list.Items[i]
@@ -224,24 +226,40 @@ func cmdList(ctx context.Context, c client.Client, namespace string, out io.Writ
 		if workers <= 0 {
 			workers = t.Spec.DesiredTotalWorkers()
 		}
-		gpus := displayTaskGPUs(t, workers)
+		queue := strings.TrimSpace(t.Labels[render.QueueNameLabel])
+		if queue == "" {
+			queue = "-"
+		}
+		gpus := displayTaskGPUs(t)
 		sec := t.Status.LiveMeteredSeconds(now)
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%d/%d\t%d\t%d\t%d\t%ds\n",
-			t.Namespace, t.Name, t.Status.Phase, t.Spec.EffectiveCapacityType(), workers, gpus,
+			t.Namespace, t.Name, t.Status.Phase, queue, workers, gpus,
 			t.Spec.RunID, t.Status.Round, t.Status.RestartCount, t.Status.PreemptionCount,
 			t.Status.NodeFailureCount, sec)
 	}
 	return tw.Flush()
 }
 
-func displayTaskGPUs(t *trainingv1alpha1.TrainTask, workers int32) int32 {
+func displayTaskGPUs(t *trainingv1alpha1.TrainTask) int32 {
 	if t.Status.ResolvedTotalGPUs > 0 {
 		return t.Status.ResolvedTotalGPUs
 	}
-	if len(t.Spec.Roles) == 0 && t.Status.Resources != nil {
-		return workers * t.Status.Resources.EffectiveGPUsPerWorker()
+	if len(t.Status.Roles) > 0 {
+		var total int32
+		for i := range t.Status.Roles {
+			total += t.Status.Roles[i].Replicas * t.Status.Roles[i].GPUs
+		}
+		return total
 	}
-	return render.TotalGPUsForRound(t, render.Round{EffectiveWorkers: workers})
+	var total int32
+	for i := range t.Spec.Roles {
+		role := &t.Spec.Roles[i]
+		merged := make(corev1.ResourceList, len(t.Spec.Resources)+len(role.Resources))
+		maps.Copy(merged, t.Spec.Resources)
+		maps.Copy(merged, role.Resources)
+		total += max(role.Replicas, 1) * render.ExtractRoleGPUs(merged, render.Options{})
+	}
+	return total
 }
 
 func cmdStop(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
@@ -330,6 +348,26 @@ func cmdExcludeNode(ctx context.Context, c client.Client, namespace, name, nodeN
 	return nil
 }
 
+func podRankIndex(p *corev1.Pod) string {
+	if idx := p.Labels[batchv1.JobCompletionIndexAnnotation]; idx != "" {
+		return idx
+	}
+	return p.Annotations[batchv1.JobCompletionIndexAnnotation]
+}
+
+func isNewerPod(candidate, current *corev1.Pod) bool {
+	if current == nil {
+		return true
+	}
+	if !candidate.CreationTimestamp.Equal(&current.CreationTimestamp) {
+		return candidate.CreationTimestamp.After(current.CreationTimestamp.Time)
+	}
+	if candidate.UID != current.UID {
+		return candidate.UID > current.UID
+	}
+	return candidate.Name > current.Name
+}
+
 func findWorkerPod(
 	ctx context.Context,
 	c client.Client,
@@ -337,8 +375,8 @@ func findWorkerPod(
 	role string,
 	rank int,
 ) (*corev1.Pod, error) {
-	if role == "" && len(task.Spec.Roles) > 0 {
-		role = task.Spec.Roles[0].Name
+	if role == "" {
+		role = render.EffectiveLeaderRole(task)
 	}
 	var pods corev1.PodList
 	match := client.MatchingLabels{render.TaskLabel: task.Name}
@@ -355,13 +393,24 @@ func findWorkerPod(
 		return nil, err
 	}
 	rankStr := strconv.Itoa(rank)
+	var best *corev1.Pod
 	for i := range pods.Items {
-		if pods.Items[i].Annotations["batch.kubernetes.io/job-completion-index"] == rankStr {
-			return &pods.Items[i], nil
+		p := &pods.Items[i]
+		if podRankIndex(p) == rankStr && isNewerPod(p, best) {
+			best = p
 		}
 	}
+	if best != nil {
+		return best, nil
+	}
 	if len(pods.Items) > 0 && rank == 0 {
-		return &pods.Items[0], nil
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if isNewerPod(p, best) {
+				best = p
+			}
+		}
+		return best, nil
 	}
 	return nil, nil
 }

@@ -24,7 +24,7 @@ import (
 	"slices"
 	"strings"
 
-	"k8s.io/apimachinery/pkg/api/resource"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
@@ -33,7 +33,7 @@ import (
 
 const (
 	// ReservedContainerNode is the main training container name.
-	ReservedContainerNode = "node"
+	ReservedContainerNode = naming.ReservedContainerNode
 
 	// QueueNameLabel is the Kueue LocalQueue label key.
 	QueueNameLabel = "kueue.x-k8s.io/queue-name"
@@ -41,10 +41,12 @@ const (
 	KueuePrefix = "kueue.x-k8s.io/"
 	// TrainingPrefix matches platform-managed Training labels and annotations.
 	TrainingPrefix = "training.scclabs.dev/"
+	// AppKubernetesPrefix matches standard app.kubernetes.io/* control labels.
+	AppKubernetesPrefix = "app.kubernetes.io/"
+	// JobSetPrefix matches JobSet internal control labels.
+	JobSetPrefix = "jobset.sigs.k8s.io/"
 	// NoQueue opts a task out of default queueing when allowed.
 	NoQueue = "none"
-	// LabelInstanceType stamps the selected flavor onto rendered objects.
-	LabelInstanceType = "training.scclabs.dev/instance-type"
 )
 
 var (
@@ -74,9 +76,9 @@ func IsAllowedKueueAnnotation(k string) bool { return allowedKueueAnnotations[k]
 type Options struct {
 	EnforceDefaultQueue       bool
 	AllowCustomServiceAccount bool
-	SkipModelMountPaths       bool
-	DisallowInstanceTypeRef   bool
-	DisallowModelMounts       bool
+	AllowHostNetwork          bool
+	GPUResourceNames          []string
+	RDMAResourceName          string
 }
 
 // FrozenSpecFields lists every TrainTaskSpec JSON field frozen within a runID.
@@ -84,39 +86,41 @@ type Options struct {
 var FrozenSpecFields = map[string]bool{
 	"image":                         true,
 	"command":                       true,
+	"args":                          true,
 	"script":                        true,
-	"workers":                       true,
+	"roles":                         true,
+	"leaderRole":                    true,
+	"successPolicy":                 true,
 	"resources":                     true,
-	"gpuType":                       true,
-	"instanceTypeRef":               true,
-	"modelMounts":                   true,
-	"volumes":                       true,
 	"workingDir":                    true,
 	"imagePullSecrets":              true,
 	"imagePullPolicy":               true,
+	"podLabels":                     true,
 	"podAnnotations":                true,
 	"nodeSelector":                  true,
 	"tolerations":                   true,
 	"env":                           true,
 	"envFrom":                       true,
-	"rdma":                          true,
-	"masterPort":                    true,
+	"volumes":                       true,
 	"initContainers":                true,
 	"sidecars":                      true,
 	"topology":                      true,
+	"spreadPolicy":                  true,
 	"checkpoint":                    true,
+	"preStopCommand":                true,
+	"schedulerName":                 true,
+	"priorityClassName":             true,
+	"securityContext":               true,
 	"serviceAccountName":            true,
 	"runtimeClassName":              true,
-	"completionPolicy":              true,
-	"capacityType":                  true,
-	"roles":                         true,
-	"ports":                         true,
+	"rdma":                          true,
+	"masterPort":                    true,
+	"hostfile":                      true,
+	"ssh":                           true,
 	"terminationGracePeriodSeconds": true,
 }
 
 // MutableSpecFields lists TrainTaskSpec JSON fields allowed to change in place within a runID.
-// debug is listed here because debug.release / debug.releaseToken are mutable
-// while debug.retainOnFailureSeconds is frozen.
 var MutableSpecFields = map[string]bool{
 	"description":             true,
 	"faultTolerance":          true,
@@ -126,6 +130,21 @@ var MutableSpecFields = map[string]bool{
 	"runID":                   true,
 	"suspend":                 true,
 	"debug":                   true,
+}
+
+// ResourceListSemanticEqual compares two ResourceLists using Kubernetes Quantity semantics
+// (e.g. "1000m" == "1" and "1024Mi" == "1Gi"), treating nil and empty maps as equal.
+func ResourceListSemanticEqual(a, b corev1.ResourceList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, qa := range a {
+		qb, ok := b[k]
+		if !ok || qa.Cmp(qb) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateTrainTaskCreate validates a TrainTask on creation (and controller defense-in-depth).
@@ -147,7 +166,7 @@ func ValidateTrainTaskUpdate(oldTask, newTask *trainingv1alpha1.TrainTask, opts 
 	return errs
 }
 
-// ValidateRunIDImmutability enforces that worker/runtime fields do not mutate within the same runID.
+// ValidateRunIDImmutability enforces that runtime fields do not mutate within the same runID.
 func ValidateRunIDImmutability(oldSpec, newSpec *trainingv1alpha1.TrainTaskSpec) field.ErrorList {
 	specPath := field.NewPath("spec")
 	const msg = "can only change with a re-run (increment spec.runID)"
@@ -157,33 +176,37 @@ func ValidateRunIDImmutability(oldSpec, newSpec *trainingv1alpha1.TrainTaskSpec)
 	}{
 		{"image", oldSpec.Image != newSpec.Image},
 		{"command", !slices.Equal(oldSpec.Command, newSpec.Command)},
+		{"args", !slices.Equal(oldSpec.Args, newSpec.Args)},
 		{"script", oldSpec.Script != newSpec.Script},
-		{"workers", !int32PtrEqual(oldSpec.Workers, newSpec.Workers)},
-		{"resources", !oldSpec.Resources.SemanticEqual(newSpec.Resources)},
-		{"gpuType", oldSpec.GPUType != newSpec.GPUType},
-		{"instanceTypeRef", oldSpec.InstanceTypeRef != newSpec.InstanceTypeRef},
-		{"modelMounts", !reflect.DeepEqual(oldSpec.ModelMounts, newSpec.ModelMounts)},
-		{"volumes", !reflect.DeepEqual(oldSpec.Volumes, newSpec.Volumes)},
+		{"roles", !rolesEqual(oldSpec.Roles, newSpec.Roles)},
+		{"leaderRole", oldSpec.LeaderRole != newSpec.LeaderRole},
+		{"successPolicy", !reflect.DeepEqual(oldSpec.SuccessPolicy, newSpec.SuccessPolicy)},
+		{"resources", !ResourceListSemanticEqual(oldSpec.Resources, newSpec.Resources)},
 		{"workingDir", oldSpec.WorkingDir != newSpec.WorkingDir},
 		{"imagePullSecrets", !reflect.DeepEqual(oldSpec.ImagePullSecrets, newSpec.ImagePullSecrets)},
 		{"imagePullPolicy", oldSpec.ImagePullPolicy != newSpec.ImagePullPolicy},
+		{"podLabels", !reflect.DeepEqual(oldSpec.PodLabels, newSpec.PodLabels)},
 		{"podAnnotations", !reflect.DeepEqual(oldSpec.PodAnnotations, newSpec.PodAnnotations)},
 		{"nodeSelector", !reflect.DeepEqual(oldSpec.NodeSelector, newSpec.NodeSelector)},
 		{"tolerations", !reflect.DeepEqual(oldSpec.Tolerations, newSpec.Tolerations)},
 		{"env", !reflect.DeepEqual(oldSpec.Env, newSpec.Env)},
 		{"envFrom", !reflect.DeepEqual(oldSpec.EnvFrom, newSpec.EnvFrom)},
-		{"rdma", !reflect.DeepEqual(oldSpec.RDMA, newSpec.RDMA)},
-		{"masterPort", !reflect.DeepEqual(oldSpec.MasterPort, newSpec.MasterPort)},
-		{"initContainers", !reflect.DeepEqual(oldSpec.InitContainers, newSpec.InitContainers)},
+		{"volumes", !volumesEqual(oldSpec.Volumes, newSpec.Volumes)},
+		{"initContainers", !initContainersEqual(oldSpec.InitContainers, newSpec.InitContainers)},
 		{"sidecars", !sidecarsEqual(oldSpec.Sidecars, newSpec.Sidecars)},
 		{"topology", !reflect.DeepEqual(oldSpec.Topology, newSpec.Topology)},
+		{"spreadPolicy", oldSpec.SpreadPolicy != newSpec.SpreadPolicy},
 		{"checkpoint", !reflect.DeepEqual(oldSpec.Checkpoint, newSpec.Checkpoint)},
+		{"preStopCommand", oldSpec.PreStopCommand != newSpec.PreStopCommand},
+		{"schedulerName", oldSpec.SchedulerName != newSpec.SchedulerName},
+		{"priorityClassName", oldSpec.PriorityClassName != newSpec.PriorityClassName},
+		{"securityContext", !reflect.DeepEqual(oldSpec.SecurityContext, newSpec.SecurityContext)},
 		{"serviceAccountName", oldSpec.ServiceAccountName != newSpec.ServiceAccountName},
 		{"runtimeClassName", oldSpec.RuntimeClassName != newSpec.RuntimeClassName},
-		{"completionPolicy", oldSpec.CompletionPolicy != newSpec.CompletionPolicy},
-		{"capacityType", oldSpec.CapacityType != newSpec.CapacityType},
-		{"roles", !rolesEqual(oldSpec.Roles, newSpec.Roles)},
-		{"ports", !reflect.DeepEqual(oldSpec.Ports, newSpec.Ports)},
+		{"rdma", !reflect.DeepEqual(oldSpec.RDMA, newSpec.RDMA)},
+		{"masterPort", !reflect.DeepEqual(oldSpec.MasterPort, newSpec.MasterPort)},
+		{"hostfile", !reflect.DeepEqual(oldSpec.Hostfile, newSpec.Hostfile)},
+		{"ssh", !reflect.DeepEqual(oldSpec.SSH, newSpec.SSH)},
 		{
 			"terminationGracePeriodSeconds",
 			!reflect.DeepEqual(oldSpec.TerminationGracePeriodSeconds, newSpec.TerminationGracePeriodSeconds),
@@ -212,38 +235,34 @@ func ValidateRunIDImmutability(oldSpec, newSpec *trainingv1alpha1.TrainTaskSpec)
 	return errs
 }
 
-func int32PtrEqual(a, b *int32) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func qtyPtrEqual(a, b *resource.Quantity) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.Cmp(*b) == 0
-}
-
-func workerResourcesPtrEqual(a, b *trainingv1alpha1.WorkerResources) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.SemanticEqual(*b)
-}
-
 func rolesEqual(a, b []trainingv1alpha1.RoleSpec) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
 		ra, rb := a[i], b[i]
-		if !workerResourcesPtrEqual(ra.Resources, rb.Resources) {
+		if !ResourceListSemanticEqual(ra.Resources, rb.Resources) {
 			return false
 		}
 		ra.Resources, rb.Resources = nil, nil
 		if !reflect.DeepEqual(ra, rb) {
+			return false
+		}
+	}
+	return true
+}
+
+func initContainersEqual(a, b []trainingv1alpha1.InitContainerSpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ia, ib := a[i], b[i]
+		if !ResourceListSemanticEqual(ia.Resources, ib.Resources) {
+			return false
+		}
+		ia.Resources, ib.Resources = nil, nil
+		if !reflect.DeepEqual(ia, ib) {
 			return false
 		}
 	}
@@ -256,12 +275,35 @@ func sidecarsEqual(a, b []trainingv1alpha1.SidecarSpec) bool {
 	}
 	for i := range a {
 		sa, sb := a[i], b[i]
-		if !qtyPtrEqual(sa.CPU, sb.CPU) || !qtyPtrEqual(sa.Memory, sb.Memory) {
+		if !ResourceListSemanticEqual(sa.Resources, sb.Resources) {
 			return false
 		}
-		sa.CPU, sb.CPU = nil, nil
-		sa.Memory, sb.Memory = nil, nil
+		sa.Resources, sb.Resources = nil, nil
 		if !reflect.DeepEqual(sa, sb) {
+			return false
+		}
+	}
+	return true
+}
+
+func volumesEqual(a, b []trainingv1alpha1.TrainTaskVolume) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		va, vb := a[i], b[i]
+		if va.EmptyDir != nil && vb.EmptyDir != nil {
+			if (va.EmptyDir.SizeLimit == nil) != (vb.EmptyDir.SizeLimit == nil) {
+				return false
+			}
+			if va.EmptyDir.SizeLimit != nil && va.EmptyDir.SizeLimit.Cmp(*vb.EmptyDir.SizeLimit) != 0 {
+				return false
+			}
+			edA, edB := *va.EmptyDir, *vb.EmptyDir
+			edA.SizeLimit, edB.SizeLimit = nil, nil
+			va.EmptyDir, vb.EmptyDir = &edA, &edB
+		}
+		if !reflect.DeepEqual(va, vb) {
 			return false
 		}
 	}
@@ -276,75 +318,48 @@ func ValidateTrainTaskSpec(
 ) field.ErrorList {
 	var errs field.ErrorList
 	errs = append(errs, validateCoreEnumsAndLimits(p, spec)...)
-	if len(spec.Command) > 0 && strings.TrimSpace(spec.Script) != "" {
-		errs = append(errs, field.Invalid(p.Child("script"), "", "spec.command and spec.script are mutually exclusive"))
-	}
-	if len(spec.Roles) == 0 {
-		if err := validateImageRef(spec.Image, true); err != nil {
+	if spec.Image != "" {
+		if err := validateImageRef(spec.Image, false); err != nil {
 			errs = append(errs, field.Invalid(p.Child("image"), spec.Image, err.Error()))
 		}
-		errs = append(errs, validateCommandOrScript(p, spec.Command, spec.Script, true)...)
-		if spec.Workers != nil && (*spec.Workers < 1 || *spec.Workers > 256) {
-			errs = append(errs, field.Invalid(p.Child("workers"), *spec.Workers,
-				"workers must be between 1 and 256"))
-		}
-	} else {
-		if spec.Image != "" {
-			if err := validateImageRef(spec.Image, false); err != nil {
-				errs = append(errs, field.Invalid(p.Child("image"), spec.Image, err.Error()))
-			}
-		}
-		errs = append(errs, validateCommandOrScript(p, spec.Command, spec.Script, false)...)
-		if spec.Workers != nil {
-			errs = append(errs, field.Forbidden(p.Child("workers"),
-				"cannot set spec.workers when spec.roles is configured; set replicas on each role"))
-		}
-		if len(spec.Ports) > 0 {
-			errs = append(errs, field.Forbidden(p.Child("ports"),
-				"cannot set spec.ports when spec.roles is configured; declare ports per role in spec.roles[].ports"))
-		}
-		errs = append(errs, validateRoles(p, spec, opts)...)
 	}
+	errs = append(errs, validateExecutionSpec(p, spec.Command, spec.Args, spec.Script, false)...)
+	errs = append(errs, validateRoles(p, spec, opts)...)
+
+	definedRoles := collectRoleNames(spec.Roles)
+	errs = append(errs, validateLeaderAndSuccessPolicy(p, spec, definedRoles)...)
+	errs = append(errs, validateDependsOnDAG(p.Child("roles"), spec.Roles, definedRoles)...)
 
 	if err := naming.ValidateWorkingDir(spec.WorkingDir); err != nil {
 		errs = append(errs, field.Invalid(p.Child("workingDir"), spec.WorkingDir, err.Error()))
 	}
-	if spec.InstanceTypeRef != "" {
-		if opts.DisallowInstanceTypeRef {
-			errs = append(errs, field.Forbidden(p.Child("instanceTypeRef"),
-				"instanceTypeRef is disabled because --enable-workspace-integration is false"))
-		} else if err := naming.ValidateResourceName(spec.InstanceTypeRef); err != nil {
-			errs = append(errs, field.Invalid(p.Child("instanceTypeRef"), spec.InstanceTypeRef, err.Error()))
-		}
-	}
-	if len(spec.ModelMounts) > 0 && opts.DisallowModelMounts {
-		errs = append(errs, field.Forbidden(p.Child("modelMounts"),
-			"modelMounts is disabled because --enable-modelhub-integration is false"))
-	}
-
-	errs = append(errs, validateResources(p.Child("resources"), spec.Resources)...)
+	errs = append(errs, validateMainResources(p.Child("resources"), spec.Resources, 12, spec.RDMA, opts)...)
 	errs = append(errs, validateFaultTolerance(p.Child("faultTolerance"), spec.FaultTolerance)...)
-	errs = append(errs, validateEnv(p.Child("env"), spec.Env)...)
+	errs = append(errs, validateEnv(p.Child("env"), spec.Env, false)...)
 	errs = append(errs, validateEnvFrom(p.Child("envFrom"), spec.EnvFrom)...)
 	errs = append(errs, validateImagePullSecrets(p.Child("imagePullSecrets"), spec.ImagePullSecrets)...)
 	errs = append(errs, validateImagePullPolicy(p.Child("imagePullPolicy"), spec.ImagePullPolicy)...)
+	errs = append(errs, validatePodLabels(p.Child("podLabels"), spec.PodLabels)...)
 	errs = append(errs, validatePodAnnotations(p.Child("podAnnotations"), spec.PodAnnotations)...)
-	errs = append(errs, ValidateAllMounts(p, spec, opts)...)
-	errs = append(errs, validatePorts(p.Child("ports"), spec.Ports)...)
+	errs = append(errs, ValidateAllMounts(p, spec, definedRoles)...)
 	errs = append(errs, validateTopology(p.Child("topology"), spec.Topology)...)
-	errs = append(errs, validateCheckpoint(p.Child("checkpoint"), spec.Checkpoint, spec.Volumes)...)
-	errs = append(errs, validateInitContainers(p.Child("initContainers"), spec.InitContainers)...)
-	errs = append(errs, validateSidecars(p.Child("sidecars"), spec.Sidecars, spec.InitContainers, spec.Roles)...)
+	errs = append(errs, validateCheckpoint(p.Child("checkpoint"), spec.Checkpoint)...)
+	errs = append(errs, validatePreStop(p.Child("preStopCommand"), spec.PreStopCommand)...)
+	errs = append(errs, validateSchedulingAndIdentity(p, spec, opts)...)
+	errs = append(errs, validateInitContainers(p.Child("initContainers"), spec.InitContainers, definedRoles, opts)...)
+	errs = append(errs, validateSidecars(
+		p.Child("sidecars"), spec.Sidecars, spec.InitContainers, definedRoles, opts,
+	)...)
 	errs = append(errs, validateCrossContainerExposedPorts(p, spec)...)
-	errs = append(errs, validateDebug(p.Child("debug"), spec.Debug)...)
+	errs = append(errs, validateHostfile(p.Child("hostfile"), spec.Hostfile, definedRoles)...)
+	errs = append(errs, validateSSH(p.Child("ssh"), spec.SSH, definedRoles)...)
+	errs = append(errs, validateDebug(p.Child("debug"), spec.Debug, spec)...)
 	errs = append(errs, validateExcludedNodes(p.Child("excludedNodes"), spec.ExcludedNodes)...)
-	errs = append(errs, validateServiceAccount(p.Child("serviceAccountName"), spec.ServiceAccountName, opts)...)
-	errs = append(errs, validateRuntimeClass(p.Child("runtimeClassName"), spec.RuntimeClassName)...)
 	return errs
 }
 
-// CollectWarnings returns non-fatal admission warnings highlighting deprecated fields,
-// flavor-overridden resource settings, or likely argv-style command misuse.
+// CollectWarnings returns non-fatal admission warnings highlighting deprecated fields
+// or local checkpoint paths not backed by a writable PVC.
 func CollectWarnings(task *trainingv1alpha1.TrainTask) []string {
 	if task == nil {
 		return nil
@@ -358,74 +373,24 @@ func CollectWarnings(task *trainingv1alpha1.TrainTask) []string {
 				"auto-restarted rounds keep retainOnFailureSeconds active")
 	}
 
-	if looksLikeArgvCommand(spec.Command) {
-		warnings = append(warnings,
-			"spec.command entries are joined with newlines and run via POSIX shell "+
-				"(not exec argv); use spec.script or a single shell command line")
-	}
-	for i := range spec.Roles {
-		if looksLikeArgvCommand(spec.Roles[i].Command) {
-			warnings = append(warnings, fmt.Sprintf(
-				"spec.roles[%d].command entries are joined with newlines and run via "+
-					"POSIX shell (not exec argv); use role.script or a single shell command line", i))
-		}
-	}
-	for i := range spec.InitContainers {
-		if looksLikeArgvCommand(spec.InitContainers[i].Command) {
-			warnings = append(warnings, fmt.Sprintf(
-				"spec.initContainers[%d].command entries are joined with newlines and run via POSIX shell (not exec argv)",
-				i))
-		}
-	}
-	for i := range spec.Sidecars {
-		if looksLikeArgvCommand(spec.Sidecars[i].Command) {
-			warnings = append(warnings, fmt.Sprintf(
-				"spec.sidecars[%d].command entries are joined with newlines and run via POSIX shell (not exec argv)",
-				i))
-		}
-	}
-
-	if spec.InstanceTypeRef != "" && (spec.Resources.HasFlavorOverriddenFields() || spec.GPUType != "") {
-		warnings = append(warnings,
-			"spec.instanceTypeRef supersedes spec.resources.{cpu,memory,gpusPerWorker} "+
-				"and spec.gpuType; only spec.resources.ephemeralStorage overrides the flavor")
-	}
-	for i := range spec.Roles {
-		role := &spec.Roles[i]
-		if role.InstanceTypeRef != "" &&
-			((role.Resources != nil && role.Resources.HasFlavorOverriddenFields()) || role.GPUType != "") {
-			warnings = append(warnings, fmt.Sprintf(
-				"spec.roles[%d].instanceTypeRef supersedes role.resources.{cpu,memory,gpusPerWorker} and role.gpuType",
-				i))
-		}
+	if spec.Checkpoint != nil && strings.HasPrefix(spec.Checkpoint.Dir, "/") &&
+		!checkpointCoveredByWritablePVC(spec.Checkpoint.Dir, spec.Volumes) {
+		warnings = append(warnings, fmt.Sprintf(
+			"spec.checkpoint.dir %q is a local path not covered by a writable PVC in spec.volumes; "+
+				"checkpoints will be lost across pod restarts unless persisted externally",
+			spec.Checkpoint.Dir,
+		))
 	}
 
 	return warnings
 }
 
-func looksLikeArgvCommand(cmd []string) bool {
-	if len(cmd) < 2 {
-		return false
-	}
-	first := strings.TrimSpace(cmd[0])
-	if first == "" || strings.ContainsAny(first, " \t\n;|&&()") {
-		return false
-	}
-	for _, arg := range cmd[1:] {
-		trimmed := strings.TrimSpace(arg)
-		if strings.HasPrefix(trimmed, "-") && !strings.ContainsAny(trimmed, " \t\n") {
-			return true
-		}
-		if !strings.ContainsAny(trimmed, " \t\n;|&&()") &&
-			(strings.HasSuffix(trimmed, ".py") || strings.HasSuffix(trimmed, ".sh")) {
-			return true
-		}
-	}
-	return false
-}
-
 func validateMetadata(task *trainingv1alpha1.TrainTask, opts Options) field.ErrorList {
 	var errs field.ErrorList
+	if task.Name != "" && (task.Name[0] < 'a' || task.Name[0] > 'z') {
+		errs = append(errs, field.Invalid(field.NewPath("metadata", "name"), task.Name,
+			"metadata.name must start with a lowercase letter [a-z] for JobSet DNS-1035 compatibility"))
+	}
 	labelsPath := field.NewPath("metadata", "labels")
 	for k, v := range task.Labels {
 		if strings.HasPrefix(k, KueuePrefix) && !IsAllowedKueueLabel(k) {
@@ -435,10 +400,6 @@ func validateMetadata(task *trainingv1alpha1.TrainTask, opts Options) field.Erro
 		if k == QueueNameLabel && opts.EnforceDefaultQueue && strings.TrimSpace(v) == NoQueue {
 			errs = append(errs, field.Forbidden(labelsPath.Key(k),
 				"queue opt-out (none) is disabled when default queue enforcement is active"))
-		}
-		if k == LabelInstanceType && v != task.Spec.InstanceTypeRef {
-			errs = append(errs, field.Forbidden(labelsPath.Key(k),
-				"training.scclabs.dev/instance-type label cannot be spoofed; use spec.instanceTypeRef"))
 		}
 	}
 	annPath := field.NewPath("metadata", "annotations")

@@ -27,35 +27,36 @@ import (
 
 const (
 	testBusyboxImg   = "busybox:1.36"
-	testSleepCmd     = "sleep 10"
 	testDataMount    = "/data"
 	testScratchMount = "/scratch"
 	testCfgName      = "cfg"
-	testCkptName     = "ckpt"
-	testCkptMount    = "/ckpt"
-	testCkptRunDir   = "/ckpt/run1"
-	testEchoCmd      = "echo"
-	testQwenCache    = "qwen"
+	testRoleWorker   = "worker"
+	testCmdSleep     = "sleep"
+	testValTrue      = "true"
+	testInstTypeLbl  = "workspace.scclabs.dev/instance-type"
 )
 
 func baseTask() *trainingv1alpha1.TrainTask {
 	return &trainingv1alpha1.TrainTask{
-		Name:      "t",
+		Name:      "task-a",
 		Namespace: "ml",
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "pytorch/pytorch:2.4",
-			Command: []string{"torchrun train.py"},
-			Workers: new(int32(1)),
+			Command: []string{"torchrun", "train.py"},
 			RunID:   1,
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     testRoleWorker,
+				Replicas: 1,
+			}},
 		},
 	}
 }
 
 func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 	tk := baseTask()
-	tk.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}}
+	tk.Spec.Roles[0].Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "ui", ContainerPort: 6006, Expose: true}}
 	tk.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
-		Name: "tb", Image: testBusyboxImg, Command: []string{testSleepCmd},
+		Name: "tb", Image: testBusyboxImg, Command: []string{testCmdSleep, "10"},
 		Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 	}}
 	if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
@@ -63,9 +64,9 @@ func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 	}
 
 	tk2 := baseTask()
-	tk2.Spec.Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9090, Expose: true}}
+	tk2.Spec.Roles[0].Ports = []trainingv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9090, Expose: true}}
 	tk2.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
-		Name: "exp", Image: testBusyboxImg, Command: []string{testSleepCmd},
+		Name: "exp", Image: testBusyboxImg, Command: []string{testCmdSleep, "10"},
 		Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9091, Expose: true}},
 	}}
 	if errs := ValidateTrainTaskCreate(tk2, Options{}); len(errs) == 0 {
@@ -73,14 +74,15 @@ func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 	}
 
 	tk3 := baseTask()
-	tk3.Spec.Workers = nil
 	tk3.Spec.Roles = []trainingv1alpha1.RoleSpec{
-		{Name: "head", Replicas: 1, Command: []string{"ray start --head"},
-			Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}}},
-		{Name: "worker", Replicas: 2, Command: []string{"ray start"}},
+		{
+			Name: "head", Replicas: 1, Command: []string{"ray", "start", "--head"},
+			Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "dash", ContainerPort: 8265, Expose: true}},
+		},
+		{Name: testRoleWorker, Replicas: 2, Command: []string{"ray", "start"}},
 	}
 	tk3.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
-		Name: "tb", Image: testBusyboxImg, Command: []string{testSleepCmd},
+		Name: "tb", Image: testBusyboxImg, Command: []string{testCmdSleep, "10"},
 		Ports: []trainingv1alpha1.ContainerPortSpec{{Name: "tb", ContainerPort: 6006, Expose: true}},
 	}}
 	if errs := ValidateTrainTaskCreate(tk3, Options{}); len(errs) != 0 {
@@ -88,344 +90,274 @@ func TestCrossContainerExposedPortCollisionsB05(t *testing.T) {
 	}
 }
 
-func TestDevBoxAlignedVolumesValidation(t *testing.T) {
-	// Valid mix of PVC, Secret, ConfigMap, EmptyDir (disk + Memory with sizeLimit).
-	memLim := resource.MustParse("2Gi")
-	okTask := baseTask()
-	okTask.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
-		{
-			Name:                  "data",
-			MountPath:             testDataMount,
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "team-data"},
-		},
-		{
-			Name:      "creds",
-			MountPath: "/etc/creds",
-			Secret:    &corev1.SecretVolumeSource{SecretName: "hf-token"},
-		},
-		{
-			Name:      testCfgName,
-			MountPath: "/etc/cfg",
-			ConfigMap: &corev1.ConfigMapVolumeSource{Name: "app-cfg"},
-		},
-		{
-			Name:      "tmp-mem",
-			MountPath: testScratchMount,
-			EmptyDir:  &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory, SizeLimit: &memLim},
-		},
-	}
-	if errs := ValidateTrainTaskCreate(okTask, Options{}); len(errs) != 0 {
-		t.Fatalf("valid DevBox-aligned volumes rejected: %v", errs)
+func TestValidateCommandArgsScriptAndVolumesByRole(t *testing.T) {
+	// Args-only reusing image ENTRYPOINT is valid.
+	tk := baseTask()
+	tk.Spec.Command = nil
+	tk.Spec.Roles[0].Args = []string{"--model", "llama"}
+	if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) != 0 {
+		t.Fatalf("args-only role rejected: %v", errs)
 	}
 
-	cases := []struct {
-		name string
-		vols []trainingv1alpha1.TrainTaskVolume
-	}{
+	// Script + args mutually exclusive.
+	badExec := baseTask()
+	badExec.Spec.Command = nil
+	badExec.Spec.Script = "echo hi"
+	badExec.Spec.Args = []string{"--flag"}
+	if errs := ValidateTrainTaskCreate(badExec, Options{}); len(errs) == 0 {
+		t.Fatal("expected error when both script and args are set")
+	}
+
+	// Disjoint role volumes may share the same mountPath; overlapping roles may not.
+	volTask := baseTask()
+	volTask.Spec.Roles = []trainingv1alpha1.RoleSpec{
+		{Name: "actor", Replicas: 2},
+		{Name: "sandbox", Replicas: 4},
+	}
+	volTask.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
 		{
-			name: "reserved volume name dshm",
-			vols: []trainingv1alpha1.TrainTaskVolume{{
-				Name: "dshm", MountPath: testScratchMount, EmptyDir: &corev1.EmptyDirVolumeSource{},
-			}},
+			Name: "actor-data", MountPath: testDataMount, Roles: []string{"actor"},
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-a"},
 		},
 		{
-			name: "multiple sources set",
-			vols: []trainingv1alpha1.TrainTaskVolume{{
-				Name:                  "both",
-				MountPath:             testDataMount,
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "p1"},
-				EmptyDir:              &corev1.EmptyDirVolumeSource{},
-			}},
-		},
-		{
-			name: "no source set",
-			vols: []trainingv1alpha1.TrainTaskVolume{{
-				Name: "empty", MountPath: testDataMount,
-			}},
-		},
-		{
-			name: "emptyDir Memory without sizeLimit",
-			vols: []trainingv1alpha1.TrainTaskVolume{{
-				Name:      "mem",
-				MountPath: testScratchMount,
-				EmptyDir:  &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
-			}},
-		},
-		{
-			name: "emptyDir HugePages forbidden",
-			vols: []trainingv1alpha1.TrainTaskVolume{{
-				Name:      "hp",
-				MountPath: testScratchMount,
-				EmptyDir:  &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumHugePages},
-			}},
-		},
-		{
-			name: "unnormalized trailing slash mountPath",
-			vols: []trainingv1alpha1.TrainTaskVolume{{
-				Name: "v1", MountPath: "/data/", EmptyDir: &corev1.EmptyDirVolumeSource{},
-			}},
-		},
-		{
-			name: "kernel pseudo-filesystem /proc",
-			vols: []trainingv1alpha1.TrainTaskVolume{{
-				Name: "v1", MountPath: "/proc/custom", EmptyDir: &corev1.EmptyDirVolumeSource{},
-			}},
-		},
-		{
-			name: "root mountPath",
-			vols: []trainingv1alpha1.TrainTaskVolume{{
-				Name: "v1", MountPath: "/", EmptyDir: &corev1.EmptyDirVolumeSource{},
-			}},
-		},
-		{
-			name: "configMap items path traversal",
-			vols: []trainingv1alpha1.TrainTaskVolume{{
-				Name:      testCfgName,
-				MountPath: "/etc/cfg",
-				ConfigMap: &corev1.ConfigMapVolumeSource{
-					Name:  testCfgName,
-					Items: []corev1.KeyToPath{{Key: "a", Path: "../escape"}},
-				},
-			}},
+			Name: "sandbox-data", MountPath: testDataMount, Roles: []string{"sandbox"},
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-b"},
 		},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tk := baseTask()
-			tk.Spec.Volumes = tc.vols
-			if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
-				t.Fatalf("%s must be rejected", tc.name)
-			}
-		})
+	if errs := ValidateTrainTaskCreate(volTask, Options{}); len(errs) != 0 {
+		t.Fatalf("disjoint role volumes on same mountPath rejected: %v", errs)
+	}
+
+	volTask.Spec.Volumes[1].Roles = nil
+	if errs := ValidateTrainTaskCreate(volTask, Options{}); len(errs) == 0 {
+		t.Fatal("overlapping role volumes on same mountPath must be rejected")
+	}
+
+	// Nested sub-mounts within the same role scope are valid in Kubernetes (e.g. /data and /data/sub).
+	nestedVol := baseTask()
+	nestedVol.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
+		{Name: "work", MountPath: "/tmp/work", EmptyDir: &corev1.EmptyDirVolumeSource{}},
+		{Name: "sub", MountPath: "/tmp/work/sub", EmptyDir: &corev1.EmptyDirVolumeSource{}},
+	}
+	if errs := ValidateTrainTaskCreate(nestedVol, Options{}); len(errs) != 0 {
+		t.Fatalf("nested sub-mount within same role scope rejected: %v", errs)
+	}
+
+	// Reserved volume / mount paths / container names rejected.
+	badVol := baseTask()
+	badVol.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+		Name: "training-runtime", MountPath: testScratchMount, EmptyDir: &corev1.EmptyDirVolumeSource{},
+	}}
+	if errs := ValidateTrainTaskCreate(badVol, Options{}); len(errs) == 0 {
+		t.Fatal("reserved volume name training-runtime must be rejected")
+	}
+	badMount := baseTask()
+	badMount.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+		Name: "rt", MountPath: "/var/run/training/sub", EmptyDir: &corev1.EmptyDirVolumeSource{},
+	}}
+	if errs := ValidateTrainTaskCreate(badMount, Options{}); len(errs) == 0 {
+		t.Fatal("reserved path /var/run/training must be rejected")
+	}
+	badInit := baseTask()
+	badInit.Spec.InitContainers = []trainingv1alpha1.InitContainerSpec{{
+		Name: "training-bootstrap", Image: testBusyboxImg, Command: []string{testValTrue},
+	}}
+	if errs := ValidateTrainTaskCreate(badInit, Options{}); len(errs) == 0 {
+		t.Fatal("reserved initContainer name training-bootstrap must be rejected")
+	}
+	badSidecar := baseTask()
+	badSidecar.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
+		Name: "training-sshd", Image: testBusyboxImg, Command: []string{testValTrue},
+	}}
+	if errs := ValidateTrainTaskCreate(badSidecar, Options{}); len(errs) == 0 {
+		t.Fatal("reserved sidecar name training-sshd must be rejected")
 	}
 }
 
-func TestDebugRetainValidationAndCheckpointRequiresWritablePVC(t *testing.T) {
-	tkDbg := baseTask()
-	tkDbg.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 30}
-	if errs := ValidateTrainTaskCreate(tkDbg, Options{}); len(errs) == 0 {
-		t.Fatal("debug.retainOnFailureSeconds < 60 must be rejected")
+func TestValidateResourceListPodLabelsSpreadAndScheduling(t *testing.T) {
+	// Valid multi-vendor GPU + explicit RDMA + object storage checkpoint + scheduling/identity.
+	ok := baseTask()
+	ok.Spec.SchedulerName = "volcano"
+	ok.Spec.PriorityClassName = "high-priority"
+	ok.Spec.SecurityContext = &trainingv1alpha1.PodSecurityContextSpec{
+		RunAsUser:  new(int64(1000)),
+		RunAsGroup: new(int64(1000)),
+		FSGroup:    new(int64(1000)),
 	}
-	tkDbg.Spec.Debug.RetainOnFailureSeconds = 20000
-	if errs := ValidateTrainTaskCreate(tkDbg, Options{}); len(errs) == 0 {
-		t.Fatal("debug.retainOnFailureSeconds > 14400 must be rejected")
-	}
-
-	oldT := baseTask()
-	oldT.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
-	newT := oldT.DeepCopy()
-	newT.Spec.Debug.RetainOnFailureSeconds = 600
-	if errs := ValidateTrainTaskUpdate(oldT, newT, Options{}); len(errs) == 0 {
-		t.Fatal("mutating debug.retainOnFailureSeconds within same runID must be rejected")
-	}
-	newT2 := oldT.DeepCopy()
-	newT2.Spec.Debug.Release = true
-	if errs := ValidateTrainTaskUpdate(oldT, newT2, Options{}); len(errs) != 0 {
-		t.Fatalf("mutating debug.release within same runID rejected: %v", errs)
-	}
-	newT3 := oldT.DeepCopy()
-	newT3.Spec.Debug.ReleaseToken = "rel-1"
-	if errs := ValidateTrainTaskUpdate(oldT, newT3, Options{}); len(errs) != 0 {
-		t.Fatalf("mutating debug.releaseToken within same runID rejected: %v", errs)
+	ok.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: "s3://bucket/checkpoints/run1"}
+	ok.Spec.Roles[0].Resources = resList("cpu", "32", "memory", "256Gi", "amd.com/gpu", "8", "rdma/roce_gdr", "2")
+	ok.Spec.Roles[0].PodLabels = map[string]string{testInstTypeLbl: "gpu-mi300x-8x"}
+	ok.Spec.Roles[0].PodAnnotations = map[string]string{"k8s.v1.cni.cncf.io/networks": "roce"}
+	if errs := ValidateTrainTaskCreate(ok, Options{AllowHostNetwork: true}); len(errs) != 0 {
+		t.Fatalf("expected valid spec, got %v", errs)
 	}
 
-	// Checkpoint under emptyDir or read-only PVC must be rejected.
-	tkRO := baseTask()
-	tkRO.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
-		Name:                  testCkptName,
-		MountPath:             testCkptMount,
-		ReadOnly:              true,
-		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "p1"},
+	// Hugepages rejected.
+	badHP := baseTask()
+	badHP.Spec.Roles[0].Resources = resList("hugepages-2Mi", "2Gi")
+	if errs := ValidateTrainTaskCreate(badHP, Options{}); len(errs) == 0 {
+		t.Fatal("hugepages-* must be rejected")
+	}
+
+	// Two accelerator types in one role rejected.
+	dualGPU := baseTask()
+	dualGPU.Spec.Roles[0].Resources = resList("nvidia.com/gpu", "4", "amd.com/gpu", "4")
+	if errs := ValidateTrainTaskCreate(dualGPU, Options{}); len(errs) == 0 {
+		t.Fatal("dual accelerator resources in one role must be rejected")
+	}
+
+	// Fractional GPU rejected.
+	fracGPU := baseTask()
+	fracGPU.Spec.Roles[0].Resources = resList("nvidia.com/gpu", "500m")
+	if errs := ValidateTrainTaskCreate(fracGPU, Options{}); len(errs) == 0 {
+		t.Fatal("fractional GPU must be rejected")
+	}
+
+	// Explicit RDMA resource with rdma=false rejected.
+	badRDMA := baseTask()
+	badRDMA.Spec.Roles[0].RDMA = new(false)
+	badRDMA.Spec.Roles[0].Resources = resList("rdma/hca", "1")
+	if errs := ValidateTrainTaskCreate(badRDMA, Options{}); len(errs) == 0 {
+		t.Fatal("explicit RDMA resource with rdma=false must be rejected")
+	}
+
+	// hostNetwork RDMA + spreadPolicy=None rejected.
+	badSpread := baseTask()
+	badSpread.Spec.Roles[0].RDMA = new(true)
+	badSpread.Spec.Roles[0].SpreadPolicy = trainingv1alpha1.SpreadPolicyNone
+	if errs := ValidateTrainTaskCreate(badSpread, Options{AllowHostNetwork: true}); len(errs) == 0 {
+		t.Fatal("hostNetwork RDMA + spreadPolicy=None must be rejected")
+	}
+	if errs := ValidateTrainTaskCreate(badSpread, Options{AllowHostNetwork: false}); len(errs) != 0 {
+		t.Fatalf("non-hostNetwork RDMA + spreadPolicy=None should be allowed, got %v", errs)
+	}
+
+	// Sidecar requesting GPU rejected.
+	gpuSidecar := baseTask()
+	gpuSidecar.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
+		Name: "s", Image: testBusyboxImg, Command: []string{testValTrue},
+		Resources: resList("nvidia.com/gpu", "1"),
 	}}
-	tkRO.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: testCkptRunDir}
-	if errs := ValidateTrainTaskCreate(tkRO, Options{}); len(errs) == 0 {
-		t.Fatal("checkpoint under read-only PVC must be rejected")
+	if errs := ValidateTrainTaskCreate(gpuSidecar, Options{}); len(errs) == 0 {
+		t.Fatal("sidecar requesting GPU must be rejected")
 	}
 
-	tkED := baseTask()
-	tkED.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
-		Name: testCkptName, MountPath: testCkptMount, EmptyDir: &corev1.EmptyDirVolumeSource{},
-	}}
-	tkED.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: testCkptRunDir}
-	if errs := ValidateTrainTaskCreate(tkED, Options{}); len(errs) == 0 {
-		t.Fatal("checkpoint under emptyDir must be rejected")
+	// Reserved podLabels prefix rejected.
+	badLabel := baseTask()
+	badLabel.Spec.Roles[0].PodLabels = map[string]string{"jobset.sigs.k8s.io/foo": "bar"}
+	if errs := ValidateTrainTaskCreate(badLabel, Options{}); len(errs) == 0 {
+		t.Fatal("reserved jobset.sigs.k8s.io/ podLabel must be rejected")
 	}
 
-	tkOK := baseTask()
-	tkOK.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
-		Name:                  testCkptName,
-		MountPath:             testCkptMount,
-		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "p1"},
-	}}
-	tkOK.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: testCkptRunDir}
-	if errs := ValidateTrainTaskCreate(tkOK, Options{}); len(errs) != 0 {
-		t.Fatalf("checkpoint under writable PVC rejected: %v", errs)
+	// Digit-starting metadata.name rejected (DNS-1035).
+	digitName := baseTask()
+	digitName.Name = "123-task"
+	if errs := ValidateTrainTaskCreate(digitName, Options{}); len(errs) == 0 {
+		t.Fatal("digit-starting metadata.name must be rejected")
 	}
 }
 
-func TestValidationBoundsEnumsAndImageCommandHardening(t *testing.T) {
-	modeInvalid := int32(0o1000)
+func TestValidateDependsOnDAGReadyCheckRendezvousAndHostfileSSH(t *testing.T) {
+	// 3-role cycle rejected by Kahn DAG detector.
+	cyc := baseTask()
+	cyc.Spec.Roles = []trainingv1alpha1.RoleSpec{
+		{
+			Name: "a", Replicas: 1,
+			DependsOn: []trainingv1alpha1.RoleDependencySpec{{Role: "c", Status: trainingv1alpha1.RoleDependencyReady}},
+		},
+		{
+			Name: "b", Replicas: 1,
+			DependsOn: []trainingv1alpha1.RoleDependencySpec{{Role: "a", Status: trainingv1alpha1.RoleDependencyReady}},
+		},
+		{
+			Name: "c", Replicas: 1,
+			DependsOn: []trainingv1alpha1.RoleDependencySpec{{Role: "b", Status: trainingv1alpha1.RoleDependencyComplete}},
+		},
+	}
+	if errs := ValidateTrainTaskCreate(cyc, Options{}); len(errs) == 0 {
+		t.Fatal("3-role dependency cycle must be rejected")
+	}
 
-	cases := []struct {
-		name   string
-		mutate func(*trainingv1alpha1.TrainTask)
-	}{
+	// Topology 3-way mutual exclusion.
+	badTopo := baseTask()
+	badTopo.Spec.Roles[0].Topology = &trainingv1alpha1.TopologySpec{Required: "rack", Unconstrained: true}
+	if errs := ValidateTrainTaskCreate(badTopo, Options{}); len(errs) == 0 {
+		t.Fatal("topology.required + unconstrained must be rejected")
+	}
+
+	// maxPodFailures requires restartPolicy=Pod.
+	badMaxFail := baseTask()
+	badMaxFail.Spec.Roles[0].MaxPodFailures = new(int32(5))
+	if errs := ValidateTrainTaskCreate(badMaxFail, Options{}); len(errs) == 0 {
+		t.Fatal("maxPodFailures without restartPolicy=Pod must be rejected")
+	}
+
+	// rendezvousScope=None allows user MASTER_ADDR/PET_*, while TASK_ID remains forbidden.
+	noneScope := baseTask()
+	noneScope.Spec.Roles[0].RendezvousScope = trainingv1alpha1.RendezvousScopeNone
+	noneScope.Spec.Roles[0].Env = []corev1.EnvVar{
+		{Name: "MASTER_ADDR", Value: "custom-master"},
+		{Name: "PET_CUSTOM", Value: "ok"},
+	}
+	if errs := ValidateTrainTaskCreate(noneScope, Options{}); len(errs) != 0 {
+		t.Fatalf("rendezvousScope=None should allow MASTER_ADDR/PET_*, got %v", errs)
+	}
+	noneScope.Spec.Roles[0].Env = append(noneScope.Spec.Roles[0].Env, corev1.EnvVar{Name: "TASK_ID", Value: "evil"})
+	if errs := ValidateTrainTaskCreate(noneScope, Options{}); len(errs) == 0 {
+		t.Fatal("TASK_ID must remain forbidden even with rendezvousScope=None")
+	}
+
+	// Valid readyCheck + hostfile + ssh + fastFailExitCodes + startupTimeoutSeconds.
+	full := baseTask()
+	full.Spec.Roles = []trainingv1alpha1.RoleSpec{
 		{
-			name:   "image with whitespace/newline injection",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Image = "busybox:1.36\nmalicious" },
+			Name: testRoleWorker, Replicas: 2, Slots: new(int32(8)),
+			ReadyCheck: &trainingv1alpha1.ReadyCheckSpec{TCPSocket: &trainingv1alpha1.TCPSocketProbeSpec{Port: 8080}},
 		},
 		{
-			name:   "command with NUL byte",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Command = []string{"echo\x00bad"} },
-		},
-		{
-			name:   "workers exceeds 256",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Workers = new(int32(257)) },
-		},
-		{
-			name:   "runID negative",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.RunID = -1 },
-		},
-		{
-			name:   "gpusPerWorker negative",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.Resources.GPUsPerWorker = new(int32(-1)) },
-		},
-		{
-			name:   "invalid capacityType enum",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.CapacityType = "preemptible" },
-		},
-		{
-			name:   "invalid completionPolicy enum",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.CompletionPolicy = "LeaderOnly" },
-		},
-		{
-			name: "invalid role DNS-1123 name",
-			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.Workers = nil
-				tk.Spec.Roles = []trainingv1alpha1.RoleSpec{{Name: "Bad_Role", Replicas: 1, Command: []string{testEchoCmd}}}
-			},
-		},
-		{
-			name: "reserved role name collides with ROLE_REPLICAS",
-			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.Workers = nil
-				tk.Spec.Roles = []trainingv1alpha1.RoleSpec{{Name: "role", Replicas: 1, Command: []string{testEchoCmd}}}
-			},
-		},
-		{
-			name: "reserved role name collides with PET_*",
-			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.Workers = nil
-				tk.Spec.Roles = []trainingv1alpha1.RoleSpec{{Name: "pet-worker", Replicas: 1, Command: []string{testEchoCmd}}}
-			},
-		},
-		{
-			name:   "maxRuntimeSeconds below 60",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.FaultTolerance.MaxRuntimeSeconds = new(int64(30)) },
-		},
-		{
-			name:   "queueTimeoutSeconds below 60",
-			mutate: func(tk *trainingv1alpha1.TrainTask) { tk.Spec.FaultTolerance.QueueTimeoutSeconds = new(int64(10)) },
-		},
-		{
-			name: "secret item invalid mode > 0777",
-			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
-					Name: "sec", MountPath: "/etc/sec",
-					Secret: &corev1.SecretVolumeSource{
-						SecretName: "s",
-						Items:      []corev1.KeyToPath{{Key: "k", Path: "p", Mode: &modeInvalid}},
-					},
-				}}
-			},
-		},
-		{
-			name: "modelMount /proc forbidden",
-			mutate: func(tk *trainingv1alpha1.TrainTask) {
-				tk.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: "m", MountPath: "/proc/models"}}
+			Name: "launcher", Replicas: 1, RendezvousScope: trainingv1alpha1.RendezvousScopeNone,
+			DependsOn: []trainingv1alpha1.RoleDependencySpec{
+				{Role: testRoleWorker, Status: trainingv1alpha1.RoleDependencyReady},
 			},
 		},
 	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tk := baseTask()
-			tc.mutate(tk)
-			if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
-				t.Fatalf("case %q must be rejected", tc.name)
-			}
-		})
+	full.Spec.Hostfile = &trainingv1alpha1.HostfileSpec{
+		Format: trainingv1alpha1.HostfileFormatOpenMPI,
+		Roles:  []string{testRoleWorker},
 	}
-}
-
-func TestAPIImprovementsValidationAndWarnings(t *testing.T) {
-	// Unlimited timeouts (0) are valid.
-	unlim := baseTask()
-	unlim.Spec.FaultTolerance.QueueTimeoutSeconds = new(int64(0))
-	unlim.Spec.FaultTolerance.MaxRuntimeSeconds = new(int64(0))
-	if errs := ValidateTrainTaskCreate(unlim, Options{}); len(errs) != 0 {
-		t.Fatalf("unlimited 0 timeouts rejected: %v", errs)
+	full.Spec.SSH = &trainingv1alpha1.SSHSpec{
+		SecretName:  "mpi-keys",
+		Port:        2222,
+		ServerRoles: []string{testRoleWorker},
+	}
+	full.Spec.FaultTolerance.FastFailExitCodes = []int32{2, 127}
+	full.Spec.FaultTolerance.StartupTimeoutSeconds = new(int64(1800))
+	if errs := ValidateTrainTaskCreate(full, Options{}); len(errs) != 0 {
+		t.Fatalf("valid full mechanism spec rejected: %v", errs)
 	}
 
-	// Nested sub-mounts (/workspace + /workspace/ds_config.json + /workspace/models/qwen) are valid;
-	// exact duplicates are rejected.
-	nested := baseTask()
-	nested.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{
-		{
-			Name:                  "ws",
-			MountPath:             "/workspace",
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ws"},
-		},
-		{
-			Name:      "cfg",
-			MountPath: "/workspace/ds_config.json",
-			SubPath:   "ds_config.json",
-			ConfigMap: &corev1.ConfigMapVolumeSource{Name: "ds"},
-		},
-	}
-	nested.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{
-		{ModelCache: testQwenCache, MountPath: "/workspace/models/qwen"},
-	}
-	if errs := ValidateTrainTaskCreate(nested, Options{}); len(errs) != 0 {
-		t.Fatalf("nested sub-mounts rejected: %v", errs)
-	}
-	dupMount := nested.DeepCopy()
-	dupMount.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testQwenCache, MountPath: "/workspace"}}
-	if errs := ValidateTrainTaskCreate(dupMount, Options{}); len(errs) == 0 {
-		t.Fatal("exact duplicate mountPath across volumes and modelMounts must be rejected")
-	}
-
-	// Semantic quantity equality allows "1000m" == "1" within same runID.
-	oldQ := baseTask()
-	oldQ.Spec.Resources.CPU = qty("4")
-	oldQ.Spec.Resources.Memory = qty("16Gi")
-	newQ := oldQ.DeepCopy()
-	newQ.Spec.Resources.CPU = qty("4000m")
-	newQ.Spec.Resources.Memory = qty("16384Mi")
-	if errs := ValidateTrainTaskUpdate(oldQ, newQ, Options{}); len(errs) != 0 {
-		t.Fatalf("semantically equal resources rejected: %v", errs)
-	}
-
-	// Disabled SPI integrations fail fast when Options disallow them.
-	withFlavor := baseTask()
-	withFlavor.Spec.InstanceTypeRef = "gpu-8x"
-	if errs := ValidateTrainTaskCreate(withFlavor, Options{DisallowInstanceTypeRef: true}); len(errs) == 0 {
-		t.Fatal("expected instanceTypeRef rejection when workspace integration is disabled")
-	}
-	withModel := baseTask()
-	withModel.Spec.ModelMounts = []trainingv1alpha1.ModelMountSpec{{ModelCache: testQwenCache}}
-	if errs := ValidateTrainTaskCreate(withModel, Options{DisallowModelMounts: true}); len(errs) == 0 {
-		t.Fatal("expected modelMounts rejection when modelhub integration is disabled")
-	}
-
-	// Warnings cover deprecated debug.release, argv-style command, and flavor-overridden resources.
+	// Local checkpoint without writable PVC produces warning, not error.
 	warnTask := baseTask()
-	warnTask.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300, Release: true}
-	warnTask.Spec.Command = []string{"python", "train.py", "--lr", "1e-4"}
-	warnTask.Spec.InstanceTypeRef = "gpu-8x"
-	warnTask.Spec.Resources.CPU = qty("8")
-	warnings := CollectWarnings(warnTask)
-	if len(warnings) != 3 {
-		t.Fatalf("expected 3 warnings, got %d: %v", len(warnings), warnings)
+	warnTask.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: "/checkpoints/run1"}
+	if errs := ValidateTrainTaskCreate(warnTask, Options{}); len(errs) != 0 {
+		t.Fatalf("local checkpoint without PVC should warn, not fail: %v", errs)
+	}
+	if w := CollectWarnings(warnTask); len(w) == 0 {
+		t.Fatal("expected warning for local checkpoint without writable PVC")
+	}
+
+	// DevBox volume validation sanity (Memory emptyDir requires sizeLimit).
+	memLim := resource.MustParse("2Gi")
+	volOK := baseTask()
+	volOK.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+		Name: "tmp-mem", MountPath: testScratchMount,
+		EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory, SizeLimit: &memLim},
+	}}
+	if errs := ValidateTrainTaskCreate(volOK, Options{}); len(errs) != 0 {
+		t.Fatalf("valid Memory emptyDir rejected: %v", errs)
+	}
+	volOK.Spec.Volumes[0].EmptyDir.SizeLimit = nil
+	if errs := ValidateTrainTaskCreate(volOK, Options{}); len(errs) == 0 {
+		t.Fatal("Memory emptyDir without sizeLimit must be rejected")
 	}
 }

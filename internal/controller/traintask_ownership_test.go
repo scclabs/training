@@ -36,7 +36,7 @@ import (
 // TrainTask with the same name, e.g. one left behind by a deleted predecessor.
 func foreignJobSet(tk *trainingv1alpha1.TrainTask) *jobsetv1alpha2.JobSet {
 	return &jobsetv1alpha2.JobSet{
-		Name:      render.Names(tk.Name, render.Round{RunID: tk.Status.RunID, Round: tk.Status.Round}),
+		Name:      render.JobSetName(tk, render.Round{RunID: tk.Status.RunID, Round: tk.Status.Round}),
 		Namespace: tk.Namespace,
 		OwnerReferences: []metav1.OwnerReference{{
 			APIVersion: trainingv1alpha1.GroupVersion.String(),
@@ -105,9 +105,9 @@ func TestOrphanJobBlocksStart(t *testing.T) {
 	tk := task("orphan-job", 1, 0)
 	tk.Status.Round = 1
 	tk.Status.StartedRound = 0
-	roundName := render.Names(tk.Name, render.Round{RunID: 1, Round: 1})
+	roundName := render.JobSetName(tk, render.Round{RunID: 1, Round: 1})
 	stale := &batchv1.Job{}
-	stale.Name = roundName + "-node-0"
+	stale.Name = roundName + "-worker-0"
 	stale.Namespace = tk.Namespace
 	stale.Labels = map[string]string{"jobset.sigs.k8s.io/jobset-name": roundName}
 	r, c := newReconciler(t, tk, stale)
@@ -139,7 +139,7 @@ func TestLeftoverPodDoesNotPreempt(t *testing.T) {
 	pod.Labels["training.scclabs.dev/run-id"] = "1"
 
 	stale := workerPod(tk.Name, 1, "gn-a")
-	stale.Name = "stale-pod-r1-1-node-0-0"
+	stale.Name = "stale-pod-r1-1-worker-0-0"
 	stale.Labels["jobset.sigs.k8s.io/jobset-uid"] = "js-old"
 	stale.Labels["training.scclabs.dev/run-id"] = "1"
 	deletedAt := metav1.NewTime(fixedNow)

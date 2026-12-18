@@ -1,29 +1,29 @@
-# 多角色异构 + Leader 完成策略 + 端口暴露 Service + 原生 Sidecar（leaderOnly）。
+# 多角色异构 + SuccessPolicy (targetRoles=[head]) + 端口暴露 Service + 原生 Sidecar（leaderOnly）。
 # 期望：
 #   - head (1 replica) 暴露 8080，leaderOnly sidecar 暴露 8081；worker (2 replicas) 不带 sidecar 且一直 sleep
 #   - 控制器自动创建 ClusterIP Service 并回填 status.endpoints[]
-#   - head 20s 后以 0 退出，completionPolicy=Leader 触发整个任务 Succeeded（worker 与 sidecar 同步退出）
+#   - head 20s 后以 0 退出，successPolicy.targetRoles=[head] 触发整个任务 Succeeded（worker 与 sidecar 同步退出）
 apiVersion: training.scclabs.dev/v1alpha1
 kind: TrainTask
 metadata:
   name: verify-multirole
 spec:
-  description: 多角色拓扑 + Leader 完成 + 端口暴露 + leaderOnly 原生 Sidecar
-  completionPolicy: Leader
+  description: 多角色拓扑 + targetRoles 完成策略 + 端口暴露 + leaderOnly 原生 Sidecar
+  successPolicy:
+    operator: All
+    targetRoles: [head]
   image: busybox:1.36
   roles:
     - name: head
       replicas: 1
-      command:
-        - |
-          set -eu
-          echo "role=${ROLE_NAME} idx=${ROLE_INDEX} total=${TOTAL_WORKERS} leader=${LEADER_ADDR} dns=${JOBSET_DNS_SUBDOMAIN} head_rep=${HEAD_REPLICAS} worker_rep=${WORKER_REPLICAS}"
-          mkdir -p /tmp/www && echo "head-ok" > /tmp/www/index.html
-          httpd -p 8080 -h /tmp/www
-          sleep 20
-          echo "head-done"
+      script: |
+        set -eu
+        echo "role=${ROLE_NAME} idx=${ROLE_INDEX} total=${TOTAL_WORKERS} leader=${LEADER_ADDR} dns=${JOBSET_DNS_SUBDOMAIN} head_rep=${HEAD_REPLICAS} worker_rep=${WORKER_REPLICAS}"
+        mkdir -p /tmp/www && echo "head-ok" > /tmp/www/index.html
+        httpd -p 8080 -h /tmp/www
+        sleep 20
+        echo "head-done"
       resources:
-        gpusPerWorker: 0
         cpu: "500m"
         memory: 512Mi
       ports:
@@ -32,22 +32,19 @@ spec:
           expose: true
     - name: worker
       replicas: 2
-      command:
-        - |
-          set -eu
-          echo "role=${ROLE_NAME} idx=${ROLE_INDEX} leader=${LEADER_ADDR} dns=${JOBSET_DNS_SUBDOMAIN}"
-          sleep 300
+      script: |
+        set -eu
+        echo "role=${ROLE_NAME} idx=${ROLE_INDEX} leader=${LEADER_ADDR} dns=${JOBSET_DNS_SUBDOMAIN}"
+        sleep 300
       resources:
-        gpusPerWorker: 0
         cpu: "500m"
         memory: 512Mi
   sidecars:
     - name: metrics-sidecar
       image: busybox:1.36
-      command:
-        - |
-          mkdir -p /tmp/sc && echo "sidecar-ok" > /tmp/sc/index.html
-          exec httpd -f -p 8081 -h /tmp/sc
+      script: |
+        mkdir -p /tmp/sc && echo "sidecar-ok" > /tmp/sc/index.html
+        exec httpd -f -p 8081 -h /tmp/sc
       leaderOnly: true
       ports:
         - name: tb

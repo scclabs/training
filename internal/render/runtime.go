@@ -26,101 +26,141 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/pkg/validation"
 )
 
 type resolvedRole struct {
-	name               string
-	replicas           int32
-	completionRequired *bool
-	image              string
-	command            []string
-	script             string
-	workingDir         string
-	resources          trainingv1alpha1.WorkerResources
-	gpuType            string
-	instanceTypeRef    string
-	rdma               *bool
-	ports              []trainingv1alpha1.ContainerPortSpec
-	env                []corev1.EnvVar
-	envFrom            []corev1.EnvFromSource
-	nodeSelector       map[string]string
-	tolerations        []corev1.Toleration
-	flavor             *FlavorShape
-	isLeader           bool
+	name            string
+	replicas        int32
+	image           string
+	command         []string
+	args            []string
+	script          string
+	workingDir      string
+	resources       corev1.ResourceList
+	rdma            *bool
+	ports           []trainingv1alpha1.ContainerPortSpec
+	env             []corev1.EnvVar
+	envFrom         []corev1.EnvFromSource
+	podLabels       map[string]string
+	podAnnotations  map[string]string
+	nodeSelector    map[string]string
+	tolerations     []corev1.Toleration
+	topology        *trainingv1alpha1.TopologySpec
+	spreadPolicy    trainingv1alpha1.SpreadPolicy
+	dependsOn       []trainingv1alpha1.RoleDependencySpec
+	readyCheck      *trainingv1alpha1.ReadyCheckSpec
+	rendezvousScope trainingv1alpha1.RendezvousScope
+	restartPolicy   trainingv1alpha1.RoleRestartPolicy
+	maxPodFailures  int32
+	preStopCommand  string
+	slots           *int32
+	isLeader        bool
 }
 
-func resolveRoles(task *trainingv1alpha1.TrainTask, r Round) []resolvedRole {
-	if len(task.Spec.Roles) == 0 {
-		effWorkers := EffectiveWorkers(task, r)
-		return []resolvedRole{{
-			name:            DefaultRoleName,
-			replicas:        effWorkers,
-			image:           task.Spec.Image,
-			command:         task.Spec.Command,
-			script:          task.Spec.Script,
-			workingDir:      task.Spec.WorkingDir,
-			resources:       task.Spec.Resources,
-			gpuType:         task.Spec.GPUType,
-			instanceTypeRef: task.Spec.InstanceTypeRef,
-			rdma:            task.Spec.RDMA,
-			ports:           task.Spec.Ports,
-			env:             task.Spec.Env,
-			envFrom:         task.Spec.EnvFrom,
-			nodeSelector:    task.Spec.NodeSelector,
-			tolerations:     task.Spec.Tolerations,
-			flavor:          r.Flavor,
-			isLeader:        true,
-		}}
-	}
-
+func resolveRoles(task *trainingv1alpha1.TrainTask) []resolvedRole {
+	leaderName := EffectiveLeaderRole(task)
 	out := make([]resolvedRole, 0, len(task.Spec.Roles))
 	for i := range task.Spec.Roles {
 		src := &task.Spec.Roles[i]
+		allowRendezvous := src.RendezvousScope == trainingv1alpha1.RendezvousScopeNone
 		rr := resolvedRole{
-			name:               src.Name,
-			replicas:           max(src.Replicas, 1),
-			completionRequired: src.CompletionRequired,
-			image:              src.Image,
-			command:            src.Command,
-			script:             src.Script,
-			workingDir:         src.WorkingDir,
-			resources:          MergeWorkerResources(task.Spec.Resources, src.Resources),
-			gpuType:            src.GPUType,
-			instanceTypeRef:    src.InstanceTypeRef,
-			rdma:               src.RDMA,
-			ports:              src.Ports,
-			env:                mergeEnv(task.Spec.Env, src.Env),
-			envFrom:            mergeEnvFrom(task.Spec.EnvFrom, src.EnvFrom),
-			nodeSelector:       mergeNodeSelectors(task.Spec.NodeSelector, src.NodeSelector),
-			tolerations:        mergeTolerations(task.Spec.Tolerations, src.Tolerations),
-			flavor:             r.Flavor,
-			isLeader:           i == 0,
+			name:            src.Name,
+			replicas:        max(src.Replicas, 1),
+			image:           src.Image,
+			workingDir:      src.WorkingDir,
+			resources:       mergeResourceLists(task.Spec.Resources, src.Resources),
+			rdma:            src.RDMA,
+			ports:           src.Ports,
+			env:             mergeEnv(task.Spec.Env, src.Env, allowRendezvous),
+			envFrom:         mergeEnvFrom(task.Spec.EnvFrom, src.EnvFrom),
+			podLabels:       mergeStringMaps(task.Spec.PodLabels, src.PodLabels),
+			podAnnotations:  mergeStringMaps(task.Spec.PodAnnotations, src.PodAnnotations),
+			nodeSelector:    mergeStringMaps(task.Spec.NodeSelector, src.NodeSelector),
+			tolerations:     mergeTolerations(task.Spec.Tolerations, src.Tolerations),
+			topology:        src.Topology,
+			spreadPolicy:    src.SpreadPolicy,
+			dependsOn:       src.DependsOn,
+			readyCheck:      src.ReadyCheck,
+			rendezvousScope: src.EffectiveRendezvousScope(),
+			restartPolicy:   src.EffectiveRestartPolicy(),
+			maxPodFailures:  src.EffectiveMaxPodFailures(),
+			preStopCommand:  src.PreStopCommand,
+			slots:           src.Slots,
+			isLeader:        src.Name == leaderName,
+		}
+		if src.HasExecutionSpec() {
+			rr.command = src.Command
+			rr.args = src.Args
+			rr.script = src.Script
+		} else {
+			rr.command = task.Spec.Command
+			rr.args = task.Spec.Args
+			rr.script = task.Spec.Script
 		}
 		if rr.image == "" {
 			rr.image = task.Spec.Image
 		}
-		if len(rr.command) == 0 && rr.script == "" {
-			rr.command = task.Spec.Command
-			rr.script = task.Spec.Script
-		}
 		if rr.workingDir == "" {
 			rr.workingDir = task.Spec.WorkingDir
-		}
-		if rr.gpuType == "" {
-			rr.gpuType = task.Spec.GPUType
-		}
-		if rr.instanceTypeRef == "" {
-			rr.instanceTypeRef = task.Spec.InstanceTypeRef
 		}
 		if rr.rdma == nil {
 			rr.rdma = task.Spec.RDMA
 		}
-		if r.RoleFlavors != nil {
-			if f, ok := r.RoleFlavors[src.Name]; ok && f != nil {
-				rr.flavor = f
-			}
+		if rr.preStopCommand == "" {
+			rr.preStopCommand = task.Spec.PreStopCommand
 		}
 		out = append(out, rr)
+	}
+	return out
+}
+
+// topoSortRoles orders roles with stable Kahn topological sorting (lowest original index
+// first among ready nodes) so upstream JobSet v0.13.0 webhook's forward-reference rule for
+// ReplicatedJob.dependsOn is always satisfied while preserving declaration order when acyclic.
+func topoSortRoles(roles []resolvedRole) []resolvedRole {
+	n := len(roles)
+	if n <= 1 {
+		return roles
+	}
+	idxByName := make(map[string]int, n)
+	for i := range roles {
+		idxByName[roles[i].name] = i
+	}
+	inDeg := make([]int, n)
+	adj := make([][]int, n)
+	for i := range roles {
+		for _, dep := range roles[i].dependsOn {
+			if u, ok := idxByName[dep.Role]; ok && u != i {
+				adj[u] = append(adj[u], i)
+				inDeg[i]++
+			}
+		}
+	}
+	out := make([]resolvedRole, 0, n)
+	emitted := make([]bool, n)
+	for len(out) < n {
+		pick := -1
+		for i := range n {
+			if !emitted[i] && inDeg[i] == 0 {
+				pick = i
+				break
+			}
+		}
+		if pick < 0 {
+			// Cycle fallback (rejected earlier by validation): append remaining in declaration order.
+			for i := range n {
+				if !emitted[i] {
+					out = append(out, roles[i])
+				}
+			}
+			break
+		}
+		emitted[pick] = true
+		out = append(out, roles[pick])
+		for _, v := range adj[pick] {
+			inDeg[v]--
+		}
 	}
 	return out
 }
@@ -138,56 +178,15 @@ func mergeEnvFrom(base, extra []corev1.EnvFromSource) []corev1.EnvFromSource {
 	return out
 }
 
-// RoleResourceSummaries returns the bounded per-role effective compute shapes for multi-role tasks.
-func RoleResourceSummaries(task *trainingv1alpha1.TrainTask, r Round) []trainingv1alpha1.RoleResourceSummary {
-	if len(task.Spec.Roles) == 0 {
-		return nil
-	}
-	roles := resolveRoles(task, r)
-	out := make([]trainingv1alpha1.RoleResourceSummary, 0, len(roles))
-	for _, rr := range roles {
-		out = append(out, trainingv1alpha1.RoleResourceSummary{
-			Name:         rr.name,
-			Replicas:     rr.replicas,
-			InstanceType: rr.instanceTypeRef,
-			GPUType:      rr.gpuType,
-			Resources:    EffectiveWorkerResources(rr.resources, rr.flavor),
-		})
-	}
-	return out
-}
-
-// TotalGPUsForRound sums exact GPUs across all roles for metering.
-func TotalGPUsForRound(task *trainingv1alpha1.TrainTask, r Round) int32 {
-	var total int32
-	for _, rr := range resolveRoles(task, r) {
-		gpus := rr.resources.EffectiveGPUsPerWorker()
-		if rr.flavor != nil {
-			gpus = rr.flavor.GPUs
-		}
-		total += rr.replicas * gpus
-	}
-	return total
-}
-
-// TotalWorkersForRound sums exact worker pods across all roles.
-func TotalWorkersForRound(task *trainingv1alpha1.TrainTask, r Round) int32 {
-	var total int32
-	for _, rr := range resolveRoles(task, r) {
-		total += rr.replicas
-	}
-	return total
-}
-
 // JobSet renders the native JobSet that executes a TrainTask round.
 func JobSet(task *trainingv1alpha1.TrainTask, r Round, opts Options) *jobsetv1alpha2.JobSet {
-	name := Names(task.Name, r)
+	name := JobSetName(task, r)
 	baseLabels := propagatedLabels(task, ObjectLabels(task.Name, r), opts)
 	labels := maps.Clone(baseLabels)
 	annotations := propagatedAnnotations(task)
-	spec := buildJobSetSpec(task, r, opts, baseLabels, annotations)
+	spec := buildJobSetSpec(task, r, name, opts, baseLabels, annotations)
 
-	applyQueueMetadata(task, opts, labels, annotations, func(suspend bool) {
+	applyQueueMetadata(task, opts, labels, func(suspend bool) {
 		spec.Suspend = new(suspend)
 	})
 
@@ -203,75 +202,74 @@ func JobSet(task *trainingv1alpha1.TrainTask, r Round, opts Options) *jobsetv1al
 func buildJobSetSpec(
 	task *trainingv1alpha1.TrainTask,
 	r Round,
+	roundName string,
 	opts Options,
 	baseLabels map[string]string,
 	basePodAnnotations map[string]string,
 ) jobsetv1alpha2.JobSetSpec {
-	roles := resolveRoles(task, r)
+	declaredRoles := resolveRoles(task)
+	orderedRoles := topoSortRoles(declaredRoles)
 	var totalWorkers int32
-	for _, rr := range roles {
+	for _, rr := range declaredRoles {
 		totalWorkers += rr.replicas
 	}
 
 	queueEnabled := QueueName(task, opts) != ""
-
-	replicatedJobs := make([]jobsetv1alpha2.ReplicatedJob, 0, len(roles))
-	targetSuccessJobs := make([]string, 0, len(roles))
 	debugHoldEnabled := task.Spec.Debug != nil && task.Spec.Debug.RetainOnFailureSeconds > 0 && !task.Spec.Debug.Release
-	hasExplicitCompletionRoles := false
-	for _, rr := range roles {
-		if rr.completionRequired != nil {
-			hasExplicitCompletionRoles = true
-			break
-		}
-	}
 
-	for _, rr := range roles {
-		podLabels := maps.Clone(baseLabels)
-		podLabels[RoleLabel] = rr.name
-		if rr.instanceTypeRef != "" {
-			podLabels[LabelInstanceType] = rr.instanceTypeRef
-		}
+	replicatedJobs := make([]jobsetv1alpha2.ReplicatedJob, 0, len(orderedRoles))
+	for _, rr := range orderedRoles {
+		podLabels := rolePodLabels(baseLabels, rr, task, queueEnabled)
+		roleDebugHold := debugHoldEnabled && rr.restartPolicy != trainingv1alpha1.RoleRestartPolicyPod
+		podAnnotations := rolePodAnnotations(task, rr, queueEnabled, roleDebugHold, basePodAnnotations)
 
 		completions := rr.replicas
 		parallelism := rr.replicas
 		mode := batchv1.IndexedCompletion
-		podAnnotations := rolePodAnnotations(task, rr, totalWorkers, queueEnabled, debugHoldEnabled, basePodAnnotations)
+		backoffLimit := int32(0)
+		if rr.restartPolicy == trainingv1alpha1.RoleRestartPolicyPod {
+			backoffLimit = rr.maxPodFailures
+		}
+
 		jobSpec := batchv1.JobSpec{
 			Completions:    &completions,
 			Parallelism:    &parallelism,
 			CompletionMode: &mode,
-			BackoffLimit:   new(int32(0)),
+			BackoffLimit:   &backoffLimit,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      podLabels,
 					Annotations: podAnnotations,
 				},
-				Spec: rolePodSpec(task, r, rr, roles, totalWorkers, opts),
+				Spec: rolePodSpec(task, r, roundName, rr, declaredRoles, totalWorkers, opts),
 			},
+		}
+
+		var deps []jobsetv1alpha2.DependsOn
+		if len(rr.dependsOn) > 0 {
+			deps = make([]jobsetv1alpha2.DependsOn, 0, len(rr.dependsOn))
+			for _, d := range rr.dependsOn {
+				status := jobsetv1alpha2.DependencyReady
+				if d.Status == trainingv1alpha1.RoleDependencyComplete {
+					status = jobsetv1alpha2.DependencyComplete
+				}
+				deps = append(deps, jobsetv1alpha2.DependsOn{
+					Name:   d.Role,
+					Status: status,
+				})
+			}
 		}
 
 		replicatedJobs = append(replicatedJobs, jobsetv1alpha2.ReplicatedJob{
 			Name:      rr.name,
 			GroupName: "default",
 			Replicas:  1,
+			DependsOn: deps,
 			Template: batchv1.JobTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
 				Spec:       jobSpec,
 			},
 		})
-		switch {
-		case hasExplicitCompletionRoles:
-			if rr.completionRequired != nil && *rr.completionRequired {
-				targetSuccessJobs = append(targetSuccessJobs, rr.name)
-			}
-		case task.Spec.CompletionPolicy == trainingv1alpha1.CompletionPolicyLeader:
-			if rr.isLeader {
-				targetSuccessJobs = append(targetSuccessJobs, rr.name)
-			}
-		default:
-			targetSuccessJobs = append(targetSuccessJobs, rr.name)
-		}
 	}
 
 	return jobsetv1alpha2.JobSetSpec{
@@ -279,19 +277,69 @@ func buildJobSetSpec(
 			EnableDNSHostnames:       new(true),
 			PublishNotReadyAddresses: new(true),
 		},
-		FailurePolicy: &jobsetv1alpha2.FailurePolicy{MaxRestarts: 0},
-		SuccessPolicy: &jobsetv1alpha2.SuccessPolicy{
-			Operator:             jobsetv1alpha2.OperatorAll,
-			TargetReplicatedJobs: targetSuccessJobs,
-		},
+		FailurePolicy:  &jobsetv1alpha2.FailurePolicy{MaxRestarts: 0},
+		SuccessPolicy:  buildSuccessPolicy(task, declaredRoles),
 		ReplicatedJobs: replicatedJobs,
 	}
+}
+
+func buildSuccessPolicy(task *trainingv1alpha1.TrainTask, roles []resolvedRole) *jobsetv1alpha2.SuccessPolicy {
+	op := jobsetv1alpha2.OperatorAll
+	var targets []string
+	if sp := task.Spec.SuccessPolicy; sp != nil {
+		if sp.Operator == trainingv1alpha1.SuccessPolicyOperatorAny {
+			op = jobsetv1alpha2.OperatorAny
+		}
+		if len(sp.TargetRoles) > 0 {
+			targets = append([]string(nil), sp.TargetRoles...)
+		}
+	}
+	if len(targets) == 0 {
+		targets = make([]string, 0, len(roles))
+		for _, rr := range roles {
+			targets = append(targets, rr.name)
+		}
+	}
+	return &jobsetv1alpha2.SuccessPolicy{
+		Operator:             op,
+		TargetReplicatedJobs: targets,
+	}
+}
+
+func rolePodLabels(
+	baseLabels map[string]string,
+	rr resolvedRole,
+	task *trainingv1alpha1.TrainTask,
+	queueEnabled bool,
+) map[string]string {
+	out := make(map[string]string, len(baseLabels)+len(rr.podLabels)+2)
+	// Base passthrough labels first, then user podLabels, then platform control labels last
+	// so user podLabels can never spoof platform ownership or role identity.
+	maps.Copy(out, baseLabels)
+	for k, v := range rr.podLabels {
+		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, validation.TrainingPrefix) ||
+			strings.HasPrefix(k, validation.AppKubernetesPrefix) || strings.HasPrefix(k, validation.JobSetPrefix) {
+			continue
+		}
+		out[k] = v
+	}
+	for k, v := range baseLabels {
+		if strings.HasPrefix(k, validation.TrainingPrefix) || strings.HasPrefix(k, validation.AppKubernetesPrefix) {
+			out[k] = v
+		}
+	}
+	out[RoleLabel] = rr.name
+	if !queueEnabled {
+		if topoKey, _, unconstrained := effectiveTopology(task, rr); topoKey != "" && !unconstrained {
+			out[TopologyGroupLabel] = topologyGroupHash(topoKey)
+		}
+	}
+	return out
 }
 
 func rolePodAnnotations(
 	task *trainingv1alpha1.TrainTask,
 	rr resolvedRole,
-	totalWorkers int32,
 	queueEnabled, debugHoldEnabled bool,
 	base map[string]string,
 ) map[string]string {
@@ -301,10 +349,10 @@ func rolePodAnnotations(
 			podAnnotations = map[string]string{}
 		}
 	}
-	if len(task.Spec.PodAnnotations) > 0 {
+	if len(rr.podAnnotations) > 0 {
 		ensureMap()
-		for k, v := range task.Spec.PodAnnotations {
-			if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, "training.scclabs.dev/") {
+		for k, v := range rr.podAnnotations {
+			if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, validation.TrainingPrefix) {
 				continue
 			}
 			podAnnotations[k] = v
@@ -314,18 +362,13 @@ func rolePodAnnotations(
 		ensureMap()
 		podAnnotations[DebugHoldAnnotation] = "true"
 	}
-	rdmaOn := rdmaEnabledFor(rr.rdma, rr.flavor, totalWorkers, rr.resources.EffectiveGPUsPerWorker())
-	if rdmaOn && rr.flavor != nil && rr.flavor.RDMA != nil &&
-		rr.flavor.RDMA.Mode == RDMAModeMultus && len(rr.flavor.RDMA.Annotations) > 0 {
-		ensureMap()
-		for k, v := range rr.flavor.RDMA.Annotations {
-			if _, exists := podAnnotations[k]; !exists {
-				podAnnotations[k] = v
-			}
-		}
-	}
 	if queueEnabled {
-		if topoKey, required := effectiveTopology(task, rr.flavor); topoKey != "" {
+		topoKey, required, unconstrained := effectiveTopology(task, rr)
+		switch {
+		case unconstrained:
+			ensureMap()
+			podAnnotations[KueueUnconstrainedTopologyAnnotation] = "true"
+		case topoKey != "":
 			ensureMap()
 			annKey := KueuePreferredTopologyAnnotation
 			if required {
@@ -339,41 +382,25 @@ func rolePodAnnotations(
 	return podAnnotations
 }
 
-// WorkerPodSpec builds the pod template for a single-role TrainTask (or first role).
+// WorkerPodSpec builds the pod template for the first role of a TrainTask (primarily for unit tests).
 func WorkerPodSpec(task *trainingv1alpha1.TrainTask, r Round, opts Options) corev1.PodSpec {
-	roles := resolveRoles(task, r)
+	roles := resolveRoles(task)
 	var total int32
 	for _, rr := range roles {
 		total += rr.replicas
 	}
-	return rolePodSpec(task, r, roles[0], roles, total, opts)
+	return rolePodSpec(task, r, JobSetName(task, r), roles[0], roles, total, opts)
 }
 
 func applyQueueMetadata(
 	task *trainingv1alpha1.TrainTask,
 	opts Options,
-	labels, annotations map[string]string,
+	labels map[string]string,
 	setSuspend func(bool),
 ) {
 	if queue := QueueName(task, opts); queue != "" {
 		labels[QueueNameLabel] = queue
 		setSuspend(true)
-		hasPC := labels[KueueWorkloadPriorityClassLabel] != "" ||
-			labels[LegacyKueueWorkloadPriorityClassLabel] != "" ||
-			annotations[KueueWorkloadPriorityClassLabel] != "" ||
-			annotations[LegacyKueueWorkloadPriorityClassLabel] != ""
-		if !opts.SkipDefaultPriorityClass && !hasPC {
-			switch task.Spec.EffectiveCapacityType() {
-			case trainingv1alpha1.CapacitySpot:
-				if opts.SpotPriorityClass != "" {
-					labels[KueueWorkloadPriorityClassLabel] = opts.SpotPriorityClass
-				}
-			case trainingv1alpha1.CapacityGuaranteed:
-				if opts.GuaranteedPriorityClass != "" {
-					labels[KueueWorkloadPriorityClassLabel] = opts.GuaranteedPriorityClass
-				}
-			}
-		}
 	} else {
 		delete(labels, QueueNameLabel)
 	}
@@ -390,10 +417,6 @@ func propagatedLabels(task *trainingv1alpha1.TrainTask, owned map[string]string,
 				out[k] = v
 			}
 		}
-		if task.Spec.InstanceTypeRef != "" {
-			out[LabelInstanceType] = task.Spec.InstanceTypeRef
-		}
-		out[LabelCapacityType] = string(task.Spec.EffectiveCapacityType())
 	}
 	maps.Copy(out, owned)
 	return out

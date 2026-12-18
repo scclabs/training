@@ -9,10 +9,11 @@ image:
 
 imagePullSecrets: []
 
-replicaCount: 2
+# Standalone zero-dependency defaults; overlay values-production.yaml for HA + Webhook + HTTPS metrics.
+replicaCount: 1
 
-# Leader election keeps one active reconciler.
-leaderElection: true
+# Enable leader election when running multiple controller replicas.
+leaderElection: false
 
 serviceAccount:
   create: true
@@ -24,18 +25,25 @@ rbac:
 
 # Operator-wide render and controller options, mirroring manager CLI flags.
 controller:
-  # Node label carrying the accelerator type; used for node selection.
-  gpuNodeLabel: nvidia.com/gpu.product
-  # Extended resource name requested for GPUs when not overridden by a flavor.
-  gpuResourceName: nvidia.com/gpu
-  # Taint keys the worker pods tolerate, comma-separated.
-  gpuTolerationKeys: nvidia.com/gpu
-  # Additional taint keys tolerated by Spot TrainTasks, comma-separated.
-  spotTolerationKeys: ""
-  # Kueue WorkloadPriorityClass applied to queued Spot TrainTasks when unset.
-  spotPriorityClass: ""
-  # Kueue WorkloadPriorityClass applied to queued Guaranteed TrainTasks when unset.
-  guaranteedPriorityClass: ""
+  # Comma-separated nodeSelector label keys carrying GPU model names (read-only observation).
+  gpuNodeLabels: nvidia.com/gpu.product
+  # Comma-separated extended accelerator resource names.
+  gpuResourceNames: nvidia.com/gpu
+  # Comma-separated resourceName=taintKey pairs injected only on roles requesting that resource.
+  tolerationByResource: nvidia.com/gpu=nvidia.com/gpu
+  # Resource-keyed default environment variables injected only on roles requesting that resource.
+  defaultEnvByResource:
+    nvidia.com/gpu:
+      TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"
+  # Default CPU/memory symmetrically written to requests/limits when omitted (empty disables defaults for external Mutating Webhooks).
+  defaultWorkerCPU: "4"
+  defaultWorkerMemory: "16Gi"
+  # Optional default schedulerName (e.g. volcano, yunikorn) applied when spec.schedulerName is unset.
+  defaultSchedulerName: ""
+  # Optional image for the system training-bootstrap initContainer (empty reuses role image).
+  bootstrapImage: ""
+  # Optional default image for the system training-sshd native sidecar (empty reuses role image).
+  sshdImage: ""
   # Fraction of a worker's memory limit mounted as /dev/shm.
   sharedMemoryRatio: 0.5
   # ServiceAccount for worker pods; empty uses the namespace default.
@@ -56,14 +64,12 @@ controller:
   strictWorkerSecurity: true
   # Comma-separated non-Kueue label prefixes propagated to child objects.
   passthroughLabelPrefixes: ""
-  # Comma-separated namespaces permitted for cross-namespace model catalog mounts.
-  allowedModelNamespaces: ""
-  # Extended resource name and count per worker when RDMA is enabled.
-  rdmaResourceName: rdma/hca
+  # Optional RDMA extended resource name auto-filled when rdma: true (empty disables auto-fill).
+  rdmaResourceName: ""
   rdmaPerWorker: 1
   # Default torch rendezvous port injected as MASTER_PORT.
   defaultMasterPort: 29500
-  # Default terminationGracePeriodSeconds when spec.checkpoint is configured.
+  # Default terminationGracePeriodSeconds when spec.checkpoint or preStopCommand is configured.
   defaultCheckpointGraceSeconds: 120
   # Seconds after CompletionTime to clean up finished round objects (-1 disables).
   defaultTTLSecondsAfterFinished: -1
@@ -75,10 +81,10 @@ controller:
   unhealthyNodeConditions: ""
   # Comma-separated Node taint keys or key=value pairs marking a node unhealthy.
   unhealthyNodeTaints: ""
-  # Optional external ecosystem adapters (all disabled by default for zero-coupling installs).
+  # Optional extra regex patterns triggering suspected node isolation and SuspectedNodeFault events.
+  extraNodeFaultPatterns: []
+  # Optional external nodehealth.scclabs.dev NodeReport submission (disabled by default).
   enableNodeReporting: false
-  enableWorkspaceIntegration: false
-  enableModelHubIntegration: false
   # Optional comma-separated namespace filter for unitized multi-tenant deployments.
   watchNamespaces: ""
   # Kubernetes API client rate limits and controller concurrency.
@@ -89,8 +95,8 @@ controller:
 
 metrics:
   enabled: true
-  secure: true
-  port: 8443
+  secure: false
+  port: 8080
   serviceMonitor:
     enabled: false
     interval: 30s
@@ -104,7 +110,9 @@ metrics:
     additionalLabels: {}
 
 webhook:
-  enabled: true
+  # Disabled by default so standalone clusters without cert-manager work out-of-the-box
+  # (CRD CEL + controller defense-in-depth enforce validation). Enable via values-production.yaml.
+  enabled: false
   failurePolicy: Fail
   timeoutSeconds: 10
   port: 9443

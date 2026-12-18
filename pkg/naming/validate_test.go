@@ -16,7 +16,10 @@ limitations under the License.
 
 package naming
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateMountPathRejectsUncleanRootAndShellMetachars(t *testing.T) {
 	bad := []string{
@@ -59,5 +62,37 @@ func TestValidateRelativeKeyPath(t *testing.T) {
 		if err := ValidateRelativeKeyPath(bad); err == nil {
 			t.Errorf("ValidateRelativeKeyPath(%q) succeeded, want rejection", bad)
 		}
+	}
+}
+
+func TestQualifiedNameWithLimit(t *testing.T) {
+	got := QualifiedNameWithLimit("very-long-traintask-name-that-would-exceed-dns1035-budget", "r1-1", 26)
+	if len(got) > 26 {
+		t.Fatalf("QualifiedNameWithLimit len=%d > 26: %q", len(got), got)
+	}
+	if !strings.HasSuffix(got, "-r1-1") {
+		t.Fatalf("expected suffix -r1-1, got %q", got)
+	}
+	got2 := QualifiedNameWithLimit("very-long-traintask-name-that-would-exceed-dns1035-budget-2", "r1-1", 26)
+	if got == got2 {
+		t.Fatalf("distinct prefixes collided: %q", got)
+	}
+}
+
+func TestValidateEnvNameWithScope(t *testing.T) {
+	if err := ValidateEnvNameWithScope("MASTER_ADDR", false); err == nil {
+		t.Fatal("expected MASTER_ADDR rejected when allowRendezvous=false")
+	}
+	if err := ValidateEnvNameWithScope("MASTER_ADDR", true); err != nil {
+		t.Fatalf("expected MASTER_ADDR allowed when allowRendezvous=true, got %v", err)
+	}
+	if err := ValidateEnvNameWithScope("PET_MASTER_ADDR", true); err != nil {
+		t.Fatalf("expected PET_MASTER_ADDR allowed when allowRendezvous=true, got %v", err)
+	}
+	if err := ValidateEnvNameWithScope("TASK_ID", true); err == nil {
+		t.Fatal("expected TASK_ID always rejected even when allowRendezvous=true")
+	}
+	if err := ValidateEnvNameWithScope("TRAINING_HOSTFILE", true); err == nil {
+		t.Fatal("expected TRAINING_HOSTFILE always rejected even when allowRendezvous=true")
 	}
 }

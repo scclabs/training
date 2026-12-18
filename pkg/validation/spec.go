@@ -18,6 +18,7 @@ package validation
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -31,7 +32,38 @@ import (
 	"github.com/scclabs/training/pkg/naming"
 )
 
-var appProtocolPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$`)
+var (
+	appProtocolPattern    = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$`)
+	maxAuxCPU             = resource.MustParse("16")
+	maxAuxMemory          = resource.MustParse("64Gi")
+	maxAuxEphemeral       = resource.MustParse("200Gi")
+	defaultAcceleratorSet = []string{"nvidia.com/gpu"}
+)
+
+// IsAcceleratorResourceName reports whether key identifies a GPU/NPU/TPU accelerator resource.
+func IsAcceleratorResourceName(key corev1.ResourceName, configured []string) bool {
+	if len(configured) == 0 {
+		configured = defaultAcceleratorSet
+	}
+	ks := string(key)
+	if slices.Contains(configured, ks) {
+		return true
+	}
+	lower := strings.ToLower(ks)
+	return strings.HasSuffix(lower, "/gpu") ||
+		strings.Contains(lower, "ascend") ||
+		strings.HasPrefix(lower, "habana.ai/") ||
+		strings.HasPrefix(lower, "google.com/tpu")
+}
+
+// IsRDMAResourceName reports whether key identifies an RDMA extended resource.
+func IsRDMAResourceName(key corev1.ResourceName, configuredRDMA string) bool {
+	ks := string(key)
+	if configuredRDMA != "" && ks == configuredRDMA {
+		return true
+	}
+	return strings.HasPrefix(ks, "rdma/") || ks == "nvidia.com/hostdev"
+}
 
 func validateImageRef(img string, required bool) error {
 	if strings.TrimSpace(img) == "" {
@@ -46,19 +78,13 @@ func validateImageRef(img string, required bool) error {
 	return nil
 }
 
-func validateCommandLines(cmd []string, required bool) error {
-	if len(cmd) == 0 || strings.TrimSpace(strings.Join(cmd, "")) == "" {
-		if required {
-			return fmt.Errorf("startup command is required")
-		}
-		return nil
+func validateArgvList(items []string, fieldName string, maxItems int) error {
+	if len(items) > maxItems {
+		return fmt.Errorf("%s cannot exceed %d entries", fieldName, maxItems)
 	}
-	if len(cmd) > 64 {
-		return fmt.Errorf("command cannot exceed 64 entries")
-	}
-	for _, line := range cmd {
-		if strings.ContainsRune(line, '\x00') {
-			return fmt.Errorf("command must not contain NUL bytes")
+	for _, entry := range items {
+		if strings.ContainsRune(entry, '\x00') {
+			return fmt.Errorf("%s must not contain NUL bytes", fieldName)
 		}
 	}
 	return nil
@@ -77,13 +103,31 @@ func validateScriptText(script string) error {
 	return nil
 }
 
-func validateCommandOrScript(p *field.Path, cmd []string, script string, required bool) field.ErrorList {
+func validateExecutionSpec(
+	p *field.Path,
+	cmd, args []string,
+	script string,
+	required bool,
+) field.ErrorList {
 	var errs field.ErrorList
 	hasCmd := len(cmd) > 0
+	hasArgs := len(args) > 0
 	hasScript := script != ""
+
+	if hasScript && (hasCmd || hasArgs) {
+		errs = append(errs, field.Invalid(p.Child("script"), "",
+			"script is mutually exclusive with command and args"))
+	}
 	if hasCmd {
-		if err := validateCommandLines(cmd, true); err != nil {
+		if err := validateArgvList(cmd, "command", 64); err != nil {
 			errs = append(errs, field.Invalid(p.Child("command"), "", err.Error()))
+		} else if strings.TrimSpace(cmd[0]) == "" {
+			errs = append(errs, field.Invalid(p.Child("command").Index(0), "", "command[0] must be non-empty"))
+		}
+	}
+	if hasArgs {
+		if err := validateArgvList(args, "args", 128); err != nil {
+			errs = append(errs, field.Invalid(p.Child("args"), "", err.Error()))
 		}
 	}
 	if hasScript {
@@ -91,23 +135,17 @@ func validateCommandOrScript(p *field.Path, cmd []string, script string, require
 			errs = append(errs, field.Invalid(p.Child("script"), "", err.Error()))
 		}
 	}
-	if required && !hasCmd && !hasScript {
-		errs = append(errs, field.Required(p.Child("command"), "startup command or script is required"))
+	if required && !hasCmd && !hasArgs && !hasScript {
+		errs = append(errs, field.Required(p.Child("command"),
+			"at least one of command, args, or script is required"))
 	}
 	return errs
 }
 
 func validateCoreEnumsAndLimits(p *field.Path, spec *trainingv1alpha1.TrainTaskSpec) field.ErrorList {
 	var errs field.ErrorList
-	switch spec.CompletionPolicy {
-	case "", trainingv1alpha1.CompletionPolicyAll, trainingv1alpha1.CompletionPolicyLeader:
-	default:
-		errs = append(errs, field.Invalid(p.Child("completionPolicy"), spec.CompletionPolicy, "must be All or Leader"))
-	}
-	switch spec.CapacityType {
-	case "", trainingv1alpha1.CapacityGuaranteed, trainingv1alpha1.CapacitySpot:
-	default:
-		errs = append(errs, field.Invalid(p.Child("capacityType"), spec.CapacityType, "must be Guaranteed or Spot"))
+	if spec.SpreadPolicy != "" {
+		errs = append(errs, validateSpreadPolicyEnum(p.Child("spreadPolicy"), spec.SpreadPolicy)...)
 	}
 	if spec.MasterPort != nil && (*spec.MasterPort < 1024 || *spec.MasterPort > 65535) {
 		errs = append(errs, field.Invalid(p.Child("masterPort"), *spec.MasterPort,
@@ -126,6 +164,16 @@ func validateCoreEnumsAndLimits(p *field.Path, spec *trainingv1alpha1.TrainTaskS
 		errs = append(errs, field.Invalid(p.Child("runID"), spec.RunID, "must be >= 1"))
 	}
 	return errs
+}
+
+func validateSpreadPolicyEnum(p *field.Path, sp trainingv1alpha1.SpreadPolicy) field.ErrorList {
+	switch sp {
+	case "", trainingv1alpha1.SpreadPolicyPreferred,
+		trainingv1alpha1.SpreadPolicyRequired, trainingv1alpha1.SpreadPolicyNone:
+		return nil
+	default:
+		return field.ErrorList{field.Invalid(p, sp, "must be Preferred, Required, or None")}
+	}
 }
 
 func validateFaultTolerance(p *field.Path, ft trainingv1alpha1.FaultTolerance) field.ErrorList {
@@ -149,47 +197,59 @@ func validateFaultTolerance(p *field.Path, ft trainingv1alpha1.FaultTolerance) f
 		errs = append(errs, field.Invalid(p.Child("maxRuntimeSeconds"), *ft.MaxRuntimeSeconds,
 			"must be 0 (unlimited) or between 60 and 2592000"))
 	}
+	if ft.StartupTimeoutSeconds != nil && (*ft.StartupTimeoutSeconds < 60 || *ft.StartupTimeoutSeconds > 7200) {
+		errs = append(errs, field.Invalid(p.Child("startupTimeoutSeconds"), *ft.StartupTimeoutSeconds,
+			"must be between 60 and 7200"))
+	}
+	if len(ft.FastFailExitCodes) > 16 {
+		errs = append(errs, field.TooMany(p.Child("fastFailExitCodes"), len(ft.FastFailExitCodes), 16))
+	}
+	seen := make(map[int32]bool, len(ft.FastFailExitCodes))
+	for i, code := range ft.FastFailExitCodes {
+		cp := p.Child("fastFailExitCodes").Index(i)
+		if code < 1 || code > 255 {
+			errs = append(errs, field.Invalid(cp, code, "must be between 1 and 255"))
+		} else if seen[code] {
+			errs = append(errs, field.Duplicate(cp, code))
+		}
+		seen[code] = true
+	}
 	return errs
+}
+
+func collectRoleNames(roles []trainingv1alpha1.RoleSpec) map[string]bool {
+	out := make(map[string]bool, len(roles))
+	for i := range roles {
+		if roles[i].Name != "" {
+			out[roles[i].Name] = true
+		}
+	}
+	return out
 }
 
 func validateRoles(root *field.Path, spec *trainingv1alpha1.TrainTaskSpec, opts Options) field.ErrorList {
 	var errs field.ErrorList
 	p := root.Child("roles")
+	if len(spec.Roles) == 0 {
+		return append(errs, field.Required(p, "at least one role is required in spec.roles[]"))
+	}
 	if len(spec.Roles) > 8 {
 		errs = append(errs, field.TooMany(p, len(spec.Roles), 8))
 	}
 	seen := make(map[string]bool, len(spec.Roles))
-	anyCompletionRequired := false
-	hasRequiredTrue := false
 	for i := range spec.Roles {
 		role := &spec.Roles[i]
 		rp := p.Index(i)
 		errs = append(errs, validateRoleIdentity(rp, role, seen)...)
-		errs = append(errs, validateRoleExecution(rp, role, spec, opts)...)
-		if role.CompletionRequired != nil {
-			anyCompletionRequired = true
-			if *role.CompletionRequired {
-				hasRequiredTrue = true
-			}
-		}
-	}
-	if anyCompletionRequired {
-		if spec.CompletionPolicy == trainingv1alpha1.CompletionPolicyLeader {
-			errs = append(errs, field.Invalid(root.Child("completionPolicy"), spec.CompletionPolicy,
-				"cannot combine completionPolicy=Leader with role.completionRequired"))
-		}
-		if !hasRequiredTrue {
-			errs = append(errs, field.Invalid(p, "",
-				"at least one role must set completionRequired=true when role.completionRequired is used"))
-		}
+		errs = append(errs, validateRoleBody(rp, role, spec, opts)...)
 	}
 	return errs
 }
 
 func validateRoleIdentity(rp *field.Path, role *trainingv1alpha1.RoleSpec, seen map[string]bool) field.ErrorList {
 	var errs field.ErrorList
-	if len(role.Name) > 32 {
-		errs = append(errs, field.TooLong(rp.Child("name"), role.Name, 32))
+	if len(role.Name) > 24 {
+		errs = append(errs, field.TooLong(rp.Child("name"), role.Name, 24))
 	} else if nameErrs := k8svalidation.IsDNS1123Label(role.Name); len(nameErrs) > 0 {
 		errs = append(errs, field.Invalid(rp.Child("name"), role.Name, strings.Join(nameErrs, "; ")))
 	} else if naming.IsReservedRoleName(role.Name) {
@@ -206,7 +266,7 @@ func validateRoleIdentity(rp *field.Path, role *trainingv1alpha1.RoleSpec, seen 
 	return errs
 }
 
-func validateRoleExecution(
+func validateRoleBody(
 	rp *field.Path,
 	role *trainingv1alpha1.RoleSpec,
 	spec *trainingv1alpha1.TrainTaskSpec,
@@ -220,33 +280,446 @@ func validateRoleExecution(
 			errs = append(errs, field.Invalid(rp.Child("image"), role.Image, err.Error()))
 		}
 	}
-	if len(role.Command) > 0 && strings.TrimSpace(role.Script) != "" {
-		errs = append(errs, field.Invalid(rp.Child("script"), "", "role.command and role.script are mutually exclusive"))
-	}
-	roleHasExec := len(role.Command) > 0 || role.Script != ""
-	if roleHasExec {
-		errs = append(errs, validateCommandOrScript(rp, role.Command, role.Script, true)...)
-	} else if len(spec.Command) == 0 && strings.TrimSpace(spec.Script) == "" {
+	topHasExec := len(spec.Command) > 0 || len(spec.Args) > 0 || spec.Script != ""
+	if role.HasExecutionSpec() {
+		errs = append(errs, validateExecutionSpec(rp, role.Command, role.Args, role.Script, true)...)
+	} else if !topHasExec {
 		errs = append(errs, field.Required(rp.Child("command"),
-			"role command or script is required when spec.command and spec.script are empty"))
+			"role command, args, or script is required when spec.command, spec.args, and spec.script are empty"))
 	}
 	if err := naming.ValidateWorkingDir(role.WorkingDir); err != nil {
 		errs = append(errs, field.Invalid(rp.Child("workingDir"), role.WorkingDir, err.Error()))
 	}
-	if role.InstanceTypeRef != "" {
-		if opts.DisallowInstanceTypeRef {
-			errs = append(errs, field.Forbidden(rp.Child("instanceTypeRef"),
-				"instanceTypeRef is disabled because --enable-workspace-integration is false"))
-		} else if err := naming.ValidateResourceName(role.InstanceTypeRef); err != nil {
-			errs = append(errs, field.Invalid(rp.Child("instanceTypeRef"), role.InstanceTypeRef, err.Error()))
+
+	mergedRes := mergeResourceLists(spec.Resources, role.Resources)
+	effRDMA := role.RDMA
+	if effRDMA == nil {
+		effRDMA = spec.RDMA
+	}
+	errs = append(errs, validateMainResources(rp.Child("resources"), role.Resources, 8, effRDMA, opts)...)
+	if len(role.Resources) > 0 && len(spec.Resources) > 0 {
+		errs = append(errs, validateMainResources(rp.Child("resources"), mergedRes, 16, effRDMA, opts)...)
+	}
+
+	allowRendezvous := role.RendezvousScope == trainingv1alpha1.RendezvousScopeNone
+	errs = append(errs, validateRoleMechanisms(rp, role, spec, mergedRes, effRDMA, opts)...)
+	errs = append(errs, validateEnv(rp.Child("env"), role.Env, allowRendezvous)...)
+	errs = append(errs, validateEnvFrom(rp.Child("envFrom"), role.EnvFrom)...)
+	errs = append(errs, validatePodLabels(rp.Child("podLabels"), role.PodLabels)...)
+	errs = append(errs, validatePodAnnotations(rp.Child("podAnnotations"), role.PodAnnotations)...)
+	errs = append(errs, validatePorts(rp.Child("ports"), role.Ports)...)
+	errs = append(errs, validateTopology(rp.Child("topology"), role.Topology)...)
+	errs = append(errs, validatePreStop(rp.Child("preStopCommand"), role.PreStopCommand)...)
+	errs = append(errs, validateReadyCheck(rp.Child("readyCheck"), role.ReadyCheck)...)
+	return errs
+}
+
+func validateRoleMechanisms(
+	rp *field.Path,
+	role *trainingv1alpha1.RoleSpec,
+	spec *trainingv1alpha1.TrainTaskSpec,
+	mergedRes corev1.ResourceList,
+	effRDMA *bool,
+	opts Options,
+) field.ErrorList {
+	var errs field.ErrorList
+	errs = append(errs, validateSpreadPolicyEnum(rp.Child("spreadPolicy"), role.SpreadPolicy)...)
+	switch role.RendezvousScope {
+	case "", trainingv1alpha1.RendezvousScopeTask,
+		trainingv1alpha1.RendezvousScopeRole, trainingv1alpha1.RendezvousScopeNone:
+	default:
+		errs = append(errs, field.Invalid(rp.Child("rendezvousScope"), role.RendezvousScope,
+			"must be Task, Role, or None"))
+	}
+	switch role.RestartPolicy {
+	case "", trainingv1alpha1.RoleRestartPolicyRound, trainingv1alpha1.RoleRestartPolicyPod:
+	default:
+		errs = append(errs, field.Invalid(rp.Child("restartPolicy"), role.RestartPolicy,
+			"must be Round or Pod"))
+	}
+	if role.MaxPodFailures != nil {
+		if role.RestartPolicy != trainingv1alpha1.RoleRestartPolicyPod {
+			errs = append(errs, field.Forbidden(rp.Child("maxPodFailures"),
+				"maxPodFailures is only allowed when restartPolicy is Pod"))
+		} else if *role.MaxPodFailures < 1 || *role.MaxPodFailures > 100 {
+			errs = append(errs, field.Invalid(rp.Child("maxPodFailures"), *role.MaxPodFailures,
+				"must be between 1 and 100"))
 		}
 	}
-	if role.Resources != nil {
-		errs = append(errs, validateResources(rp.Child("resources"), *role.Resources)...)
+	if role.Slots != nil && *role.Slots < 1 {
+		errs = append(errs, field.Invalid(rp.Child("slots"), *role.Slots, "must be >= 1"))
 	}
-	errs = append(errs, validateEnv(rp.Child("env"), role.Env)...)
-	errs = append(errs, validateEnvFrom(rp.Child("envFrom"), role.EnvFrom)...)
-	errs = append(errs, validatePorts(rp.Child("ports"), role.Ports)...)
+	effSpread := role.SpreadPolicy
+	if effSpread == "" {
+		effSpread = spec.SpreadPolicy
+	}
+	rdmaOn := effectiveRDMAEnabled(effRDMA, mergedRes, opts.RDMAResourceName)
+	if rdmaOn && opts.AllowHostNetwork && effSpread == trainingv1alpha1.SpreadPolicyNone {
+		errs = append(errs, field.Invalid(rp.Child("spreadPolicy"), effSpread,
+			"spreadPolicy=None cannot be combined with hostNetwork RDMA"))
+	}
+	return errs
+}
+
+func effectiveRDMAEnabled(explicit *bool, res corev1.ResourceList, configuredRDMA string) bool {
+	if explicit != nil {
+		return *explicit
+	}
+	for k := range res {
+		if IsRDMAResourceName(k, configuredRDMA) {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeResourceLists(base, override corev1.ResourceList) corev1.ResourceList {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(corev1.ResourceList, len(base)+len(override))
+	maps.Copy(out, base)
+	maps.Copy(out, override)
+	return out
+}
+
+func validateLeaderAndSuccessPolicy(
+	root *field.Path,
+	spec *trainingv1alpha1.TrainTaskSpec,
+	definedRoles map[string]bool,
+) field.ErrorList {
+	var errs field.ErrorList
+	if spec.LeaderRole != "" && !definedRoles[spec.LeaderRole] {
+		errs = append(errs, field.Invalid(root.Child("leaderRole"), spec.LeaderRole,
+			"must reference a defined role in spec.roles[]"))
+	}
+	if sp := spec.SuccessPolicy; sp != nil {
+		spp := root.Child("successPolicy")
+		switch sp.Operator {
+		case "", trainingv1alpha1.SuccessPolicyOperatorAll, trainingv1alpha1.SuccessPolicyOperatorAny:
+		default:
+			errs = append(errs, field.Invalid(spp.Child("operator"), sp.Operator, "must be All or Any"))
+		}
+		errs = append(errs, validateRoleRefList(spp.Child("targetRoles"), sp.TargetRoles, definedRoles)...)
+	}
+	return errs
+}
+
+func validateDependsOnDAG(
+	rolesPath *field.Path,
+	roles []trainingv1alpha1.RoleSpec,
+	definedRoles map[string]bool,
+) field.ErrorList {
+	var errs field.ErrorList
+	inDegree := make(map[string]int, len(roles))
+	dependents := make(map[string][]string, len(roles))
+	for i := range roles {
+		inDegree[roles[i].Name] = 0
+	}
+	for i := range roles {
+		role := &roles[i]
+		dp := rolesPath.Index(i).Child("dependsOn")
+		if len(role.DependsOn) > 5 {
+			errs = append(errs, field.TooMany(dp, len(role.DependsOn), 5))
+		}
+		seenDep := make(map[string]bool, len(role.DependsOn))
+		for j, dep := range role.DependsOn {
+			depPath := dp.Index(j)
+			switch dep.Status {
+			case trainingv1alpha1.RoleDependencyReady, trainingv1alpha1.RoleDependencyComplete:
+			default:
+				errs = append(errs, field.Invalid(depPath.Child("status"), dep.Status,
+					"must be Ready or Complete"))
+			}
+			switch {
+			case dep.Role == role.Name:
+				errs = append(errs, field.Invalid(depPath.Child("role"), dep.Role,
+					"role cannot depend on itself"))
+			case !definedRoles[dep.Role]:
+				errs = append(errs, field.Invalid(depPath.Child("role"), dep.Role,
+					"must reference a defined role in spec.roles[]"))
+			case seenDep[dep.Role]:
+				errs = append(errs, field.Duplicate(depPath.Child("role"), dep.Role))
+			default:
+				dependents[dep.Role] = append(dependents[dep.Role], role.Name)
+				inDegree[role.Name]++
+			}
+			seenDep[dep.Role] = true
+		}
+	}
+	if len(errs) > 0 {
+		return errs
+	}
+	queue := make([]string, 0, len(roles))
+	for i := range roles {
+		if inDegree[roles[i].Name] == 0 {
+			queue = append(queue, roles[i].Name)
+		}
+	}
+	visited := 0
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		visited++
+		for _, nxt := range dependents[cur] {
+			inDegree[nxt]--
+			if inDegree[nxt] == 0 {
+				queue = append(queue, nxt)
+			}
+		}
+	}
+	if visited != len(roles) {
+		errs = append(errs, field.Invalid(rolesPath, "",
+			"roles[].dependsOn contains a dependency cycle"))
+	}
+	return errs
+}
+
+func validateMainResources(
+	p *field.Path,
+	res corev1.ResourceList,
+	maxEntries int,
+	explicitRDMA *bool,
+	opts Options,
+) field.ErrorList {
+	if len(res) == 0 {
+		return nil
+	}
+	var errs field.ErrorList
+	if len(res) > maxEntries {
+		errs = append(errs, field.TooMany(p, len(res), maxEntries))
+	}
+	accelCount := 0
+	for k, qty := range res {
+		ks := string(k)
+		if keyErrs := k8svalidation.IsQualifiedName(ks); len(keyErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Key(ks), ks, strings.Join(keyErrs, "; ")))
+			continue
+		}
+		if strings.HasPrefix(ks, "hugepages-") {
+			errs = append(errs, field.Forbidden(p.Key(ks), "hugepages-* resources are forbidden"))
+			continue
+		}
+		if qty.Sign() <= 0 {
+			errs = append(errs, field.Invalid(p.Key(ks), qty.String(), "must be greater than zero"))
+			continue
+		}
+		if IsAcceleratorResourceName(k, opts.GPUResourceNames) {
+			accelCount++
+			if qty.MilliValue()%1000 != 0 {
+				errs = append(errs, field.Invalid(p.Key(ks), qty.String(),
+					"accelerator quantity must be a whole integer"))
+			}
+		}
+		if IsRDMAResourceName(k, opts.RDMAResourceName) && explicitRDMA != nil && !*explicitRDMA {
+			errs = append(errs, field.Invalid(p.Key(ks), qty.String(),
+				"cannot declare explicit RDMA resource while rdma is explicitly false"))
+		}
+	}
+	if accelCount > 1 {
+		errs = append(errs, field.Invalid(p, "",
+			"at most one accelerator resource type may be requested per role"))
+	}
+	return errs
+}
+
+func validateAuxResources(p *field.Path, res corev1.ResourceList, opts Options) field.ErrorList {
+	if len(res) == 0 {
+		return nil
+	}
+	var errs field.ErrorList
+	if len(res) > 6 {
+		errs = append(errs, field.TooMany(p, len(res), 6))
+	}
+	for k, qty := range res {
+		ks := string(k)
+		if keyErrs := k8svalidation.IsQualifiedName(ks); len(keyErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Key(ks), ks, strings.Join(keyErrs, "; ")))
+			continue
+		}
+		if strings.HasPrefix(ks, "hugepages-") {
+			errs = append(errs, field.Forbidden(p.Key(ks), "hugepages-* resources are forbidden"))
+			continue
+		}
+		if qty.Sign() <= 0 {
+			errs = append(errs, field.Invalid(p.Key(ks), qty.String(), "must be greater than zero"))
+			continue
+		}
+		if IsAcceleratorResourceName(k, opts.GPUResourceNames) || IsRDMAResourceName(k, opts.RDMAResourceName) {
+			errs = append(errs, field.Forbidden(p.Key(ks),
+				"accelerator and RDMA resources are not permitted on initContainers or sidecars"))
+			continue
+		}
+		switch k {
+		case corev1.ResourceCPU:
+			if qty.Cmp(maxAuxCPU) > 0 {
+				errs = append(errs, field.Invalid(p.Key(ks), qty.String(), "must be <= 16"))
+			}
+		case corev1.ResourceMemory:
+			if qty.Cmp(maxAuxMemory) > 0 {
+				errs = append(errs, field.Invalid(p.Key(ks), qty.String(), "must be <= 64Gi"))
+			}
+		case corev1.ResourceEphemeralStorage:
+			if qty.Cmp(maxAuxEphemeral) > 0 {
+				errs = append(errs, field.Invalid(p.Key(ks), qty.String(), "must be <= 200Gi"))
+			}
+		}
+	}
+	return errs
+}
+
+func validateReadyCheck(p *field.Path, rc *trainingv1alpha1.ReadyCheckSpec) field.ErrorList {
+	if rc == nil {
+		return nil
+	}
+	errs := validateReadyCheckAction(p, rc)
+	return append(errs, validateReadyCheckTimings(p, rc)...)
+}
+
+func validateReadyCheckAction(p *field.Path, rc *trainingv1alpha1.ReadyCheckSpec) field.ErrorList {
+	var errs field.ErrorList
+	kinds := 0
+	if rc.TCPSocket != nil {
+		kinds++
+	}
+	if rc.HTTPGet != nil {
+		kinds++
+	}
+	if rc.Exec != nil {
+		kinds++
+	}
+	if kinds != 1 {
+		errs = append(errs, field.Invalid(p, "", "must specify exactly one of tcpSocket, httpGet, or exec"))
+	}
+	if rc.TCPSocket != nil && (rc.TCPSocket.Port < 1 || rc.TCPSocket.Port > 65535) {
+		errs = append(errs, field.Invalid(p.Child("tcpSocket", "port"), rc.TCPSocket.Port,
+			"must be between 1 and 65535"))
+	}
+	if rc.HTTPGet != nil {
+		errs = append(errs, validateHTTPGetProbe(p.Child("httpGet"), rc.HTTPGet)...)
+	}
+	if rc.Exec != nil {
+		ep := p.Child("exec", "command")
+		if len(rc.Exec.Command) == 0 {
+			errs = append(errs, field.Required(ep, "exec.command is required"))
+		} else if err := validateArgvList(rc.Exec.Command, "command", 16); err != nil {
+			errs = append(errs, field.Invalid(ep, "", err.Error()))
+		}
+	}
+	return errs
+}
+
+func validateHTTPGetProbe(hp *field.Path, h *trainingv1alpha1.HTTPGetProbeSpec) field.ErrorList {
+	var errs field.ErrorList
+	if h.Port < 1 || h.Port > 65535 {
+		errs = append(errs, field.Invalid(hp.Child("port"), h.Port, "must be between 1 and 65535"))
+	}
+	if h.Path != "" && (!strings.HasPrefix(h.Path, "/") ||
+		strings.ContainsAny(h.Path, " \t\n\r") || naming.HasControlOrNUL(h.Path)) {
+		errs = append(errs, field.Invalid(hp.Child("path"), h.Path,
+			"must start with '/' and contain no whitespace or control characters"))
+	}
+	if h.Scheme != "" && h.Scheme != corev1.URISchemeHTTP && h.Scheme != corev1.URISchemeHTTPS {
+		errs = append(errs, field.Invalid(hp.Child("scheme"), h.Scheme, "must be HTTP or HTTPS"))
+	}
+	return errs
+}
+
+func validateReadyCheckTimings(p *field.Path, rc *trainingv1alpha1.ReadyCheckSpec) field.ErrorList {
+	var errs field.ErrorList
+	if rc.InitialDelaySeconds < 0 || rc.InitialDelaySeconds > 600 {
+		errs = append(errs, field.Invalid(p.Child("initialDelaySeconds"), rc.InitialDelaySeconds,
+			"must be between 0 and 600"))
+	}
+	if rc.PeriodSeconds != 0 && (rc.PeriodSeconds < 1 || rc.PeriodSeconds > 60) {
+		errs = append(errs, field.Invalid(p.Child("periodSeconds"), rc.PeriodSeconds,
+			"must be between 1 and 60"))
+	}
+	if rc.TimeoutSeconds != 0 && (rc.TimeoutSeconds < 1 || rc.TimeoutSeconds > 30) {
+		errs = append(errs, field.Invalid(p.Child("timeoutSeconds"), rc.TimeoutSeconds,
+			"must be between 1 and 30"))
+	}
+	if rc.FailureThreshold != 0 && (rc.FailureThreshold < 1 || rc.FailureThreshold > 360) {
+		errs = append(errs, field.Invalid(p.Child("failureThreshold"), rc.FailureThreshold,
+			"must be between 1 and 360"))
+	}
+	return errs
+}
+
+func validateHostfile(
+	p *field.Path,
+	hf *trainingv1alpha1.HostfileSpec,
+	definedRoles map[string]bool,
+) field.ErrorList {
+	if hf == nil {
+		return nil
+	}
+	var errs field.ErrorList
+	switch hf.Format {
+	case "", trainingv1alpha1.HostfileFormatOpenMPI,
+		trainingv1alpha1.HostfileFormatPlain, trainingv1alpha1.HostfileFormatBoth:
+	default:
+		errs = append(errs, field.Invalid(p.Child("format"), hf.Format, "must be OpenMPI, Plain, or Both"))
+	}
+	errs = append(errs, validateRoleRefList(p.Child("roles"), hf.Roles, definedRoles)...)
+	return errs
+}
+
+func validateSSH(
+	p *field.Path,
+	ssh *trainingv1alpha1.SSHSpec,
+	definedRoles map[string]bool,
+) field.ErrorList {
+	if ssh == nil {
+		return nil
+	}
+	var errs field.ErrorList
+	if err := naming.ValidateResourceName(ssh.SecretName); err != nil {
+		errs = append(errs, field.Invalid(p.Child("secretName"), ssh.SecretName, err.Error()))
+	}
+	if ssh.Port != 0 && (ssh.Port < 1024 || ssh.Port > 65535) {
+		errs = append(errs, field.Invalid(p.Child("port"), ssh.Port, "must be between 1024 and 65535"))
+	}
+	if len(ssh.ServerRoles) == 0 {
+		errs = append(errs, field.Required(p.Child("serverRoles"), "at least one serverRole is required"))
+	} else {
+		errs = append(errs, validateRoleRefList(p.Child("serverRoles"), ssh.ServerRoles, definedRoles)...)
+	}
+	errs = append(errs, validateRoleRefList(p.Child("clientRoles"), ssh.ClientRoles, definedRoles)...)
+	if ssh.Image != "" {
+		if err := validateImageRef(ssh.Image, false); err != nil {
+			errs = append(errs, field.Invalid(p.Child("image"), ssh.Image, err.Error()))
+		}
+	}
+	checkKeyFile := func(name, val string) {
+		if val == "" {
+			return
+		}
+		if err := naming.ValidateRelativeKeyPath(val); err != nil || strings.Contains(val, "/") {
+			errs = append(errs, field.Invalid(p.Child(name), val,
+				"must be a single safe filename without '/' or '..'"))
+		}
+	}
+	checkKeyFile("privateKeyFile", ssh.PrivateKeyFile)
+	checkKeyFile("authorizedKeysFile", ssh.AuthorizedKeysFile)
+	checkKeyFile("hostKeyFile", ssh.HostKeyFile)
+	return errs
+}
+
+func validateRoleRefList(p *field.Path, refs []string, definedRoles map[string]bool) field.ErrorList {
+	var errs field.ErrorList
+	if len(refs) > 8 {
+		errs = append(errs, field.TooMany(p, len(refs), 8))
+	}
+	seen := make(map[string]bool, len(refs))
+	for i, rn := range refs {
+		if !definedRoles[rn] {
+			errs = append(errs, field.Invalid(p.Index(i), rn, "must reference a defined role in spec.roles[]"))
+		} else if seen[rn] {
+			errs = append(errs, field.Duplicate(p.Index(i), rn))
+		}
+		seen[rn] = true
+	}
 	return errs
 }
 
@@ -305,26 +778,36 @@ func normalizeProtocol(p corev1.Protocol) corev1.Protocol {
 
 // SidecarAppliesToRole reports whether sidecar sc should run on roleName (with isLeader flag).
 func SidecarAppliesToRole(sc trainingv1alpha1.SidecarSpec, roleName string, isLeader bool) bool {
-	if len(sc.Roles) > 0 {
-		return slices.Contains(sc.Roles, roleName)
+	return auxContainerAppliesToRole(sc.Roles, sc.LeaderOnly, roleName, isLeader)
+}
+
+// InitContainerAppliesToRole reports whether initContainer ic should run on roleName (with isLeader flag).
+func InitContainerAppliesToRole(ic trainingv1alpha1.InitContainerSpec, roleName string, isLeader bool) bool {
+	return auxContainerAppliesToRole(ic.Roles, ic.LeaderOnly, roleName, isLeader)
+}
+
+func auxContainerAppliesToRole(roles []string, leaderOnly bool, roleName string, isLeader bool) bool {
+	if len(roles) > 0 {
+		return slices.Contains(roles, roleName)
 	}
-	if sc.LeaderOnly {
+	if leaderOnly {
 		return isLeader
 	}
 	return true
 }
 
-// validateCrossContainerExposedPorts prevents duplicate ServicePort names or
-// (protocol, port) collisions across worker ports and sidecar ports on the same Service.
 func validateCrossContainerExposedPorts(root *field.Path, spec *trainingv1alpha1.TrainTaskSpec) field.ErrorList {
 	if len(spec.Sidecars) == 0 {
 		return nil
 	}
-	checkGroup := func(workerPorts []trainingv1alpha1.ContainerPortSpec, roleName string, isLeader bool) field.ErrorList {
-		var errs field.ErrorList
-		seenName := make(map[string]bool, len(workerPorts)+len(spec.Sidecars))
-		seenNum := make(map[string]bool, len(workerPorts)+len(spec.Sidecars))
-		for _, cp := range workerPorts {
+	leaderName := spec.EffectiveLeaderRole()
+	var errs field.ErrorList
+	for i := range spec.Roles {
+		role := &spec.Roles[i]
+		isLeader := role.Name == leaderName
+		seenName := make(map[string]bool, len(role.Ports)+len(spec.Sidecars))
+		seenNum := make(map[string]bool, len(role.Ports)+len(spec.Sidecars))
+		for _, cp := range role.Ports {
 			if !cp.Expose {
 				continue
 			}
@@ -333,7 +816,7 @@ func validateCrossContainerExposedPorts(root *field.Path, spec *trainingv1alpha1
 			seenNum[fmt.Sprintf("%s/%s/%d", target, normalizeProtocol(cp.Protocol), cp.ContainerPort)] = true
 		}
 		for si, sc := range spec.Sidecars {
-			if !SidecarAppliesToRole(sc, roleName, isLeader) {
+			if !SidecarAppliesToRole(sc, role.Name, isLeader) {
 				continue
 			}
 			for pi, cp := range sc.Ports {
@@ -354,15 +837,6 @@ func validateCrossContainerExposedPorts(root *field.Path, spec *trainingv1alpha1
 				seenNum[numKey] = true
 			}
 		}
-		return errs
-	}
-
-	if len(spec.Roles) == 0 {
-		return checkGroup(spec.Ports, "", true)
-	}
-	var errs field.ErrorList
-	for i := range spec.Roles {
-		errs = append(errs, checkGroup(spec.Roles[i].Ports, spec.Roles[i].Name, i == 0)...)
 	}
 	return errs
 }
@@ -371,61 +845,23 @@ func validateSidecars(
 	p *field.Path,
 	sidecars []trainingv1alpha1.SidecarSpec,
 	inits []trainingv1alpha1.InitContainerSpec,
-	roles []trainingv1alpha1.RoleSpec,
+	definedRoles map[string]bool,
+	opts Options,
 ) field.ErrorList {
-	var errs field.ErrorList
+	errs := make(field.ErrorList, 0, len(sidecars))
 	seen := make(map[string]bool, len(sidecars)+len(inits))
 	for _, ic := range inits {
 		seen[ic.Name] = true
 	}
-	definedRoles := make(map[string]bool, len(roles))
-	for i := range roles {
-		definedRoles[roles[i].Name] = true
-	}
-	maxCPU := resource.MustParse("8")
-	maxMem := resource.MustParse("32Gi")
 	for i, sc := range sidecars {
 		sp := p.Index(i)
-		if err := naming.ValidateResourceName(sc.Name); err != nil {
-			errs = append(errs, field.Invalid(sp.Child("name"), sc.Name, err.Error()))
-		} else if sc.Name == ReservedContainerNode {
-			errs = append(errs, field.Forbidden(sp.Child("name"),
-				"sidecar name collides with reserved container name"))
-		} else if seen[sc.Name] {
-			errs = append(errs, field.Duplicate(sp.Child("name"), sc.Name))
-		}
-		seen[sc.Name] = true
-		if err := validateImageRef(sc.Image, true); err != nil {
-			errs = append(errs, field.Invalid(sp.Child("image"), sc.Image, err.Error()))
-		}
-		if err := validateCommandLines(sc.Command, true); err != nil {
-			errs = append(errs, field.Invalid(sp.Child("command"), "", err.Error()))
-		}
-		if sc.CPU != nil && (sc.CPU.Sign() <= 0 || sc.CPU.Cmp(maxCPU) > 0) {
-			errs = append(errs, field.Invalid(sp.Child("cpu"), sc.CPU.String(),
-				"sidecar cpu must be > 0 and <= 8"))
-		}
-		if sc.Memory != nil && (sc.Memory.Sign() <= 0 || sc.Memory.Cmp(maxMem) > 0) {
-			errs = append(errs, field.Invalid(sp.Child("memory"), sc.Memory.String(),
-				"sidecar memory must be > 0 and <= 32Gi"))
-		}
-		if sc.LeaderOnly && len(sc.Roles) > 0 {
-			errs = append(errs, field.Invalid(sp.Child("roles"), sc.Roles,
-				"sidecar.leaderOnly and sidecar.roles are mutually exclusive"))
-		}
-		seenRole := make(map[string]bool, len(sc.Roles))
-		for ri, rn := range sc.Roles {
-			if len(roles) == 0 || !definedRoles[rn] {
-				errs = append(errs, field.Invalid(sp.Child("roles").Index(ri), rn,
-					"must reference a defined role in spec.roles[]"))
-			} else if seenRole[rn] {
-				errs = append(errs, field.Duplicate(sp.Child("roles").Index(ri), rn))
-			}
-			seenRole[rn] = true
-		}
+		errs = append(errs, validateAuxContainerCommon(
+			sp, sc.Name, sc.Image, sc.Command, sc.Args, sc.Script,
+			sc.Resources, sc.Env, sc.EnvFrom, sc.LeaderOnly, sc.Roles,
+			seen, definedRoles, opts, "sidecar",
+		)...)
 		errs = append(errs, validatePorts(sp.Child("ports"), sc.Ports)...)
-		errs = append(errs, validateEnv(sp.Child("env"), sc.Env)...)
-		errs = append(errs, validateEnvFrom(sp.Child("envFrom"), sc.EnvFrom)...)
+		errs = append(errs, validateReadyCheck(sp.Child("readyCheck"), sc.ReadyCheck)...)
 	}
 	return errs
 }
@@ -433,33 +869,66 @@ func validateSidecars(
 func validateInitContainers(
 	p *field.Path,
 	inits []trainingv1alpha1.InitContainerSpec,
+	definedRoles map[string]bool,
+	opts Options,
 ) field.ErrorList {
-	var errs field.ErrorList
+	errs := make(field.ErrorList, 0, len(inits))
 	seen := make(map[string]bool, len(inits))
 	for i, ic := range inits {
 		ip := p.Index(i)
-		if err := naming.ValidateResourceName(ic.Name); err != nil {
-			errs = append(errs, field.Invalid(ip.Child("name"), ic.Name, err.Error()))
-		} else if ic.Name == ReservedContainerNode {
-			errs = append(errs, field.Forbidden(ip.Child("name"),
-				"initContainer name collides with reserved container name"))
-		} else if seen[ic.Name] {
-			errs = append(errs, field.Duplicate(ip.Child("name"), ic.Name))
-		}
-		seen[ic.Name] = true
-		if err := validateImageRef(ic.Image, true); err != nil {
-			errs = append(errs, field.Invalid(ip.Child("image"), ic.Image, err.Error()))
-		}
-		if err := validateCommandLines(ic.Command, true); err != nil {
-			errs = append(errs, field.Invalid(ip.Child("command"), "", err.Error()))
-		}
-		errs = append(errs, validateEnv(ip.Child("env"), ic.Env)...)
-		errs = append(errs, validateEnvFrom(ip.Child("envFrom"), ic.EnvFrom)...)
+		errs = append(errs, validateAuxContainerCommon(
+			ip, ic.Name, ic.Image, ic.Command, ic.Args, ic.Script,
+			ic.Resources, ic.Env, ic.EnvFrom, ic.LeaderOnly, ic.Roles,
+			seen, definedRoles, opts, "initContainer",
+		)...)
 	}
 	return errs
 }
 
-func validateDebug(p *field.Path, d *trainingv1alpha1.DebugSpec) field.ErrorList {
+func validateAuxContainerCommon(
+	cp *field.Path,
+	name, image string,
+	cmd, args []string,
+	script string,
+	res corev1.ResourceList,
+	env []corev1.EnvVar,
+	envFrom []corev1.EnvFromSource,
+	leaderOnly bool,
+	roles []string,
+	seen, definedRoles map[string]bool,
+	opts Options,
+	kind string,
+) field.ErrorList {
+	var errs field.ErrorList
+	if err := naming.ValidateResourceName(name); err != nil {
+		errs = append(errs, field.Invalid(cp.Child("name"), name, err.Error()))
+	} else if naming.IsReservedContainerName(name) {
+		errs = append(errs, field.Forbidden(cp.Child("name"),
+			kind+" name collides with reserved container name"))
+	} else if seen[name] {
+		errs = append(errs, field.Duplicate(cp.Child("name"), name))
+	}
+	seen[name] = true
+	if err := validateImageRef(image, true); err != nil {
+		errs = append(errs, field.Invalid(cp.Child("image"), image, err.Error()))
+	}
+	errs = append(errs, validateExecutionSpec(cp, cmd, args, script, true)...)
+	errs = append(errs, validateAuxResources(cp.Child("resources"), res, opts)...)
+	if leaderOnly && len(roles) > 0 {
+		errs = append(errs, field.Invalid(cp.Child("roles"), roles,
+			kind+".leaderOnly and "+kind+".roles are mutually exclusive"))
+	}
+	errs = append(errs, validateRoleRefList(cp.Child("roles"), roles, definedRoles)...)
+	errs = append(errs, validateEnv(cp.Child("env"), env, false)...)
+	errs = append(errs, validateEnvFrom(cp.Child("envFrom"), envFrom)...)
+	return errs
+}
+
+func validateDebug(
+	p *field.Path,
+	d *trainingv1alpha1.DebugSpec,
+	spec *trainingv1alpha1.TrainTaskSpec,
+) field.ErrorList {
 	if d == nil {
 		return nil
 	}
@@ -475,7 +944,32 @@ func validateDebug(p *field.Path, d *trainingv1alpha1.DebugSpec) field.ErrorList
 	if len(d.ReleaseToken) > 64 {
 		errs = append(errs, field.TooLong(p.Child("releaseToken"), d.ReleaseToken, 64))
 	}
+	if d.RetainOnFailureSeconds > 0 && !d.Release {
+		for i := range spec.Roles {
+			role := &spec.Roles[i]
+			if role.EffectiveRestartPolicy() == trainingv1alpha1.RoleRestartPolicyPod {
+				continue
+			}
+			cmd, args, script := effectiveRoleExec(spec, role)
+			if script == "" && len(cmd) == 0 && len(args) > 0 {
+				errs = append(errs, field.Invalid(
+					field.NewPath("spec", "roles").Index(i).Child("args"), "",
+					"debug.retainOnFailureSeconds requires explicit command or script (cannot wrap image ENTRYPOINT with args-only)",
+				))
+			}
+		}
+	}
 	return errs
+}
+
+func effectiveRoleExec(
+	spec *trainingv1alpha1.TrainTaskSpec,
+	role *trainingv1alpha1.RoleSpec,
+) ([]string, []string, string) {
+	if role.HasExecutionSpec() {
+		return role.Command, role.Args, role.Script
+	}
+	return spec.Command, spec.Args, spec.Script
 }
 
 func validateExcludedNodes(p *field.Path, nodes []string) field.ErrorList {
@@ -488,36 +982,16 @@ func validateExcludedNodes(p *field.Path, nodes []string) field.ErrorList {
 	return errs
 }
 
-func validateResources(resPath *field.Path, res trainingv1alpha1.WorkerResources) field.ErrorList {
-	var errs field.ErrorList
-	if res.GPUsPerWorker != nil && *res.GPUsPerWorker < 0 {
-		errs = append(errs, field.Invalid(resPath.Child("gpusPerWorker"), *res.GPUsPerWorker, "must be >= 0"))
-	}
-	checkPos := func(fieldName string, qty *resource.Quantity) {
-		if qty == nil {
-			return
-		}
-		if qty.Sign() <= 0 {
-			errs = append(errs, field.Invalid(resPath.Child(fieldName), qty.String(),
-				"must be greater than zero"))
-		}
-	}
-	checkPos("cpu", res.CPU)
-	checkPos("memory", res.Memory)
-	checkPos("ephemeralStorage", res.EphemeralStorage)
-	return errs
-}
-
-func validateEnv(envPath *field.Path, env []corev1.EnvVar) field.ErrorList {
+func validateEnv(envPath *field.Path, env []corev1.EnvVar, allowRendezvous bool) field.ErrorList {
 	var errs field.ErrorList
 	seen := make(map[string]bool, len(env))
 	for i, e := range env {
 		idx := envPath.Index(i).Child("name")
-		if err := naming.ValidateEnvName(e.Name); err != nil {
+		if err := naming.ValidateEnvNameWithScope(e.Name, allowRendezvous); err != nil {
 			switch {
 			case len(e.Name) > 128:
 				errs = append(errs, field.TooLong(idx, e.Name, 128))
-			case naming.IsReservedEnv(e.Name):
+			case naming.IsCoreReservedEnv(e.Name) || (!allowRendezvous && naming.IsRendezvousReservedEnv(e.Name)):
 				errs = append(errs, field.Forbidden(idx,
 					"name is reserved by the platform and injected automatically"))
 			default:
@@ -598,6 +1072,31 @@ func validateImagePullPolicy(p *field.Path, policy corev1.PullPolicy) field.Erro
 	}
 }
 
+func validatePodLabels(p *field.Path, labels map[string]string) field.ErrorList {
+	if len(labels) == 0 {
+		return nil
+	}
+	var errs field.ErrorList
+	if len(labels) > 32 {
+		errs = append(errs, field.TooMany(p, len(labels), 32))
+	}
+	for k, v := range labels {
+		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, TrainingPrefix) ||
+			strings.HasPrefix(k, AppKubernetesPrefix) || strings.HasPrefix(k, JobSetPrefix) {
+			errs = append(errs, field.Forbidden(p.Key(k),
+				"reserved control label prefixes are forbidden in podLabels"))
+			continue
+		}
+		if keyErrs := k8svalidation.IsQualifiedName(k); len(keyErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Key(k), k, strings.Join(keyErrs, "; ")))
+		}
+		if valErrs := k8svalidation.IsValidLabelValue(v); len(valErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Key(k), v, strings.Join(valErrs, "; ")))
+		}
+	}
+	return errs
+}
+
 func validatePodAnnotations(p *field.Path, anns map[string]string) field.ErrorList {
 	if len(anns) == 0 {
 		return nil
@@ -627,8 +1126,18 @@ func validateTopology(p *field.Path, topo *trainingv1alpha1.TopologySpec) field.
 		return nil
 	}
 	var errs field.ErrorList
-	if topo.Required != "" && topo.Preferred != "" {
-		errs = append(errs, field.Invalid(p, "", "required and preferred are mutually exclusive"))
+	setCount := 0
+	if topo.Required != "" {
+		setCount++
+	}
+	if topo.Preferred != "" {
+		setCount++
+	}
+	if topo.Unconstrained {
+		setCount++
+	}
+	if setCount > 1 {
+		errs = append(errs, field.Invalid(p, "", "required, preferred, and unconstrained are mutually exclusive"))
 	}
 	if topo.Required != "" {
 		if err := naming.ValidateTopologyKey(topo.Required); err != nil {
@@ -640,6 +1149,55 @@ func validateTopology(p *field.Path, topo *trainingv1alpha1.TopologySpec) field.
 			errs = append(errs, field.Invalid(p.Child("preferred"), topo.Preferred, err.Error()))
 		}
 	}
+	return errs
+}
+
+func validatePreStop(p *field.Path, cmd string) field.ErrorList {
+	if cmd == "" {
+		return nil
+	}
+	var errs field.ErrorList
+	if len(cmd) > 512 {
+		errs = append(errs, field.TooLong(p, cmd, 512))
+	}
+	if strings.ContainsRune(cmd, '\x00') {
+		errs = append(errs, field.Invalid(p, "", "must not contain NUL bytes"))
+	}
+	return errs
+}
+
+func validateSchedulingAndIdentity(
+	p *field.Path,
+	spec *trainingv1alpha1.TrainTaskSpec,
+	opts Options,
+) field.ErrorList {
+	var errs field.ErrorList
+	if spec.SchedulerName != "" {
+		if nameErrs := k8svalidation.IsDNS1123Label(spec.SchedulerName); len(nameErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Child("schedulerName"), spec.SchedulerName,
+				strings.Join(nameErrs, "; ")))
+		}
+	}
+	if spec.PriorityClassName != "" {
+		if nameErrs := k8svalidation.IsDNS1123Subdomain(spec.PriorityClassName); len(nameErrs) > 0 {
+			errs = append(errs, field.Invalid(p.Child("priorityClassName"), spec.PriorityClassName,
+				strings.Join(nameErrs, "; ")))
+		}
+	}
+	if sc := spec.SecurityContext; sc != nil {
+		scp := p.Child("securityContext")
+		if sc.RunAsUser != nil && *sc.RunAsUser < 0 {
+			errs = append(errs, field.Invalid(scp.Child("runAsUser"), *sc.RunAsUser, "must be >= 0"))
+		}
+		if sc.RunAsGroup != nil && *sc.RunAsGroup < 0 {
+			errs = append(errs, field.Invalid(scp.Child("runAsGroup"), *sc.RunAsGroup, "must be >= 0"))
+		}
+		if sc.FSGroup != nil && *sc.FSGroup < 0 {
+			errs = append(errs, field.Invalid(scp.Child("fsGroup"), *sc.FSGroup, "must be >= 0"))
+		}
+	}
+	errs = append(errs, validateServiceAccount(p.Child("serviceAccountName"), spec.ServiceAccountName, opts)...)
+	errs = append(errs, validateRuntimeClass(p.Child("runtimeClassName"), spec.RuntimeClassName)...)
 	return errs
 }
 

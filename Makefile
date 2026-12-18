@@ -45,13 +45,6 @@ fmt: ## Run go fmt against code.
 example-multi-node: ## Regenerate examples/nccl-multi-node.yaml from the embedded CUDA source.
 	./hack/gen-multi-node-example.sh
 
-WORKSPACE_REPO ?= ../workspace
-.PHONY: sync-workspace-crd
-sync-workspace-crd: ## Copy the upstream workspace InstanceType and Workspace CRDs into test/contract/testdata/.
-	mkdir -p test/contract/testdata
-	cp "$(WORKSPACE_REPO)/config/crd/bases/workspace.scclabs.dev_instancetypes.yaml" test/contract/testdata/workspace.scclabs.dev_instancetypes.yaml
-	cp "$(WORKSPACE_REPO)/config/crd/bases/workspace.scclabs.dev_workspaces.yaml" test/contract/testdata/workspace.scclabs.dev_workspaces.yaml
-
 NODEHEALTH_REPO ?= ../nodehealth
 .PHONY: sync-nodehealth-crd
 sync-nodehealth-crd: ## Copy the upstream nodehealth NodeReport CRD into test/contract/testdata/.

@@ -33,13 +33,12 @@ func BenchmarkJobSet(b *testing.B) {
 	tk := &trainingv1alpha1.TrainTask{
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:   "example/train:v1",
-			Command: []string{"python train.py"},
-			Workers: new(int32(8)),
-			Resources: trainingv1alpha1.WorkerResources{
-				GPUsPerWorker: new(int32(8)),
-				CPU:           qtyPtr("64"),
-				Memory:        qtyPtr("512Gi"),
-			},
+			Command: []string{"python", testTrainScript},
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      testRoleWorker,
+				Replicas:  8,
+				Resources: resList("cpu", "64", "memory", "512Gi", "nvidia.com/gpu", "8"),
+			}},
 			Env: env,
 			Volumes: []trainingv1alpha1.TrainTaskVolume{
 				{Name: testDataClaim, MountPath: "/data", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: testDataClaim}},
@@ -50,14 +49,14 @@ func BenchmarkJobSet(b *testing.B) {
 	tk.Name = "bench-task"
 	tk.Namespace = "bench-ns"
 	tk.Labels = map[string]string{
-		QueueNameLabel:         testQueueGPU,
-		testWorkspaceNameLabel: "ws-1",
+		QueueNameLabel:          testQueueGPU,
+		testExternalTenantLabel: testTeamA,
 	}
 	tk.Annotations = map[string]string{
 		testPriorityClassAnnotation: "high",
 	}
 	round := Round{RunID: 1, Round: 1, ExcludedNodes: []string{"bad-1", "bad-2"}}
-	opts := Options{GPULabel: GPULabel, SharedMemoryRatio: 0.5}
+	opts := Options{GPULabels: []string{GPULabel}, SharedMemoryRatio: 0.5}
 
 	b.ReportAllocs()
 	b.ResetTimer()

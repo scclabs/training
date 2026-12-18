@@ -20,22 +20,24 @@ import (
 	"context"
 	"testing"
 
-	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"k8s.io/client-go/tools/events"
+
+	"github.com/scclabs/training/internal/render"
 )
 
-func TestDecoupledIntegrationSwitches(t *testing.T) {
-	r := &TrainTaskReconciler{}
-	task := &trainingv1alpha1.TrainTask{
-		Name: "decoupled", Namespace: "ml",
-		Spec: trainingv1alpha1.TrainTaskSpec{
-			InstanceTypeRef: "h100-8x",
-			ModelMounts:     []trainingv1alpha1.ModelMountSpec{{ModelCache: "qwen"}},
-		},
+func TestDecoupledFaultSinkOptionalStillEmitsStandardEvent(t *testing.T) {
+	tk := task("decoupled", 1, 0)
+	rec := events.NewFakeRecorder(8)
+	r := &TrainTaskReconciler{
+		Recorder:  rec,
+		FaultSink: nil, // optional external adapter disabled
 	}
-	if _, err := r.resolveFlavor(context.Background(), task); err == nil {
-		t.Fatalf("expected error when flavor resolver is nil")
-	}
-	if ok := r.resolveModelMounts(context.Background(), task, task.DeepCopy()); ok {
-		t.Fatalf("expected modelMounts pending when model mount resolver is nil")
+	delta := &roundMetricDelta{}
+	r.reportSuspectedNode(tk, render.Round{RunID: 1, Round: 1}, "gn-1", "training", "XidError", "Xid 79", delta)
+	delta.apply(context.Background(), r, tk)
+
+	evts := drainEvents(rec)
+	if countEvents(evts, "SuspectedNodeFault") != 1 {
+		t.Fatalf("expected 1 standard SuspectedNodeFault event with nil FaultSink, got %v", evts)
 	}
 }

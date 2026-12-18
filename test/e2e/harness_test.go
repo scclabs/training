@@ -68,9 +68,7 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
-	"github.com/scclabs/training/internal/adapters/modelhub"
 	"github.com/scclabs/training/internal/adapters/nodehealth"
-	"github.com/scclabs/training/internal/adapters/workspace"
 	"github.com/scclabs/training/internal/render"
 )
 
@@ -80,7 +78,6 @@ const (
 	e2eNode0           = "e2e-gpu-node-0"
 	e2eNode1           = "e2e-gpu-node-1"
 	e2eNode2           = "e2e-gpu-node-2"
-	e2eModelSharedNS   = "e2e-model-shared"
 	e2eDefaultQueue    = "e2e-default-q"
 	e2eTestImage       = "registry.local/train:v1"
 	e2eTestCmd         = "python train.py"
@@ -88,18 +85,12 @@ const (
 	e2eRoleHead        = "head"
 	e2eRoleWorker      = "worker"
 	e2eEnvtestCtx      = "envtest"
-	e2eKeyNamespace    = "namespace"
-	e2eKeyPhase        = "phase"
 	e2eValTrue         = "true"
 	e2ePortHTTP        = "http"
 	e2eMem8Gi          = "8Gi"
 	e2eMem16Gi         = "16Gi"
 	e2eEnvLeaderAddr   = "LEADER_ADDR"
 	e2eEnvTotalWorkers = "TOTAL_WORKERS"
-	e2eKeyCPU          = "cpu"
-	e2eKeyMemory       = "memory"
-	e2eKeyGPU          = "gpu"
-	e2eKeyGPUModel     = "gpuModel"
 	e2eRDMAResource    = "rdma/hca"
 )
 
@@ -113,9 +104,34 @@ var (
 	e2eNSSeq      atomic.Int64
 )
 
-func e2eQty(s string) *resource.Quantity {
-	q := resource.MustParse(s)
-	return &q
+func e2eRes(cpu, mem string, gpus int64) map[corev1.ResourceName]resource.Quantity {
+	res := make(map[corev1.ResourceName]resource.Quantity, 3)
+	if cpu != "" {
+		res[corev1.ResourceCPU] = resource.MustParse(cpu)
+	}
+	if mem != "" {
+		res[corev1.ResourceMemory] = resource.MustParse(mem)
+	}
+	if gpus > 0 {
+		res[render.GPUKey] = *resource.NewQuantity(gpus, resource.DecimalSI)
+	}
+	return res
+}
+
+func e2eSingleRoleSpec(replicas int32, script string, res map[corev1.ResourceName]resource.Quantity) trainingv1alpha1.TrainTaskSpec {
+	return trainingv1alpha1.TrainTaskSpec{
+		Image: e2eTestImage,
+		Roles: []trainingv1alpha1.RoleSpec{{
+			Name:      e2eRoleWorker,
+			Replicas:  replicas,
+			Script:    script,
+			Resources: res,
+		}},
+	}
+}
+
+func roundName(tk *trainingv1alpha1.TrainTask, runID, round int32) string {
+	return render.JobSetName(tk, render.Round{RunID: runID, Round: round})
 }
 
 func TestMain(m *testing.M) {
@@ -194,7 +210,6 @@ func collectCRDPaths() ([]string, error) {
 	return []string{
 		filepath.Join("..", "..", "config", "crd", "bases"),
 		filepath.Join("..", "contract", "testdata"),
-		filepath.Join("testdata"),
 		filepath.Join(jobSetDir, "config", "components", "crd", "bases", "jobset.x-k8s.io_jobsets.yaml"),
 	}, nil
 }
@@ -212,16 +227,6 @@ func buildScheme() *runtime.Scheme {
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(trainingv1alpha1.AddToScheme(s))
 	utilruntime.Must(jobsetv1alpha2.AddToScheme(s))
-	s.AddKnownTypeWithName(workspace.InstanceTypeGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(
-		workspace.InstanceTypeGVK.GroupVersion().WithKind("InstanceTypeList"),
-		&unstructured.UnstructuredList{},
-	)
-	s.AddKnownTypeWithName(modelhub.ModelCacheGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(
-		modelhub.ModelCacheGVK.GroupVersion().WithKind("ModelCacheList"),
-		&unstructured.UnstructuredList{},
-	)
 	s.AddKnownTypeWithName(nodehealth.NodeReportGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(
 		nodehealth.NodeReportGVK.GroupVersion().WithKind("NodeReportList"),
@@ -260,10 +265,6 @@ func seedClusterBase() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	ns := &corev1.Namespace{Name: e2eModelSharedNS}
-	if err := e2eClient.Create(ctx, ns); err != nil && !apierrors.IsAlreadyExists(err) {
-		return err
-	}
 	for _, name := range []string{e2eNode0, e2eNode1, e2eNode2} {
 		n := &corev1.Node{
 			Name: name,
@@ -413,20 +414,18 @@ type managerOpts struct {
 	leaderElectionNamespace  string
 	defaultQueueName         string
 	enforceDefaultQueue      bool
-	enableWorkspace          bool
-	enableModelHub           bool
-	allowedModelNamespaces   []string
 	enableNodeReporting      bool
+	rdmaResourceName         string
+	rdmaPerWorker            *int
 	defaultTTLSeconds        *int
 	deleteFinishedAfterSecs  *int
 	allowCustomSA            bool
 	allowHostNetwork         *bool
 	allowRDMAIPCLock         *bool
-	spotPriorityClass        string
-	guaranteedPriorityClass  string
 	passthroughLabelPrefixes []string
 	unhealthyNodeConditions  []string
 	unhealthyNodeTaints      []string
+	extraNodeFaultPatterns   []string
 	extraArgs                []string
 }
 
@@ -452,12 +451,11 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 		{"--config", opts.configFile},
 		{"--watch-namespaces", strings.Join(opts.watchNamespaces, ",")},
 		{"--default-queue-name", opts.defaultQueueName},
-		{"--allowed-model-namespaces", strings.Join(opts.allowedModelNamespaces, ",")},
-		{"--spot-priority-class", opts.spotPriorityClass},
-		{"--guaranteed-priority-class", opts.guaranteedPriorityClass},
+		{"--rdma-resource-name", opts.rdmaResourceName},
 		{"--passthrough-label-prefixes", strings.Join(opts.passthroughLabelPrefixes, ",")},
 		{"--unhealthy-node-conditions", strings.Join(opts.unhealthyNodeConditions, ",")},
 		{"--unhealthy-node-taints", strings.Join(opts.unhealthyNodeTaints, ",")},
+		{"--extra-node-fault-patterns", strings.Join(opts.extraNodeFaultPatterns, ",")},
 	} {
 		if pair.val != "" {
 			args = append(args, pair.flag+"="+pair.val)
@@ -468,8 +466,6 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 		on   bool
 	}{
 		{"--enforce-default-queue", opts.enforceDefaultQueue},
-		{"--enable-workspace-integration", opts.enableWorkspace},
-		{"--enable-modelhub-integration", opts.enableModelHub},
 		{"--enable-node-reporting", opts.enableNodeReporting},
 		{"--allow-custom-service-account", opts.allowCustomSA},
 	} {
@@ -487,6 +483,9 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 		if pair.val != nil {
 			args = append(args, fmt.Sprintf("%s=%t", pair.flag, *pair.val))
 		}
+	}
+	if opts.rdmaPerWorker != nil {
+		args = append(args, "--rdma-per-worker="+strconv.Itoa(*opts.rdmaPerWorker))
 	}
 	if opts.defaultTTLSeconds != nil {
 		args = append(args, "--default-ttl-seconds-after-finished="+strconv.Itoa(*opts.defaultTTLSeconds))
@@ -923,7 +922,7 @@ func upsertWorkerPod(t *testing.T, in podSpecInput) string {
 	t.Helper()
 	role := in.role
 	if role == "" {
-		role = render.DefaultRoleName
+		role = e2eRoleWorker
 	}
 	podName := fmt.Sprintf("%s-%s-0-%d", in.roundName, role, in.index)
 	anns := map[string]string{
@@ -1040,24 +1039,6 @@ func assertNoTaskJobSets(t *testing.T, ns, taskName string) {
 	t.Helper()
 	assertZeroTaskObjects(t, fmt.Sprintf("cleanup JobSets for %s/%s", ns, taskName),
 		ns, taskName, &jobsetv1alpha2.JobSetList{})
-}
-
-func makeInstanceType(name string, spec map[string]any) *unstructured.Unstructured {
-	u := &unstructured.Unstructured{Object: map[string]any{
-		"metadata": map[string]any{"name": name},
-		"spec":     spec,
-	}}
-	u.SetGroupVersionKind(workspace.InstanceTypeGVK)
-	return u
-}
-
-func makeModelCache(ns, name, pvcName string) *unstructured.Unstructured {
-	u := &unstructured.Unstructured{Object: map[string]any{
-		"metadata": map[string]any{"name": name, e2eKeyNamespace: ns},
-		"spec":     map[string]any{"sharedFilesystem": map[string]any{"pvcName": pvcName}},
-	}}
-	u.SetGroupVersionKind(modelhub.ModelCacheGVK)
-	return u
 }
 
 func extractMetricValue(metricsText, metricPrefix string) (float64, bool) {

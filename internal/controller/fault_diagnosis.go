@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
@@ -37,6 +38,7 @@ import (
 
 const (
 	maxFailureSummaryLen    = 1024
+	maxRoleStartupTimeout   = 7200 * time.Second
 	reasonJobCreationFailed = "JobCreationFailed"
 	reasonFailedCreate      = "FailedCreate"
 )
@@ -91,17 +93,290 @@ func laterStep(cur, next string) string {
 	return cur
 }
 
+func hasRoleDependencies(task *trainingv1alpha1.TrainTask) bool {
+	for i := range task.Spec.Roles {
+		if len(task.Spec.Roles[i].DependsOn) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func expectedStartupWorkers(task *trainingv1alpha1.TrainTask) int {
+	hasDeps := hasRoleDependencies(task)
+	var total int32
+	for i := range task.Spec.Roles {
+		if hasDeps && len(task.Spec.Roles[i].DependsOn) > 0 {
+			continue
+		}
+		total += max(task.Spec.Roles[i].Replicas, 1)
+	}
+	return int(total)
+}
+
+func podMatchesRole(task *trainingv1alpha1.TrainTask, p *corev1.Pod, roleName string) bool {
+	got := p.Labels[render.RoleLabel]
+	if got == roleName {
+		return true
+	}
+	return got == "" && len(task.Spec.Roles) == 1 && task.Spec.Roles[0].Name == roleName
+}
+
+func podRoleSpec(task *trainingv1alpha1.TrainTask, p *corev1.Pod) *trainingv1alpha1.RoleSpec {
+	roleName := p.Labels[render.RoleLabel]
+	for i := range task.Spec.Roles {
+		if task.Spec.Roles[i].Name == roleName {
+			return &task.Spec.Roles[i]
+		}
+	}
+	if roleName == "" && len(task.Spec.Roles) == 1 {
+		return &task.Spec.Roles[0]
+	}
+	return nil
+}
+
+func isPodRestartRole(task *trainingv1alpha1.TrainTask, p *corev1.Pod) bool {
+	role := podRoleSpec(task, p)
+	return role != nil && role.EffectiveRestartPolicy() == trainingv1alpha1.RoleRestartPolicyPod
+}
+
+func readyCheckWindow(rc *trainingv1alpha1.ReadyCheckSpec) time.Duration {
+	if rc == nil {
+		return 0
+	}
+	initial := int64(max(rc.InitialDelaySeconds, 0))
+	period := int64(rc.PeriodSeconds)
+	if period <= 0 {
+		period = 5
+	}
+	threshold := int64(rc.FailureThreshold)
+	if threshold <= 0 {
+		threshold = 30
+	}
+	return time.Duration(initial+period*threshold+60) * time.Second
+}
+
+func roleStartupTimeout(task *trainingv1alpha1.TrainTask, role *trainingv1alpha1.RoleSpec) time.Duration {
+	timeout := time.Duration(task.Spec.EffectiveStartupTimeoutSeconds()) * time.Second
+	if role != nil {
+		if w := readyCheckWindow(role.ReadyCheck); w > timeout {
+			timeout = w
+		}
+		leaderRole := render.EffectiveLeaderRole(task)
+		for i := range task.Spec.Sidecars {
+			sc := &task.Spec.Sidecars[i]
+			if sc.LeaderOnly && role.Name != leaderRole {
+				continue
+			}
+			if w := readyCheckWindow(sc.ReadyCheck); w > timeout {
+				timeout = w
+			}
+		}
+	}
+	if timeout > maxRoleStartupTimeout {
+		timeout = maxRoleStartupTimeout
+	}
+	return timeout
+}
+
+func minStartupTimeout(task *trainingv1alpha1.TrainTask) time.Duration {
+	var best time.Duration
+	for i := range task.Spec.Roles {
+		d := roleStartupTimeout(task, &task.Spec.Roles[i])
+		if best == 0 || d < best {
+			best = d
+		}
+	}
+	if best == 0 {
+		return time.Duration(task.Spec.EffectiveStartupTimeoutSeconds()) * time.Second
+	}
+	return best
+}
+
+func roleReadyOrSucceeded(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, role *trainingv1alpha1.RoleSpec) bool {
+	want := int(max(role.Replicas, 1))
+	var ready int
+	for i := range pods {
+		p := &pods[i]
+		if !podMatchesRole(task, p, role.Name) {
+			continue
+		}
+		if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) ||
+			(p.Status.Phase == corev1.PodRunning && podReady(p)) {
+			ready++
+		}
+	}
+	return ready >= want
+}
+
+func roleSucceeded(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, roleName string) bool {
+	var want int
+	for i := range task.Spec.Roles {
+		if task.Spec.Roles[i].Name == roleName {
+			want = int(max(task.Spec.Roles[i].Replicas, 1))
+			break
+		}
+	}
+	if want == 0 {
+		return false
+	}
+	var succeeded int
+	for i := range pods {
+		p := &pods[i]
+		if !podMatchesRole(task, p, roleName) {
+			continue
+		}
+		if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) {
+			succeeded++
+		}
+	}
+	return succeeded >= want
+}
+
+func rootRolesReadyOrSucceeded(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) bool {
+	var foundRoot bool
+	for i := range task.Spec.Roles {
+		role := &task.Spec.Roles[i]
+		if len(role.DependsOn) > 0 {
+			continue
+		}
+		foundRoot = true
+		if !roleReadyOrSucceeded(task, pods, role) {
+			return false
+		}
+	}
+	return foundRoot
+}
+
+func replicatedJobStatus(js *jobsetv1alpha2.JobSet, roleName string) *jobsetv1alpha2.ReplicatedJobStatus {
+	if js == nil {
+		return nil
+	}
+	for i := range js.Status.ReplicatedJobsStatus {
+		if js.Status.ReplicatedJobsStatus[i].Name == roleName {
+			return &js.Status.ReplicatedJobsStatus[i]
+		}
+	}
+	return nil
+}
+
+func dependenciesSatisfied(
+	task *trainingv1alpha1.TrainTask,
+	role *trainingv1alpha1.RoleSpec,
+	h roundJobSet,
+	pods []corev1.Pod,
+) bool {
+	for _, dep := range role.DependsOn {
+		rjs := replicatedJobStatus(h.obj, dep.Role)
+		if dep.Status == trainingv1alpha1.RoleDependencyComplete {
+			if rjs != nil && rjs.Succeeded >= 1 {
+				continue
+			}
+			if roleSucceeded(task, pods, dep.Role) {
+				continue
+			}
+			return false
+		}
+		if rjs != nil && (rjs.Ready >= 1 || rjs.Succeeded >= 1) {
+			continue
+		}
+		var depRole *trainingv1alpha1.RoleSpec
+		for i := range task.Spec.Roles {
+			if task.Spec.Roles[i].Name == dep.Role {
+				depRole = &task.Spec.Roles[i]
+				break
+			}
+		}
+		if depRole != nil && roleReadyOrSucceeded(task, pods, depRole) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func expectedReadyJobs(task *trainingv1alpha1.TrainTask, h roundJobSet, pods []corev1.Pod) int {
+	count := 0
+	for i := range task.Spec.Roles {
+		role := &task.Spec.Roles[i]
+		if len(role.DependsOn) == 0 || dependenciesSatisfied(task, role, h, pods) {
+			count++
+		}
+	}
+	return max(count, 1)
+}
+
+func podStartupContainerFailure(task *trainingv1alpha1.TrainTask, p *corev1.Pod, podRestart bool) string {
+	for _, ics := range p.Status.InitContainerStatuses {
+		if msg := waitingStartupError(ics); msg != "" {
+			return msg
+		}
+		if !podRestart && !isNativeSidecar(task, ics.Name) {
+			if term := ics.State.Terminated; term != nil && term.ExitCode != 0 {
+				if msg := strings.TrimSpace(term.Message); msg != "" {
+					return msg
+				}
+				return fmt.Sprintf("init container %s exited with code %d on pod %s", ics.Name, term.ExitCode, p.Name)
+			}
+		}
+	}
+	for _, cs := range p.Status.ContainerStatuses {
+		if msg := waitingStartupError(cs); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
+func recordStartupFailure(task *trainingv1alpha1.TrainTask, msg string) string {
+	task.Status.LastFailureSummary = redactAndTruncate(msg)
+	task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
+	return trainingv1alpha1.ReasonStartupCheckFailed
+}
+
+func anyInitialRoleTimedOut(task *trainingv1alpha1.TrainTask, pods []corev1.Pod, now time.Time) bool {
+	hasDeps := hasRoleDependencies(task)
+	for i := range task.Spec.Roles {
+		role := &task.Spec.Roles[i]
+		if hasDeps && len(role.DependsOn) > 0 {
+			continue
+		}
+		timeout := roleStartupTimeout(task, role)
+		rolePodCount := 0
+		for j := range pods {
+			p := &pods[j]
+			if !podMatchesRole(task, p, role.Name) {
+				continue
+			}
+			rolePodCount++
+			if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) ||
+				(p.Status.Phase == corev1.PodRunning && podReady(p)) {
+				continue
+			}
+			if st := p.Status.StartTime; st != nil && now.Sub(st.Time) > timeout {
+				return true
+			}
+			if task.Status.StartingSince != nil && now.Sub(task.Status.StartingSince.Time) > timeout {
+				return true
+			}
+		}
+		if rolePodCount < int(max(role.Replicas, 1)) &&
+			task.Status.StartingSince != nil && now.Sub(task.Status.StartingSince.Time) > timeout {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *TrainTaskReconciler) detectStartupFailure(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	h roundJobSet,
 	round render.Round,
 	pods []corev1.Pod,
-	wantWorkers int,
 	now time.Time,
 	delta *roundMetricDelta,
 ) string {
-	// Inspect main containers, initContainers, native sidecars, and pod-level evictions/shutdowns.
 	for i := range pods {
 		p := &pods[i]
 		if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) {
@@ -110,58 +385,24 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 		if reason := classifyPodFailureReason(p, task, r, delta); reason != "" {
 			return reason
 		}
-		for _, ics := range p.Status.InitContainerStatuses {
-			if msg := waitingStartupError(ics); msg != "" {
-				task.Status.LastFailureSummary = redactAndTruncate(msg)
-				task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
-				return trainingv1alpha1.ReasonStartupCheckFailed
-			}
-			if !isNativeSidecar(task, ics.Name) {
-				if term := ics.State.Terminated; term != nil && term.ExitCode != 0 {
-					msg := strings.TrimSpace(term.Message)
-					if msg == "" {
-						msg = fmt.Sprintf("init container %s exited with code %d on pod %s", ics.Name, term.ExitCode, p.Name)
-					}
-					task.Status.LastFailureSummary = redactAndTruncate(msg)
-					task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
-					return trainingv1alpha1.ReasonStartupCheckFailed
-				}
-			}
-		}
-		for _, cs := range p.Status.ContainerStatuses {
-			if msg := waitingStartupError(cs); msg != "" {
-				task.Status.LastFailureSummary = redactAndTruncate(msg)
-				task.Status.Message = "Startup failed: " + task.Status.LastFailureSummary
-				return trainingv1alpha1.ReasonStartupCheckFailed
-			}
+		if msg := podStartupContainerFailure(task, p, isPodRestartRole(task, p)); msg != "" {
+			return recordStartupFailure(task, msg)
 		}
 	}
 
-	// When fewer than wantWorkers Pods exist after admission (including single-role 0 Pods
-	// or partial multi-role creation), inspect downstream JobSet/Job warning events lazily
-	// via APIReader (zero Event informer cache) so policy/PSA/quota rejections surface
-	// within seconds instead of waiting for the 15m startup timeout.
-	if len(pods) < wantWorkers {
-		if reason := r.detectJobCreationFailure(ctx, task, h, delta); reason != "" {
+	if len(pods) < expectedStartupWorkers(task) {
+		if reason := r.detectJobCreationFailure(ctx, task, h, expectedReadyJobs(task, h, pods), delta); reason != "" {
 			return reason
 		}
 	}
 
-	timedOut := task.Status.StartingSince != nil && now.Sub(task.Status.StartingSince.Time) > startupTimeout
-	if !timedOut {
+	if anyInitialRoleTimedOut(task, pods, now) {
 		for i := range pods {
-			if started := pods[i].Status.StartTime; started != nil && now.Sub(started.Time) > startupTimeout {
-				timedOut = true
-				break
-			}
-		}
-	}
-	if timedOut {
-		for i := range pods {
-			if pods[i].Spec.NodeName != "" && !podReady(&pods[i]) {
+			if pods[i].Spec.NodeName != "" && !podReady(&pods[i]) &&
+				pods[i].Status.Phase != corev1.PodSucceeded && !mainContainerSucceeded(&pods[i]) {
 				r.excludeNode(task, pods[i].Spec.NodeName, delta)
-				r.reportSuspectedNode(ctx, task, round, pods[i].Spec.NodeName,
-					"training", "StartupTimeout", "worker pod failed to become Ready within startup timeout")
+				r.reportSuspectedNode(task, round, pods[i].Spec.NodeName,
+					"training", "StartupTimeout", "worker pod failed to become Ready within startup timeout", delta)
 			}
 		}
 		return trainingv1alpha1.ReasonStartupCheckFailed
@@ -169,10 +410,166 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 	return ""
 }
 
+func (r *TrainTaskReconciler) detectDownstreamJobTimeout(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	h roundJobSet,
+	pods []corev1.Pod,
+	now time.Time,
+) string {
+	jobs, err := r.listJobSetJobs(ctx, task.Namespace, h.name)
+	if err != nil {
+		return ""
+	}
+	for i := range task.Spec.Roles {
+		role := &task.Spec.Roles[i]
+		if len(role.DependsOn) == 0 || roleReadyOrSucceeded(task, pods, role) || !dependenciesSatisfied(task, role, h, pods) {
+			continue
+		}
+		timeout := roleStartupTimeout(task, role)
+		for j := range jobs {
+			if jobs[j].Labels[jobsetv1alpha2.ReplicatedJobNameKey] != role.Name {
+				continue
+			}
+			if !jobs[j].CreationTimestamp.IsZero() && now.Sub(jobs[j].CreationTimestamp.Time) > timeout {
+				msg := fmt.Sprintf("downstream role %s job %s exceeded startup timeout (%s)", role.Name, jobs[j].Name, timeout)
+				return recordStartupFailure(task, msg)
+			}
+		}
+	}
+	return ""
+}
+
+// detectDownstreamStartupFailure guards dependent roles (len(dependsOn) > 0) while
+// the TrainTask is already in PhaseRunning, anchoring timeouts on Pod.CreationTimestamp
+// (or child Job.CreationTimestamp before pods exist) because status.startingSince is cleared.
+func (r *TrainTaskReconciler) detectDownstreamStartupFailure(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	h roundJobSet,
+	round render.Round,
+	pods []corev1.Pod,
+	now time.Time,
+	delta *roundMetricDelta,
+) string {
+	var missingReadyRole bool
+	for i := range task.Spec.Roles {
+		role := &task.Spec.Roles[i]
+		if len(role.DependsOn) == 0 || roleReadyOrSucceeded(task, pods, role) {
+			continue
+		}
+		timeout := roleStartupTimeout(task, role)
+		podRestart := role.EffectiveRestartPolicy() == trainingv1alpha1.RoleRestartPolicyPod
+		var rolePods int
+		for j := range pods {
+			p := &pods[j]
+			if !podMatchesRole(task, p, role.Name) {
+				continue
+			}
+			rolePods++
+			if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) ||
+				(p.Status.Phase == corev1.PodRunning && podReady(p)) {
+				continue
+			}
+			if msg := podStartupContainerFailure(task, p, podRestart); msg != "" {
+				return recordStartupFailure(task, msg)
+			}
+			if !p.CreationTimestamp.IsZero() && now.Sub(p.CreationTimestamp.Time) > timeout {
+				if p.Spec.NodeName != "" {
+					r.excludeNode(task, p.Spec.NodeName, delta)
+					r.reportSuspectedNode(task, round, p.Spec.NodeName,
+						"training", "StartupTimeout",
+						fmt.Sprintf("downstream role %s pod %s failed to become Ready within startup timeout", role.Name, p.Name),
+						delta)
+				}
+				msg := fmt.Sprintf("downstream role %s pod %s exceeded startup timeout (%s)", role.Name, p.Name, timeout)
+				return recordStartupFailure(task, msg)
+			}
+		}
+		if rolePods < int(max(role.Replicas, 1)) && dependenciesSatisfied(task, role, h, pods) {
+			missingReadyRole = true
+		}
+	}
+
+	if missingReadyRole {
+		if reason := r.detectJobCreationFailure(ctx, task, h, expectedReadyJobs(task, h, pods), delta); reason != "" {
+			return reason
+		}
+		if reason := r.detectDownstreamJobTimeout(ctx, task, h, pods, now); reason != "" {
+			return reason
+		}
+	}
+	return ""
+}
+
+func (r *TrainTaskReconciler) downstreamRequeueDuration(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	h roundJobSet,
+	pods []corev1.Pod,
+	now time.Time,
+) time.Duration {
+	var best time.Duration
+	var missingReadyRole bool
+	for i := range task.Spec.Roles {
+		role := &task.Spec.Roles[i]
+		if len(role.DependsOn) == 0 || roleReadyOrSucceeded(task, pods, role) {
+			continue
+		}
+		timeout := roleStartupTimeout(task, role)
+		var rolePods int
+		for j := range pods {
+			p := &pods[j]
+			if !podMatchesRole(task, p, role.Name) {
+				continue
+			}
+			rolePods++
+			if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) ||
+				(p.Status.Phase == corev1.PodRunning && podReady(p)) {
+				continue
+			}
+			if !p.CreationTimestamp.IsZero() {
+				rem := max(p.CreationTimestamp.Add(timeout).Sub(now), time.Second)
+				if best == 0 || rem < best {
+					best = rem
+				}
+			}
+		}
+		if rolePods < int(max(role.Replicas, 1)) && dependenciesSatisfied(task, role, h, pods) {
+			missingReadyRole = true
+		}
+	}
+	if missingReadyRole {
+		if r.APIReader != nil && (best == 0 || jobCreationCheckInterval < best) {
+			best = jobCreationCheckInterval
+		}
+		if jobs, err := r.listJobSetJobs(ctx, task.Namespace, h.name); err == nil {
+			for i := range task.Spec.Roles {
+				role := &task.Spec.Roles[i]
+				if len(role.DependsOn) == 0 || roleReadyOrSucceeded(task, pods, role) || !dependenciesSatisfied(task, role, h, pods) {
+					continue
+				}
+				timeout := roleStartupTimeout(task, role)
+				for j := range jobs {
+					if jobs[j].Labels[jobsetv1alpha2.ReplicatedJobNameKey] != role.Name || jobs[j].CreationTimestamp.IsZero() {
+						continue
+					}
+					rem := max(jobs[j].CreationTimestamp.Add(timeout).Sub(now), time.Second)
+					if best == 0 || rem < best {
+						best = rem
+					}
+				}
+			}
+		}
+	}
+	return best
+}
+
 func (r *TrainTaskReconciler) detectJobCreationFailure(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	h roundJobSet,
+	expectedJobs int,
 	delta *roundMetricDelta,
 ) string {
 	if r.APIReader == nil || h.name == "" {
@@ -185,7 +582,6 @@ func (r *TrainTaskReconciler) detectJobCreationFailure(
 		return ""
 	}
 
-	expectedJobs := max(len(task.Spec.Roles), 1)
 	var bestMsg string
 	var bestTime time.Time
 	if len(jobs) < expectedJobs {
@@ -341,6 +737,9 @@ func waitingStartupError(cs corev1.ContainerStatus) string {
 }
 
 func isNativeSidecar(task *trainingv1alpha1.TrainTask, containerName string) bool {
+	if containerName == naming.ReservedContainerSSHD {
+		return true
+	}
 	for i := range task.Spec.Sidecars {
 		if task.Spec.Sidecars[i].Name == containerName {
 			return true
@@ -383,6 +782,13 @@ func redactAndTruncate(msg string) string {
 	return truncateSummary(naming.RedactSecrets(msg))
 }
 
+func isFastFailExitCode(task *trainingv1alpha1.TrainTask, exitCode int32, hasExitCode bool) bool {
+	if !hasExitCode || len(task.Spec.FaultTolerance.FastFailExitCodes) == 0 {
+		return false
+	}
+	return slices.Contains(task.Spec.FaultTolerance.FastFailExitCodes, exitCode)
+}
+
 func (r *TrainTaskReconciler) enrichTerminalFailure(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
@@ -402,16 +808,19 @@ func (r *TrainTaskReconciler) enrichTerminalFailure(
 			return classified
 		}
 	}
-	summary, firstNode := extractFirstFailure(pods)
+	summary, firstNode, exitCode, hasExitCode := extractFirstFailure(pods, nil)
 	if summary != "" {
 		task.Status.LastFailureSummary = summary
 	}
 	if r.excludeUnhealthyPodNodes(ctx, task, pods, now, delta) {
 		return trainingv1alpha1.ReasonNodeFailure
 	}
-	if firstNode != "" && isSuspectedHardwareOrCommFault(summary) {
+	if firstNode != "" && r.isSuspectedHardwareOrCommFault(summary) {
 		r.excludeNode(task, firstNode, delta)
-		r.reportSuspectedNode(ctx, task, round, firstNode, "training", "SuspectedHardwareOrCommFault", summary)
+		r.reportSuspectedNode(task, round, firstNode, "training", "SuspectedHardwareOrCommFault", summary, delta)
+	}
+	if isFastFailExitCode(task, exitCode, hasExitCode) {
+		return trainingv1alpha1.ReasonFastFailExitCode
 	}
 	return reason
 }
@@ -430,6 +839,11 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 		if classified := classifyPodFailureReason(p, task, r, delta); classified != "" {
 			return classified
 		}
+		// Roles with restartPolicy: Pod self-heal via child Job backoffLimit; never abort the
+		// round on a transient PodFailed before Job controller creates the replacement pod.
+		if isPodRestartRole(task, p) {
+			continue
+		}
 		if p.Status.Phase == corev1.PodFailed {
 			hasExitFailure = true
 		}
@@ -441,8 +855,12 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 	}
 
 	var redacted, firstNode string
+	var exitCode int32
+	var hasExitCode bool
 	if hasExitFailure {
-		redacted, firstNode = extractFirstFailure(pods)
+		redacted, firstNode, exitCode, hasExitCode = extractFirstFailure(pods, func(p *corev1.Pod) bool {
+			return !isPodRestartRole(task, p)
+		})
 		if redacted != "" {
 			task.Status.LastFailureSummary = redacted
 		}
@@ -452,73 +870,91 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 		return trainingv1alpha1.ReasonNodeFailure
 	}
 	if hasExitFailure {
-		if firstNode != "" && isSuspectedHardwareOrCommFault(redacted) {
+		if firstNode != "" && r.isSuspectedHardwareOrCommFault(redacted) {
 			r.excludeNode(task, firstNode, delta)
-			r.reportSuspectedNode(ctx, task, round, firstNode, "training", "SuspectedHardwareOrCommFault", redacted)
+			r.reportSuspectedNode(task, round, firstNode, "training", "SuspectedHardwareOrCommFault", redacted, delta)
+		}
+		if isFastFailExitCode(task, exitCode, hasExitCode) {
+			return trainingv1alpha1.ReasonFastFailExitCode
 		}
 		return trainingv1alpha1.ReasonExitCode
 	}
 
-	// Under CompletionPolicy: Leader, JobSet terminates follower pods immediately after the
-	// leader role exits 0. Never misclassify that normal shutdown as a Preemption.
-	if task.Spec.CompletionPolicy == trainingv1alpha1.CompletionPolicyLeader && leaderRoleSucceeded(task, pods) {
+	// Once SuccessPolicy is satisfied, JobSet terminates remaining/non-target pods immediately.
+	// Never misclassify that normal cleanup as a Preemption.
+	if successPolicySatisfied(task, pods) {
 		return ""
 	}
 
 	for i := range pods {
-		if pods[i].DeletionTimestamp != nil {
+		if pods[i].DeletionTimestamp != nil && !isPodRestartRole(task, &pods[i]) {
 			return trainingv1alpha1.ReasonPreempted
 		}
 	}
 	return ""
 }
 
-func leaderRoleSucceeded(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) bool {
-	leaderRole := render.DefaultRoleName
-	if len(task.Spec.Roles) > 0 {
-		leaderRole = task.Spec.Roles[0].Name
+func successPolicySatisfied(task *trainingv1alpha1.TrainTask, pods []corev1.Pod) bool {
+	if len(task.Spec.Roles) == 0 {
+		return false
 	}
-	var leaderCount, succeeded int
-	for i := range pods {
-		p := &pods[i]
-		role := p.Labels[render.RoleLabel]
-		if role == "" {
-			role = render.DefaultRoleName
+	op := trainingv1alpha1.SuccessPolicyOperatorAll
+	var targets []string
+	if sp := task.Spec.SuccessPolicy; sp != nil {
+		if sp.Operator == trainingv1alpha1.SuccessPolicyOperatorAny {
+			op = trainingv1alpha1.SuccessPolicyOperatorAny
 		}
-		if role != leaderRole {
-			continue
+		if len(sp.TargetRoles) > 0 {
+			targets = sp.TargetRoles
 		}
-		leaderCount++
-		if p.Status.Phase == corev1.PodSucceeded {
-			succeeded++
-			continue
+	}
+	if len(targets) == 0 {
+		targets = make([]string, 0, len(task.Spec.Roles))
+		for i := range task.Spec.Roles {
+			targets = append(targets, task.Spec.Roles[i].Name)
 		}
-		for _, cs := range p.Status.ContainerStatuses {
-			if cs.Name == render.NodeContainerName && cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0 {
-				succeeded++
-				break
+	}
+	if op == trainingv1alpha1.SuccessPolicyOperatorAny {
+		for _, name := range targets {
+			if roleSucceeded(task, pods, name) {
+				return true
 			}
 		}
+		return false
 	}
-	return leaderCount > 0 && succeeded == leaderCount
+	for _, name := range targets {
+		if !roleSucceeded(task, pods, name) {
+			return false
+		}
+	}
+	return len(targets) > 0
 }
 
 // extractFirstFailure locks onto the container that failed earliest in the round,
-// preserving its hosting node even when termination-log is empty.
-func extractFirstFailure(pods []corev1.Pod) (string, string) {
+// preserving its hosting node and exit code even when termination-log is empty.
+func extractFirstFailure(
+	pods []corev1.Pod,
+	include func(*corev1.Pod) bool,
+) (string, string, int32, bool) {
 	var (
 		best     string
 		bestNode string
+		bestCode int32
 		bestTime time.Time
 		found    bool
+		hasCode  bool
 	)
 	for i := range pods {
-		for _, cs := range pods[i].Status.ContainerStatuses {
+		p := &pods[i]
+		if include != nil && !include(p) {
+			continue
+		}
+		for _, cs := range p.Status.ContainerStatuses {
 			term := cs.State.Terminated
 			if term == nil {
 				continue
 			}
-			if term.ExitCode == 0 && pods[i].Status.Phase != corev1.PodFailed {
+			if term.ExitCode == 0 && p.Status.Phase != corev1.PodFailed {
 				continue
 			}
 			msg := strings.TrimSpace(term.Message)
@@ -533,10 +969,11 @@ func extractFirstFailure(pods []corev1.Pod) (string, string) {
 			if found && (finished.IsZero() || (!bestTime.IsZero() && !finished.Before(bestTime))) {
 				continue
 			}
-			best, bestNode, bestTime, found = msg, pods[i].Spec.NodeName, finished, true
+			best, bestNode, bestCode, bestTime, found = msg, p.Spec.NodeName, term.ExitCode, finished, true
+			hasCode = term.ExitCode != 0
 		}
 	}
-	return redactAndTruncate(best), bestNode
+	return redactAndTruncate(best), bestNode, bestCode, hasCode
 }
 
 // greyFaultPatterns require hardware/collective error context to avoid false
@@ -556,12 +993,17 @@ var greyFaultPatterns = []*regexp.Regexp{
 
 // isSuspectedHardwareOrCommFault reports whether summary contains contextual
 // hardware or collective transport failure evidence warranting node isolation.
-func isSuspectedHardwareOrCommFault(summary string) bool {
+func (r *TrainTaskReconciler) isSuspectedHardwareOrCommFault(summary string) bool {
 	if summary == "" {
 		return false
 	}
 	for _, re := range greyFaultPatterns {
 		if re.MatchString(summary) {
+			return true
+		}
+	}
+	for _, re := range r.ExtraNodeFaultPatterns {
+		if re != nil && re.MatchString(summary) {
 			return true
 		}
 	}

@@ -28,17 +28,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
-	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/render"
 )
 
 const (
-	// ModelCacheIndexField indexes non-terminal TrainTask objects by "<namespace>/<modelCache>".
-	ModelCacheIndexField = "spec.modelMounts.key"
-
-	// ActiveNamespaceIndexField indexes non-terminal TrainTask objects by namespace for O(active) Workspace fan-out.
-	ActiveNamespaceIndexField = "status.activeNamespace"
-
 	// PodNodeNameIndexField indexes managed Pods by spec.nodeName for O(1) node-failure fan-out.
 	PodNodeNameIndexField = "spec.nodeName"
 
@@ -51,36 +44,6 @@ const (
 	// JobSetNameIndexField indexes batch Jobs by jobset-name label.
 	JobSetNameIndexField = "metadata.labels.jobset-name"
 )
-
-// ExtractActiveNamespace returns the namespace of non-terminal TrainTasks for O(active) watch fan-out.
-func ExtractActiveNamespace(rawObj client.Object) []string {
-	task, ok := rawObj.(*trainingv1alpha1.TrainTask)
-	if !ok || task.Status.Phase.IsTerminal() || task.Namespace == "" {
-		return nil
-	}
-	return []string{task.Namespace}
-}
-
-// ExtractModelCacheRefs returns "<namespace>/<modelCache>" keys for every modelMount
-// on non-terminal TrainTasks, keeping index lookups O(active) instead of O(total).
-func ExtractModelCacheRefs(rawObj client.Object) []string {
-	task, ok := rawObj.(*trainingv1alpha1.TrainTask)
-	if !ok || task.Status.Phase.IsTerminal() || len(task.Spec.ModelMounts) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(task.Spec.ModelMounts))
-	for _, m := range task.Spec.ModelMounts {
-		if m.ModelCache == "" {
-			continue
-		}
-		ns := m.Namespace
-		if ns == "" {
-			ns = task.Namespace
-		}
-		keys = append(keys, ns+"/"+m.ModelCache)
-	}
-	return keys
-}
 
 // ExtractPodNodeName returns the scheduled node name of a managed Pod.
 func ExtractPodNodeName(rawObj client.Object) []string {
@@ -118,13 +81,8 @@ func ExtractJobSetName(rawObj client.Object) []string {
 	return nil
 }
 
-// RegisterTrainTaskFieldIndexes registers O(1) field indexes used by TrainTaskReconciler,
-// skipping optional adapter indexes when those integrations are disabled.
-func RegisterTrainTaskFieldIndexes(
-	ctx context.Context,
-	indexer client.FieldIndexer,
-	enableFlavorIndex, enableModelIndex bool,
-) error {
+// RegisterTrainTaskFieldIndexes registers O(1) field indexes used by TrainTaskReconciler.
+func RegisterTrainTaskFieldIndexes(ctx context.Context, indexer client.FieldIndexer) error {
 	entries := []struct {
 		obj   client.Object
 		field string
@@ -135,27 +93,6 @@ func RegisterTrainTaskFieldIndexes(
 		{&corev1.Service{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&jobsetv1alpha2.JobSet{}, TaskLabelIndexField, ExtractTaskLabel},
 		{&batchv1.Job{}, JobSetNameIndexField, ExtractJobSetName},
-	}
-	if enableFlavorIndex {
-		entries = append(entries,
-			struct {
-				obj   client.Object
-				field string
-				fn    client.IndexerFunc
-			}{&trainingv1alpha1.TrainTask{}, InstanceTypeIndexField, ExtractInstanceTypeRef},
-			struct {
-				obj   client.Object
-				field string
-				fn    client.IndexerFunc
-			}{&trainingv1alpha1.TrainTask{}, ActiveNamespaceIndexField, ExtractActiveNamespace},
-		)
-	}
-	if enableModelIndex {
-		entries = append(entries, struct {
-			obj   client.Object
-			field string
-			fn    client.IndexerFunc
-		}{&trainingv1alpha1.TrainTask{}, ModelCacheIndexField, ExtractModelCacheRefs})
 	}
 	for _, e := range entries {
 		if err := indexer.IndexField(ctx, e.obj, e.field, e.fn); err != nil {
@@ -204,7 +141,7 @@ func kueueAnnotationsChanged(oldAnn, newAnn map[string]string) bool {
 	return false
 }
 
-// jobSetEventPredicate triggers when Suspend, Conditions, or DeletionTimestamp change.
+// jobSetEventPredicate triggers when Suspend, Conditions, ReplicatedJobsStatus, or DeletionTimestamp change.
 func jobSetEventPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return true },
@@ -221,7 +158,10 @@ func jobSetEventPredicate() predicate.Predicate {
 			if jobSetSuspended(oldJS) != jobSetSuspended(newJS) {
 				return true
 			}
-			return !equalConditions(oldJS.Status.Conditions, newJS.Status.Conditions)
+			if !equalConditions(oldJS.Status.Conditions, newJS.Status.Conditions) {
+				return true
+			}
+			return len(oldJS.Status.ReplicatedJobsStatus) != len(newJS.Status.ReplicatedJobsStatus)
 		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}
@@ -244,7 +184,7 @@ func equalConditions(a, b []metav1.Condition) bool {
 	return true
 }
 
-// podEventPredicate filters Pod updates down to lifecycle/readiness/node-placement changes.
+// podEventPredicate filters Pod updates down to lifecycle/readiness/started/node-placement changes.
 func podEventPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool { return true },
@@ -276,6 +216,9 @@ func containerWaitOrTermChanged(a, b []corev1.ContainerStatus) bool {
 		return true
 	}
 	for i := range a {
+		if !boolPtrEqual(a[i].Started, b[i].Started) || a[i].Ready != b[i].Ready {
+			return true
+		}
 		aw, bw := a[i].State.Waiting, b[i].State.Waiting
 		if (aw == nil) != (bw == nil) {
 			return true
@@ -292,4 +235,11 @@ func containerWaitOrTermChanged(a, b []corev1.ContainerStatus) bool {
 		}
 	}
 	return false
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }

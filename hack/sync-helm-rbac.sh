@@ -28,8 +28,6 @@ if cur:
     blocks.append("".join(cur))
 
 CONDITIONS = {
-    "workspace.scclabs.dev": ".Values.controller.enableWorkspaceIntegration",
-    "modelhub.scclabs.dev": ".Values.controller.enableModelHubIntegration",
     "nodehealth.scclabs.dev": ".Values.controller.enableNodeReporting",
 }
 
@@ -112,14 +110,15 @@ with open(dst_path, "w", encoding="utf-8") as f:
     f.write(header + "".join(rendered) + footer)
 PYEOF
 
-# Mirror metrics-auth TokenReview/SubjectAccessReview RBAC into Helm chart.
+# Mirror metrics-auth TokenReview/SubjectAccessReview RBAC into Helm chart,
+# enabled only when secure metrics serving is turned on.
 metrics_src="config/rbac/metrics_auth_role.yaml"
 metrics_dst="charts/training/templates/metrics-auth-rbac.yaml"
 metrics_rules="$(sed -n '/^rules:/,$p' "$metrics_src" | tail -n +2 | sed 's/^/  /')"
 
 {
   cat <<'EOF'
-{{- if .Values.rbac.create }}
+{{- if and .Values.rbac.create .Values.metrics.enabled .Values.metrics.secure }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

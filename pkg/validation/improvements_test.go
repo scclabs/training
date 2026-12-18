@@ -26,9 +26,12 @@ import (
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
-func qty(s string) *resource.Quantity {
-	q := resource.MustParse(s)
-	return &q
+func resList(pairs ...string) corev1.ResourceList {
+	out := make(corev1.ResourceList, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		out[corev1.ResourceName(pairs[i])] = resource.MustParse(pairs[i+1])
+	}
+	return out
 }
 
 func TestValidateNewFieldsAndImmutability(t *testing.T) {
@@ -38,17 +41,15 @@ func TestValidateNewFieldsAndImmutability(t *testing.T) {
 		Spec: trainingv1alpha1.TrainTaskSpec{
 			Image:           "pytorch/pytorch:2.4.0",
 			ImagePullPolicy: corev1.PullIfNotPresent,
-			Command:         []string{"python train.py"},
-			Workers:         new(int32(1)),
+			Command:         []string{"python", "train.py"},
 			RunID:           1,
-			Resources: trainingv1alpha1.WorkerResources{
-				CPU:              qty("4"),
-				Memory:           qty("16Gi"),
-				EphemeralStorage: qty("100Gi"),
-			},
-			PodAnnotations: map[string]string{
-				"prometheus.io/scrape": "true",
-			},
+			Resources:       resList("cpu", "4", "memory", "16Gi", "ephemeral-storage", "100Gi"),
+			PodLabels:       map[string]string{testInstTypeLbl: "gpu-h800-8x"},
+			PodAnnotations:  map[string]string{"prometheus.io/scrape": testValTrue},
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:     testRoleWorker,
+				Replicas: 1,
+			}},
 			Volumes: []trainingv1alpha1.TrainTaskVolume{{
 				Name:                  "data",
 				MountPath:             testDataMount,
@@ -63,10 +64,17 @@ func TestValidateNewFieldsAndImmutability(t *testing.T) {
 		t.Fatalf("expected valid spec, got %v", errs)
 	}
 
+	// Semantic quantity equality allowed within same runID ("4000m" == "4", "16384Mi" == "16Gi").
+	semSame := base.DeepCopy()
+	semSame.Spec.Resources = resList("cpu", "4000m", "memory", "16384Mi", "ephemeral-storage", "100Gi")
+	if errs := ValidateTrainTaskUpdate(base, semSame, opts); len(errs) != 0 {
+		t.Fatalf("expected semantically equal resources update allowed, got %v", errs)
+	}
+
 	badEph := base.DeepCopy()
-	badEph.Spec.Resources.EphemeralStorage = qty("-5Gi")
+	badEph.Spec.Resources = resList("ephemeral-storage", "-5Gi")
 	if errs := ValidateTrainTaskSpec(&badEph.Spec, field.NewPath("spec"), opts); len(errs) == 0 {
-		t.Fatal("expected error for negative ephemeralStorage")
+		t.Fatal("expected error for negative ephemeral-storage")
 	}
 
 	badPull := base.DeepCopy()
@@ -91,6 +99,11 @@ func TestValidateNewFieldsAndImmutability(t *testing.T) {
 	mutAnn.Spec.PodAnnotations = map[string]string{"prometheus.io/scrape": "false"}
 	if errs := ValidateTrainTaskUpdate(base, mutAnn, opts); len(errs) == 0 {
 		t.Fatal("expected immutability error changing podAnnotations in same runID")
+	}
+	mutLbl := base.DeepCopy()
+	mutLbl.Spec.PodLabels = map[string]string{testInstTypeLbl: "cpu-4c8g"}
+	if errs := ValidateTrainTaskUpdate(base, mutLbl, opts); len(errs) == 0 {
+		t.Fatal("expected immutability error changing podLabels in same runID")
 	}
 	mutVol := base.DeepCopy()
 	mutVol.Spec.Volumes[0].MountPath = "/data2"

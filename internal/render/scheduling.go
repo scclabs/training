@@ -27,85 +27,85 @@ import (
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
-func effectiveGPUResourceName(flavor *FlavorShape, opts Options) corev1.ResourceName {
-	if flavor != nil && flavor.GPUResourceName != "" {
-		return corev1.ResourceName(flavor.GPUResourceName)
+func effectiveTopology(
+	task *trainingv1alpha1.TrainTask,
+	rr resolvedRole,
+) (topoKey string, required, unconstrained bool) {
+	topo := rr.topology
+	if topo == nil && task != nil {
+		topo = task.Spec.Topology
 	}
-	if opts.GPUResourceName != "" {
-		return corev1.ResourceName(opts.GPUResourceName)
+	if topo == nil {
+		return "", false, false
 	}
-	return GPUKey
+	if topo.Unconstrained {
+		return "", false, true
+	}
+	if topo.Required != "" {
+		return topo.Required, true, false
+	}
+	if topo.Preferred != "" {
+		return topo.Preferred, false, false
+	}
+	return "", false, false
 }
 
-func effectiveTopology(task *trainingv1alpha1.TrainTask, flavor *FlavorShape) (string, bool) {
-	if task != nil && task.Spec.Topology != nil {
-		if task.Spec.Topology.Required != "" {
-			return task.Spec.Topology.Required, true
-		}
-		if task.Spec.Topology.Preferred != "" {
-			return task.Spec.Topology.Preferred, false
-		}
+func effectiveSpreadPolicy(
+	task *trainingv1alpha1.TrainTask,
+	rr resolvedRole,
+	useHostNetwork bool,
+) trainingv1alpha1.SpreadPolicy {
+	if useHostNetwork {
+		return trainingv1alpha1.SpreadPolicyRequired
 	}
-	if flavor != nil && flavor.TopologyDomain != "" {
-		return flavor.TopologyDomain, false
+	if rr.spreadPolicy != "" {
+		return rr.spreadPolicy
 	}
-	return "", false
+	if task != nil && task.Spec.SpreadPolicy != "" {
+		return task.Spec.SpreadPolicy
+	}
+	return trainingv1alpha1.SpreadPolicyPreferred
 }
 
 func rdmaResource(opts Options) (corev1.ResourceName, resource.Quantity) {
-	key := RDMAKey
-	if opts.RDMAResourceName != "" {
-		key = corev1.ResourceName(opts.RDMAResourceName)
-	}
 	count := int64(1)
 	if opts.RDMAPerWorker > 0 {
 		count = int64(opts.RDMAPerWorker)
 	}
-	return key, *resource.NewQuantity(count, resource.DecimalSI)
+	return corev1.ResourceName(opts.RDMAResourceName), *resource.NewQuantity(count, resource.DecimalSI)
 }
 
-func roleNodeSelector(gpuType string, selector map[string]string, opts Options) map[string]string {
-	out := map[string]string{}
-	if gpuType != "" {
-		out[gpuLabel(opts)] = gpuType
-	}
-	maps.Copy(out, selector)
-	if len(out) == 0 {
+func roleNodeSelector(selector map[string]string) map[string]string {
+	if len(selector) == 0 {
 		return nil
 	}
-	return out
+	return maps.Clone(selector)
 }
 
+// roleTolerations injects NoSchedule tolerations ONLY for resources actually requested by the role
+// (matched via opts.TolerationByResource), so pure-CPU roles never tolerate GPU node taints.
 func roleTolerations(
-	capType trainingv1alpha1.CapacityType,
+	res corev1.ResourceList,
 	userTols []corev1.Toleration,
 	opts Options,
 ) []corev1.Toleration {
-	keys := opts.GPUTolerationKeys
-	if len(keys) == 0 {
-		keys = []string{"nvidia.com/gpu"}
-	}
-	out := make([]corev1.Toleration, 0, len(keys)+len(opts.SpotTolerationKeys)+len(userTols))
-	for _, k := range keys {
-		out = append(out, corev1.Toleration{
-			Key:      k,
-			Operator: corev1.TolerationOpExists,
-			Effect:   corev1.TaintEffectNoSchedule,
-		})
-	}
-	if capType == trainingv1alpha1.CapacitySpot {
-		for _, k := range opts.SpotTolerationKeys {
-			if k == "" {
+	var auto []corev1.Toleration
+	if len(res) > 0 && len(opts.TolerationByResource) > 0 {
+		for _, resKey := range sortedKeys(opts.TolerationByResource) {
+			taintKey := opts.TolerationByResource[resKey]
+			if taintKey == "" {
 				continue
 			}
-			out = append(out, corev1.Toleration{
-				Key:      k,
-				Operator: corev1.TolerationOpExists,
-				Effect:   corev1.TaintEffectNoSchedule,
-			})
+			if qty, ok := res[corev1.ResourceName(resKey)]; ok && qty.Sign() > 0 {
+				auto = append(auto, corev1.Toleration{
+					Key:      taintKey,
+					Operator: corev1.TolerationOpExists,
+					Effect:   corev1.TaintEffectNoSchedule,
+				})
+			}
 		}
 	}
-	return append(out, userTols...)
+	return mergeTolerations(auto, userTols)
 }
 
 func affinity(
@@ -124,40 +124,36 @@ func affinity(
 		},
 	}
 
-	// Anti-affinity spreads pods of the same role across distinct hosts when replicas > 1.
-	// Standalone GPU workloads and hostNetwork RDMA pods enforce hard anti-affinity.
-	// Queued non-hostNetwork workloads and CPU-only multi-role workloads use soft
-	// anti-affinity (weight 100) so Kueue TAS hostname topology assignments (which pack
-	// sub-node GPU pods onto one host for locality) never deadlock against hard anti-affinity.
 	if rr.replicas > 1 {
-		antiSelector := roundSelector.DeepCopy()
-		if len(task.Spec.Roles) > 0 {
+		spread := effectiveSpreadPolicy(task, rr, useHostNetwork)
+		if spread != trainingv1alpha1.SpreadPolicyNone {
+			antiSelector := roundSelector.DeepCopy()
 			antiSelector.MatchLabels[RoleLabel] = rr.name
-		}
-		term := corev1.PodAffinityTerm{
-			LabelSelector: antiSelector,
-			TopologyKey:   HostnameLabel,
-		}
-		useSoft := (len(task.Spec.Roles) > 0 && rr.resources.EffectiveGPUsPerWorker() == 0) ||
-			(queueEnabled && !useHostNetwork)
-		if useSoft {
-			a.PodAntiAffinity = &corev1.PodAntiAffinity{
-				PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
-					Weight:          100,
-					PodAffinityTerm: term,
-				}},
+			term := corev1.PodAffinityTerm{
+				LabelSelector: antiSelector,
+				TopologyKey:   HostnameLabel,
 			}
-		} else {
-			a.PodAntiAffinity = &corev1.PodAntiAffinity{
-				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{term},
+			if spread == trainingv1alpha1.SpreadPolicyRequired {
+				a.PodAntiAffinity = &corev1.PodAntiAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{term},
+				}
+			} else {
+				a.PodAntiAffinity = &corev1.PodAntiAffinity{
+					PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
+						Weight:          100,
+						PodAffinityTerm: term,
+					}},
+				}
 			}
 		}
 	}
 
 	if totalWorkers > 1 && !queueEnabled {
-		if topoKey, required := effectiveTopology(task, rr.flavor); topoKey != "" {
+		if topoKey, required, unconstrained := effectiveTopology(task, rr); topoKey != "" && !unconstrained {
+			topoSel := roundSelector.DeepCopy()
+			topoSel.MatchLabels[TopologyGroupLabel] = topologyGroupHash(topoKey)
 			term := corev1.PodAffinityTerm{
-				LabelSelector: roundSelector.DeepCopy(),
+				LabelSelector: topoSel,
 				TopologyKey:   topoKey,
 			}
 			if required {
@@ -192,18 +188,4 @@ func affinity(
 		return nil
 	}
 	return a
-}
-
-func gpuLabel(opts Options) string {
-	if opts.GPULabel == "" {
-		return GPULabel
-	}
-	return opts.GPULabel
-}
-
-func quantityOrDefault(q *resource.Quantity, fallback resource.Quantity) resource.Quantity {
-	if q == nil || q.Sign() <= 0 {
-		return fallback.DeepCopy()
-	}
-	return q.DeepCopy()
 }

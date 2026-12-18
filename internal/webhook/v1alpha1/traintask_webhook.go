@@ -34,8 +34,9 @@ import (
 type TrainTaskWebhook struct {
 	EnforceDefaultQueue       bool
 	AllowCustomServiceAccount bool
-	DisallowInstanceTypeRef   bool
-	DisallowModelMounts       bool
+	AllowHostNetwork          bool
+	GPUResourceNames          []string
+	RDMAResourceName          string
 }
 
 var _ admission.Validator[*trainingv1alpha1.TrainTask] = &TrainTaskWebhook{}
@@ -56,8 +57,9 @@ func (w *TrainTaskWebhook) options() validation.Options {
 	return validation.Options{
 		EnforceDefaultQueue:       w.EnforceDefaultQueue,
 		AllowCustomServiceAccount: w.AllowCustomServiceAccount,
-		DisallowInstanceTypeRef:   w.DisallowInstanceTypeRef,
-		DisallowModelMounts:       w.DisallowModelMounts,
+		AllowHostNetwork:          w.AllowHostNetwork,
+		GPUResourceNames:          w.GPUResourceNames,
+		RDMAResourceName:          w.RDMAResourceName,
 	}
 }
 

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -48,7 +49,7 @@ import (
 const (
 	// ConditionAdmitted reports Kueue admission state (True = admitted, False = queued/rejected).
 	ConditionAdmitted = trainingv1alpha1.ConditionAdmitted
-	// ConditionWorkersReady reports whether all workers of the round are running.
+	// ConditionWorkersReady reports whether all required workers of the round are running and ready.
 	ConditionWorkersReady = trainingv1alpha1.ConditionWorkersReady
 	// ConditionStopped reports the user-requested stop.
 	ConditionStopped = trainingv1alpha1.ConditionStopped
@@ -56,10 +57,6 @@ const (
 	ConditionDebugHolding = trainingv1alpha1.ConditionDebugHolding
 	// ConditionSpecValid reports defense-in-depth spec validation state.
 	ConditionSpecValid = trainingv1alpha1.ConditionSpecValid
-	// ConditionInstanceTypeReady reports whether spec.instanceTypeRef resolved.
-	ConditionInstanceTypeReady = trainingv1alpha1.ConditionInstanceTypeReady
-	// ConditionModelMountsReady reports whether spec.modelMounts resolved.
-	ConditionModelMountsReady = trainingv1alpha1.ConditionModelMountsReady
 
 	// ConditionReasonAdmitted / NotAdmitted / AdmissionRejected qualify ConditionAdmitted.
 	ConditionReasonAdmitted          = trainingv1alpha1.ConditionReasonAdmitted
@@ -71,17 +68,15 @@ const (
 	taskLabel  = render.TaskLabel
 	roundLabel = render.RoundLabel
 
-	startupTimeout             = 15 * time.Minute
-	jobCreationCheckInterval   = 5 * time.Second
-	nodeUnknownGrace           = time.Minute
-	admissionRetryInterval     = 30 * time.Second
-	defaultFlavorRetryInterval = 15 * time.Second
-	maxAdmissionMessageBytes   = 1024
-	maxAutoExcludedNodes       = 16
+	jobCreationCheckInterval = 5 * time.Second
+	nodeUnknownGrace         = time.Minute
+	admissionRetryInterval   = 30 * time.Second
+	maxAdmissionMessageBytes = 1024
+	maxAutoExcludedNodes     = 16
 )
 
 // TrainTaskReconciler reconciles a TrainTask object using zero-external-coupling
-// core logic and optional pluggable SPI adapters.
+// core logic and an optional pluggable FaultSink adapter.
 type TrainTaskReconciler struct {
 	client.Client
 	// APIReader bypasses the informer cache only for rare point-checks (e.g. confirming
@@ -98,11 +93,10 @@ type TrainTaskReconciler struct {
 
 	UnhealthyNodeConditions []NodeConditionRule
 	UnhealthyNodeTaints     []NodeTaintRule
+	ExtraNodeFaultPatterns  []*regexp.Regexp
 
-	// Optional pluggable adapters (nil disables each integration cleanly).
-	FlavorResolver     core.FlavorResolver
-	ModelMountResolver core.ModelMountResolver
-	FaultSink          core.FaultSink
+	// Optional pluggable fault sink (nil disables external node-report CRD publishing cleanly).
+	FaultSink core.FaultSink
 
 	// MaxConcurrentReconciles bounds parallel TrainTask reconciles (defaults to 16).
 	MaxConcurrentReconciles int
@@ -163,7 +157,7 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			}
 			return ctrl.Result{}, err
 		}
-		delta.apply(r, &task)
+		delta.apply(ctx, r, &task)
 		logger.V(1).Info("Updated TrainTask status", "trainTask", task.Name, "phase", task.Status.Phase,
 			"run", task.Status.RunID, "round", task.Status.Round)
 	}
@@ -178,7 +172,9 @@ func (r *TrainTaskReconciler) validateDefenseInDepth(task *trainingv1alpha1.Trai
 	opts := validation.Options{
 		EnforceDefaultQueue:       r.EnforceDefaultQueue && r.DefaultQueueName != "" && r.DefaultQueueName != render.NoQueue,
 		AllowCustomServiceAccount: r.AllowCustomServiceAccount,
-		SkipModelMountPaths:       true,
+		AllowHostNetwork:          !r.DisallowHostNetwork,
+		GPUResourceNames:          r.EffectiveGPUResourceNames(),
+		RDMAResourceName:          r.RDMAResourceName,
 	}
 	errs := validation.ValidateTrainTaskCreate(task, opts)
 	if len(errs) == 0 {
@@ -281,8 +277,8 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 		}
 		r.excludeNode(task, nodeName, delta)
 		if r.taskHasPodOnNode(ctx, task, round, nodeName) {
-			r.reportSuspectedNode(ctx, task, round, nodeName, "user", "UserExcludedNode",
-				fmt.Sprintf("user excluded node %s via spec.excludedNodes", nodeName))
+			r.reportSuspectedNode(task, round, nodeName, "user", "UserExcludedNode",
+				fmt.Sprintf("user excluded node %s via spec.excludedNodes", nodeName), delta)
 			affectedRunning = true
 		}
 	}
@@ -340,17 +336,12 @@ func (r *TrainTaskReconciler) ensureTaskServices(
 	return nil
 }
 
-// SetupWithManager sets up the controller, field indexes, and optional SPI watches.
+// SetupWithManager sets up the controller and field indexes.
 func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("training")
 	}
-	if err := RegisterTrainTaskFieldIndexes(
-		context.Background(),
-		mgr.GetFieldIndexer(),
-		r.FlavorResolver != nil,
-		r.ModelMountResolver != nil,
-	); err != nil {
+	if err := RegisterTrainTaskFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
 		return err
 	}
 
@@ -359,25 +350,16 @@ func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		workers = 16
 	}
 
-	b := ctrl.NewControllerManagedBy(mgr).
+	return ctrl.NewControllerManagedBy(mgr).
 		For(&trainingv1alpha1.TrainTask{}, builder.WithPredicates(trainTaskEventPredicate())).
 		Owns(&jobsetv1alpha2.JobSet{}, builder.WithPredicates(jobSetEventPredicate())).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToTask),
 			builder.WithPredicates(podEventPredicate())).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapNodeToTasks),
 			builder.WithPredicates(r.nodeHealthTransitionPredicate())).
-		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: workers})
-
-	if r.FlavorResolver != nil {
-		b = r.FlavorResolver.SetupWatch(mgr, b, r.tasksForFlavor)
-		if ndr, ok := r.FlavorResolver.(core.NamespaceDefaultsResolver); ok {
-			b = ndr.SetupNamespaceDefaultsWatch(mgr, b, r.listActiveTasksInNamespace)
-		}
-	}
-	if r.ModelMountResolver != nil {
-		b = r.ModelMountResolver.SetupWatch(mgr, b, r.tasksForModelCache)
-	}
-	return b.Named("traintask").Complete(r)
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: workers}).
+		Named("traintask").
+		Complete(r)
 }
 
 func (r *TrainTaskReconciler) mapPodToTask(_ context.Context, obj client.Object) []ctrl.Request {
@@ -388,8 +370,8 @@ func (r *TrainTaskReconciler) mapPodToTask(_ context.Context, obj client.Object)
 	return nil
 }
 
-// equalStatus performs a zero-allocation typed equality check across every
-// TrainTaskStatus field while ignoring condition LastTransitionTime churn.
+// equalStatus performs a typed equality check across every TrainTaskStatus field
+// while ignoring condition LastTransitionTime churn.
 // Completeness against TrainTaskStatus struct fields is enforced by reflection
 // in TestEqualStatusCoversAllFields.
 func equalStatus(a, b *trainingv1alpha1.TrainTaskStatus) bool {
@@ -409,9 +391,7 @@ func equalStatusStrings(a, b *trainingv1alpha1.TrainTaskStatus) bool {
 		a.StartingStep == b.StartingStep &&
 		a.LastFailureSummary == b.LastFailureSummary &&
 		a.ObservedResumeToken == b.ObservedResumeToken &&
-		a.ObservedDebugReleaseToken == b.ObservedDebugReleaseToken &&
-		a.InstanceType == b.InstanceType &&
-		a.GPUType == b.GPUType
+		a.ObservedDebugReleaseToken == b.ObservedDebugReleaseToken
 }
 
 func equalStatusCounters(a, b *trainingv1alpha1.TrainTaskStatus) bool {
@@ -442,24 +422,27 @@ func equalStatusTimes(a, b *trainingv1alpha1.TrainTaskStatus) bool {
 
 func equalStatusComposites(a, b *trainingv1alpha1.TrainTaskStatus) bool {
 	return equalWorkerSummary(a.WorkerSummary, b.WorkerSummary) &&
-		equalWorkerResources(a.Resources, b.Resources) &&
-		equalRoleResourceSummaries(a.Roles, b.Roles) &&
+		equalRoleStatuses(a.Roles, b.Roles) &&
 		slices.Equal(a.ExcludedNodes, b.ExcludedNodes) &&
 		slices.Equal(a.Endpoints, b.Endpoints) &&
-		slices.Equal(a.ModelMounts, b.ModelMounts) &&
 		equalConditions(a.Conditions, b.Conditions)
 }
 
-func equalRoleResourceSummaries(a, b []trainingv1alpha1.RoleResourceSummary) bool {
+func equalRoleStatuses(a, b []trainingv1alpha1.RoleStatus) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
 		if a[i].Name != b[i].Name ||
 			a[i].Replicas != b[i].Replicas ||
-			a[i].InstanceType != b[i].InstanceType ||
 			a[i].GPUType != b[i].GPUType ||
-			!equalWorkerResources(a[i].Resources, b[i].Resources) {
+			a[i].GPUs != b[i].GPUs ||
+			a[i].Pending != b[i].Pending ||
+			a[i].Running != b[i].Running ||
+			a[i].Ready != b[i].Ready ||
+			a[i].Succeeded != b[i].Succeeded ||
+			a[i].Failed != b[i].Failed ||
+			!validation.ResourceListSemanticEqual(a[i].Resources, b[i].Resources) {
 			return false
 		}
 	}
@@ -478,13 +461,6 @@ func equalWorkerSummary(a, b *trainingv1alpha1.WorkerSummary) bool {
 		return a == b
 	}
 	return *a == *b
-}
-
-func equalWorkerResources(a, b *trainingv1alpha1.WorkerResources) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.SemanticEqual(*b)
 }
 
 func debugReleaseToken(task *trainingv1alpha1.TrainTask) string {

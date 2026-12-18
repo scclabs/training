@@ -36,5 +36,5 @@ spec:
             severity: warning
           annotations:
             summary: "Training has 4 or more excluded nodes"
-            description: "Active TrainTasks are excluding {{ "{{ $value }}" }} nodes; inspect nodehealth NodeReports."
+            description: "Active TrainTasks are excluding {{ "{{ $value }}" }} nodes; inspect SuspectedNodeFault events or optional NodeReports."
 {{- end }}

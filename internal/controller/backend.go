@@ -48,7 +48,7 @@ func (r *TrainTaskReconciler) getRoundJobSet(
 	round render.Round,
 ) (roundJobSet, bool, error) {
 	var js jobsetv1alpha2.JobSet
-	err := r.Get(ctx, types.NamespacedName{Namespace: task.Namespace, Name: render.Names(task.Name, round)}, &js)
+	err := r.Get(ctx, types.NamespacedName{Namespace: task.Namespace, Name: render.JobSetName(task, round)}, &js)
 	if apierrors.IsNotFound(err) {
 		return roundJobSet{}, false, nil
 	}
@@ -79,7 +79,7 @@ func (r *TrainTaskReconciler) roundJobSetExistsDirect(
 	var js jobsetv1alpha2.JobSet
 	err := r.APIReader.Get(ctx, types.NamespacedName{
 		Namespace: task.Namespace,
-		Name:      render.Names(task.Name, round),
+		Name:      render.JobSetName(task, round),
 	}, &js)
 	if apierrors.IsNotFound(err) {
 		return false, nil
@@ -95,7 +95,7 @@ func (r *TrainTaskReconciler) roundNameAvailable(
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) (bool, error) {
-	name := render.Names(task.Name, round)
+	name := render.JobSetName(task, round)
 	jobs, err := r.listJobSetJobs(ctx, task.Namespace, name)
 	if err != nil {
 		return false, err
@@ -105,11 +105,11 @@ func (r *TrainTaskReconciler) roundNameAvailable(
 
 func (r *TrainTaskReconciler) createRoundJobSet(
 	ctx context.Context,
-	task, effective *trainingv1alpha1.TrainTask,
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	opts render.Options,
 ) (roundJobSet, error) {
-	js := render.JobSet(effective, round, opts)
+	js := render.JobSet(task, round, opts)
 	if err := controllerutil.SetControllerReference(task, js, r.Scheme); err != nil {
 		return roundJobSet{}, err
 	}
@@ -144,8 +144,10 @@ func (r *TrainTaskReconciler) deleteRoundJobSet(
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 ) error {
-	name := render.Names(task.Name, round)
-	return client.IgnoreNotFound(r.Delete(ctx, &jobsetv1alpha2.JobSet{Name: name, Namespace: task.Namespace}))
+	name := render.JobSetName(task, round)
+	return client.IgnoreNotFound(r.Delete(ctx, &jobsetv1alpha2.JobSet{
+		Name: name, Namespace: task.Namespace,
+	}))
 }
 
 func (r *TrainTaskReconciler) deleteAllOwnedJobSets(ctx context.Context, task *trainingv1alpha1.TrainTask) error {
