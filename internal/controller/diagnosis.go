@@ -84,7 +84,7 @@ func (r *TrainTaskReconciler) enrichTerminalFailure(
 	if summary != "" {
 		task.Status.LastFailureSummary = summary
 	}
-	if unhealthy, _ := r.excludeUnhealthyPodNodes(ctx, task, pods, now, delta); unhealthy {
+	if unhealthy, _ := r.excludeUnhealthyPodNodes(ctx, task, pods, now, false, delta); unhealthy {
 		return trainingv1alpha1.ReasonNodeFailure
 	}
 	if firstNode != "" && r.isSuspectedHardwareOrCommFault(summary) {
@@ -138,7 +138,7 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 		}
 	}
 
-	unhealthy, unknownWait := r.excludeUnhealthyPodNodes(ctx, task, pods, now, delta)
+	unhealthy, unknownWait := r.excludeUnhealthyPodNodes(ctx, task, pods, now, !hasExitFailure, delta)
 	if unhealthy {
 		return trainingv1alpha1.ReasonNodeFailure, 0
 	}

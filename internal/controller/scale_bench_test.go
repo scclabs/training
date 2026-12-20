@@ -299,7 +299,7 @@ func BenchmarkUnhealthyNodeCheck(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		unhealthy, _ := r.excludeUnhealthyPodNodes(ctx, tk, pods, now, delta)
+		unhealthy, _ := r.excludeUnhealthyPodNodes(ctx, tk, pods, now, true, delta)
 		if unhealthy {
 			b.Fatal("expected all nodes healthy")
 		}

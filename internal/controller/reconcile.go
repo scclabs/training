@@ -92,8 +92,10 @@ type TrainTaskReconciler struct {
 	Now           func() time.Time
 	BackoffJitter func(base time.Duration) time.Duration
 
-	// Lock-free node health snapshot populated by the Node informer (with cache fallback).
-	nodeHealthSnap sync.Map
+	// Lock-free node health snapshot populated synchronously by the Node watch predicate
+	// (with cache fallback when SetupWithManager has not enabled the watch snapshot).
+	nodeHealthSnap        sync.Map
+	nodeHealthSnapEnabled bool
 
 	// Bounded per-JobSet throttle map for direct Event API lookups during startup diagnosis.
 	eventChecksMu sync.Mutex
@@ -386,11 +388,7 @@ func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := RegisterTrainTaskFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
 		return err
 	}
-	if nodeInformer, err := mgr.GetCache().GetInformer(context.Background(), &corev1.Node{}); err != nil {
-		return fmt.Errorf("get Node informer for health snapshot: %w", err)
-	} else if _, err := nodeInformer.AddEventHandler(r.nodeHealthEventHandler()); err != nil {
-		return fmt.Errorf("attach Node health snapshot handler: %w", err)
-	}
+	r.nodeHealthSnapEnabled = true
 
 	workers := r.MaxConcurrentReconciles
 	if workers <= 0 {
