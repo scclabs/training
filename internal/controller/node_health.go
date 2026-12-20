@@ -27,7 +27,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -312,43 +311,15 @@ func (r *TrainTaskReconciler) deleteNodeHealth(name string) {
 	}
 }
 
-func (r *TrainTaskReconciler) nodeHealthEventHandler() cache.ResourceEventHandler {
-	extractNode := func(obj any) (*corev1.Node, bool) {
-		if n, ok := obj.(*corev1.Node); ok {
-			return n, true
-		}
-		if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-			if n, ok := d.Obj.(*corev1.Node); ok {
-				return n, true
-			}
-		}
-		return nil, false
-	}
-	return cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) {
-			if n, ok := extractNode(obj); ok {
-				r.upsertNodeHealth(n)
-			}
-		},
-		UpdateFunc: func(_, newObj any) {
-			if n, ok := extractNode(newObj); ok {
-				r.upsertNodeHealth(n)
-			}
-		},
-		DeleteFunc: func(obj any) {
-			if n, ok := extractNode(obj); ok {
-				r.deleteNodeHealth(n.Name)
-			}
-		},
-	}
-}
-
 func (r *TrainTaskReconciler) nodeHealthTransitionPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			n, ok := e.Object.(*corev1.Node)
 			if !ok {
 				return false
+			}
+			if r.nodeHealthSnapEnabled {
+				r.upsertNodeHealth(n)
 			}
 			return r.isNodeUnhealthy(n, r.now()) || nodeReadyStatus(n) == corev1.ConditionUnknown
 		},
@@ -357,6 +328,9 @@ func (r *TrainTaskReconciler) nodeHealthTransitionPredicate() predicate.Predicat
 			newNode, ok2 := e.ObjectNew.(*corev1.Node)
 			if !ok1 || !ok2 {
 				return false
+			}
+			if r.nodeHealthSnapEnabled {
+				r.upsertNodeHealth(newNode)
 			}
 			now := r.now()
 			oldEntry := r.classifyNode(oldNode)
@@ -378,7 +352,14 @@ func (r *TrainTaskReconciler) nodeHealthTransitionPredicate() predicate.Predicat
 			// RequeueAfter timer for the 1-minute grace expiry even if no further Node updates arrive.
 			return nodeReadyStatus(oldNode) != corev1.ConditionUnknown && nodeReadyStatus(newNode) == corev1.ConditionUnknown
 		},
-		DeleteFunc:  func(_ event.DeleteEvent) bool { return true },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if r.nodeHealthSnapEnabled {
+				if n, ok := e.Object.(*corev1.Node); ok {
+					r.deleteNodeHealth(n.Name)
+				}
+			}
+			return true
+		},
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}
 }
