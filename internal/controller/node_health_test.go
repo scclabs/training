@@ -34,7 +34,11 @@ import (
 	"github.com/scclabs/training/pkg/naming"
 )
 
-const testUnhealthyTaintKey = "scclabs.dev/gpu-unhealthy"
+const (
+	testUnhealthyTaintKey = "scclabs.dev/gpu-unhealthy"
+	testCondReadonlyFS    = "ReadonlyFilesystem"
+	testCondGPUUnhealthy  = "GPUUnhealthy"
+)
 
 func TestParseNodeConditionAndTaintRules(t *testing.T) {
 	conds, err := ParseNodeConditionRules([]string{"GPUXidError", "GPUHealthy=False", "RDMADegraded=true", " "})
@@ -429,5 +433,340 @@ func TestNodeHealthPredicateAndMapNodeToTasks(t *testing.T) {
 	reqs := r.mapNodeToTasks(context.Background(), tainted)
 	if len(reqs) != 1 || reqs[0].Name != active.Name {
 		t.Fatalf("mapNodeToTasks = %+v, want only [%s]", reqs, active.Name)
+	}
+}
+
+// A running pod scheduled onto an un-tainted Ready=True node with a pre-existing
+// unhealthy condition (e.g. quarantine skipped by an external blast-radius budget)
+// must not be proactively aborted, and routine heartbeats on that node must not wake the reconciler.
+func TestRunningPodOnPreExistingUnhealthyConditionNodeNotAborted(t *testing.T) {
+	t0 := fixedNow.Add(-30 * time.Minute)
+	podCreatedAt := t0.Add(10 * time.Minute)
+
+	tk := task("preexisting-cond-run", 1, 0)
+	tk.Status.StartedRound = 2
+	pod := workerPod(tk.Name, 2, "gn-rofs")
+	pod.CreationTimestamp = metav1.NewTime(podCreatedAt)
+
+	node := gpuNode("gn-rofs", 8)
+	node.Status.Conditions = append(node.Status.Conditions, corev1.NodeCondition{
+		Type:               corev1.NodeConditionType(testCondReadonlyFS),
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(t0),
+	})
+	js := &jobsetv1alpha2.JobSet{
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+	}
+
+	r, c := newReconciler(t, tk, pod, js, node)
+	r.UnhealthyNodeConditions = mustRules(ParseNodeConditionRules([]string{testCondReadonlyFS, testCondGPUUnhealthy}))
+
+	// Routine heartbeat on the same pre-existing condition must not trigger reconcile churn.
+	pred := r.nodeHealthTransitionPredicate()
+	heartbeatNode := node.DeepCopy()
+	heartbeatNode.ResourceVersion = "2"
+	heartbeatNode.Status.Conditions[0].LastHeartbeatTime = metav1.NewTime(fixedNow)
+	if pred.Update(event.UpdateEvent{ObjectOld: node, ObjectNew: heartbeatNode}) {
+		t.Fatal("heartbeat update on node with unchanged pre-existing condition must not wake reconciler")
+	}
+
+	reconcileOnce(t, r, tk.Name)
+
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseRunning {
+		t.Fatalf("phase = %q (reason=%q), want Running", got.Status.Phase, got.Status.Reason)
+	}
+	if got.Status.RestartCount != 0 || got.Status.NodeFailureCount != 0 {
+		t.Fatalf("restartCount=%d nodeFailureCount=%d, want 0/0",
+			got.Status.RestartCount, got.Status.NodeFailureCount)
+	}
+	if len(got.Status.ExcludedNodes) != 0 {
+		t.Fatalf("excludedNodes = %v, want empty", got.Status.ExcludedNodes)
+	}
+}
+
+// When a pod running on a node with a pre-existing unhealthy condition actually exits non-zero
+// (or its JobSet settles as Failed), it must still classify as NodeFailure and exclude the node.
+func TestFailedPodOnPreExistingUnhealthyConditionNodeStillClassifiesAsNodeFailure(t *testing.T) {
+	t0 := fixedNow.Add(-30 * time.Minute)
+	podCreatedAt := t0.Add(10 * time.Minute)
+
+	for _, settledJobSet := range []bool{false, true} {
+		name := "detectWorkerFailure"
+		if settledJobSet {
+			name = "enrichTerminalFailure"
+		}
+		t.Run(name, func(t *testing.T) {
+			tk := task("preexisting-cond-fail-"+strings.ToLower(name), 1, 0)
+			tk.Status.StartedRound = 2
+			pod := workerPod(tk.Name, 2, "gn-rofs-fail")
+			pod.CreationTimestamp = metav1.NewTime(podCreatedAt)
+			pod.Status = corev1.PodStatus{
+				Phase: corev1.PodFailed,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: render.NodeContainerName,
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 1,
+							Message:  "IOError: read-only file system",
+						},
+					},
+				}},
+			}
+			node := gpuNode("gn-rofs-fail", 8)
+			node.Status.Conditions = append(node.Status.Conditions, corev1.NodeCondition{
+				Type:               corev1.NodeConditionType(testCondReadonlyFS),
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: metav1.NewTime(t0),
+			})
+			js := &jobsetv1alpha2.JobSet{
+				Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+			}
+			if settledJobSet {
+				js.Status.Conditions = []metav1.Condition{{
+					Type:   string(jobsetv1alpha2.JobSetFailed),
+					Status: metav1.ConditionTrue,
+					Reason: "JobSetFailed",
+				}}
+			}
+
+			r, c := newReconciler(t, tk, pod, js, node)
+			r.UnhealthyNodeConditions = mustRules(ParseNodeConditionRules([]string{testCondReadonlyFS}))
+
+			reconcileOnce(t, r, tk.Name)
+
+			got := getTask(t, c, tk.Name)
+			if got.Status.Reason != trainingv1alpha1.ReasonNodeFailure {
+				t.Fatalf("reason = %q, want NodeFailure", got.Status.Reason)
+			}
+			if got.Status.NodeFailureCount != 1 || got.Status.RestartCount != 0 {
+				t.Fatalf("nodeFailureCount=%d restartCount=%d, want 1/0",
+					got.Status.NodeFailureCount, got.Status.RestartCount)
+			}
+			if len(got.Status.ExcludedNodes) != 1 || got.Status.ExcludedNodes[0] != "gn-rofs-fail" {
+				t.Fatalf("excludedNodes = %v, want [gn-rofs-fail]", got.Status.ExcludedNodes)
+			}
+		})
+	}
+}
+
+// Even when a node already carried a stale pre-existing unhealthy condition before pod creation,
+// a new unhealthy condition transitioning during the run must wake the predicate and proactively
+// abort and exclude the node; transitioning to a hard-unhealthy state must also wake the predicate.
+func TestNewUnhealthyConditionDuringRunProactivelyAbortsEvenWithPreExistingCondition(t *testing.T) {
+	t0 := fixedNow.Add(-30 * time.Minute)
+	podCreatedAt := t0.Add(10 * time.Minute)
+	newCondAt := t0.Add(15 * time.Minute)
+
+	tk := task("new-cond-during-run", 1, 0)
+	tk.Status.StartedRound = 2
+	pod := workerPod(tk.Name, 2, "gn-rofs-gpu")
+	pod.CreationTimestamp = metav1.NewTime(podCreatedAt)
+
+	nodeBefore := gpuNode("gn-rofs-gpu", 8)
+	nodeBefore.Status.Conditions = append(nodeBefore.Status.Conditions, corev1.NodeCondition{
+		Type:               corev1.NodeConditionType(testCondReadonlyFS),
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(t0),
+	})
+	js := &jobsetv1alpha2.JobSet{
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+	}
+
+	r, c := newReconciler(t, tk, pod, js, nodeBefore)
+	r.UnhealthyNodeConditions = mustRules(ParseNodeConditionRules([]string{testCondReadonlyFS, testCondGPUUnhealthy}))
+	r.UnhealthyNodeTaints = mustRules(ParseNodeTaintRules([]string{testUnhealthyTaintKey}))
+	r.upsertNodeHealth(nodeBefore)
+
+	// Baseline: only the stale T0 condition exists -> pod stays Running.
+	reconcileOnce(t, r, tk.Name)
+	if got := getTask(t, c, tk.Name); got.Status.Phase != trainingv1alpha1.PhaseRunning {
+		t.Fatalf("baseline phase = %q, want Running", got.Status.Phase)
+	}
+
+	// New condition GPUUnhealthy=True transitions at T+15m (after pod creation at T+10m).
+	nodeAfter := nodeBefore.DeepCopy()
+	nodeAfter.Status.Conditions = append(nodeAfter.Status.Conditions, corev1.NodeCondition{
+		Type:               corev1.NodeConditionType(testCondGPUUnhealthy),
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(newCondAt),
+	})
+	pred := r.nodeHealthTransitionPredicate()
+	if !pred.Update(event.UpdateEvent{ObjectOld: nodeBefore, ObjectNew: nodeAfter}) {
+		t.Fatal("predicate must fire when a newer unhealthy condition transitions on an already condition-unhealthy node")
+	}
+
+	// Hard-unhealthy transition (taint or Ready=False) on an already condition-unhealthy node must also fire.
+	nodeTainted := nodeBefore.DeepCopy()
+	nodeTainted.Spec.Taints = []corev1.Taint{{Key: testUnhealthyTaintKey, Effect: corev1.TaintEffectNoSchedule}}
+	if !pred.Update(event.UpdateEvent{ObjectOld: nodeBefore, ObjectNew: nodeTainted}) {
+		t.Fatal("predicate must fire when a condition-unhealthy node acquires an unhealthy taint")
+	}
+	nodeNotReady := nodeBefore.DeepCopy()
+	nodeNotReady.Status.Conditions[0].Status = corev1.ConditionFalse
+	if !pred.Update(event.UpdateEvent{ObjectOld: nodeBefore, ObjectNew: nodeNotReady}) {
+		t.Fatal("predicate must fire when a condition-unhealthy node becomes Ready=False")
+	}
+
+	if err := c.Status().Update(context.Background(), nodeAfter); err != nil {
+		t.Fatalf("update node status: %v", err)
+	}
+	r.upsertNodeHealth(nodeAfter)
+
+	reconcileOnce(t, r, tk.Name)
+
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.Reason != trainingv1alpha1.ReasonNodeFailure {
+		t.Fatalf("phase=%q reason=%q, want Recovering/NodeFailure", got.Status.Phase, got.Status.Reason)
+	}
+	if got.Status.NodeFailureCount != 1 || got.Status.RestartCount != 0 {
+		t.Fatalf("nodeFailureCount=%d restartCount=%d, want 1/0",
+			got.Status.NodeFailureCount, got.Status.RestartCount)
+	}
+	if len(got.Status.ExcludedNodes) != 1 || got.Status.ExcludedNodes[0] != "gn-rofs-gpu" {
+		t.Fatalf("excludedNodes = %v, want [gn-rofs-gpu]", got.Status.ExcludedNodes)
+	}
+}
+
+// An active UnhealthyNodeTaint is hard-unhealthy and must still proactively abort a running
+// pod even when the taint (and any condition) existed before the pod was created.
+func TestRunningPodOnPreExistingTaintedNodeStillProactivelyAborted(t *testing.T) {
+	t0 := fixedNow.Add(-30 * time.Minute)
+	podCreatedAt := t0.Add(10 * time.Minute)
+	taintAdded := metav1.NewTime(t0)
+
+	tk := task("preexisting-taint-run", 1, 0)
+	tk.Status.StartedRound = 2
+	pod := workerPod(tk.Name, 2, "gn-tainted-old")
+	pod.CreationTimestamp = metav1.NewTime(podCreatedAt)
+
+	node := gpuNode("gn-tainted-old", 8)
+	node.Status.Conditions = append(node.Status.Conditions, corev1.NodeCondition{
+		Type:               corev1.NodeConditionType(testCondReadonlyFS),
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(t0),
+	})
+	node.Spec.Taints = []corev1.Taint{{
+		Key:       testUnhealthyTaintKey,
+		Value:     testBoolTrue,
+		Effect:    corev1.TaintEffectNoSchedule,
+		TimeAdded: &taintAdded,
+	}}
+	js := &jobsetv1alpha2.JobSet{
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+	}
+
+	r, c := newReconciler(t, tk, pod, js, node)
+	r.UnhealthyNodeConditions = mustRules(ParseNodeConditionRules([]string{testCondReadonlyFS}))
+	r.UnhealthyNodeTaints = mustRules(ParseNodeTaintRules([]string{testUnhealthyTaintKey}))
+
+	reconcileOnce(t, r, tk.Name)
+
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.Reason != trainingv1alpha1.ReasonNodeFailure {
+		t.Fatalf("phase=%q reason=%q, want Recovering/NodeFailure", got.Status.Phase, got.Status.Reason)
+	}
+	if got.Status.NodeFailureCount != 1 || got.Status.RestartCount != 0 {
+		t.Fatalf("nodeFailureCount=%d restartCount=%d, want 1/0",
+			got.Status.NodeFailureCount, got.Status.RestartCount)
+	}
+	if len(got.Status.ExcludedNodes) != 1 || got.Status.ExcludedNodes[0] != "gn-tainted-old" {
+		t.Fatalf("excludedNodes = %v, want [gn-tainted-old]", got.Status.ExcludedNodes)
+	}
+}
+
+// When multiple pods share a condition-only unhealthy node, a newer pod created after the
+// condition must not mask an older pod on the same node that was already running when the
+// condition transitioned.
+func TestProactiveCheckEvaluatesAllPodsOnSameConditionNode(t *testing.T) {
+	t0 := fixedNow.Add(-30 * time.Minute)
+	condAt := t0.Add(10 * time.Minute)
+
+	tk := task("shared-cond-node", 2, 0)
+	tk.Status.StartedRound = 2
+	newerPod := workerPod(tk.Name, 2, "gn-shared")
+	newerPod.Name = tk.Name + "-worker-0-0"
+	newerPod.CreationTimestamp = metav1.NewTime(condAt.Add(5 * time.Minute))
+
+	olderPod := workerPod(tk.Name, 2, "gn-shared")
+	olderPod.Name = tk.Name + "-worker-0-1"
+	olderPod.Annotations["batch.kubernetes.io/job-completion-index"] = "1"
+	olderPod.CreationTimestamp = metav1.NewTime(t0)
+
+	node := gpuNode("gn-shared", 8)
+	node.Status.Conditions = append(node.Status.Conditions, corev1.NodeCondition{
+		Type:               corev1.NodeConditionType(testCondGPUUnhealthy),
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(condAt),
+	})
+	js := &jobsetv1alpha2.JobSet{
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+	}
+
+	r, c := newReconciler(t, tk, newerPod, olderPod, js, node)
+	r.UnhealthyNodeConditions = mustRules(ParseNodeConditionRules([]string{testCondGPUUnhealthy}))
+
+	reconcileOnce(t, r, tk.Name)
+
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.Reason != trainingv1alpha1.ReasonNodeFailure {
+		t.Fatalf("phase=%q reason=%q, want Recovering/NodeFailure", got.Status.Phase, got.Status.Reason)
+	}
+	if len(got.Status.ExcludedNodes) != 1 || got.Status.ExcludedNodes[0] != "gn-shared" {
+		t.Fatalf("excludedNodes = %v, want [gn-shared]", got.Status.ExcludedNodes)
+	}
+}
+
+// A node with a pre-existing unhealthy condition that later becomes Ready=Unknown must still
+// wake the predicate, schedule the Unknown grace RequeueAfter, and proactively abort once grace expires.
+func TestPreExistingConditionWithReadyUnknownStillEnforcesGrace(t *testing.T) {
+	t0 := fixedNow.Add(-30 * time.Minute)
+	podCreatedAt := t0.Add(10 * time.Minute)
+
+	tk := task("preexisting-cond-unknown", 1, 0)
+	tk.Status.StartedRound = 2
+	pod := workerPod(tk.Name, 2, "gn-rofs-unk")
+	pod.CreationTimestamp = metav1.NewTime(podCreatedAt)
+
+	nodeReady := gpuNode("gn-rofs-unk", 8)
+	nodeReady.Status.Conditions = append(nodeReady.Status.Conditions, corev1.NodeCondition{
+		Type:               corev1.NodeConditionType(testCondReadonlyFS),
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(t0),
+	})
+	nodeUnknown := nodeReady.DeepCopy()
+	nodeUnknown.Status.Conditions[0].Status = corev1.ConditionUnknown
+	nodeUnknown.Status.Conditions[0].LastTransitionTime = metav1.NewTime(fixedNow.Add(-20 * time.Second))
+
+	js := &jobsetv1alpha2.JobSet{
+		Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 2}), Namespace: tk.Namespace,
+	}
+
+	r, c := newReconciler(t, tk, pod, js, nodeUnknown)
+	r.UnhealthyNodeConditions = mustRules(ParseNodeConditionRules([]string{testCondReadonlyFS}))
+
+	pred := r.nodeHealthTransitionPredicate()
+	if !pred.Update(event.UpdateEvent{ObjectOld: nodeReady, ObjectNew: nodeUnknown}) {
+		t.Fatal("predicate must fire when a condition-unhealthy node transitions to Ready=Unknown")
+	}
+
+	// Within 1m grace: stays Running and schedules RequeueAfter.
+	res := reconcileOnce(t, r, tk.Name)
+	if got := getTask(t, c, tk.Name); got.Status.Phase != trainingv1alpha1.PhaseRunning {
+		t.Fatalf("phase=%q during Unknown grace, want Running", got.Status.Phase)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > nodeUnknownGrace {
+		t.Fatalf("expected RequeueAfter within grace window, got %v", res.RequeueAfter)
+	}
+
+	// After grace expiry: Unknown becomes hard-unhealthy -> aborts and excludes node.
+	r.Now = func() time.Time { return fixedNow.Add(50 * time.Second) }
+	reconcileOnce(t, r, tk.Name)
+	got := getTask(t, c, tk.Name)
+	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || got.Status.Reason != trainingv1alpha1.ReasonNodeFailure {
+		t.Fatalf("after grace expiry: phase=%q reason=%q, want Recovering/NodeFailure", got.Status.Phase, got.Status.Reason)
+	}
+	if len(got.Status.ExcludedNodes) != 1 || got.Status.ExcludedNodes[0] != "gn-rofs-unk" {
+		t.Fatalf("excludedNodes = %v, want [gn-rofs-unk]", got.Status.ExcludedNodes)
 	}
 }

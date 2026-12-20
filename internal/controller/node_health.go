@@ -56,12 +56,15 @@ type nodeHealthState uint8
 const (
 	nodeStateHealthy nodeHealthState = iota
 	nodeStateUnhealthy
+	nodeStateConditionUnhealthy
 	nodeStateUnknown
 )
 
 type nodeHealthEntry struct {
 	state            nodeHealthState
+	hasUnhealthyCond bool
 	unknownSinceUnix int64
+	condSinceUnix    int64
 }
 
 // ParseNodeFaultPatterns compiles optional operator-supplied hardware/fabric fault regex patterns.
@@ -146,52 +149,129 @@ func ParseNodeTaintRules(entries []string) ([]NodeTaintRule, error) {
 	return rules, nil
 }
 
-func (r *TrainTaskReconciler) classifyNode(n *corev1.Node) nodeHealthEntry {
-	for _, rule := range r.UnhealthyNodeConditions {
-		for _, c := range n.Status.Conditions {
-			if c.Type == rule.Type && c.Status == rule.UnhealthyStatus {
-				return nodeHealthEntry{state: nodeStateUnhealthy}
-			}
-		}
-	}
+func (r *TrainTaskReconciler) hasUnhealthyTaint(n *corev1.Node) bool {
 	for _, rule := range r.UnhealthyNodeTaints {
 		for _, t := range n.Spec.Taints {
 			if t.Key == rule.Key && (!rule.HasValue || t.Value == rule.Value) {
-				return nodeHealthEntry{state: nodeStateUnhealthy}
+				return true
 			}
 		}
 	}
+	return false
+}
+
+func (r *TrainTaskReconciler) latestUnhealthyConditionUnix(n *corev1.Node) (matched bool, latestUnix int64) {
+	for _, rule := range r.UnhealthyNodeConditions {
+		for _, c := range n.Status.Conditions {
+			if c.Type == rule.Type && c.Status == rule.UnhealthyStatus {
+				matched = true
+				if !c.LastTransitionTime.IsZero() {
+					if ts := c.LastTransitionTime.UnixNano(); ts > latestUnix {
+						latestUnix = ts
+					}
+				}
+			}
+		}
+	}
+	return matched, latestUnix
+}
+
+func (r *TrainTaskReconciler) classifyNode(n *corev1.Node) nodeHealthEntry {
+	if r.hasUnhealthyTaint(n) {
+		return nodeHealthEntry{state: nodeStateUnhealthy}
+	}
+
+	var readyUnknown bool
+	var unknownSinceUnix int64
+	foundReady := false
 	for _, c := range n.Status.Conditions {
 		if c.Type != corev1.NodeReady {
 			continue
 		}
+		foundReady = true
 		switch c.Status {
 		case corev1.ConditionTrue:
-			return nodeHealthEntry{state: nodeStateHealthy}
+			// Ready; check custom unhealthy conditions below.
 		case corev1.ConditionFalse:
 			return nodeHealthEntry{state: nodeStateUnhealthy}
 		case corev1.ConditionUnknown:
 			if c.LastTransitionTime.IsZero() {
 				return nodeHealthEntry{state: nodeStateUnhealthy}
 			}
-			return nodeHealthEntry{
-				state:            nodeStateUnknown,
-				unknownSinceUnix: c.LastTransitionTime.UnixNano(),
-			}
+			readyUnknown = true
+			unknownSinceUnix = c.LastTransitionTime.UnixNano()
+		default:
+			return nodeHealthEntry{state: nodeStateUnhealthy}
+		}
+		break
+	}
+	if !foundReady {
+		return nodeHealthEntry{state: nodeStateUnhealthy}
+	}
+
+	hasCond, condSinceUnix := r.latestUnhealthyConditionUnix(n)
+	if readyUnknown {
+		return nodeHealthEntry{
+			state:            nodeStateUnknown,
+			hasUnhealthyCond: hasCond,
+			unknownSinceUnix: unknownSinceUnix,
+			condSinceUnix:    condSinceUnix,
 		}
 	}
-	return nodeHealthEntry{state: nodeStateUnhealthy}
+	if hasCond {
+		return nodeHealthEntry{
+			state:            nodeStateConditionUnhealthy,
+			hasUnhealthyCond: true,
+			condSinceUnix:    condSinceUnix,
+		}
+	}
+	return nodeHealthEntry{state: nodeStateHealthy}
+}
+
+func (e nodeHealthEntry) isHardUnhealthyAt(now time.Time) bool {
+	switch e.state {
+	case nodeStateUnhealthy:
+		return true
+	case nodeStateUnknown:
+		return now.Sub(time.Unix(0, e.unknownSinceUnix)) > nodeUnknownGrace
+	default:
+		return false
+	}
+}
+
+func conditionAppliesToPod(condSinceUnix int64, p *corev1.Pod) bool {
+	if condSinceUnix == 0 || p == nil || p.CreationTimestamp.IsZero() {
+		return true
+	}
+	return condSinceUnix >= p.CreationTimestamp.UnixNano()
 }
 
 func entryHealthAt(e nodeHealthEntry, now time.Time) (unhealthy bool, unknownWait time.Duration) {
+	return entryHealthForPod(e, now, nil, false)
+}
+
+func entryHealthForPod(
+	e nodeHealthEntry,
+	now time.Time,
+	pod *corev1.Pod,
+	proactive bool,
+) (unhealthy bool, unknownWait time.Duration) {
 	switch e.state {
 	case nodeStateHealthy:
 		return false, 0
 	case nodeStateUnhealthy:
 		return true, 0
+	case nodeStateConditionUnhealthy:
+		if !proactive || conditionAppliesToPod(e.condSinceUnix, pod) {
+			return true, 0
+		}
+		return false, 0
 	case nodeStateUnknown:
 		since := time.Unix(0, e.unknownSinceUnix)
 		if now.Sub(since) > nodeUnknownGrace {
+			return true, 0
+		}
+		if e.hasUnhealthyCond && (!proactive || conditionAppliesToPod(e.condSinceUnix, pod)) {
 			return true, 0
 		}
 		rem := since.Add(nodeUnknownGrace).Sub(now) + time.Second
@@ -279,7 +359,19 @@ func (r *TrainTaskReconciler) nodeHealthTransitionPredicate() predicate.Predicat
 				return false
 			}
 			now := r.now()
-			if !r.isNodeUnhealthy(oldNode, now) && r.isNodeUnhealthy(newNode, now) {
+			oldEntry := r.classifyNode(oldNode)
+			newEntry := r.classifyNode(newNode)
+			oldUnhealthy, _ := entryHealthAt(oldEntry, now)
+			newUnhealthy, _ := entryHealthAt(newEntry, now)
+			if !oldUnhealthy && newUnhealthy {
+				return true
+			}
+			oldHard := oldEntry.isHardUnhealthyAt(now)
+			newHard := newEntry.isHardUnhealthyAt(now)
+			if !oldHard && newHard {
+				return true
+			}
+			if !oldHard && newEntry.hasUnhealthyCond && newEntry.condSinceUnix > oldEntry.condSinceUnix {
 				return true
 			}
 			// Enqueue on transition into Ready=Unknown so affected tasks schedule a
@@ -295,22 +387,21 @@ func (r *TrainTaskReconciler) mapNodeToTasks(ctx context.Context, obj client.Obj
 	return r.listTasksOnNode(ctx, obj.GetName())
 }
 
-func (r *TrainTaskReconciler) checkNodeHealth(
+func (r *TrainTaskReconciler) checkNodeHealthEntry(
 	ctx context.Context,
 	nodeName string,
-	now time.Time,
-) (unhealthy bool, unknownWait time.Duration) {
+) (nodeHealthEntry, bool) {
 	if raw, ok := r.nodeHealthSnap.Load(nodeName); ok {
-		return entryHealthAt(raw.(nodeHealthEntry), now)
+		return raw.(nodeHealthEntry), true
 	}
 	var node corev1.Node
 	if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, &node); err != nil {
 		if apierrors.IsNotFound(err) {
-			return true, 0
+			return nodeHealthEntry{state: nodeStateUnhealthy}, true
 		}
-		return false, 0
+		return nodeHealthEntry{}, false
 	}
-	return entryHealthAt(r.classifyNode(&node), now)
+	return r.classifyNode(&node), true
 }
 
 func (r *TrainTaskReconciler) excludeUnhealthyPodNodes(
@@ -318,39 +409,70 @@ func (r *TrainTaskReconciler) excludeUnhealthyPodNodes(
 	task *trainingv1alpha1.TrainTask,
 	pods []*corev1.Pod,
 	now time.Time,
+	proactive bool,
 	delta *roundMetricDelta,
 ) (foundUnhealthy bool, minUnknownWait time.Duration) {
-	var seenBuf [8]string
-	seenSlice := seenBuf[:0]
-	var seenMap map[string]struct{}
-	if len(pods) > len(seenBuf) {
-		seenMap = make(map[string]struct{}, min(len(pods), 64))
+	var settledBuf [8]string
+	settledSlice := settledBuf[:0]
+	var settledMap map[string]struct{}
+	if len(pods) > len(settledBuf) {
+		settledMap = make(map[string]struct{}, min(len(pods), 64))
+	}
+	isSettled := func(name string) bool {
+		if settledMap != nil {
+			_, done := settledMap[name]
+			return done
+		}
+		return slices.Contains(settledSlice, name)
+	}
+	markSettled := func(name string) {
+		if settledMap != nil {
+			settledMap[name] = struct{}{}
+		} else {
+			settledSlice = append(settledSlice, name)
+		}
 	}
 
+	var condCache map[string]nodeHealthEntry
 	for _, p := range pods {
 		nodeName := p.Spec.NodeName
-		if nodeName == "" {
+		if nodeName == "" || isSettled(nodeName) {
 			continue
 		}
-		if seenMap != nil {
-			if _, done := seenMap[nodeName]; done {
+
+		var entry nodeHealthEntry
+		var ok bool
+		if condCache != nil {
+			entry, ok = condCache[nodeName]
+		}
+		if !ok {
+			entry, ok = r.checkNodeHealthEntry(ctx, nodeName)
+			if !ok {
+				markSettled(nodeName)
 				continue
 			}
-			seenMap[nodeName] = struct{}{}
-		} else {
-			if slices.Contains(seenSlice, nodeName) {
-				continue
-			}
-			seenSlice = append(seenSlice, nodeName)
 		}
 
-		unhealthy, wait := r.checkNodeHealth(ctx, nodeName, now)
+		unhealthy, wait := entryHealthForPod(entry, now, p, proactive)
 		if unhealthy {
 			r.excludeNode(task, nodeName, delta)
 			foundUnhealthy = true
-		} else if wait > 0 && (minUnknownWait == 0 || wait < minUnknownWait) {
+			markSettled(nodeName)
+			continue
+		}
+		if wait > 0 && (minUnknownWait == 0 || wait < minUnknownWait) {
 			minUnknownWait = wait
 		}
+		if proactive && entry.hasUnhealthyCond {
+			// Another pod on the same node may have an earlier CreationTimestamp that
+			// predates entry.condSinceUnix; cache the entry and keep checking later pods.
+			if condCache == nil {
+				condCache = make(map[string]nodeHealthEntry, 4)
+			}
+			condCache[nodeName] = entry
+			continue
+		}
+		markSettled(nodeName)
 	}
 	return foundUnhealthy, minUnknownWait
 }
