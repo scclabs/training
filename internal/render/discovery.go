@@ -454,7 +454,7 @@ func writeSSHClientBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) 
 		runtimeSSHKeysDir, hostKey, runtimeSSHKeysDir, hostKey)
 	fmt.Fprintf(b, "  printf '[*]:%d %%s\\n' \"$(ssh-keygen -y -f %s/%s)\" > %s\n",
 		port, runtimeSSHKeysDir, hostKey, runtimeSSHKnownHostsPath)
-	b.WriteString("  chmod 0600 " + runtimeSSHKnownHostsPath + "\n")
+	b.WriteString("  chmod 0644 " + runtimeSSHKnownHostsPath + "\n")
 	b.WriteString("  STRICT=yes\n")
 	b.WriteString("  UKH=" + runtimeSSHKnownHostsPath + "\n")
 	b.WriteString("else\n")

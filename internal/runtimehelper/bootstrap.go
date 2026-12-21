@@ -213,7 +213,7 @@ func writeSSHClientConfig(cfg *SSHClientBootstrap) error {
 			}
 			line := fmt.Sprintf("[*]:%d %s\n", port,
 				strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))))
-			if err := os.WriteFile(knownHostsPath, []byte(line), 0o600); err != nil {
+			if err := os.WriteFile(knownHostsPath, []byte(line), 0o644); err != nil {
 				return fmt.Errorf("write known_hosts %s: %w", knownHostsPath, err)
 			}
 			strict = strictHostKeyCheckingYes

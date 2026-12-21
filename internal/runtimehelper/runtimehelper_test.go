@@ -507,8 +507,8 @@ func TestBootstrapWritesStrictHostKeyVerification(t *testing.T) {
 		t.Fatalf("known_hosts missing %q:\n%s", wantLine, string(knownRaw))
 	}
 	st, err := os.Stat(knownHostsPath)
-	if err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("known_hosts mode = %v (err=%v), want 0600", st.Mode().Perm(), err)
+	if err != nil || st.Mode().Perm() != 0o644 {
+		t.Fatalf("known_hosts mode = %v (err=%v), want 0644", st.Mode().Perm(), err)
 	}
 	srvRaw, err := os.ReadFile(srvCfgPath)
 	if err != nil {

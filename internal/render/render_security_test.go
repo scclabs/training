@@ -296,6 +296,7 @@ func TestSSHBootstrapPinsHostKeyForVerification(t *testing.T) {
 		wantHostKey,
 		"ssh-keygen -y -f",
 		"known_hosts",
+		"chmod 0644",
 		"StrictHostKeyChecking $STRICT",
 		"UserKnownHostsFile $UKH",
 	} {
