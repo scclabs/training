@@ -94,16 +94,6 @@ func (d *roundMetricDelta) deferEvent(eventType, reason, message string) {
 	d.events = append(d.events, deferredEvent{eventType: eventType, reason: reason, message: message})
 }
 
-// deferRelatedEvent queues a status-bound Kubernetes Event carrying a Related object reference.
-func (d *roundMetricDelta) deferRelatedEvent(related runtime.Object, eventType, reason, message string) {
-	d.events = append(d.events, deferredEvent{
-		related:   related,
-		eventType: eventType,
-		reason:    reason,
-		message:   message,
-	})
-}
-
 // deferAnnotatedRelatedEvent queues a status-bound Kubernetes Event carrying a Related object
 // reference and structured annotations (e.g. evidence provenance).
 func (d *roundMetricDelta) deferAnnotatedRelatedEvent(related runtime.Object, annotations map[string]string, eventType, reason, message string) {
