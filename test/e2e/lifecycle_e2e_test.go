@@ -57,7 +57,7 @@ func TestE2E_CoreLifecycle_Kueue_StartingSteps_Metering_Metrics(t *testing.T) {
 		webhookNamespace:         ns,
 		defaultQueueName:         e2eDefaultQueue,
 		enforceDefaultQueue:      true,
-		passthroughLabelPrefixes: []string{"team.example.com/"},
+		passthroughLabelPrefixes: []string{"team.example.com/", "workspace.scclabs.dev/"},
 	})
 
 	// 1. Confirm TrainTaskGroup CRD is completely gone.

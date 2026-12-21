@@ -111,7 +111,7 @@ func TestKueueAndControlMetadataSpoofingBlocked(t *testing.T) {
 	opts := Options{
 		DefaultQueueName:         "enforced-q",
 		EnforceDefaultQueue:      true,
-		PassthroughLabelPrefixes: []string{"tenant.example.com/"},
+		PassthroughLabelPrefixes: []string{"tenant.example.com/", "custom.io/"},
 	}
 	js := JobSet(tk, Round{RunID: 1, Round: 1}, opts)
 	if js.Labels[QueueNameLabel] != "enforced-q" {
@@ -134,5 +134,50 @@ func TestKueueAndControlMetadataSpoofingBlocked(t *testing.T) {
 	}
 	if _, leaked := podLabels["jobset.sigs.k8s.io/foo"]; leaked {
 		t.Fatal("reserved jobset.sigs.k8s.io/ label leaked into podLabels")
+	}
+}
+
+// F2 fix: spec.podLabels and spec.podAnnotations are gated by the same
+// --passthrough-label-prefixes allowlist as task-level metadata labels.
+func TestPodLabelsAndAnnotationsRequirePassthroughPrefix(t *testing.T) {
+	tk := baseTask(1, 0)
+	tk.Spec.PodLabels = map[string]string{
+		"workspace.scclabs.dev/instance-type": "h100-sxm-8",
+		"tenant.example.com/team":             "attacker",
+	}
+	tk.Spec.PodAnnotations = map[string]string{
+		"workspace.scclabs.dev/rdma": "true",
+		"tenant.example.com/trace":   "on",
+	}
+
+	// Default install: no passthrough prefixes -> nothing forwarded.
+	js := JobSet(tk, Round{RunID: 1, Round: 1}, Options{})
+	labels := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Labels
+	anns := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations
+	if _, ok := labels["workspace.scclabs.dev/instance-type"]; ok {
+		t.Fatalf("podLabel forwarded without passthrough prefix: %v", labels)
+	}
+	if _, ok := labels["tenant.example.com/team"]; ok {
+		t.Fatalf("podLabel forwarded without passthrough prefix: %v", labels)
+	}
+	if _, ok := anns["workspace.scclabs.dev/rdma"]; ok {
+		t.Fatalf("podAnnotation forwarded without passthrough prefix: %v", anns)
+	}
+
+	// Opt-in prefix forwards matching keys only.
+	js2 := JobSet(tk, Round{RunID: 1, Round: 1}, Options{PassthroughLabelPrefixes: []string{"workspace.scclabs.dev/"}})
+	l2 := js2.Spec.ReplicatedJobs[0].Template.Spec.Template.Labels
+	a2 := js2.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations
+	if l2["workspace.scclabs.dev/instance-type"] != "h100-sxm-8" {
+		t.Fatalf("allowed podLabel not forwarded: %v", l2)
+	}
+	if _, ok := l2["tenant.example.com/team"]; ok {
+		t.Fatalf("non-allowed podLabel forwarded: %v", l2)
+	}
+	if a2["workspace.scclabs.dev/rdma"] != "true" {
+		t.Fatalf("allowed podAnnotation not forwarded: %v", a2)
+	}
+	if _, ok := a2["tenant.example.com/trace"]; ok {
+		t.Fatalf("non-allowed podAnnotation forwarded: %v", a2)
 	}
 }

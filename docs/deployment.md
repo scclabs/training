@@ -62,7 +62,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `controller.allowHostNetwork` / `allowRDMAIPCLock` / `strictWorkerSecurity` | `false` / `true` / `true` | RDMA `hostNetwork` 许可（默认关闭，需 hostNetwork 的 RDMA 集群显式设为 `true`）、RDMA `IPC_LOCK` 注入（PSA `baseline` 设为 `false`）与严格容器安全上下文 |
 | `controller.requireNonRoot` / `deniedPriorityClasses` | `false` / `system-cluster-critical,system-node-critical` | 集群安全护栏：强制 worker/init/sidecar 非 root 运行，禁止抢占系统关键优先级类 |
 | `controller.allowedRuntimeClasses` / `allowedSchedulers` | `""` / `""` | 可选的 `runtimeClassName` 与 `schedulerName` 白名单（逗号分隔，留空不限制） |
-| `controller.passthroughLabelPrefixes` | `""` | 非 Kueue 标签透传白名单前缀（逗号分隔，无平台硬编码） |
+| `controller.passthroughLabelPrefixes` | `""` | 非 Kueue 标签透传白名单前缀（逗号分隔，无平台硬编码）；统一作用于任务级 `metadata.labels` 与 `spec.podLabels` / `spec.podAnnotations`（`values-workspace.yaml` 设为 `workspace.scclabs.dev/`） |
 | `controller.rdmaResourceName` / `rdmaPerWorker` | `""` / `1` | `rdma: true` 时补齐的默认 RDMA 设备资源名与数量（留空仅注入能力/网络，不强加不存在的扩展资源） |
 | `controller.defaultTTLSecondsAfterFinished` / `deleteFinishedTasksAfterSeconds` | `-1` / `-1` | 终态子资源默认 TTL 与终态 `TrainTask` CR 自动 GC 保留秒数（支持设为 `0` 立即回收，`-1` 关闭） |
 | `controller.configFile` | `""` | 可选结构化 YAML 配置文件路径（显式 CLI 参数优先生效） |

@@ -141,13 +141,16 @@ func TestSyncRoleSpecsFromMutatedJobSet(t *testing.T) {
 		})).Build()
 
 	r := &TrainTaskReconciler{
-		Client:              c,
-		Scheme:              s,
-		GPUResourceNames:    []string{string(render.GPUKey)},
-		GPULabels:           []string{"platform.example.com/gpu-model", render.GPULabel},
-		DefaultWorkerCPU:    "",
-		DefaultWorkerMemory: "",
-		Now:                 func() time.Time { return fixedNow },
+		Client: c,
+		Scheme: s,
+		Options: render.Options{
+			PassthroughLabelPrefixes: []string{"platform.example.com/"},
+			GPUResourceNames:         []string{string(render.GPUKey)},
+			GPULabels:                []string{"platform.example.com/gpu-model", render.GPULabel},
+			DefaultWorkerCPU:         "",
+			DefaultWorkerMemory:      "",
+		},
+		Now: func() time.Time { return fixedNow },
 	}
 
 	reconcileOnce(t, r, tk.Name)

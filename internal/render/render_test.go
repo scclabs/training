@@ -467,7 +467,7 @@ func TestSpreadPolicyStandaloneTopologyGroupAndTopoSort(t *testing.T) {
 		},
 	}
 
-	js := JobSet(tk, Round{RunID: 1, Round: 1}, Options{})
+	js := JobSet(tk, Round{RunID: 1, Round: 1}, Options{PassthroughLabelPrefixes: []string{"team.example.com/"}})
 	// Topo sort puts "head" BEFORE "actor" and "sandbox".
 	gotOrder := []string{
 		js.Spec.ReplicatedJobs[0].Name,
