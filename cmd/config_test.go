@@ -159,6 +159,20 @@ func TestBuildRenderOptionsFailFastValidation(t *testing.T) {
 	}
 }
 
+func TestDefaultManagerFlagsDenyHostNetwork(t *testing.T) {
+	fl := defaultManagerFlags()
+	if fl.AllowHostNetwork {
+		t.Fatalf("default AllowHostNetwork=true; want false so tenant spec.rdma cannot opt into hostNetwork")
+	}
+	opts, _, err := buildRenderOptions(fl)
+	if err != nil {
+		t.Fatalf("buildRenderOptions: %v", err)
+	}
+	if !opts.DisallowHostNetwork {
+		t.Fatalf("default render options DisallowHostNetwork=false; want true")
+	}
+}
+
 func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 	helmBin, err := exec.LookPath("helm")
 	if err != nil {
@@ -175,9 +189,10 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 	}
 	standaloneText := string(standaloneOut)
 	for _, absent := range []string{
-		testTrainerAPIGroup, testPodsLogResource, testNetworkingAPIGroup,
+		testTrainerAPIGroup, testPodsLogResource,
 		"kind: ValidatingWebhookConfiguration", "kind: Certificate",
 		"tokenreviews", "subjectaccessreviews", "- configmaps",
+		"- networking.k8s.io",
 	} {
 		if strings.Contains(standaloneText, absent) {
 			t.Fatalf("standalone default chart should omit %q", absent)
@@ -186,6 +201,8 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 	for _, want := range []string{
 		"replicas: 1",
 		"--enable-webhook=false",
+		"--allow-host-network=false",
+		"kind: NetworkPolicy",
 		"--metrics-secure=false",
 		"--metrics-bind-address=:8080",
 		"scheme: http",

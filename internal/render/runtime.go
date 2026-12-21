@@ -220,9 +220,9 @@ func buildJobSetSpec(
 
 	replicatedJobs := make([]jobsetv1alpha2.ReplicatedJob, 0, len(orderedRoles))
 	for _, rr := range orderedRoles {
-		podLabels := rolePodLabels(baseLabels, rr, task, queueEnabled)
+		podLabels := rolePodLabels(baseLabels, rr, task, queueEnabled, opts)
 		roleDebugHold := debugHoldEnabled && rr.restartPolicy != trainingv1alpha1.RoleRestartPolicyPod
-		podAnnotations := rolePodAnnotations(task, rr, queueEnabled, roleDebugHold, basePodAnnotations)
+		podAnnotations := rolePodAnnotations(task, rr, queueEnabled, roleDebugHold, basePodAnnotations, opts)
 
 		completions := rr.replicas
 		parallelism := rr.replicas
@@ -312,13 +312,18 @@ func rolePodLabels(
 	rr resolvedRole,
 	task *trainingv1alpha1.TrainTask,
 	queueEnabled bool,
+	opts Options,
 ) map[string]string {
 	out := make(map[string]string, len(baseLabels)+len(rr.podLabels)+2)
-	// User podLabels first (excluding reserved prefixes), then baseLabels (passthrough +
-	// operator control labels) so user podLabels can never overwrite platform identity.
+	// User podLabels first (only allowlisted passthrough prefixes), then baseLabels
+	// (passthrough + operator control labels) so user podLabels can never overwrite
+	// platform identity.
 	for k, v := range rr.podLabels {
 		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, validation.TrainingPrefix) ||
 			strings.HasPrefix(k, validation.AppKubernetesPrefix) || strings.HasPrefix(k, validation.JobSetPrefix) {
+			continue
+		}
+		if !IsAllowedPassthroughLabel(k, opts.PassthroughLabelPrefixes) {
 			continue
 		}
 		out[k] = v
@@ -338,6 +343,7 @@ func rolePodAnnotations(
 	rr resolvedRole,
 	queueEnabled, debugHoldEnabled bool,
 	base map[string]string,
+	opts Options,
 ) map[string]string {
 	podAnnotations := maps.Clone(base)
 	ensureMap := func() {
@@ -350,6 +356,9 @@ func rolePodAnnotations(
 		for k, v := range rr.podAnnotations {
 			if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, validation.TrainingPrefix) ||
 				strings.HasPrefix(k, validation.JobSetPrefix) {
+				continue
+			}
+			if !IsAllowedPassthroughLabel(k, opts.PassthroughLabelPrefixes) {
 				continue
 			}
 			podAnnotations[k] = v

@@ -358,7 +358,7 @@ func TestGreyFaultClassifiesNodeFailureAndEmitsSuspectedEvent(t *testing.T) {
 			got.Status.Reason, got.Status.NodeFailureCount, got.Status.RestartCount)
 	}
 	evts := drainEvents(rec)
-	if countEvents(evts, "SuspectedNodeFault") != 1 {
+	if countEvents(evts, testSuspectedNodeFaultReason) != 1 {
 		t.Fatalf("expected 1 SuspectedNodeFault event, got %v", evts)
 	}
 }
@@ -393,7 +393,7 @@ func TestDeclarativeExcludedNodesExcludesNodeAndEmitsUserEvent(t *testing.T) {
 		t.Fatalf("phase=%q round=%d, want Recovering/3", got.Status.Phase, got.Status.Round)
 	}
 	evts := drainEvents(rec)
-	if countEvents(evts, "SuspectedNodeFault") != 1 {
+	if countEvents(evts, testSuspectedNodeFaultReason) != 1 {
 		t.Fatalf("expected 1 SuspectedNodeFault event, got %v", evts)
 	}
 }

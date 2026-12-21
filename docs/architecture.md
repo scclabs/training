@@ -28,7 +28,7 @@ Operator 为每一轮运行直接渲染独立的原生 `JobSet`（零外部平�
 | 排队、调度器与拓扑感知 | 有队列时打 `kueue.x-k8s.io/queue-name` 并以 `suspend: true` 创建；支持 `spec.topology`（`required\|preferred\|unconstrained` 映射 Kueue TAS 注解，无队列降级为 `podAffinity`）；独立集群支持 `spec.schedulerName` 与 `spec.priorityClassName` |
 | 三本独立容错预算与快速失败 | `maxRestarts`（默认 10）、`maxPreemptions`（默认 40）、`maxNodeFailures`（默认 20）互不侵占，支持 ±20% 抖动指数退避；命中 `faultTolerance.fastFailExitCodes` 直接进入 `Failed(FastFailExitCode)` 不消耗重试预算；`startupTimeoutSeconds` 可按大镜像自定义（覆盖 `readyCheck` 探针窗口） |
 | 失败保留现场（`debug`） | `spec.debug.retainOnFailureSeconds` 包装主命令（向子进程透传 `SIGTERM`/`SIGINT`），非 0 退出时写标志文件使 `readinessProbe` 变 `False` 但保持容器 `Running`（与 `readyCheck` 的 `startupProbe` 完全正交），控制器进入 `DebugHolding`；通过边沿触发 `spec.debug.releaseToken` 提前释放 |
-| 节点隔离与标准事件 | 基于稀疏 Pod `spec.nodeName` 字段索引与无锁 Node 健康快照 O(1) 监听节点失健（`NodeReady=Unknown` 自动调度 1 分钟宽限期重入队计时器）；灰故障匹配覆盖 NVIDIA/AMD/Ascend 及 `--extra-node-fault-patterns` 自定义正则并归入 `NodeFailure` 预算；`StartupTimeout` 仅在少数慢节点掉队（存在已就绪同角色节点且未就绪节点 ≤ 25% 且 ≤ 4）时隔离节点；每次疑似节点故障均发送脱敏后的标准 K8s Warning Event（`SuspectedNodeFault`，携带 `Related: Node`） |
+| 节点隔离与标准事件 | 基于稀疏 Pod `spec.nodeName` 字段索引与无锁 Node 健康快照 O(1) 监听节点失健（`NodeReady=Unknown` 自动调度 1 分钟宽限期重入队计时器）；灰故障匹配覆盖 NVIDIA/AMD/Ascend 及 `--extra-node-fault-patterns` 自定义正则并归入 `NodeFailure` 预算；`StartupTimeout` 仅在少数慢节点掉队（存在已就绪同角色节点且未就绪节点 ≤ 25% 且 ≤ 4）时隔离节点；每次疑似节点故障均发送脱敏后的标准 K8s Warning Event（`SuspectedNodeFault`，携带 `Related: Node`、事件消息含来源任务 `task=<ns>/<name>`，并以注解 `training.scclabs.dev/evidence-source=tenant-pod` 标明证据来自租户可控容器输出） |
 | O(1) 精简状态与高性能控制面 | `TrainTaskStatus` 仅保留常数级字段（`workerSummary`、有界 `roles[] <= 8`、`meteredSeconds` 标量）；控制面采用命名空间隔离字段索引、无锁 RCU 指标快照（HA 仅 Leader 输出集群 Gauge，高基数标签有界封顶至 64）与按需脱敏诊断事件指数退避查询 |
 
 ## 状态机与阶段流转

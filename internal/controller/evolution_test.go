@@ -39,12 +39,13 @@ import (
 	"github.com/scclabs/training/internal/render"
 )
 
-// capturingRecorder captures related object references on Events for assertion.
+// capturingRecorder captures related object references and annotations on Events for assertion.
 type capturedEvent struct {
-	related   runtime.Object
-	eventType string
-	reason    string
-	message   string
+	related     runtime.Object
+	eventType   string
+	reason      string
+	message     string
+	annotations map[string]string
 }
 
 type capturingRecorder struct {
@@ -61,8 +62,15 @@ func (c *capturingRecorder) Eventf(regarding, related runtime.Object, eventtype,
 	})
 }
 
-func (c *capturingRecorder) AnnotatedEventf(regarding, related runtime.Object, _ map[string]string, eventtype, reason, action, note string, args ...any) {
-	c.Eventf(regarding, related, eventtype, reason, action, note, args...)
+func (c *capturingRecorder) AnnotatedEventf(regarding, related runtime.Object, annotations map[string]string, eventtype, reason, action, note string, args ...any) {
+	_ = regarding
+	c.events = append(c.events, capturedEvent{
+		related:     related,
+		eventType:   eventtype,
+		reason:      reason,
+		message:     fmt.Sprintf(note, args...),
+		annotations: annotations,
+	})
 }
 
 // TestSyncRoleSpecsFromMutatedJobSet verifies zero-coupling readback after an external
@@ -141,13 +149,14 @@ func TestSyncRoleSpecsFromMutatedJobSet(t *testing.T) {
 		})).Build()
 
 	r := &TrainTaskReconciler{
-		Client:              c,
-		Scheme:              s,
-		GPUResourceNames:    []string{string(render.GPUKey)},
-		GPULabels:           []string{"platform.example.com/gpu-model", render.GPULabel},
-		DefaultWorkerCPU:    "",
-		DefaultWorkerMemory: "",
-		Now:                 func() time.Time { return fixedNow },
+		Client:                   c,
+		Scheme:                   s,
+		PassthroughLabelPrefixes: []string{"platform.example.com/"},
+		GPUResourceNames:         []string{string(render.GPUKey)},
+		GPULabels:                []string{"platform.example.com/gpu-model", render.GPULabel},
+		DefaultWorkerCPU:         "",
+		DefaultWorkerMemory:      "",
+		Now:                      func() time.Time { return fixedNow },
 	}
 
 	reconcileOnce(t, r, tk.Name)
@@ -551,7 +560,7 @@ func TestExtraNodeFaultPatternsAndStandardSuspectedNodeEvent(t *testing.T) {
 	// Reconcile 1 conflicts -> 0 SuspectedNodeFault events emitted prematurely.
 	reconcileOnce(t, r, tk.Name)
 	for _, ev := range rec.events {
-		if ev.reason == "SuspectedNodeFault" {
+		if ev.reason == testSuspectedNodeFaultReason {
 			t.Fatalf("SuspectedNodeFault must not be emitted before status patch commits: %+v", ev)
 		}
 	}
@@ -564,7 +573,7 @@ func TestExtraNodeFaultPatternsAndStandardSuspectedNodeEvent(t *testing.T) {
 	}
 	var matched []capturedEvent
 	for _, ev := range rec.events {
-		if ev.reason == "SuspectedNodeFault" {
+		if ev.reason == testSuspectedNodeFaultReason {
 			matched = append(matched, ev)
 		}
 	}

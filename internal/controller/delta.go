@@ -30,10 +30,11 @@ import (
 )
 
 type deferredEvent struct {
-	related   runtime.Object
-	eventType string
-	reason    string
-	message   string
+	related     runtime.Object
+	annotations map[string]string
+	eventType   string
+	reason      string
+	message     string
 }
 
 type queueWaitObs struct {
@@ -93,13 +94,15 @@ func (d *roundMetricDelta) deferEvent(eventType, reason, message string) {
 	d.events = append(d.events, deferredEvent{eventType: eventType, reason: reason, message: message})
 }
 
-// deferRelatedEvent queues a status-bound Kubernetes Event carrying a Related object reference.
-func (d *roundMetricDelta) deferRelatedEvent(related runtime.Object, eventType, reason, message string) {
+// deferAnnotatedRelatedEvent queues a status-bound Kubernetes Event carrying a Related object
+// reference and structured annotations (e.g. evidence provenance).
+func (d *roundMetricDelta) deferAnnotatedRelatedEvent(related runtime.Object, annotations map[string]string, eventType, reason, message string) {
 	d.events = append(d.events, deferredEvent{
-		related:   related,
-		eventType: eventType,
-		reason:    reason,
-		message:   message,
+		related:     related,
+		annotations: annotations,
+		eventType:   eventType,
+		reason:      reason,
+		message:     message,
 	})
 }
 
@@ -155,7 +158,7 @@ func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainingv1alpha1.
 		metrics.ObserveStartup(obs.gpuType, obs.seconds)
 	}
 	for _, ev := range d.events {
-		r.event(task, ev.related, ev.eventType, ev.reason, ev.message)
+		r.event(task, ev.related, ev.annotations, ev.eventType, ev.reason, ev.message)
 	}
 	clear(d.roundTerminations)
 	clear(d.taskTerminal)
@@ -167,7 +170,7 @@ func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainingv1alpha1.
 
 func (d *roundMetricDelta) applyTransientEvents(r *TrainTaskReconciler, task *trainingv1alpha1.TrainTask) {
 	for _, ev := range d.transientEvents {
-		r.event(task, ev.related, ev.eventType, ev.reason, ev.message)
+		r.event(task, ev.related, ev.annotations, ev.eventType, ev.reason, ev.message)
 	}
 	d.transientEvents = nil
 }
@@ -226,9 +229,14 @@ func (r *TrainTaskReconciler) setCondition(
 func (r *TrainTaskReconciler) event(
 	task *trainingv1alpha1.TrainTask,
 	related runtime.Object,
+	annotations map[string]string,
 	eventType, reason, message string,
 ) {
 	if r.Recorder == nil {
+		return
+	}
+	if len(annotations) > 0 {
+		r.Recorder.AnnotatedEventf(task, related, annotations, eventType, reason, reason, "%s", message)
 		return
 	}
 	r.Recorder.Eventf(task, related, eventType, reason, reason, "%s", message)

@@ -298,8 +298,9 @@ type SSHSpec struct {
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]+$`
 	AuthorizedKeysFile string `json:"authorizedKeysFile,omitempty"`
 
-	// HostKeyFile optionally names a pre-generated SSH host key inside the SSH Secret;
-	// when omitted, an ephemeral ed25519 host key is generated automatically.
+	// HostKeyFile optionally names a pre-generated SSH host key inside the SSH Secret
+	// (default "ssh_host_ed25519_key" when present, as auto-generated Secrets provide);
+	// when absent, an ephemeral ed25519 host key is generated automatically.
 	// +optional
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]+$`

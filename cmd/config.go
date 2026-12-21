@@ -106,7 +106,7 @@ func defaultManagerFlags() *managerFlags {
 		DefaultWorkerMemory:             "16Gi",
 		AutoSSHSecret:                   true,
 		SharedMemoryRatio:               0.5,
-		AllowHostNetwork:                true,
+		AllowHostNetwork:                false,
 		AllowRDMAIPCLock:                true,
 		StrictWorkerSecurity:            true,
 		RequireNonRoot:                  false,

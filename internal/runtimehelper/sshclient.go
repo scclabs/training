@@ -31,11 +31,16 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/scclabs/training/pkg/naming"
 )
 
-const defaultSSHConfigPath = naming.PlatformRuntimePath + "/ssh/config"
+const (
+	defaultSSHConfigPath     = naming.PlatformRuntimePath + "/ssh/config"
+	defaultSSHKnownHostsPath = naming.PlatformRuntimePath + "/ssh/known_hosts"
+	strictHostKeyCheckingYes = "yes"
+)
 
 type sshClientArgs struct {
 	configFile     string
@@ -51,6 +56,11 @@ type sshClientArgs struct {
 	host           string
 	hostNameSet    bool
 	remoteArgs     []string
+
+	strictHostKeyChecking string
+	strictSet             bool
+	knownHostsFiles       []string
+	knownHostsSet         bool
 }
 
 // RunSSHClient executes an OpenSSH-compatible pure-Go SSH client invocation
@@ -91,6 +101,14 @@ func RunSSHClient(
 		return 255
 	}
 
+	hostKeyCallback, err := resolveHostKeyCallback(cfg)
+	if err != nil {
+		if !parsed.quiet {
+			_, _ = fmt.Fprintf(stderr, "ssh: %v\n", err)
+		}
+		return 255
+	}
+
 	timeout := time.Duration(cfg.connectTimeout) * time.Second
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -98,7 +116,7 @@ func RunSSHClient(
 	clientCfg := &ssh.ClientConfig{
 		User:            cfg.user,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signers...)},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCallback,
 		Timeout:         timeout,
 	}
 
@@ -300,6 +318,12 @@ func resolveSSHClientConfig(cli sshClientArgs) sshClientArgs {
 	if cfg.port <= 0 {
 		cfg.port = int(DefaultSSHPort)
 	}
+	if cfg.strictHostKeyChecking == "" {
+		cfg.strictHostKeyChecking = strictHostKeyCheckingYes
+	}
+	if !cfg.knownHostsSet {
+		cfg.knownHostsFiles = []string{defaultSSHKnownHostsPath}
+	}
 	if cfg.user == "" {
 		if u, err := user.Current(); err == nil && u.Username != "" {
 			cfg.user = u.Username
@@ -407,7 +431,42 @@ func applySSHConfigOption(raw string, cfg *sshClientArgs, override bool) {
 		}
 	case "sendenv":
 		cfg.sendEnvs = append(cfg.sendEnvs, strings.Fields(val)...)
+	case "stricthostkeychecking":
+		if override || !cfg.strictSet {
+			cfg.strictHostKeyChecking = strings.ToLower(val)
+			cfg.strictSet = true
+		}
+	case "userknownhostsfile":
+		if override || !cfg.knownHostsSet {
+			cfg.knownHostsFiles = strings.Fields(val)
+			cfg.knownHostsSet = true
+		}
 	}
+}
+
+func resolveHostKeyCallback(cfg sshClientArgs) (ssh.HostKeyCallback, error) {
+	switch cfg.strictHostKeyChecking {
+	case "no", "off":
+		return ssh.InsecureIgnoreHostKey(), nil
+	case strictHostKeyCheckingYes:
+	default:
+		return nil, fmt.Errorf("unsupported StrictHostKeyChecking value %q", cfg.strictHostKeyChecking)
+	}
+	files := make([]string, 0, len(cfg.knownHostsFiles))
+	for _, f := range cfg.knownHostsFiles {
+		if f == "" || f == "/dev/null" {
+			continue
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("StrictHostKeyChecking=yes requires UserKnownHostsFile")
+	}
+	cb, err := knownhosts.New(files...)
+	if err != nil {
+		return nil, fmt.Errorf("load known_hosts: %w", err)
+	}
+	return cb, nil
 }
 
 func loadClientSigners(paths []string) ([]ssh.Signer, error) {

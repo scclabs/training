@@ -485,9 +485,21 @@ func (r *TrainTaskReconciler) excludeNode(task *trainingv1alpha1.TrainTask, node
 		fmt.Sprintf("node %s excluded for the rest of run %d", node, task.Spec.RunID))
 }
 
+const (
+	// EvidenceSourceAnnotation marks a SuspectedNodeFault event's evidence provenance so
+	// external node-health consumers can treat tenant-reported evidence accordingly.
+	EvidenceSourceAnnotation = "training.scclabs.dev/evidence-source"
+	// EvidenceSourceTenantPod is the provenance of evidence derived from tenant-controlled
+	// container output (termination message or logs).
+	EvidenceSourceTenantPod = "tenant-pod"
+)
+
 // reportSuspectedNode emits a standardized SuspectedNodeFault Kubernetes Warning Event
 // carrying a Related Node reference so external node-health systems can consume it purely via K8s Events.
+// Evidence originates from tenant-controlled container output, so the event identifies the
+// originating task and carries the tenant-pod provenance annotation.
 func (r *TrainTaskReconciler) reportSuspectedNode(
+	task *trainingv1alpha1.TrainTask,
 	round render.Round,
 	nodeName, source, reason, evidence string,
 	delta *roundMetricDelta,
@@ -500,11 +512,16 @@ func (r *TrainTaskReconciler) reportSuspectedNode(
 		APIVersion: "v1", Kind: "Node",
 		Name: nodeName,
 	}
-	delta.deferRelatedEvent(
+	taskRef := ""
+	if task != nil {
+		taskRef = fmt.Sprintf(" task=%s/%s", task.Namespace, task.Name)
+	}
+	delta.deferAnnotatedRelatedEvent(
 		relatedNode,
+		map[string]string{EvidenceSourceAnnotation: EvidenceSourceTenantPod},
 		corev1.EventTypeWarning,
 		"SuspectedNodeFault",
-		fmt.Sprintf("node=%s source=%s reason=%s run=%d round=%d: %s",
-			nodeName, source, reason, round.RunID, round.Round, redacted),
+		fmt.Sprintf("node=%s%s source=%s reason=%s run=%d round=%d: %s",
+			nodeName, taskRef, source, reason, round.RunID, round.Round, redacted),
 	)
 }

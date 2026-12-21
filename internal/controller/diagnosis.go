@@ -89,7 +89,7 @@ func (r *TrainTaskReconciler) enrichTerminalFailure(
 	}
 	if firstNode != "" && r.isSuspectedHardwareOrCommFault(summary) {
 		r.excludeNode(task, firstNode, delta)
-		r.reportSuspectedNode(round, firstNode, "training", "SuspectedHardwareOrCommFault", summary, delta)
+		r.reportSuspectedNode(task, round, firstNode, "training", "SuspectedHardwareOrCommFault", summary, delta)
 		return trainingv1alpha1.ReasonNodeFailure
 	}
 	if isFastFailExitCode(task, exitCode, hasExitCode) {
@@ -145,7 +145,7 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 	if hasExitFailure {
 		if firstNode != "" && r.isSuspectedHardwareOrCommFault(redacted) {
 			r.excludeNode(task, firstNode, delta)
-			r.reportSuspectedNode(round, firstNode, "training", "SuspectedHardwareOrCommFault", redacted, delta)
+			r.reportSuspectedNode(task, round, firstNode, "training", "SuspectedHardwareOrCommFault", redacted, delta)
 			return trainingv1alpha1.ReasonNodeFailure, 0
 		}
 		if isFastFailExitCode(task, exitCode, hasExitCode) {

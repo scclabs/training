@@ -65,8 +65,9 @@ controller:
   defaultQueueName: ""
   # When true and defaultQueueName is set, reject kueue.x-k8s.io/queue-name=none opt-out.
   enforceDefaultQueue: false
-  # Allow hostNetwork for RDMA worker pods.
-  allowHostNetwork: true
+  # Allow hostNetwork for RDMA worker pods. Denied by default so tenant spec.rdma cannot
+  # opt into the node network namespace; enable explicitly on clusters that require it.
+  allowHostNetwork: false
   # Add IPC_LOCK capability to RDMA worker containers; set false on PSA baseline clusters
   # where memlock is provided via node RLIMIT_MEMLOCK.
   allowRDMAIPCLock: true
@@ -114,6 +115,9 @@ metrics:
   enabled: true
   secure: false
   port: 8080
+  networkPolicy:
+    # Restrict metrics ingress to namespaces labeled 'metrics: enabled' (mirrors the kustomize overlay).
+    enabled: true
   certDir: /tmp/k8s-metrics-server/serving-certs
   certManager:
     # Disabled by default for standalone zero-dependency installs; enabled in values-production.yaml.
