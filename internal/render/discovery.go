@@ -111,10 +111,12 @@ func usesBuiltinInContainerSSHD(spec *trainingv1alpha1.TrainTaskSpec, rr resolve
 
 // usesLegacyInContainerSSHD reports whether a script-based SSH server role
 // should launch image-provided /usr/sbin/sshd inside the main container when
-// built-in runtime injection is disabled.
+// built-in runtime injection is disabled. Only non-root pods qualify so the
+// hardened main container never gains OpenSSH privsep capabilities; root pods
+// run sshd in a dedicated native sidecar instead.
 func usesLegacyInContainerSSHD(spec *trainingv1alpha1.TrainTaskSpec, rr resolvedRole, opts Options) bool {
 	return !usesBuiltinSSH(spec, opts) && isSSHServerRole(spec, rr.name) && rr.script != "" &&
-		spec.SSH.Image == "" && opts.SSHDImage == ""
+		spec.SSH.Image == "" && opts.SSHDImage == "" && podRunsNonRoot(spec.SecurityContext)
 }
 
 func usesInContainerSSHD(spec *trainingv1alpha1.TrainTaskSpec, rr resolvedRole, opts Options) bool {

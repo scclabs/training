@@ -653,36 +653,50 @@ func TestSSHServerInContainerAndSecurityContext(t *testing.T) {
 		},
 	}
 
-	// 1. Script-based SSH server role reusing worker image starts sshd in-container.
+	// 1. Root script-based SSH server role keeps the hardened main container and runs sshd
+	//    in a dedicated native sidecar carrying the minimal OpenSSH privsep capabilities.
 	baseMPI.Name = "mpi-job"
 	baseMPI.Namespace = "ml"
 	jsScript := JobSet(baseMPI, Round{RunID: 1, Round: 1}, Options{})
 	wPodScript := jsScript.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
-	if slices.ContainsFunc(wPodScript.InitContainers, func(c corev1.Container) bool { return c.Name == naming.ReservedContainerSSHD }) {
-		t.Fatal("script-based SSH server role reusing worker image should run sshd in-container, not as a separate sidecar")
+	var rootSSHD *corev1.Container
+	for i := range wPodScript.InitContainers {
+		if wPodScript.InitContainers[i].Name == naming.ReservedContainerSSHD {
+			rootSSHD = &wPodScript.InitContainers[i]
+		}
+	}
+	if rootSSHD == nil {
+		t.Fatal("root script-based SSH server role should run sshd in a dedicated native sidecar")
+	}
+	if rootSSHD.SecurityContext == nil || rootSSHD.SecurityContext.Capabilities == nil ||
+		!slices.Contains(rootSSHD.SecurityContext.Capabilities.Drop, corev1.Capability("ALL")) ||
+		len(rootSSHD.SecurityContext.Capabilities.Add) != 4 {
+		t.Fatalf("root training-sshd sidecar must drop ALL and keep only 4 minimal privsep caps, got %+v", rootSSHD.SecurityContext)
 	}
 	mainC := wPodScript.Containers[0]
-	if len(mainC.Command) < 4 || !strings.Contains(mainC.Command[3], "/usr/sbin/sshd -e -f ") {
-		t.Fatalf("expected in-container sshd preamble in worker script, got %v", mainC.Command)
-	}
-	if mainC.StartupProbe == nil || mainC.StartupProbe.TCPSocket == nil || mainC.StartupProbe.TCPSocket.Port.IntVal != 2222 {
-		t.Fatalf("expected TCP 2222 startupProbe on in-container sshd worker, got %+v", mainC.StartupProbe)
-	}
-	if mainC.SecurityContext == nil || mainC.SecurityContext.Privileged == nil || *mainC.SecurityContext.Privileged ||
-		mainC.SecurityContext.AllowPrivilegeEscalation == nil || *mainC.SecurityContext.AllowPrivilegeEscalation ||
-		mainC.SecurityContext.Capabilities == nil ||
-		!slices.Contains(mainC.SecurityContext.Capabilities.Drop, corev1.Capability("ALL")) ||
-		!slices.Contains(mainC.SecurityContext.Capabilities.Add, corev1.Capability("SYS_CHROOT")) {
-		t.Fatalf("default root in-container sshd must drop ALL and add only minimal privsep caps, got %+v", mainC.SecurityContext)
+	if mainC.SecurityContext == nil || mainC.SecurityContext.Capabilities == nil ||
+		len(mainC.SecurityContext.Capabilities.Add) != 0 ||
+		!slices.Contains(mainC.SecurityContext.Capabilities.Drop, corev1.Capability("ALL")) {
+		t.Fatalf("root SSH server main container must stay hardened with drop ALL and no added caps, got %+v", mainC.SecurityContext)
 	}
 
-	// 2. Non-root PodSecurityContext drops ALL capabilities (PSA restricted) on SSH server roles.
+	// 2. Non-root PodSecurityContext runs legacy sshd in-container with zero added capabilities
+	//    (PSA restricted).
 	tkNonRoot := baseMPI.DeepCopy()
 	tkNonRoot.Spec.SecurityContext = &trainingv1alpha1.PodSecurityContextSpec{RunAsNonRoot: new(true), RunAsUser: new(int64(1000))}
-	nrSecCtx := JobSet(tkNonRoot, Round{RunID: 1, Round: 1}, Options{}).
-		Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0].SecurityContext
-	if nrSecCtx == nil || nrSecCtx.Capabilities == nil || !slices.Contains(nrSecCtx.Capabilities.Drop, corev1.Capability("ALL")) {
-		t.Fatalf("non-root SSH server must drop ALL capabilities for PSA restricted, got %+v", nrSecCtx)
+	nrPod := JobSet(tkNonRoot, Round{RunID: 1, Round: 1}, Options{}).
+		Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	if slices.ContainsFunc(nrPod.InitContainers, func(c corev1.Container) bool { return c.Name == naming.ReservedContainerSSHD }) {
+		t.Fatal("non-root script-based SSH server role should run sshd in-container, not as a separate sidecar")
+	}
+	nrMain := nrPod.Containers[0]
+	if len(nrMain.Command) < 4 || !strings.Contains(nrMain.Command[3], "/usr/sbin/sshd -e -f ") {
+		t.Fatalf("expected in-container sshd preamble in non-root worker script, got %v", nrMain.Command)
+	}
+	nrSecCtx := nrMain.SecurityContext
+	if nrSecCtx == nil || nrSecCtx.Capabilities == nil || !slices.Contains(nrSecCtx.Capabilities.Drop, corev1.Capability("ALL")) ||
+		len(nrSecCtx.Capabilities.Add) != 0 {
+		t.Fatalf("non-root SSH server must drop ALL capabilities with no adds for PSA restricted, got %+v", nrSecCtx)
 	}
 
 	// 3. Explicit ssh.image (or pure argv command) keeps training-sshd native sidecar with GPU isolation.
@@ -748,8 +762,9 @@ func TestHardeningRenderRegressions(t *testing.T) {
 	// sshd_config narrows AcceptEnv (no wildcard '*'), and user port named "ssh" avoids duplicate port name.
 	tkSSH := &trainingv1alpha1.TrainTask{
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image: testMPIImage,
-			RunID: 1,
+			Image:           testMPIImage,
+			RunID:           1,
+			SecurityContext: &trainingv1alpha1.PodSecurityContextSpec{RunAsNonRoot: new(true), RunAsUser: new(int64(1000))},
 			Volumes: []trainingv1alpha1.TrainTaskVolume{{
 				Name:      "biz-secret",
 				MountPath: "/etc/biz",

@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
 
 func TestWorkerPodSecurityHardening(t *testing.T) {
@@ -179,5 +181,46 @@ func TestPodLabelsAndAnnotationsRequirePassthroughPrefix(t *testing.T) {
 	}
 	if _, ok := a2["tenant.example.com/trace"]; ok {
 		t.Fatalf("non-allowed podAnnotation forwarded: %v", a2)
+	}
+}
+
+// F6 fix: legacy in-container OpenSSH sshd is only used when the pod runs non-root
+// (zero added capabilities). Root pods keep the hardened main container and run sshd
+// in a dedicated native sidecar instead.
+func TestLegacyInContainerSSHDRequiresNonRoot(t *testing.T) {
+	mk := func(sc *trainingv1alpha1.PodSecurityContextSpec) *trainingv1alpha1.TrainTask {
+		tk := baseTask(1, 0)
+		tk.Spec.Command = nil
+		tk.Spec.Script = testSleepInfinity
+		tk.Spec.SSH = &trainingv1alpha1.SSHSpec{ServerRoles: []string{testRoleWorker}}
+		tk.Spec.SecurityContext = sc
+		return tk
+	}
+
+	rootPS := WorkerPodSpec(mk(nil), Round{RunID: 1, Round: 1}, Options{})
+	rootMain := rootPS.Containers[0]
+	if rootMain.SecurityContext == nil || rootMain.SecurityContext.Capabilities == nil ||
+		len(rootMain.SecurityContext.Capabilities.Add) != 0 {
+		t.Fatalf("root legacy sshd role must not add capabilities to main container: %+v", rootMain.SecurityContext)
+	}
+	if !slices.ContainsFunc(rootPS.InitContainers, func(c corev1.Container) bool {
+		return c.Name == "training-sshd"
+	}) {
+		t.Fatalf("root legacy sshd role should run sshd in a dedicated sidecar: %+v", rootPS.InitContainers)
+	}
+
+	nonRootPS := WorkerPodSpec(mk(&trainingv1alpha1.PodSecurityContextSpec{
+		RunAsNonRoot: new(true),
+		RunAsUser:    new(int64(1000)),
+	}), Round{RunID: 1, Round: 1}, Options{})
+	nonRootMain := nonRootPS.Containers[0]
+	if nonRootMain.SecurityContext == nil || nonRootMain.SecurityContext.Capabilities == nil ||
+		len(nonRootMain.SecurityContext.Capabilities.Add) != 0 {
+		t.Fatalf("non-root legacy sshd role must not add capabilities: %+v", nonRootMain.SecurityContext)
+	}
+	if slices.ContainsFunc(nonRootPS.InitContainers, func(c corev1.Container) bool {
+		return c.Name == "training-sshd"
+	}) {
+		t.Fatalf("non-root legacy sshd role should keep sshd in-container, got sidecar: %+v", nonRootPS.InitContainers)
 	}
 }
