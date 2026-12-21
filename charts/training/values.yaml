@@ -115,6 +115,9 @@ metrics:
   enabled: true
   secure: false
   port: 8080
+  networkPolicy:
+    # Restrict metrics ingress to namespaces labeled 'metrics: enabled' (mirrors the kustomize overlay).
+    enabled: true
   certDir: /tmp/k8s-metrics-server/serving-certs
   certManager:
     # Disabled by default for standalone zero-dependency installs; enabled in values-production.yaml.

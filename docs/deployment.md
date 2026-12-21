@@ -69,7 +69,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `controller.unhealthyNodeConditions` / `unhealthyNodeTaints` | `""` / `""` | 确认硬件故障的节点 Condition / 污点（如 `scclabs.dev/node-unhealthy`） |
 | `controller.extraNodeFaultPatterns` | `[]` | 自定义灰故障正则表达式列表（扩展内置 NVIDIA/AMD/Ascend 规则） |
 | `controller.watchNamespaces` | `""` | 可选限制 Informer 监听的命名空间白名单（留空为全集群） |
-| `metrics.enabled` / `metrics.secure` / `metrics.port` / `metrics.certManager.enabled` | `true` / `false` / `8080` / `false` | Prometheus 控制面指标（`values-production.yaml` 开启 `metrics.secure: true`、端口 `8443`、cert-manager TLS 证书与 `insecureSkipVerify: false`） |
+| `metrics.enabled` / `metrics.secure` / `metrics.port` / `metrics.certManager.enabled` | `true` / `false` / `8080` / `false` | Prometheus 控制面指标（`values-production.yaml` 开启 `metrics.secure: true`、端口 `8443`、cert-manager TLS 证书与 `insecureSkipVerify: false`）；默认渲染 `metrics.networkPolicy.enabled=true` 的 NetworkPolicy，仅允许带 `metrics: enabled` 标签的命名空间抓取指标（可设为 `false` 关闭） |
 | `webhook.enabled` / `webhook.failurePolicy` | `false` / `Fail` | 全集群范围 `TrainTask` 准入校验 Webhook（`values-production.yaml` 设为 `true`，无命名空间豁免绕过） |
 | `crds.install` / `crds.keep` | `true` / `true` | 安装 `TrainTask` CRD，`helm uninstall` 默认保留（升级 CRD 请执行 `kubectl apply --server-side -f config/crd/bases/training.scclabs.dev_traintasks.yaml`） |
 

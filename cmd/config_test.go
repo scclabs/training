@@ -189,9 +189,10 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 	}
 	standaloneText := string(standaloneOut)
 	for _, absent := range []string{
-		testTrainerAPIGroup, testPodsLogResource, testNetworkingAPIGroup,
+		testTrainerAPIGroup, testPodsLogResource,
 		"kind: ValidatingWebhookConfiguration", "kind: Certificate",
 		"tokenreviews", "subjectaccessreviews", "- configmaps",
+		"- networking.k8s.io",
 	} {
 		if strings.Contains(standaloneText, absent) {
 			t.Fatalf("standalone default chart should omit %q", absent)
@@ -201,6 +202,7 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 		"replicas: 1",
 		"--enable-webhook=false",
 		"--allow-host-network=false",
+		"kind: NetworkPolicy",
 		"--metrics-secure=false",
 		"--metrics-bind-address=:8080",
 		"scheme: http",
