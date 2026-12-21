@@ -197,7 +197,7 @@ func TestTenantForgedControlLabelsRejectedAndOverridden(t *testing.T) {
 // --passthrough-label-prefixes (the workspace overlay sets workspace.scclabs.dev/).
 func TestTenantNonReservedPodLabelKeyIsForwarded(t *testing.T) {
 	task := baseTask(1, 0)
-	task.Spec.PodLabels = map[string]string{"workspace.scclabs.dev/instance-type": "h100-sxm-8"}
+	task.Spec.PodLabels = map[string]string{testWorkspaceInstanceTypeLabel: testH100SXM8}
 
 	vopts := defaultInstallValidationOpts()
 	if errs := validation.ValidateTrainTaskSpec(&task.Spec, field.NewPath("spec"), vopts); len(errs) != 0 {
@@ -205,7 +205,7 @@ func TestTenantNonReservedPodLabelKeyIsForwarded(t *testing.T) {
 	}
 
 	js := JobSet(task, Round{RunID: 1, Round: 1}, Options{PassthroughLabelPrefixes: []string{"workspace.scclabs.dev/"}})
-	if got := rolePodTemplateLabels(js)["workspace.scclabs.dev/instance-type"]; got != "h100-sxm-8" {
+	if got := rolePodTemplateLabels(js)[testWorkspaceInstanceTypeLabel]; got != testH100SXM8 {
 		t.Fatalf("tenant label value=%q, want h100-sxm-8 forwarded verbatim", got)
 	}
 }

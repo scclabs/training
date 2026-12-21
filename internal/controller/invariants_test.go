@@ -36,7 +36,7 @@ func TestReportSuspectedNodeEmitsStandardEvent(t *testing.T) {
 	delta.apply(r, tk)
 
 	evts := drainEvents(rec)
-	if countEvents(evts, "SuspectedNodeFault") != 1 {
+	if countEvents(evts, testSuspectedNodeFaultReason) != 1 {
 		t.Fatalf("expected 1 standard SuspectedNodeFault event, got %v", evts)
 	}
 }
@@ -51,7 +51,7 @@ func TestReportSuspectedNodeCarriesTenantProvenance(t *testing.T) {
 	r.reportSuspectedNode(tk, render.Round{RunID: 1, Round: 1}, "gn-1", "training", "XidError", "Xid 79", delta)
 	delta.apply(r, tk)
 
-	if len(rec.events) != 1 || rec.events[0].reason != "SuspectedNodeFault" {
+	if len(rec.events) != 1 || rec.events[0].reason != testSuspectedNodeFaultReason {
 		t.Fatalf("expected 1 SuspectedNodeFault event, got %+v", rec.events)
 	}
 	ev := rec.events[0]

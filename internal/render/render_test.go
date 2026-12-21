@@ -41,28 +41,32 @@ func WorkerPodSpec(task *trainingv1alpha1.TrainTask, r Round, opts Options) core
 }
 
 const (
-	testQueueGPU                = "gpu-q"
-	testDataClaim               = "data"
-	testPriorityClassAnnotation = "kueue.x-k8s.io/workload-priority-class"
-	testExternalTenantLabel     = "tenant.example.com/team"
-	testTrainScript             = "train.py"
-	testMPIImage                = "example/mpi:v1"
-	testRoleWorker              = "worker"
-	testRoleActor               = "actor"
-	testRoleHead                = "head"
-	testRoleSandbox             = "sandbox"
-	testRoleLauncher            = "launcher"
-	testLongPoolRole            = "compute-worker-pool-01"
-	testTeamA                   = "team-a"
-	testHighPrio                = "high-prio"
-	testAMDGPU                  = "amd.com/gpu"
-	testTrainImage              = "example/train:v1"
-	testTorchNCCLEnv            = "TORCH_NCCL_ASYNC_ERROR_HANDLING"
-	testShellPathEnv            = "PATH=/usr/bin:/bin"
-	testBusyboxImage            = "busybox:1.36"
-	testServeArg                = "--serve"
-	testSleepInfinity           = "sleep infinity"
-	testRoleArgvWorker          = "argv-worker"
+	testQueueGPU                   = "gpu-q"
+	testDataClaim                  = "data"
+	testPriorityClassAnnotation    = "kueue.x-k8s.io/workload-priority-class"
+	testExternalTenantLabel        = "tenant.example.com/team"
+	testTrainScript                = "train.py"
+	testMPIImage                   = "example/mpi:v1"
+	testRoleWorker                 = "worker"
+	testRoleActor                  = "actor"
+	testRoleHead                   = "head"
+	testRoleSandbox                = "sandbox"
+	testRoleLauncher               = "launcher"
+	testLongPoolRole               = "compute-worker-pool-01"
+	testTeamA                      = "team-a"
+	testHighPrio                   = "high-prio"
+	testAMDGPU                     = "amd.com/gpu"
+	testTrainImage                 = "example/train:v1"
+	testTorchNCCLEnv               = "TORCH_NCCL_ASYNC_ERROR_HANDLING"
+	testShellPathEnv               = "PATH=/usr/bin:/bin"
+	testBusyboxImage               = "busybox:1.36"
+	testServeArg                   = "--serve"
+	testSleepInfinity              = "sleep infinity"
+	testRoleArgvWorker             = "argv-worker"
+	testWorkspaceInstanceTypeLabel = "workspace.scclabs.dev/instance-type"
+	testWorkspaceRDMALabel         = "workspace.scclabs.dev/rdma"
+	testH100SXM8                   = "h100-sxm-8"
+	testAnnotationTrue             = "true"
 )
 
 func resList(pairs ...string) corev1.ResourceList {
@@ -276,7 +280,7 @@ func TestNoImplicitRDMAExactTolerationsAndResourceEnv(t *testing.T) {
 			Roles: []trainingv1alpha1.RoleSpec{{
 				Name:      testRoleWorker,
 				Replicas:  2,
-				PodLabels: map[string]string{"workspace.scclabs.dev/instance-type": "gpu-h800-8x"},
+				PodLabels: map[string]string{testWorkspaceInstanceTypeLabel: "gpu-h800-8x"},
 			}},
 		},
 	}
@@ -531,7 +535,7 @@ func TestSpreadPolicyStandaloneTopologyGroupAndTopoSort(t *testing.T) {
 	tkQueued := tk.DeepCopy()
 	tkQueued.Labels = map[string]string{QueueNameLabel: testQueueGPU}
 	jsQ := JobSet(tkQueued, Round{RunID: 1, Round: 1}, Options{})
-	if jsQ.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations[KueueUnconstrainedTopologyAnnotation] != "true" {
+	if jsQ.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations[KueueUnconstrainedTopologyAnnotation] != testAnnotationTrue {
 		t.Fatal("queued unconstrained role must get Kueue unconstrained topology annotation")
 	}
 	if jsQ.Spec.ReplicatedJobs[1].Template.Spec.Template.Annotations[KueueRequiredTopologyAnnotation] != "cloud.provider.com/nvlink" {

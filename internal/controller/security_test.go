@@ -46,7 +46,7 @@ func TestDeclarativeExcludedNodesDoesNotReportUnrelatedClusterNode(t *testing.T)
 	if got.Status.NodeFailureCount != 0 {
 		t.Fatalf("nodeFailureCount = %d, want 0", got.Status.NodeFailureCount)
 	}
-	if evts := drainEvents(rec); countEvents(evts, "SuspectedNodeFault") != 0 {
+	if evts := drainEvents(rec); countEvents(evts, testSuspectedNodeFaultReason) != 0 {
 		t.Fatalf("SuspectedNodeFault emitted for unrelated cluster node: %v", evts)
 	}
 
@@ -60,7 +60,7 @@ func TestDeclarativeExcludedNodesDoesNotReportUnrelatedClusterNode(t *testing.T)
 	if got.Status.NodeFailureCount != 1 {
 		t.Fatalf("expected NodeFailureCount=1 after excluding hosting node, got %d", got.Status.NodeFailureCount)
 	}
-	if evts := drainEvents(rec); countEvents(evts, "SuspectedNodeFault") != 1 {
+	if evts := drainEvents(rec); countEvents(evts, testSuspectedNodeFaultReason) != 1 {
 		t.Fatalf("expected 1 SuspectedNodeFault event for hosting node, got %v", evts)
 	}
 }

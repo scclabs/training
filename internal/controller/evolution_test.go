@@ -149,16 +149,14 @@ func TestSyncRoleSpecsFromMutatedJobSet(t *testing.T) {
 		})).Build()
 
 	r := &TrainTaskReconciler{
-		Client: c,
-		Scheme: s,
-		Options: render.Options{
-			PassthroughLabelPrefixes: []string{"platform.example.com/"},
-			GPUResourceNames:         []string{string(render.GPUKey)},
-			GPULabels:                []string{"platform.example.com/gpu-model", render.GPULabel},
-			DefaultWorkerCPU:         "",
-			DefaultWorkerMemory:      "",
-		},
-		Now: func() time.Time { return fixedNow },
+		Client:                   c,
+		Scheme:                   s,
+		PassthroughLabelPrefixes: []string{"platform.example.com/"},
+		GPUResourceNames:         []string{string(render.GPUKey)},
+		GPULabels:                []string{"platform.example.com/gpu-model", render.GPULabel},
+		DefaultWorkerCPU:         "",
+		DefaultWorkerMemory:      "",
+		Now:                      func() time.Time { return fixedNow },
 	}
 
 	reconcileOnce(t, r, tk.Name)
@@ -562,7 +560,7 @@ func TestExtraNodeFaultPatternsAndStandardSuspectedNodeEvent(t *testing.T) {
 	// Reconcile 1 conflicts -> 0 SuspectedNodeFault events emitted prematurely.
 	reconcileOnce(t, r, tk.Name)
 	for _, ev := range rec.events {
-		if ev.reason == "SuspectedNodeFault" {
+		if ev.reason == testSuspectedNodeFaultReason {
 			t.Fatalf("SuspectedNodeFault must not be emitted before status patch commits: %+v", ev)
 		}
 	}
@@ -575,7 +573,7 @@ func TestExtraNodeFaultPatternsAndStandardSuspectedNodeEvent(t *testing.T) {
 	}
 	var matched []capturedEvent
 	for _, ev := range rec.events {
-		if ev.reason == "SuspectedNodeFault" {
+		if ev.reason == testSuspectedNodeFaultReason {
 			matched = append(matched, ev)
 		}
 	}
