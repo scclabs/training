@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -28,6 +29,8 @@ import (
 	"testing"
 	"time"
 )
+
+const testLoopbackAddr = "127.0.0.1:0"
 
 func TestGenerateEd25519KeyPairAndBootstrap(t *testing.T) {
 	privPEM, authKey, err := GenerateEd25519KeyPair()
@@ -154,7 +157,7 @@ func TestSSHDAndClientRoundTrip(t *testing.T) {
 	ctx := t.Context()
 
 	srv, err := StartSSHD(ctx, SSHDConfig{
-		ListenAddr:         "127.0.0.1:0",
+		ListenAddr:         testLoopbackAddr,
 		AuthorizedKeysPath: authPath,
 		BinDir:             filepath.Join(tmp, "bin"),
 		BaseEnv:            []string{"PATH=" + os.Getenv("PATH")},
@@ -268,7 +271,7 @@ func TestRunWithSSHDAndBinaryDispatch(t *testing.T) {
 	}
 
 	// Pick an available local port.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", testLoopbackAddr)
 	if err != nil {
 		t.Fatalf("alloc port: %v", err)
 	}
@@ -311,4 +314,323 @@ func TestRunWithSSHDAndBinaryDispatch(t *testing.T) {
 	if strings.TrimSpace(stdout.String()) != "self-ssh-ok" {
 		t.Fatalf("expected self-ssh-ok, got %q (stderr=%q)", stdout.String(), stderr.String())
 	}
+}
+
+func TestSSHClientVerifiesHostKeyAgainstKnownHosts(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	clientPEM, clientAuth, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("client keypair: %v", err)
+	}
+	hostAPEM, hostAPub, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("host A keypair: %v", err)
+	}
+	hostBPEM, _, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("host B keypair: %v", err)
+	}
+	hostCPEM, _, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("host C keypair: %v", err)
+	}
+
+	privPath := filepath.Join(tmp, "id_ed25519")
+	authPath := filepath.Join(tmp, "authorized_keys")
+	hostAPath := filepath.Join(tmp, "host_A")
+	hostBPath := filepath.Join(tmp, "host_B")
+	hostCPath := filepath.Join(tmp, "host_C")
+	knownHostsPath := filepath.Join(tmp, "known_hosts")
+	writeFile := func(p string, b []byte, mode os.FileMode) {
+		if err := os.WriteFile(p, b, mode); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	writeFile(privPath, clientPEM, 0o400)
+	writeFile(authPath, clientAuth, 0o400)
+	writeFile(hostAPath, hostAPEM, 0o600)
+	writeFile(hostBPath, hostBPEM, 0o600)
+	writeFile(hostCPath, hostCPEM, 0o600)
+
+	binDir := filepath.Join(tmp, "bin")
+	startSrv := func(hostKeyPath string) *SSHDServer {
+		srv, err := StartSSHD(ctx, SSHDConfig{
+			ListenAddr:         testLoopbackAddr,
+			AuthorizedKeysPath: authPath,
+			HostKeyPath:        hostKeyPath,
+			BinDir:             binDir,
+			BaseEnv:            []string{"PATH=" + os.Getenv("PATH")},
+		})
+		if err != nil {
+			t.Fatalf("StartSSHD(%s): %v", hostKeyPath, err)
+		}
+		return srv
+	}
+	srvA := startSrv(hostAPath)
+	defer func() { _ = srvA.Close() }()
+	srvB := startSrv(hostBPath)
+	defer func() { _ = srvB.Close() }()
+	srvC := startSrv(hostCPath)
+	defer func() { _ = srvC.Close() }()
+
+	host, portA, err := net.SplitHostPort(srvA.Addr().String())
+	if err != nil {
+		t.Fatalf("split A: %v", err)
+	}
+	_, portB, err := net.SplitHostPort(srvB.Addr().String())
+	if err != nil {
+		t.Fatalf("split B: %v", err)
+	}
+	_, portC, err := net.SplitHostPort(srvC.Addr().String())
+	if err != nil {
+		t.Fatalf("split C: %v", err)
+	}
+
+	// Pin both ports to host A's public key; host B presents a different key and
+	// host C is absent from known_hosts.
+	pubA := strings.TrimSpace(string(hostAPub))
+	writeFile(knownHostsPath, []byte(fmt.Sprintf("[*]:%s %s\n[*]:%s %s\n", portA, pubA, portB, pubA)), 0o600)
+
+	cfgPath := filepath.Join(tmp, "ssh_config")
+	cfgText := "Host *\n  Port " + portA + "\n  IdentityFile " + privPath +
+		"\n  StrictHostKeyChecking yes\n  UserKnownHostsFile " + knownHostsPath + "\n  LogLevel ERROR\n"
+	writeFile(cfgPath, []byte(cfgText), 0o644)
+
+	run := func(args ...string) (int, string, string) {
+		var out, errb bytes.Buffer
+		rc := RunSSHClient(ctx, args, nil, &out, &errb)
+		return rc, out.String(), errb.String()
+	}
+
+	// 1. Config-driven strict verification accepts the pinned host key.
+	rc, out, errs := run("-F", cfgPath, "-n", host, "echo host-A")
+	if rc != 0 || strings.TrimSpace(out) != "host-A" {
+		t.Fatalf("pinned host A rc=%d out=%q err=%q", rc, out, errs)
+	}
+
+	// 2. Config-driven strict verification rejects a different host key.
+	rc, out, errs = run("-F", cfgPath, "-p", portB, "-n", host, "echo host-B")
+	if rc != 255 || strings.TrimSpace(out) != "" {
+		t.Fatalf("mismatched host B rc=%d out=%q err=%q, want rc=255", rc, out, errs)
+	}
+
+	// 3. Explicit -o options reject a mismatched key too.
+	rc, out, errs = run("-p", portB, "-i", privPath, "-o", "StrictHostKeyChecking=yes",
+		"-o", "UserKnownHostsFile="+knownHostsPath, "-n", host, "echo host-B")
+	if rc != 255 || strings.TrimSpace(out) != "" {
+		t.Fatalf("explicit strict host B rc=%d out=%q err=%q, want rc=255", rc, out, errs)
+	}
+
+	// 4. An unknown host key is rejected under strict checking.
+	rc, out, errs = run("-p", portC, "-i", privPath, "-o", "StrictHostKeyChecking=yes",
+		"-o", "UserKnownHostsFile="+knownHostsPath, "-n", host, "echo host-C")
+	if rc != 255 || strings.TrimSpace(out) != "" {
+		t.Fatalf("unknown host C rc=%d out=%q err=%q, want rc=255", rc, out, errs)
+	}
+
+	// 5. StrictHostKeyChecking=no remains an explicit opt-out for legacy callers.
+	rc, out, errs = run("-p", portB, "-i", privPath, "-o", "StrictHostKeyChecking=no", "-n", host, "echo host-B")
+	if rc != 0 || strings.TrimSpace(out) != "host-B" {
+		t.Fatalf("strict=no host B rc=%d out=%q err=%q", rc, out, errs)
+	}
+}
+
+func TestBootstrapWritesStrictHostKeyVerification(t *testing.T) {
+	tmp := t.TempDir()
+	hostPEM, hostPub, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("host keypair: %v", err)
+	}
+	privPEM, _, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("client keypair: %v", err)
+	}
+	runtimeDir := filepath.Join(tmp, "rt")
+	keysDir := filepath.Join(runtimeDir, "ssh-keys")
+	if err := os.MkdirAll(keysDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostKeyPath := filepath.Join(keysDir, "ssh_host_ed25519_key")
+	if err := os.WriteFile(hostKeyPath, hostPEM, 0o400); err != nil {
+		t.Fatalf("write host key: %v", err)
+	}
+	privPath := filepath.Join(keysDir, "id_rsa")
+	if err := os.WriteFile(privPath, privPEM, 0o400); err != nil {
+		t.Fatalf("write client key: %v", err)
+	}
+	authPath := filepath.Join(keysDir, "authorized_keys")
+	if err := os.WriteFile(authPath, []byte("ssh-ed25519 AAAA placeholder\n"), 0o400); err != nil {
+		t.Fatalf("write authorized keys: %v", err)
+	}
+
+	clientCfgPath := filepath.Join(runtimeDir, "ssh", "config")
+	knownHostsPath := filepath.Join(runtimeDir, "ssh", "known_hosts")
+	srvCfgPath := filepath.Join(runtimeDir, "ssh", "sshd_config")
+
+	err = RunBootstrap(BootstrapConfig{
+		RuntimeDir: runtimeDir,
+		SSHClient: &SSHClientBootstrap{
+			Port:           2222,
+			PrivateKeyPath: privPath,
+			ConfigPath:     clientCfgPath,
+			HostKeyPath:    hostKeyPath,
+			KnownHostsPath: knownHostsPath,
+		},
+		SSHServer: &SSHServerBootstrap{
+			Port:               2222,
+			AuthorizedKeysPath: authPath,
+			HostKeyPath:        hostKeyPath,
+			ConfigPath:         srvCfgPath,
+		},
+	}, "")
+	if err != nil {
+		t.Fatalf("RunBootstrap: %v", err)
+	}
+
+	clientRaw, err := os.ReadFile(clientCfgPath)
+	if err != nil {
+		t.Fatalf("read ssh config: %v", err)
+	}
+	for _, want := range []string{"StrictHostKeyChecking yes", "UserKnownHostsFile " + knownHostsPath} {
+		if !strings.Contains(string(clientRaw), want) {
+			t.Fatalf("ssh config missing %q:\n%s", want, string(clientRaw))
+		}
+	}
+	knownRaw, err := os.ReadFile(knownHostsPath)
+	if err != nil {
+		t.Fatalf("read known_hosts: %v", err)
+	}
+	wantLine := "[*]:2222 " + strings.TrimSpace(string(hostPub))
+	if !strings.Contains(string(knownRaw), wantLine) {
+		t.Fatalf("known_hosts missing %q:\n%s", wantLine, string(knownRaw))
+	}
+	st, err := os.Stat(knownHostsPath)
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("known_hosts mode = %v (err=%v), want 0600", st.Mode().Perm(), err)
+	}
+	srvRaw, err := os.ReadFile(srvCfgPath)
+	if err != nil {
+		t.Fatalf("read sshd_config: %v", err)
+	}
+	if !strings.Contains(string(srvRaw), "HostKey "+hostKeyPath) {
+		t.Fatalf("sshd_config must use mounted host key %s:\n%s", hostKeyPath, string(srvRaw))
+	}
+}
+
+func TestBootstrapGeneratedHostKeyIsOwnerOnly(t *testing.T) {
+	tmp := t.TempDir()
+	privPEM, _, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("client keypair: %v", err)
+	}
+	runtimeDir := filepath.Join(tmp, "rt")
+	keysDir := filepath.Join(runtimeDir, "ssh-keys")
+	if err := os.MkdirAll(keysDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keysDir, "id_rsa"), privPEM, 0o400); err != nil {
+		t.Fatalf("write client key: %v", err)
+	}
+	authPath := filepath.Join(keysDir, "authorized_keys")
+	if err := os.WriteFile(authPath, []byte("ssh-ed25519 AAAA placeholder\n"), 0o400); err != nil {
+		t.Fatalf("write authorized keys: %v", err)
+	}
+	srvCfgPath := filepath.Join(runtimeDir, "ssh", "sshd_config")
+
+	err = RunBootstrap(BootstrapConfig{
+		RuntimeDir: runtimeDir,
+		SSHServer: &SSHServerBootstrap{
+			Port:               2222,
+			AuthorizedKeysPath: authPath,
+			HostKeyPath:        filepath.Join(keysDir, "ssh_host_ed25519_key"), // absent in custom Secret
+			ConfigPath:         srvCfgPath,
+		},
+	}, "")
+	if err != nil {
+		t.Fatalf("RunBootstrap: %v", err)
+	}
+
+	generatedPath := filepath.Join(runtimeDir, "ssh", "ssh_host_ed25519_key")
+	st, err := os.Stat(generatedPath)
+	if err != nil {
+		t.Fatalf("stat generated host key: %v", err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("generated host key mode = %#o, want 0600", st.Mode().Perm())
+	}
+	srvRaw, err := os.ReadFile(srvCfgPath)
+	if err != nil {
+		t.Fatalf("read sshd_config: %v", err)
+	}
+	if !strings.Contains(string(srvRaw), "HostKey "+generatedPath) {
+		t.Fatalf("sshd_config must fall back to generated host key %s:\n%s", generatedPath, string(srvRaw))
+	}
+}
+
+func TestBootstrapClientWithoutHostKeyFallsBackToPermissiveConfig(t *testing.T) {
+	tmp := t.TempDir()
+	privPEM, _, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("client keypair: %v", err)
+	}
+	runtimeDir := filepath.Join(tmp, "rt")
+	keysDir := filepath.Join(runtimeDir, "ssh-keys")
+	if err := os.MkdirAll(keysDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	privPath := filepath.Join(keysDir, "id_rsa")
+	if err := os.WriteFile(privPath, privPEM, 0o400); err != nil {
+		t.Fatalf("write client key: %v", err)
+	}
+	clientCfgPath := filepath.Join(runtimeDir, "ssh", "config")
+	knownHostsPath := filepath.Join(runtimeDir, "ssh", "known_hosts")
+
+	err = RunBootstrap(BootstrapConfig{
+		RuntimeDir: runtimeDir,
+		SSHClient: &SSHClientBootstrap{
+			Port:           2222,
+			PrivateKeyPath: privPath,
+			ConfigPath:     clientCfgPath,
+			HostKeyPath:    filepath.Join(keysDir, "ssh_host_ed25519_key"), // absent in custom Secret
+			KnownHostsPath: knownHostsPath,
+		},
+	}, "")
+	if err != nil {
+		t.Fatalf("RunBootstrap: %v", err)
+	}
+
+	clientRaw, err := os.ReadFile(clientCfgPath)
+	if err != nil {
+		t.Fatalf("read ssh config: %v", err)
+	}
+	for _, want := range []string{"StrictHostKeyChecking no", "UserKnownHostsFile /dev/null"} {
+		if !strings.Contains(string(clientRaw), want) {
+			t.Fatalf("ssh config missing %q:\n%s", want, string(clientRaw))
+		}
+	}
+}
+
+func TestSSHDMissingHostKeyFallsBackToEphemeralSigner(t *testing.T) {
+	tmp := t.TempDir()
+	_, authKey, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatalf("keypair: %v", err)
+	}
+	authPath := filepath.Join(tmp, "authorized_keys")
+	if err := os.WriteFile(authPath, authKey, 0o400); err != nil {
+		t.Fatalf("write auth key: %v", err)
+	}
+	srv, err := StartSSHD(t.Context(), SSHDConfig{
+		ListenAddr:         testLoopbackAddr,
+		AuthorizedKeysPath: authPath,
+		HostKeyPath:        filepath.Join(tmp, "missing_host_key"),
+		BinDir:             filepath.Join(tmp, "bin"),
+		BaseEnv:            []string{"PATH=" + os.Getenv("PATH")},
+	})
+	if err != nil {
+		t.Fatalf("StartSSHD with missing host key path: %v", err)
+	}
+	_ = srv.Close()
 }

@@ -23,6 +23,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/crypto/ssh"
 )
 
 type topologyDocument struct {
@@ -188,16 +190,41 @@ func writeHostfiles(runtimeDir string, hf *HostfileBootstrap) error {
 }
 
 func writeSSHClientConfig(cfg *SSHClientBootstrap) error {
-	if err := os.MkdirAll(filepath.Dir(cfg.ConfigPath), 0o755); err != nil {
+	sshDir := filepath.Dir(cfg.ConfigPath)
+	if err := os.MkdirAll(sshDir, 0o755); err != nil {
 		return fmt.Errorf("create ssh config dir: %w", err)
 	}
 	port := cfg.Port
 	if port < 1024 {
 		port = DefaultSSHPort
 	}
+	knownHostsPath := cfg.KnownHostsPath
+	if knownHostsPath == "" {
+		knownHostsPath = filepath.Join(sshDir, "known_hosts")
+	}
+	strict := "no"
+	userKnownHosts := "/dev/null"
+	if cfg.HostKeyPath != "" {
+		raw, err := os.ReadFile(cfg.HostKeyPath)
+		if err == nil {
+			signer, parseErr := ssh.ParsePrivateKey(raw)
+			if parseErr != nil {
+				return fmt.Errorf("parse host key %s: %w", cfg.HostKeyPath, parseErr)
+			}
+			line := fmt.Sprintf("[*]:%d %s\n", port,
+				strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))))
+			if err := os.WriteFile(knownHostsPath, []byte(line), 0o600); err != nil {
+				return fmt.Errorf("write known_hosts %s: %w", knownHostsPath, err)
+			}
+			strict = strictHostKeyCheckingYes
+			userKnownHosts = knownHostsPath
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("read host key %s: %w", cfg.HostKeyPath, err)
+		}
+	}
 	content := fmt.Sprintf(
-		"Host *\n  Port %d\n  IdentityFile %s\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n",
-		port, cfg.PrivateKeyPath,
+		"Host *\n  Port %d\n  IdentityFile %s\n  StrictHostKeyChecking %s\n  UserKnownHostsFile %s\n  LogLevel ERROR\n",
+		port, cfg.PrivateKeyPath, strict, userKnownHosts,
 	)
 	if err := os.WriteFile(cfg.ConfigPath, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write ssh config %s: %w", cfg.ConfigPath, err)
@@ -215,6 +242,15 @@ func writeSSHServerConfig(cfg *SSHServerBootstrap) error {
 		port = DefaultSSHPort
 	}
 	hostKeyPath := cfg.HostKeyPath
+	if hostKeyPath != "" {
+		if _, err := os.Stat(hostKeyPath); err == nil {
+			// Use the mounted Secret host key so every server pod shares the trust anchor.
+		} else if os.IsNotExist(err) {
+			hostKeyPath = ""
+		} else {
+			return fmt.Errorf("stat host key %s: %w", hostKeyPath, err)
+		}
+	}
 	if hostKeyPath == "" {
 		hostKeyPath = filepath.Join(sshDir, "ssh_host_ed25519_key")
 		if _, err := os.Stat(hostKeyPath); os.IsNotExist(err) {
@@ -222,7 +258,7 @@ func writeSSHServerConfig(cfg *SSHServerBootstrap) error {
 			if err != nil {
 				return fmt.Errorf("generate host key: %w", err)
 			}
-			if err := os.WriteFile(hostKeyPath, privPEM, 0o644); err != nil {
+			if err := os.WriteFile(hostKeyPath, privPEM, 0o600); err != nil {
 				return fmt.Errorf("write host key %s: %w", hostKeyPath, err)
 			}
 		}

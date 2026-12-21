@@ -17,12 +17,15 @@ limitations under the License.
 package render
 
 import (
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/runtimehelper"
 )
 
 func TestWorkerPodSecurityHardening(t *testing.T) {
@@ -222,5 +225,82 @@ func TestLegacyInContainerSSHDRequiresNonRoot(t *testing.T) {
 		return c.Name == "training-sshd"
 	}) {
 		t.Fatalf("non-root legacy sshd role should keep sshd in-container, got sidecar: %+v", nonRootPS.InitContainers)
+	}
+}
+
+func TestSSHBootstrapPinsHostKeyForVerification(t *testing.T) {
+	task := &trainingv1alpha1.TrainTask{
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: testMPIImage,
+			SSH: &trainingv1alpha1.SSHSpec{
+				SecretName:  "ssh-hostkey-key",
+				Port:        2222,
+				ServerRoles: []string{testRoleWorker},
+				ClientRoles: []string{testRoleLauncher},
+			},
+			Roles: []trainingv1alpha1.RoleSpec{
+				{Name: testRoleWorker, Replicas: 2, Script: testSleepInfinity},
+				{Name: testRoleLauncher, Replicas: 1, RendezvousScope: trainingv1alpha1.RendezvousScopeNone, Script: "mpirun app"},
+			},
+		},
+	}
+	task.Name = "ssh-hostkey-job"
+	task.Namespace = "ml"
+
+	// Built-in runtime: bootstrap configs and sshd argv point at the mounted Secret host key.
+	js := JobSet(task, Round{RunID: 1, Round: 1}, Options{RuntimeImage: "ghcr.io/scclabs/training:v0.10.0"})
+	workerPod := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	launcherPod := js.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec
+
+	var serverCfg runtimehelper.BootstrapConfig
+	if err := json.Unmarshal([]byte(envMap(workerPod.InitContainers[0].Env)["TRAINING_BOOTSTRAP_CONFIG"].Value), &serverCfg); err != nil {
+		t.Fatalf("unmarshal worker bootstrap config: %v", err)
+	}
+	wantHostKey := runtimeSSHKeysDir + "/ssh_host_ed25519_key"
+	if serverCfg.SSHServer == nil || serverCfg.SSHServer.HostKeyPath != wantHostKey {
+		t.Fatalf("worker bootstrap SSHServer.HostKeyPath = %+v, want %q", serverCfg.SSHServer, wantHostKey)
+	}
+	mainCmd := workerPod.Containers[0].Command
+	if !slices.Contains(mainCmd, "--host-key") || !slices.Contains(mainCmd, wantHostKey) {
+		t.Fatalf("worker sshd argv must pin mounted host key %q, got %v", wantHostKey, mainCmd)
+	}
+
+	var clientCfg runtimehelper.BootstrapConfig
+	if err := json.Unmarshal([]byte(envMap(launcherPod.InitContainers[0].Env)["TRAINING_BOOTSTRAP_CONFIG"].Value), &clientCfg); err != nil {
+		t.Fatalf("unmarshal launcher bootstrap config: %v", err)
+	}
+	if clientCfg.SSHClient == nil || clientCfg.SSHClient.HostKeyPath != wantHostKey ||
+		clientCfg.SSHClient.KnownHostsPath != runtimeSSHKnownHostsPath {
+		t.Fatalf("launcher bootstrap SSHClient = %+v, want HostKeyPath=%q KnownHostsPath=%q",
+			clientCfg.SSHClient, wantHostKey, runtimeSSHKnownHostsPath)
+	}
+
+	// Legacy shell bootstrap: strict verification from the mounted host key with a
+	// generated fallback, and host key generation restricted to owner-only permissions.
+	legacy := JobSet(task, Round{RunID: 1, Round: 1}, Options{RuntimeImage: "disabled"})
+	legacyWorkerPod := legacy.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
+	legacyLauncherPod := legacy.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec
+	serverScript := legacyWorkerPod.InitContainers[0].Command[2]
+	for _, want := range []string{
+		wantHostKey,
+		"ssh-keygen -t ed25519 -N '' -f",
+		"chmod 0600",
+		"HostKey $HOST_KEY",
+	} {
+		if !strings.Contains(serverScript, want) {
+			t.Fatalf("legacy server bootstrap script missing %q:\n%s", want, serverScript)
+		}
+	}
+	clientScript := legacyLauncherPod.InitContainers[0].Command[2]
+	for _, want := range []string{
+		wantHostKey,
+		"ssh-keygen -y -f",
+		"known_hosts",
+		"StrictHostKeyChecking $STRICT",
+		"UserKnownHostsFile $UKH",
+	} {
+		if !strings.Contains(clientScript, want) {
+			t.Fatalf("legacy client bootstrap script missing %q:\n%s", want, clientScript)
+		}
 	}
 }

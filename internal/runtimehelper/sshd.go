@@ -166,14 +166,16 @@ func loadAuthorizedKeys(path string) ([][]byte, error) {
 func loadOrGenerateHostSigner(hostKeyPath string) (ssh.Signer, error) {
 	if hostKeyPath != "" {
 		raw, err := os.ReadFile(hostKeyPath)
-		if err != nil {
+		if err == nil {
+			signer, parseErr := ssh.ParsePrivateKey(raw)
+			if parseErr != nil {
+				return nil, fmt.Errorf("parse host key %s: %w", hostKeyPath, parseErr)
+			}
+			return signer, nil
+		}
+		if !os.IsNotExist(err) {
 			return nil, fmt.Errorf("read host key %s: %w", hostKeyPath, err)
 		}
-		signer, err := ssh.ParsePrivateKey(raw)
-		if err != nil {
-			return nil, fmt.Errorf("parse host key %s: %w", hostKeyPath, err)
-		}
-		return signer, nil
 	}
 	return GenerateEd25519Signer()
 }

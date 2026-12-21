@@ -37,6 +37,7 @@ const (
 	runtimeHostfilePlain         = naming.PlatformRuntimePath + "/hostfile.plain"
 	runtimeTopologyJSONPath      = naming.PlatformRuntimePath + "/topology.json"
 	runtimeSSHDir                = naming.PlatformRuntimePath + "/ssh"
+	runtimeSSHKnownHostsPath     = runtimeSSHDir + "/known_hosts"
 	runtimeSSHConfigPath         = runtimeSSHDir + "/config"
 	runtimeSSHDConfigPath        = runtimeSSHDir + "/sshd_config"
 	runtimeSSHDRuntimeConfigPath = runtimeSSHDir + "/sshd_runtime_config"
@@ -80,6 +81,13 @@ func effectiveSSHAuthorizedKeysFile(ssh *trainingv1alpha1.SSHSpec) string {
 		return ssh.AuthorizedKeysFile
 	}
 	return "authorized_keys"
+}
+
+func effectiveSSHHostKeyFile(ssh *trainingv1alpha1.SSHSpec) string {
+	if ssh != nil && ssh.HostKeyFile != "" {
+		return ssh.HostKeyFile
+	}
+	return "ssh_host_ed25519_key"
 }
 
 func usesBuiltinRuntime(opts Options) bool {
@@ -349,18 +357,17 @@ func renderBuiltinBootstrapInitContainer(
 			Port:           effectiveSSHPort(spec.SSH),
 			PrivateKeyPath: runtimeSSHKeysDir + "/" + effectiveSSHPrivateKeyFile(spec.SSH),
 			ConfigPath:     runtimeSSHConfigPath,
+			HostKeyPath:    runtimeSSHKeysDir + "/" + effectiveSSHHostKeyFile(spec.SSH),
+			KnownHostsPath: runtimeSSHKnownHostsPath,
 		}
 	}
 	if isSSHServerRole(spec, rr.name) {
-		srvCfg := &runtimehelper.SSHServerBootstrap{
+		cfg.SSHServer = &runtimehelper.SSHServerBootstrap{
 			Port:               effectiveSSHPort(spec.SSH),
 			AuthorizedKeysPath: runtimeSSHKeysDir + "/" + effectiveSSHAuthorizedKeysFile(spec.SSH),
+			HostKeyPath:        runtimeSSHKeysDir + "/" + effectiveSSHHostKeyFile(spec.SSH),
 			ConfigPath:         runtimeSSHDConfigPath,
 		}
-		if spec.SSH.HostKeyFile != "" {
-			srvCfg.HostKeyPath = runtimeSSHKeysDir + "/" + spec.SSH.HostKeyFile
-		}
-		cfg.SSHServer = srvCfg
 	}
 	cfgJSON, _ := json.Marshal(cfg)
 
@@ -441,13 +448,25 @@ func writeHostfileBootstrap(
 func writeSSHClientBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) {
 	port := effectiveSSHPort(ssh)
 	privKey := effectiveSSHPrivateKeyFile(ssh)
+	hostKey := effectiveSSHHostKeyFile(ssh)
 	b.WriteString("mkdir -p " + runtimeSSHDir + "\n")
-	fmt.Fprintf(b, "cat > %s <<'EOF'\n", runtimeSSHConfigPath)
+	fmt.Fprintf(b, "if [ -f %s/%s ] && ssh-keygen -y -f %s/%s >/dev/null 2>&1; then\n",
+		runtimeSSHKeysDir, hostKey, runtimeSSHKeysDir, hostKey)
+	fmt.Fprintf(b, "  printf '[*]:%d %%s\\n' \"$(ssh-keygen -y -f %s/%s)\" > %s\n",
+		port, runtimeSSHKeysDir, hostKey, runtimeSSHKnownHostsPath)
+	b.WriteString("  chmod 0600 " + runtimeSSHKnownHostsPath + "\n")
+	b.WriteString("  STRICT=yes\n")
+	b.WriteString("  UKH=" + runtimeSSHKnownHostsPath + "\n")
+	b.WriteString("else\n")
+	b.WriteString("  STRICT=no\n")
+	b.WriteString("  UKH=/dev/null\n")
+	b.WriteString("fi\n")
+	fmt.Fprintf(b, "cat > %s <<EOF\n", runtimeSSHConfigPath)
 	b.WriteString("Host *\n")
 	fmt.Fprintf(b, "  Port %d\n", port)
 	fmt.Fprintf(b, "  IdentityFile %s/%s\n", runtimeSSHKeysDir, privKey)
-	b.WriteString("  StrictHostKeyChecking no\n")
-	b.WriteString("  UserKnownHostsFile /dev/null\n")
+	b.WriteString("  StrictHostKeyChecking $STRICT\n")
+	b.WriteString("  UserKnownHostsFile $UKH\n")
 	b.WriteString("  LogLevel ERROR\n")
 	b.WriteString("EOF\n")
 	b.WriteString("chmod 0600 " + runtimeSSHConfigPath + "\n")
@@ -456,17 +475,17 @@ func writeSSHClientBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) 
 func writeSSHServerBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) {
 	port := effectiveSSHPort(ssh)
 	authKeys := effectiveSSHAuthorizedKeysFile(ssh)
+	hostKey := effectiveSSHHostKeyFile(ssh)
 	b.WriteString("mkdir -p " + runtimeSSHDir + "\n")
-	hostKeyPath := runtimeSSHDir + "/ssh_host_ed25519_key"
-	if ssh.HostKeyFile != "" {
-		hostKeyPath = runtimeSSHKeysDir + "/" + ssh.HostKeyFile
-	} else {
-		fmt.Fprintf(b, "if [ ! -f %s ]; then ssh-keygen -t ed25519 -N '' -f %s >/dev/null; fi\n",
-			hostKeyPath, hostKeyPath)
-	}
-	fmt.Fprintf(b, "cat > %s <<'EOF'\n", runtimeSSHDConfigPath)
+	fmt.Fprintf(b, "if [ -f %s/%s ]; then\n", runtimeSSHKeysDir, hostKey)
+	fmt.Fprintf(b, "  HOST_KEY=%s/%s\n", runtimeSSHKeysDir, hostKey)
+	b.WriteString("else\n")
+	b.WriteString("  HOST_KEY=" + runtimeSSHDir + "/ssh_host_ed25519_key\n")
+	b.WriteString("  if [ ! -f \"$HOST_KEY\" ]; then ssh-keygen -t ed25519 -N '' -f \"$HOST_KEY\" >/dev/null; chmod 0600 \"$HOST_KEY\"; fi\n")
+	b.WriteString("fi\n")
+	fmt.Fprintf(b, "cat > %s <<EOF\n", runtimeSSHDConfigPath)
 	fmt.Fprintf(b, "Port %d\n", port)
-	fmt.Fprintf(b, "HostKey %s\n", hostKeyPath)
+	b.WriteString("HostKey $HOST_KEY\n")
 	fmt.Fprintf(b, "AuthorizedKeysFile %s/%s\n", runtimeSSHKeysDir, authKeys)
 	fmt.Fprintf(b, "PidFile %s/sshd.pid\n", runtimeSSHDir)
 	b.WriteString("UsePAM no\n")
@@ -540,9 +559,7 @@ func wrapWithBuiltinSSHD(ssh *trainingv1alpha1.SSHSpec, command, args []string) 
 		"--authorized-keys", runtimeSSHKeysDir+"/"+effectiveSSHAuthorizedKeysFile(ssh),
 		"--bin-dir", runtimehelper.RuntimeBinDir,
 	)
-	if ssh != nil && ssh.HostKeyFile != "" {
-		prefix = append(prefix, "--host-key", runtimeSSHKeysDir+"/"+ssh.HostKeyFile)
-	}
+	prefix = append(prefix, "--host-key", runtimeSSHKeysDir+"/"+effectiveSSHHostKeyFile(ssh))
 	prefix = append(prefix, "--")
 	prefix = append(prefix, command...)
 	return prefix, args
@@ -598,16 +615,15 @@ func renderSSHDSidecar(
 	var secCtx *corev1.SecurityContext
 	if usesBuiltinSSH(spec, opts) {
 		img = strings.TrimSpace(opts.RuntimeImage)
-		cmd = []string{
+		cmd = make([]string, 0, 10)
+		cmd = append(cmd,
 			runtimehelper.ContainerBinaryPath,
 			"sshd",
 			"--port", strconv.Itoa(int(port)),
-			"--authorized-keys", runtimeSSHKeysDir + "/" + effectiveSSHAuthorizedKeysFile(spec.SSH),
+			"--authorized-keys", runtimeSSHKeysDir+"/"+effectiveSSHAuthorizedKeysFile(spec.SSH),
 			"--bin-dir", runtimehelper.RuntimeBinDir,
-		}
-		if spec.SSH.HostKeyFile != "" {
-			cmd = append(cmd, "--host-key", runtimeSSHKeysDir+"/"+spec.SSH.HostKeyFile)
-		}
+			"--host-key", runtimeSSHKeysDir+"/"+effectiveSSHHostKeyFile(spec.SSH),
+		)
 		secCtx = workerSecurityContext(opts, false)
 	} else {
 		img = spec.SSH.Image

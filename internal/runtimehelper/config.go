@@ -88,6 +88,8 @@ type SSHClientBootstrap struct {
 	Port           int32  `json:"port"`
 	PrivateKeyPath string `json:"privateKeyPath"`
 	ConfigPath     string `json:"configPath"`
+	HostKeyPath    string `json:"hostKeyPath,omitempty"`
+	KnownHostsPath string `json:"knownHostsPath,omitempty"`
 }
 
 // SSHServerBootstrap describes sshd_config rendering inputs.
