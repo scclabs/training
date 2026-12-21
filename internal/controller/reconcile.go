@@ -317,7 +317,7 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 		}
 		r.excludeNode(task, nodeName, delta)
 		if r.taskHasPodOnNode(ctx, task, round, nodeName) {
-			r.reportSuspectedNode(round, nodeName, "user", "UserExcludedNode",
+			r.reportSuspectedNode(task, round, nodeName, "user", "UserExcludedNode",
 				fmt.Sprintf("user excluded node %s via spec.excludedNodes", nodeName), delta)
 			affectedRunning = true
 		}

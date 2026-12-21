@@ -409,7 +409,7 @@ func (r *TrainTaskReconciler) excludeStartupStragglers(
 	}
 	for _, nodeName := range unreadyNodes {
 		r.excludeNode(task, nodeName, delta)
-		r.reportSuspectedNode(round, nodeName, "training", "StartupTimeout", evidence, delta)
+		r.reportSuspectedNode(task, round, nodeName, "training", "StartupTimeout", evidence, delta)
 	}
 }
 
