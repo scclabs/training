@@ -82,7 +82,7 @@ spec:
             - --default-queue-name={{ .Values.controller.defaultQueueName }}
             {{- end }}
             - --enforce-default-queue={{ .Values.controller.enforceDefaultQueue | default false }}
-            - --allow-host-network={{ if hasKey .Values.controller "allowHostNetwork" }}{{ .Values.controller.allowHostNetwork }}{{ else }}true{{ end }}
+            - --allow-host-network={{ if hasKey .Values.controller "allowHostNetwork" }}{{ .Values.controller.allowHostNetwork }}{{ else }}false{{ end }}
             - --allow-rdma-ipc-lock={{ if hasKey .Values.controller "allowRDMAIPCLock" }}{{ .Values.controller.allowRDMAIPCLock }}{{ else }}true{{ end }}
             - --strict-worker-security={{ if hasKey .Values.controller "strictWorkerSecurity" }}{{ .Values.controller.strictWorkerSecurity }}{{ else }}true{{ end }}
             - --require-non-root={{ .Values.controller.requireNonRoot | default false }}
