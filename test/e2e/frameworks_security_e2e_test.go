@@ -197,17 +197,28 @@ func TestE2E_Volumes_Checkpoint_PETEnv_Hostfile_SSH_And_MultiRole(t *testing.T) 
 	assertEnvEquals(t, headPodSpec.Containers[0].Env, "TRAINING_HOSTFILE", naming.PlatformRuntimePath+"/hostfile")
 	assertEnvEquals(t, headPodSpec.Containers[0].Env, "TRAINING_SSH_CONFIG", naming.PlatformRuntimePath+"/ssh/config")
 
-	// training-bootstrap initContainer on both roles; script-based worker runs sshd in-container
-	// (with TCP 2222 startupProbe) so mpirun inherits worker GPUs & memory.
+	// training-bootstrap initContainer on both roles; script-based worker runs sshd in a
+	// native sidecar (with TCP 2222 startupProbe) so the hardened main container keeps
+	// dropped capabilities and mpirun inherits worker GPUs & memory.
 	if !slices.ContainsFunc(headPodSpec.InitContainers, func(c corev1.Container) bool { return c.Name == naming.ReservedContainerBootstrap }) {
 		t.Fatalf("head missing %s initContainer", naming.ReservedContainerBootstrap)
 	}
 	if slices.ContainsFunc(headPodSpec.InitContainers, func(c corev1.Container) bool { return c.Name == naming.ReservedContainerSSHD }) {
 		t.Fatalf("head (clientRole only) must not run %s sidecar", naming.ReservedContainerSSHD)
 	}
-	if workerPodSpec.Containers[0].StartupProbe == nil || workerPodSpec.Containers[0].StartupProbe.TCPSocket == nil ||
-		workerPodSpec.Containers[0].StartupProbe.TCPSocket.Port.IntVal != 2222 {
-		t.Fatalf("script-based SSH server worker missing TCP 2222 startupProbe: %+v", workerPodSpec.Containers[0].StartupProbe)
+	var sshdSidecar *corev1.Container
+	for i := range workerPodSpec.InitContainers {
+		if workerPodSpec.InitContainers[i].Name == naming.ReservedContainerSSHD {
+			sshdSidecar = &workerPodSpec.InitContainers[i]
+			break
+		}
+	}
+	if sshdSidecar == nil {
+		t.Fatalf("script-based SSH server worker missing %s sidecar", naming.ReservedContainerSSHD)
+	}
+	if sshdSidecar.StartupProbe == nil || sshdSidecar.StartupProbe.TCPSocket == nil ||
+		sshdSidecar.StartupProbe.TCPSocket.Port.IntVal != 2222 {
+		t.Fatalf("script-based SSH server worker sidecar missing TCP 2222 startupProbe: %+v", sshdSidecar.StartupProbe)
 	}
 
 	workerEnv := workerPodSpec.Containers[0].Env

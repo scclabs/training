@@ -570,10 +570,11 @@ defaultWorkerMemory: "4Gi"
 		t.Fatalf("write config yaml: %v", err)
 	}
 	startManager(t, managerOpts{
-		configFile:       cfgPath,
-		watchNamespaces:  []string{ns},
-		enableWebhook:    true,
-		webhookNamespace: ns,
+		configFile:               cfgPath,
+		watchNamespaces:          []string{ns},
+		enableWebhook:            true,
+		webhookNamespace:         ns,
+		passthroughLabelPrefixes: []string{"workspace.scclabs.dev/"},
 	})
 
 	// 1. Standalone GPU task gets RDMA, tolerationByResource, and defaultEnvByResource automatically.
