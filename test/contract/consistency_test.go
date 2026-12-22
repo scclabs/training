@@ -118,6 +118,7 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		"trainer.kubeflow.org",
 		"workspace.scclabs.dev",
 		"modelhub.scclabs.dev",
+		"modeldock.scclabs.dev",
 		"nodehealth.scclabs.dev",
 		"nodereports",
 	} {

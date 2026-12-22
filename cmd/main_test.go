@@ -255,7 +255,7 @@ func TestRBACLeastPrivilegeAndZeroExternalCoupling(t *testing.T) {
 	text := string(raw)
 	for _, forbidden := range []string{
 		"finalizers", "- configmaps", testPodsLogResource, testNetworkingAPIGroup, testTrainerAPIGroup,
-		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev", "nodereports",
+		"workspace.scclabs.dev", "modelhub.scclabs.dev", "modeldock.scclabs.dev", "nodehealth.scclabs.dev", "nodereports",
 	} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("helm rbac.yaml still contains forbidden rule %q", forbidden)
@@ -276,7 +276,7 @@ func TestRBACLeastPrivilegeAndZeroExternalCoupling(t *testing.T) {
 	}
 	standalone := string(standaloneOut)
 	for _, absent := range []string{
-		"workspace.scclabs.dev", "modelhub.scclabs.dev", "nodehealth.scclabs.dev", "nodereports",
+		"workspace.scclabs.dev", "modelhub.scclabs.dev", "modeldock.scclabs.dev", "nodehealth.scclabs.dev", "nodereports",
 		testNetworkingAPIGroup, testTrainerAPIGroup, testPodsLogResource, "finalizers", "configmaps",
 	} {
 		if strings.Contains(standalone, absent) {
