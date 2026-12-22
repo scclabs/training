@@ -59,6 +59,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `controller.sharedMemoryRatio` / `defaultSharedMemorySize` | `0.5` / `""` | `/dev/shm` 占内存上限比例；当角色未显式声明内存且 `defaultWorkerMemory=""`（如对接外部 Webhook）时，若设置了 `defaultSharedMemorySize`（`values-workspace.yaml` 默认 `"8Gi"`）则填充正值 `sizeLimit` 以满足严格准入策略 |
 | `controller.workerServiceAccount` / `allowCustomServiceAccount` | `""` / `false` | worker Pod ServiceAccount 与任务级自定义开关 |
 | `controller.defaultQueueName` / `enforceDefaultQueue` | `""` / `false` | 全局默认 LocalQueue 及是否禁止 `queue-name=none` 跳过 |
+| `controller.recoveryPriorityClass` | `""` | 可选 Kueue `WorkloadPriorityClass`：当排队任务因 `NodeFailure` 进入恢复轮次（`round > 1`）时自动注入 `kueue.x-k8s.io/priority-class`，防止整轮重建在满载队列中被新任务插队 |
 | `controller.allowHostNetwork` / `allowRDMAIPCLock` / `strictWorkerSecurity` | `false` / `true` / `true` | RDMA `hostNetwork` 许可（默认关闭，需 hostNetwork 的 RDMA 集群显式设为 `true`）、RDMA `IPC_LOCK` 注入（PSA `baseline` 设为 `false`）与严格容器安全上下文 |
 | `controller.requireNonRoot` / `deniedPriorityClasses` | `false` / `system-cluster-critical,system-node-critical` | 集群安全护栏：强制 worker/init/sidecar 非 root 运行，禁止抢占系统关键优先级类 |
 | `controller.allowedRuntimeClasses` / `allowedSchedulers` | `""` / `""` | 可选的 `runtimeClassName` 与 `schedulerName` 白名单（逗号分隔，留空不限制） |

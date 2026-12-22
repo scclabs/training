@@ -68,11 +68,13 @@ func (r *TrainTaskReconciler) reconcile(
 		task.Status.CurrentWorkers = task.Spec.DesiredTotalWorkers()
 	}
 
+	roundNum := max(task.Status.Round, 1)
 	round := render.Round{
-		RunID:         task.Spec.RunID,
-		Round:         max(task.Status.Round, 1),
-		RestartCount:  task.Status.RestartCount,
-		ExcludedNodes: task.Status.ExcludedNodes,
+		RunID:                     task.Spec.RunID,
+		Round:                     roundNum,
+		RestartCount:              task.Status.RestartCount,
+		ExcludedNodes:             task.Status.ExcludedNodes,
+		RecoveringFromNodeFailure: task.Status.Reason == trainingv1alpha1.ReasonNodeFailure && roundNum > 1,
 	}
 
 	if handled, res := r.syncSpecExcludedNodes(ctx, task, round, now, delta); handled {
