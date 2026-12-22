@@ -162,6 +162,7 @@ type Options struct {
 	AllowCustomServiceAccount      bool
 	DefaultQueueName               string
 	EnforceDefaultQueue            bool
+	RecoveryPriorityClass          string
 	RDMAResourceName               string
 	RDMAPerWorker                  int32
 	DefaultMasterPort              int32
@@ -336,10 +337,11 @@ func QueueName(task *trainingv1alpha1.TrainTask, opts Options) string {
 
 // Round carries the values that vary per attempt.
 type Round struct {
-	RunID         int32
-	Round         int32
-	RestartCount  int32
-	ExcludedNodes []string
+	RunID                     int32
+	Round                     int32
+	RestartCount              int32
+	ExcludedNodes             []string
+	RecoveringFromNodeFailure bool
 }
 
 // JobSetName returns the deterministic DNS-1035-safe JobSet name for a round,

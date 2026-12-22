@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 
 	"github.com/scclabs/training/internal/render"
@@ -62,6 +63,7 @@ type managerFlags struct {
 	AllowCustomServiceAccount       bool                         `json:"allowCustomServiceAccount,omitempty"`
 	DefaultQueueName                string                       `json:"defaultQueueName,omitempty"`
 	EnforceDefaultQueue             bool                         `json:"enforceDefaultQueue,omitempty"`
+	RecoveryPriorityClass           string                       `json:"recoveryPriorityClass,omitempty"`
 	AllowHostNetwork                bool                         `json:"allowHostNetwork,omitempty"`
 	AllowRDMAIPCLock                bool                         `json:"allowRDMAIPCLock,omitempty"`
 	StrictWorkerSecurity            bool                         `json:"strictWorkerSecurity,omitempty"`
@@ -259,6 +261,8 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Default Kueue LocalQueue when label is unset.")
 	fs.BoolVar(&f.EnforceDefaultQueue, "enforce-default-queue", f.EnforceDefaultQueue,
 		"Reject kueue.x-k8s.io/queue-name=none opt-out when --default-queue-name is set.")
+	fs.StringVar(&f.RecoveryPriorityClass, "recovery-priority-class", f.RecoveryPriorityClass,
+		"Optional Kueue WorkloadPriorityClass applied to queued JobSets recovering from NodeFailure.")
 	fs.BoolVar(&f.AllowHostNetwork, "allow-host-network", f.AllowHostNetwork,
 		"Allow hostNetwork for RDMA worker pods.")
 	fs.BoolVar(&f.AllowRDMAIPCLock, "allow-rdma-ipc-lock", f.AllowRDMAIPCLock,
@@ -409,6 +413,14 @@ func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
 			"invalid --preflight-settle-seconds %d: must be in [0, 30]", f.PreflightSettleSeconds)
 	}
 
+	recoveryPriorityClass := strings.TrimSpace(f.RecoveryPriorityClass)
+	if recoveryPriorityClass != "" {
+		if errs := validation.IsDNS1123Subdomain(recoveryPriorityClass); len(errs) > 0 {
+			return render.Options{}, false, fmt.Errorf(
+				"invalid --recovery-priority-class %q: %s", recoveryPriorityClass, strings.Join(errs, "; "))
+		}
+	}
+
 	enforceQueue := f.EnforceDefaultQueue && f.DefaultQueueName != "" && f.DefaultQueueName != render.NoQueue
 	opts := render.Options{
 		GPULabels:                      splitList(f.GPULabels),
@@ -427,6 +439,7 @@ func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
 		AllowCustomServiceAccount:      f.AllowCustomServiceAccount,
 		DefaultQueueName:               f.DefaultQueueName,
 		EnforceDefaultQueue:            enforceQueue,
+		RecoveryPriorityClass:          recoveryPriorityClass,
 		RDMAResourceName:               strings.TrimSpace(f.RDMAResourceName),
 		RDMAPerWorker:                  int32(f.RDMAPerWorker),
 		DefaultMasterPort:              int32(f.DefaultMasterPort),

@@ -150,6 +150,7 @@ func TestBuildRenderOptionsFailFastValidation(t *testing.T) {
 		{"bad-preflight-min-replicas-neg", func(f *managerFlags) { f.DefaultPreflightMinReplicas = -1 }},
 		{"bad-preflight-timeout-low", func(f *managerFlags) { f.DefaultPreflightTimeoutSeconds = 5 }},
 		{"bad-preflight-settle-high", func(f *managerFlags) { f.PreflightSettleSeconds = 60 }},
+		{"bad-recovery-priority-class", func(f *managerFlags) { f.RecoveryPriorityClass = "INVALID_UPPER" }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

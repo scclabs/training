@@ -186,7 +186,7 @@ func JobSet(task *trainingv1alpha1.TrainTask, r Round, opts Options) *jobsetv1al
 	annotations := propagatedAnnotations(task)
 	spec := buildJobSetSpec(task, r, name, opts, baseLabels, annotations)
 
-	applyQueueMetadata(task, opts, labels, func(suspend bool) {
+	applyQueueMetadata(task, r, opts, labels, annotations, func(suspend bool) {
 		spec.Suspend = new(suspend)
 	})
 
@@ -390,12 +390,19 @@ func rolePodAnnotations(
 
 func applyQueueMetadata(
 	task *trainingv1alpha1.TrainTask,
+	r Round,
 	opts Options,
 	labels map[string]string,
+	annotations map[string]string,
 	setSuspend func(bool),
 ) {
 	if queue := QueueName(task, opts); queue != "" {
 		labels[QueueNameLabel] = queue
+		if r.RecoveringFromNodeFailure && strings.TrimSpace(opts.RecoveryPriorityClass) != "" {
+			labels[KueueWorkloadPriorityClassLabel] = strings.TrimSpace(opts.RecoveryPriorityClass)
+			delete(labels, "kueue.x-k8s.io/workload-priority-class")
+			delete(annotations, "kueue.x-k8s.io/workload-priority-class")
+		}
 		setSuspend(true)
 	} else {
 		delete(labels, QueueNameLabel)

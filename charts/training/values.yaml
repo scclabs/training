@@ -65,6 +65,8 @@ controller:
   defaultQueueName: ""
   # When true and defaultQueueName is set, reject kueue.x-k8s.io/queue-name=none opt-out.
   enforceDefaultQueue: false
+  # Optional Kueue WorkloadPriorityClass applied to queued JobSets recovering from NodeFailure.
+  recoveryPriorityClass: ""
   # Allow hostNetwork for RDMA worker pods. Denied by default so tenant spec.rdma cannot
   # opt into the node network namespace; enable explicitly on clusters that require it.
   allowHostNetwork: false
