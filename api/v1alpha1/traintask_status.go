@@ -78,6 +78,7 @@ const (
 	ReasonPreempted             = "Preempted"
 	ReasonNodeFailure           = "NodeFailure"
 	ReasonStartupCheckFailed    = "StartupCheckFailed"
+	ReasonPreflightFailed       = "PreflightFailed"
 	ReasonMaxRuntimeExceeded    = "MaxRuntimeExceeded"
 	ReasonRestartsExhausted     = "RestartsExhausted"
 	ReasonPreemptionsExhausted  = "PreemptionsExhausted"
@@ -92,6 +93,7 @@ const (
 	StepAllocatingResources = "AllocatingResources"
 	StepPullingImage        = "PullingImage"
 	StepMountingStorage     = "MountingStorage"
+	StepPreflightCheck      = "PreflightCheck"
 	StepStartingContainers  = "StartingContainers"
 )
 

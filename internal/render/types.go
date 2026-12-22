@@ -146,30 +146,32 @@ type compiledOptions struct {
 // Call Compile() once after constructing Options to pre-parse quantities and
 // pre-sort resource maps for zero-allocation hot-path rendering.
 type Options struct {
-	GPULabels                     []string
-	GPUResourceNames              []string
-	TolerationByResource          map[string]string
-	DefaultEnvByResource          map[string]map[string]string
-	DefaultWorkerCPU              string
-	DefaultWorkerMemory           string
-	DefaultSchedulerName          string
-	RuntimeImage                  string
-	BootstrapImage                string
-	SSHDImage                     string
-	SharedMemoryRatio             float64
-	DefaultSharedMemorySize       string
-	ServiceAccountName            string
-	AllowCustomServiceAccount     bool
-	DefaultQueueName              string
-	EnforceDefaultQueue           bool
-	RDMAResourceName              string
-	RDMAPerWorker                 int32
-	DefaultMasterPort             int32
-	DefaultCheckpointGraceSeconds int64
-	DisallowHostNetwork           bool
-	DisallowRDMAIPCLock           bool
-	RelaxedWorkerSecurity         bool
-	PassthroughLabelPrefixes      []string
+	GPULabels                      []string
+	GPUResourceNames               []string
+	TolerationByResource           map[string]string
+	DefaultEnvByResource           map[string]map[string]string
+	DefaultWorkerCPU               string
+	DefaultWorkerMemory            string
+	DefaultSchedulerName           string
+	RuntimeImage                   string
+	BootstrapImage                 string
+	SSHDImage                      string
+	SharedMemoryRatio              float64
+	DefaultSharedMemorySize        string
+	ServiceAccountName             string
+	AllowCustomServiceAccount      bool
+	DefaultQueueName               string
+	EnforceDefaultQueue            bool
+	RDMAResourceName               string
+	RDMAPerWorker                  int32
+	DefaultMasterPort              int32
+	DefaultCheckpointGraceSeconds  int64
+	DisallowHostNetwork            bool
+	DisallowRDMAIPCLock            bool
+	RelaxedWorkerSecurity          bool
+	PassthroughLabelPrefixes       []string
+	DefaultPreflightMinReplicas    int32
+	DefaultPreflightTimeoutSeconds int32
 
 	compiled *compiledOptions
 }

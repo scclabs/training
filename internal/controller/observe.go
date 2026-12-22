@@ -77,8 +77,19 @@ func (r *TrainTaskReconciler) observeRunningRound(
 	delta *roundMetricDelta,
 ) ctrl.Result {
 	if h.done {
+		if pfReason, _, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight && pfReason != "" {
+			return r.concludeRound(ctx, task, round, now, pfReason, delta)
+		}
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
 		return r.concludeRound(ctx, task, round, now, reason, delta)
+	}
+	if pfReason, pfSettle, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight {
+		if pfReason != "" {
+			return r.finishRound(ctx, task, round, now, pfReason, "", delta)
+		}
+		if pfSettle > 0 {
+			return ctrl.Result{RequeueAfter: pfSettle}
+		}
 	}
 	if holdPod, _ := detectDebugHoldPod(task, pods, now); holdPod != nil {
 		return r.enterDebugHolding(task, holdPod, now, delta)
@@ -207,6 +218,21 @@ func (r *TrainTaskReconciler) finishRound(
 		msg := "Failed: worker exited with fast-fail exit code"
 		if task.Status.LastFailureSummary != "" {
 			msg = "Failed: fast-fail exit code: " + task.Status.LastFailureSummary
+		}
+		r.terminal(task, now, trainingv1alpha1.PhaseFailed, reason, msg, delta)
+		task.Status.StartedRound = 0
+		delta.deferDelete(round)
+		delta.deferEvent(corev1.EventTypeWarning, "RoundFailed", fmt.Sprintf("round %d ended: %s", round.Round, reason))
+		delta.deferEvent(corev1.EventTypeWarning, reason, msg)
+		return r.maybeCleanupTTL(ctx, task, now, delta)
+	}
+
+	if reason == trainingv1alpha1.ReasonPreflightFailed &&
+		task.Spec.Preflight != nil &&
+		task.Spec.Preflight.EffectiveFailurePolicy() == trainingv1alpha1.PreflightFailurePolicyFailFast {
+		msg := "Failed: preflight check failed (FailFast policy)"
+		if task.Status.LastFailureSummary != "" {
+			msg = "Failed: preflight check failed: " + task.Status.LastFailureSummary
 		}
 		r.terminal(task, now, trainingv1alpha1.PhaseFailed, reason, msg, delta)
 		task.Status.StartedRound = 0

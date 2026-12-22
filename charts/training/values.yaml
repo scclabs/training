@@ -103,6 +103,12 @@ controller:
   unhealthyNodeTaints: ""
   # Optional extra regex patterns triggering suspected node isolation and SuspectedNodeFault events.
   extraNodeFaultPatterns: []
+  # Optional replica threshold to auto-enable built-in GPU/RDMA/storage in-place preflight (0 disables).
+  defaultPreflightMinReplicas: 0
+  # Default timeout in seconds for in-place preflight checks (10-1800).
+  defaultPreflightTimeoutSeconds: 180
+  # Seconds to aggregate multi-replica preflight failures before isolating minority nodes (0-30).
+  preflightSettleSeconds: 3
   # Optional comma-separated namespace filter for unitized multi-tenant deployments.
   watchNamespaces: ""
   # Kubernetes API client rate limits and controller concurrency.

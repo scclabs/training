@@ -53,4 +53,12 @@ spec:
           annotations:
             summary: "TrainTask controller reconcile error rate elevated"
             description: "TrainTask reconciler is returning sustained errors; inspect controller manager logs."
+        - alert: TrainingPreflightFailureSpike
+          expr: sum(increase(training_preflight_results_total{result="failed"}[15m])) >= 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Training in-place preflight failures elevated"
+            description: "More than 3 TrainTask in-place preflight checks failed in the past 15m."
 {{- end }}

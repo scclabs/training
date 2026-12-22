@@ -74,17 +74,19 @@ func IsAllowedKueueAnnotation(k string) bool { return allowedKueueAnnotations[k]
 
 // Options carries operator policy knobs enforced during validation.
 type Options struct {
-	DefaultQueueName          string
-	EnforceDefaultQueue       bool
-	AllowCustomServiceAccount bool
-	AllowHostNetwork          bool
-	RequireNonRoot            bool
-	DisableAutoSSHSecret      bool
-	DeniedPriorityClasses     []string
-	AllowedRuntimeClasses     []string
-	AllowedSchedulers         []string
-	GPUResourceNames          []string
-	RDMAResourceName          string
+	DefaultQueueName            string
+	EnforceDefaultQueue         bool
+	AllowCustomServiceAccount   bool
+	AllowHostNetwork            bool
+	RequireNonRoot              bool
+	DisableAutoSSHSecret        bool
+	RuntimeImageDisabled        bool
+	DefaultPreflightMinReplicas int32
+	DeniedPriorityClasses       []string
+	AllowedRuntimeClasses       []string
+	AllowedSchedulers           []string
+	GPUResourceNames            []string
+	RDMAResourceName            string
 }
 
 // FrozenSpecFields lists every TrainTaskSpec JSON field frozen within a runID.
@@ -123,6 +125,7 @@ var FrozenSpecFields = map[string]bool{
 	"masterPort":                    true,
 	"hostfile":                      true,
 	"ssh":                           true,
+	"preflight":                     true,
 	"terminationGracePeriodSeconds": true,
 }
 
@@ -219,6 +222,7 @@ func ValidateRunIDImmutability(oldSpec, newSpec *trainingv1alpha1.TrainTaskSpec)
 		{"masterPort", !reflect.DeepEqual(oldSpec.MasterPort, newSpec.MasterPort)},
 		{"hostfile", !reflect.DeepEqual(oldSpec.Hostfile, newSpec.Hostfile)},
 		{"ssh", !reflect.DeepEqual(oldSpec.SSH, newSpec.SSH)},
+		{"preflight", !reflect.DeepEqual(oldSpec.Preflight, newSpec.Preflight)},
 		{
 			"terminationGracePeriodSeconds",
 			!reflect.DeepEqual(oldSpec.TerminationGracePeriodSeconds, newSpec.TerminationGracePeriodSeconds),
@@ -371,6 +375,7 @@ func ValidateTrainTaskSpec(
 	errs = append(errs, validateCrossContainerExposedPorts(p, spec)...)
 	errs = append(errs, validateHostfile(p.Child("hostfile"), spec.Hostfile, definedRoles)...)
 	errs = append(errs, validateSSH(p.Child("ssh"), spec.SSH, definedRoles, opts)...)
+	errs = append(errs, validatePreflight(p.Child("preflight"), spec, definedRoles, opts)...)
 	errs = append(errs, validateDebug(p.Child("debug"), spec.Debug, spec)...)
 	errs = append(errs, validateExcludedNodes(p.Child("excludedNodes"), spec.ExcludedNodes)...)
 	return errs
@@ -437,6 +442,23 @@ func CollectWarnings(task *trainingv1alpha1.TrainTask, opts ...Options) []string
 						"will deadlock against hard PodAntiAffinity "+
 						"(prefer default spreadPolicy=Preferred unless each replica consumes a full node)",
 					role.Name, role.Replicas,
+				))
+			}
+		}
+	}
+
+	if spec.Preflight == nil && len(opts) > 0 && opts[0].DefaultPreflightMinReplicas > 0 && !opts[0].RuntimeImageDisabled {
+		for i := range spec.Roles {
+			role := &spec.Roles[i]
+			if role.Replicas < opts[0].DefaultPreflightMinReplicas {
+				continue
+			}
+			cmd, _, script := effectiveRoleExec(spec, role)
+			if script == "" && len(cmd) == 0 {
+				warnings = append(warnings, fmt.Sprintf(
+					"role %q uses implicit image ENTRYPOINT (args-only); cluster default preflight "+
+						"(minReplicas=%d) will be skipped for this role (specify explicit command or script to enable)",
+					role.Name, opts[0].DefaultPreflightMinReplicas,
 				))
 			}
 		}

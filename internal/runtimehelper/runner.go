@@ -54,6 +54,15 @@ func RunWithSSHD(
 	}
 	defer func() { _ = srv.Close() }()
 
+	return execWithSignalForwarding(ctx, cmdArgs, stdin, stdout, stderr)
+}
+
+func execWithSignalForwarding(
+	ctx context.Context,
+	cmdArgs []string,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+) int {
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout

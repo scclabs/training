@@ -797,6 +797,45 @@ func TestRenderedFeaturesPassRealJobSetCRDAndZeroExternalRBAC(t *testing.T) {
 	if err := k8sClient.Create(ctx(t), autoSSHJS); err != nil {
 		t.Fatalf("auto-SSH JobSet rejected by real JobSet CRD: %v", err)
 	}
+
+	// In-place preflight task (built-in checks + custom script + composite probe) against real CRDs.
+	pfTask := &trainingv1alpha1.TrainTask{
+		ObjectMeta: metav1.ObjectMeta{Name: "contract-preflight", Namespace: testNamespace},
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			Image: "busybox:1.36",
+			Preflight: &trainingv1alpha1.PreflightSpec{
+				Roles:          []string{"worker"},
+				TimeoutSeconds: 120,
+				Checks: &trainingv1alpha1.PreflightBuiltinChecks{
+					GPU:     new(false),
+					Storage: new(true),
+				},
+				Script: "echo preflight-ok",
+			},
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      "worker",
+				Replicas:  2,
+				Script:    "echo train",
+				Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("512Mi")},
+			}},
+		},
+	}
+	if err := k8sClient.Create(ctx(t), pfTask); err != nil {
+		t.Fatalf("create preflight TrainTask failed: %v", err)
+	}
+	pfJS := render.JobSet(pfTask, round, render.Options{RuntimeImage: "ghcr.io/scclabs/training:v0.11.2"})
+	if err := k8sClient.Create(ctx(t), pfJS); err != nil {
+		t.Fatalf("preflight JobSet rejected by real JobSet CRD: %v", err)
+	}
+	// Verify spec.preflight is frozen within the same runID by real CRD CEL.
+	var pfCur trainingv1alpha1.TrainTask
+	if err := k8sClient.Get(ctx(t), client.ObjectKeyFromObject(pfTask), &pfCur); err != nil {
+		t.Fatalf("get preflight TrainTask: %v", err)
+	}
+	pfCur.Spec.Preflight.TimeoutSeconds = 240
+	if err := k8sClient.Update(ctx(t), &pfCur); err == nil {
+		t.Fatal("expected CRD CEL to reject mutating spec.preflight within same runID")
+	}
 }
 
 // TestHardenedCRDCELRejectsBypassInputs verifies the hardened CEL rules in TrainTask CRD
@@ -867,6 +906,38 @@ func TestHardenedCRDCELRejectsBypassInputs(t *testing.T) {
 					"serverRoles":    []any{"worker"},
 				},
 				"roles": []any{map[string]any{"name": "worker", "replicas": int64(1)}},
+			},
+		},
+		{
+			name: "cel-preflight-disabled-with-script",
+			spec: map[string]any{
+				"image":  "busybox:1.36",
+				"script": "echo hi",
+				"preflight": map[string]any{
+					"disabled": true,
+					"script":   "echo bad",
+				},
+				"roles": []any{map[string]any{"name": "worker", "replicas": int64(1)}},
+			},
+		},
+		{
+			name: "cel-preflight-unknown-role",
+			spec: map[string]any{
+				"image":  "busybox:1.36",
+				"script": "echo hi",
+				"preflight": map[string]any{
+					"roles": []any{"missing"},
+				},
+				"roles": []any{map[string]any{"name": "worker", "replicas": int64(1)}},
+			},
+		},
+		{
+			name: "cel-preflight-reserved-env",
+			spec: map[string]any{
+				"image":  "busybox:1.36",
+				"script": "echo hi",
+				"env":    []any{map[string]any{"name": "TRAINING_PREFLIGHT_RESULT_FILE", "value": "/tmp/x"}},
+				"roles":  []any{map[string]any{"name": "worker", "replicas": int64(1)}},
 			},
 		},
 	}

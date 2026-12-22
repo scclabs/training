@@ -809,7 +809,7 @@ spec:
                       quantity(self.resources[k]).compareTo(quantity(''0'')) > 0))'
                   - message: initContainer.env cannot override reserved platform variables
                       or PET_* variables
-                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG''])
+                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG'',''TRAINING_PREFLIGHT_RESULT_FILE''])
                       && !e.name.startsWith(''PET_''))'
                   - message: each initContainer.envFrom entry must set exactly one
                       of configMapRef or secretRef
@@ -860,6 +860,123 @@ spec:
                   by kubelet's preStop lifecycle hook before SIGTERM.
                 maxLength: 512
                 type: string
+              preflight:
+                description: Preflight configures optional in-place hardware, storage,
+                  and collective pre-start checks.
+                properties:
+                  args:
+                    description: Args sets arguments for Command. Requires Command
+                      and is mutually exclusive with Script.
+                    items:
+                      type: string
+                    maxItems: 128
+                    minItems: 1
+                    type: array
+                  checks:
+                    description: Checks configures built-in GPU, RDMA, and storage
+                      checks (auto-enabled when omitted and !Disabled).
+                    properties:
+                      gpu:
+                        description: GPU verifies accelerator device visibility and
+                          healthy count (defaults true when role uses GPUs).
+                        type: boolean
+                      minRDMAPorts:
+                        description: MinRDMAPorts optionally requires at least this
+                          many ACTIVE RDMA ports per pod (1-32).
+                        format: int32
+                        maximum: 32
+                        minimum: 1
+                        type: integer
+                      minRDMARateGbps:
+                        description: MinRDMARateGbps optionally requires each active
+                          RDMA port rate to be >= this value in Gbps (1-1600).
+                        format: int32
+                        maximum: 1600
+                        minimum: 1
+                        type: integer
+                      rdma:
+                        description: |-
+                          RDMA verifies InfiniBand/RoCE devices in /sys/class/infiniband and active port state
+                          (defaults true when role enables RDMA).
+                        type: boolean
+                      storage:
+                        description: |-
+                          Storage verifies declared volumes and local checkpoint.dir are mounted and writable as configured
+                          (defaults true when PVC volumes or local checkpoint.dir are present).
+                        type: boolean
+                    type: object
+                  command:
+                    description: Command sets a custom exec argv preflight check (e.g.
+                      NCCL bandwidth verifier). Mutually exclusive with Script.
+                    items:
+                      type: string
+                    maxItems: 64
+                    minItems: 1
+                    type: array
+                  commandRoles:
+                    description: |-
+                      CommandRoles restricts custom command/args/script execution to specific roles (e.g. [launcher] in MPI topologies
+                      while workers run built-in checks). Empty defaults to Roles (or all roles if Roles is empty).
+                    items:
+                      type: string
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-type: set
+                  disabled:
+                    description: Disabled explicitly opts out of cluster-level default
+                      preflight when operator defaults are enabled.
+                    type: boolean
+                  failurePolicy:
+                    default: IsolateAndRetry
+                    description: FailurePolicy selects IsolateAndRetry (default) or
+                      FailFast.
+                    enum:
+                    - IsolateAndRetry
+                    - FailFast
+                    type: string
+                  roles:
+                    description: Roles restricts built-in preflight checks to the
+                      listed spec.roles[].name entries; empty applies to all roles.
+                    items:
+                      type: string
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-type: set
+                  script:
+                    description: Script runs a non-login POSIX shell custom preflight
+                      check. Mutually exclusive with Command and Args.
+                    maxLength: 32768
+                    minLength: 1
+                    type: string
+                  timeoutSeconds:
+                    default: 180
+                    description: TimeoutSeconds bounds total preflight execution duration
+                      per pod (10-1800s, default 180s).
+                    format: int32
+                    maximum: 1800
+                    minimum: 10
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: preflight.disabled=true cannot be combined with checks,
+                    command, args, script, roles, or commandRoles
+                  rule: '!(has(self.disabled) && self.disabled && (has(self.checks)
+                    || (has(self.command) && size(self.command) > 0) || (has(self.args)
+                    && size(self.args) > 0) || (has(self.script) && size(self.script)
+                    > 0) || (has(self.roles) && size(self.roles) > 0) || (has(self.commandRoles)
+                    && size(self.commandRoles) > 0)))'
+                - message: preflight.script is mutually exclusive with preflight.command
+                    and preflight.args
+                  rule: '!(has(self.script) && size(self.script) > 0 && ((has(self.command)
+                    && size(self.command) > 0) || (has(self.args) && size(self.args)
+                    > 0)))'
+                - message: preflight.args requires preflight.command
+                  rule: '!(has(self.args) && size(self.args) > 0) || (has(self.command)
+                    && size(self.command) > 0)'
+                - message: preflight.commandRoles requires preflight command or script
+                  rule: '!(has(self.commandRoles) && size(self.commandRoles) > 0)
+                    || (has(self.command) && size(self.command) > 0) || (has(self.script)
+                    && size(self.script) > 0)'
               priorityClassName:
                 description: PriorityClassName sets the native Kubernetes Pod PriorityClassName
                   (for standalone preemption without Kueue).
@@ -1514,7 +1631,7 @@ spec:
                     rule: '!has(self.maxPodFailures) || (has(self.restartPolicy) &&
                       self.restartPolicy == ''Pod'')'
                   - message: role.env cannot override reserved platform variables
-                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG'']))'
+                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG'',''TRAINING_PREFLIGHT_RESULT_FILE'']))'
                   - message: role.env cannot override rendezvous variables (NNODES,
                       NODE_RANK, MASTER_ADDR, MASTER_PORT, PET_*) unless rendezvousScope
                       is None
@@ -2035,7 +2152,7 @@ spec:
                       quantity(self.resources[k]).compareTo(quantity(''0'')) > 0))'
                   - message: sidecar.env cannot override reserved platform variables
                       or PET_* variables
-                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG''])
+                    rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''NNODES'',''NODE_RANK'',''MASTER_ADDR'',''MASTER_PORT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG'',''TRAINING_PREFLIGHT_RESULT_FILE''])
                       && !e.name.startsWith(''PET_''))'
                   - message: each sidecar.envFrom entry must set exactly one of configMapRef
                       or secretRef
@@ -2627,6 +2744,12 @@ spec:
               rule: '!has(self.ssh) || (self.ssh.serverRoles.all(rn, self.roles.exists(r,
                 r.name == rn)) && (!has(self.ssh.clientRoles) || self.ssh.clientRoles.all(rn,
                 self.roles.exists(r, r.name == rn))))'
+            - message: spec.preflight roles and commandRoles entries must reference
+                defined spec.roles[].name values
+              rule: '!has(self.preflight) || ((!has(self.preflight.roles) || self.preflight.roles.all(rn,
+                self.roles.exists(r, r.name == rn))) && (!has(self.preflight.commandRoles)
+                || self.preflight.commandRoles.all(rn, self.roles.exists(r, r.name
+                == rn))))'
             - message: spec.podLabels cannot use reserved kueue.x-k8s.io/, training.scclabs.dev/,
                 app.kubernetes.io/, or jobset.sigs.k8s.io/ prefixes
               rule: '!has(self.podLabels) || self.podLabels.all(k, !k.startsWith(''kueue.x-k8s.io/'')
@@ -2637,7 +2760,7 @@ spec:
               rule: '!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith(''kueue.x-k8s.io/'')
                 && !k.startsWith(''training.scclabs.dev/'') && !k.startsWith(''jobset.sigs.k8s.io/''))'
             - message: spec.env cannot override reserved platform variables
-              rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG'']))'
+              rule: '!has(self.env) || self.env.all(e, !(e.name in [''TASK_ID'',''RUN_ID'',''RESTART_COUNT'',''CHECKPOINT_DIR'',''ROLE_NAME'',''ROLE_INDEX'',''ROLE_REPLICAS'',''ROLE_LEADER_ADDR'',''TOTAL_WORKERS'',''LEADER_ADDR'',''JOBSET_DNS_SUBDOMAIN'',''TRAINING_HOSTFILE'',''TRAINING_TOPOLOGY_FILE'',''TRAINING_SSH_CONFIG'',''TRAINING_PREFLIGHT_RESULT_FILE'']))'
             - message: spec.env cannot override rendezvous variables (NNODES, NODE_RANK,
                 MASTER_ADDR, MASTER_PORT, PET_*) unless all roles set rendezvousScope
                 to None
@@ -2727,17 +2850,20 @@ spec:
                 || self.serviceAccountName == oldSelf.serviceAccountName) && has(self.runtimeClassName)
                 == has(oldSelf.runtimeClassName) && (!has(self.runtimeClassName) ||
                 self.runtimeClassName == oldSelf.runtimeClassName))
-            - message: hostfile, ssh, terminationGracePeriodSeconds, and debug.retainOnFailureSeconds
-                can only change with a re-run (increment spec.runID)
+            - message: hostfile, ssh, preflight, terminationGracePeriodSeconds, and
+                debug.retainOnFailureSeconds can only change with a re-run (increment
+                spec.runID)
               rule: 'self.runID != oldSelf.runID || (has(self.hostfile) == has(oldSelf.hostfile)
                 && (!has(self.hostfile) || self.hostfile == oldSelf.hostfile) && has(self.ssh)
                 == has(oldSelf.ssh) && (!has(self.ssh) || self.ssh == oldSelf.ssh)
-                && has(self.terminationGracePeriodSeconds) == has(oldSelf.terminationGracePeriodSeconds)
-                && (!has(self.terminationGracePeriodSeconds) || self.terminationGracePeriodSeconds
-                == oldSelf.terminationGracePeriodSeconds) && ((has(self.debug) &&
-                has(self.debug.retainOnFailureSeconds)) ? self.debug.retainOnFailureSeconds
-                : 0) == ((has(oldSelf.debug) && has(oldSelf.debug.retainOnFailureSeconds))
-                ? oldSelf.debug.retainOnFailureSeconds : 0))'
+                && has(self.preflight) == has(oldSelf.preflight) && (!has(self.preflight)
+                || self.preflight == oldSelf.preflight) && has(self.terminationGracePeriodSeconds)
+                == has(oldSelf.terminationGracePeriodSeconds) && (!has(self.terminationGracePeriodSeconds)
+                || self.terminationGracePeriodSeconds == oldSelf.terminationGracePeriodSeconds)
+                && ((has(self.debug) && has(self.debug.retainOnFailureSeconds)) ?
+                self.debug.retainOnFailureSeconds : 0) == ((has(oldSelf.debug) &&
+                has(oldSelf.debug.retainOnFailureSeconds)) ? oldSelf.debug.retainOnFailureSeconds
+                : 0))'
             - message: initContainers and sidecars can only change with a re-run (increment
                 spec.runID)
               rule: self.runID != oldSelf.runID || (has(self.initContainers) == has(oldSelf.initContainers)

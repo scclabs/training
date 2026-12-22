@@ -386,7 +386,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 		task.Status.StartingSince = timePtr(now)
 		task.Status.Message = "Starting: waiting for worker scheduling"
 		r.setAdmittedCondition(task, metav1.ConditionTrue, trainingv1alpha1.ConditionReasonAdmitted, "queueing disabled")
-		requeue := minStartupTimeout(task)
+		requeue := r.minStartupTimeout(task)
 		if r.APIReader != nil && jobCreationCheckInterval < requeue {
 			requeue = jobCreationCheckInterval
 		}
@@ -573,6 +573,9 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	delta *roundMetricDelta,
 ) ctrl.Result {
 	if h.done {
+		if pfReason, _, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight && pfReason != "" {
+			return r.concludeRound(ctx, task, round, now, pfReason, delta)
+		}
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
 		r.openSegmentFromPods(task, pods, now)
 		return r.concludeRound(ctx, task, round, now, reason, delta)
@@ -586,10 +589,13 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	}
 	if readyToRun {
 		if task.Status.StartingSince != nil {
-			delta.observeStartup(
-				metrics.StartupGPUTypeLabel(task, r.EffectiveGPUResourceNames()...),
-				max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0),
-			)
+			gpuType := metrics.StartupGPUTypeLabel(task, r.EffectiveGPUResourceNames()...)
+			elapsed := max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0)
+			delta.observeStartup(gpuType, elapsed)
+			if render.TaskHasPreflight(&task.Spec, r.Options) {
+				delta.observePreflight(gpuType, elapsed)
+				delta.preflightResult("passed", "all")
+			}
 		}
 		r.markRunning(task, now)
 		eventMsg := "all workers are running"
@@ -598,6 +604,15 @@ func (r *TrainTaskReconciler) observeStartingRound(
 		}
 		delta.deferEvent(corev1.EventTypeNormal, "Running", eventMsg)
 		return r.runningRequeueResult(ctx, task, h, pods, now, 0, 0)
+	}
+	if pfReason, pfSettle, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight {
+		if pfReason != "" {
+			return r.finishRound(ctx, task, round, now, pfReason, "", delta)
+		}
+		if pfSettle > 0 {
+			r.updateStartingStep(task, pods)
+			return ctrl.Result{RequeueAfter: pfSettle}
+		}
 	}
 	holdPod, holdWait := detectDebugHoldPod(task, pods, now)
 	if holdPod != nil {
@@ -609,7 +624,7 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	if stepFailed != "" {
 		return r.finishRound(ctx, task, round, now, stepFailed, "", delta)
 	}
-	res := startingRequeueResult(task, pods, now)
+	res := r.startingRequeueResult(task, pods, now)
 	if len(pods) < wantStartupWorkers && eventDelay > 0 && (res.RequeueAfter == 0 || eventDelay < res.RequeueAfter) {
 		res.RequeueAfter = eventDelay
 	}
@@ -619,7 +634,7 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	return res
 }
 
-func startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod, now time.Time) ctrl.Result {
+func (r *TrainTaskReconciler) startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod, now time.Time) ctrl.Result {
 	var minRem time.Duration
 	hasDeps := hasRoleDependencies(task)
 	for i := range task.Spec.Roles {
@@ -627,7 +642,7 @@ func startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod,
 		if hasDeps && len(role.DependsOn) > 0 {
 			continue
 		}
-		timeout := roleStartupTimeout(task, role)
+		timeout := r.roleStartupTimeout(task, role)
 		earliest := now
 		hasRef := false
 		if task.Status.StartingSince != nil {
@@ -655,7 +670,7 @@ func startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod,
 		}
 	}
 	if minRem == 0 {
-		minRem = minStartupTimeout(task)
+		minRem = r.minStartupTimeout(task)
 	}
 	return ctrl.Result{RequeueAfter: minRem}
 }

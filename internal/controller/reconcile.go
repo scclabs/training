@@ -85,6 +85,10 @@ type TrainTaskReconciler struct {
 	UnhealthyNodeTaints     []NodeTaintRule
 	ExtraNodeFaultPatterns  []*regexp.Regexp
 
+	// PreflightSettleDuration bounds the failure-aggregation settle window for multi-replica
+	// preflight checks (0 uses default 3s; negative disables settling).
+	PreflightSettleDuration time.Duration
+
 	// MaxConcurrentReconciles bounds parallel TrainTask reconciles (defaults to 16).
 	MaxConcurrentReconciles int
 
@@ -191,16 +195,18 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 func (r *TrainTaskReconciler) validationOptions() validation.Options {
 	return validation.Options{
-		EnforceDefaultQueue:       r.EnforceDefaultQueue && r.DefaultQueueName != "" && r.DefaultQueueName != render.NoQueue,
-		AllowCustomServiceAccount: r.AllowCustomServiceAccount,
-		AllowHostNetwork:          !r.DisallowHostNetwork,
-		RequireNonRoot:            r.RequireNonRoot,
-		DisableAutoSSHSecret:      r.DisableAutoSSHSecret,
-		DeniedPriorityClasses:     r.DeniedPriorityClasses,
-		AllowedRuntimeClasses:     r.AllowedRuntimeClasses,
-		AllowedSchedulers:         r.AllowedSchedulers,
-		GPUResourceNames:          r.EffectiveGPUResourceNames(),
-		RDMAResourceName:          r.RDMAResourceName,
+		EnforceDefaultQueue:         r.EnforceDefaultQueue && r.DefaultQueueName != "" && r.DefaultQueueName != render.NoQueue,
+		AllowCustomServiceAccount:   r.AllowCustomServiceAccount,
+		AllowHostNetwork:            !r.DisallowHostNetwork,
+		RequireNonRoot:              r.RequireNonRoot,
+		DisableAutoSSHSecret:        r.DisableAutoSSHSecret,
+		RuntimeImageDisabled:        !render.UsesBuiltinRuntime(r.Options),
+		DefaultPreflightMinReplicas: r.DefaultPreflightMinReplicas,
+		DeniedPriorityClasses:       r.DeniedPriorityClasses,
+		AllowedRuntimeClasses:       r.AllowedRuntimeClasses,
+		AllowedSchedulers:           r.AllowedSchedulers,
+		GPUResourceNames:            r.EffectiveGPUResourceNames(),
+		RDMAResourceName:            r.RDMAResourceName,
 	}
 }
 

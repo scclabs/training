@@ -28,7 +28,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/scclabs/training/internal/runtimehelper"
 )
@@ -41,7 +44,8 @@ func main() {
 		os.Exit(runtimehelper.RunSSHClient(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	if len(os.Args) < 2 {
-		_, _ = fmt.Fprintln(os.Stderr, "usage: training-runtime <bootstrap|sshd|run-with-sshd|ssh> [args...]")
+		_, _ = fmt.Fprintln(os.Stderr,
+			"usage: training-runtime <bootstrap|sshd|run-with-sshd|preflight-run|probe|ssh> [args...]")
 		os.Exit(2)
 	}
 
@@ -73,6 +77,10 @@ func main() {
 			os.Exit(2)
 		}
 		os.Exit(runtimehelper.RunWithSSHD(ctx, cfg, cmdArgs, os.Stdin, os.Stdout, os.Stderr))
+	case "preflight-run":
+		os.Exit(runPreflightCmd(ctx, args))
+	case "probe":
+		os.Exit(runProbeCmd(ctx, args))
 	default:
 		_, _ = fmt.Fprintf(os.Stderr, "training-runtime: unknown subcommand %q\n", subcmd)
 		os.Exit(2)
@@ -120,4 +128,82 @@ func splitDoubleDash(args []string) ([]string, []string) {
 		return args[:idx], args[idx+1:]
 	}
 	return args, nil
+}
+
+func runPreflightCmd(ctx context.Context, args []string) int {
+	flagArgs, cmdArgs := splitDoubleDash(args)
+	fs := flag.NewFlagSet("preflight-run", flag.ContinueOnError)
+	var cfgPath string
+	var withSSHD bool
+	var port int
+	var authKeys, hostKey, binDir string
+	fs.StringVar(&cfgPath, "config", runtimehelper.PreflightConfigPath, "Path to preflight.json")
+	fs.BoolVar(&withSSHD, "with-sshd", false, "Start in-process pure-Go sshd before preflight")
+	fs.IntVar(&port, "port", int(runtimehelper.DefaultSSHPort), "SSH TCP port when --with-sshd is set")
+	fs.StringVar(&authKeys, "authorized-keys", "", "Path to authorized_keys file")
+	fs.StringVar(&hostKey, "host-key", "", "Optional path to SSH host private key")
+	fs.StringVar(&binDir, "bin-dir", runtimehelper.RuntimeBinDir, "Runtime bin directory to prepend to PATH")
+	if err := fs.Parse(flagArgs); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "training-runtime preflight-run: %v\n", err)
+		return 2
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "training-runtime preflight-run: read %s: %v\n", cfgPath, err)
+		return 1
+	}
+	var pfCfg runtimehelper.PreflightBootstrap
+	if err := json.Unmarshal(raw, &pfCfg); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "training-runtime preflight-run: parse %s: %v\n", cfgPath, err)
+		return 1
+	}
+	var sshdCfg *runtimehelper.SSHDConfig
+	if withSSHD {
+		c := runtimehelper.SSHDConfig{
+			Port:               int32(port),
+			AuthorizedKeysPath: authKeys,
+			HostKeyPath:        hostKey,
+			BinDir:             binDir,
+			ErrOut:             os.Stderr,
+		}
+		sshdCfg = &c
+	}
+	return runtimehelper.RunWithPreflight(
+		ctx, pfCfg, sshdCfg, cmdArgs, os.Stdin, os.Stdout, os.Stderr, runtimehelper.PreflightEnv{},
+	)
+}
+
+func runProbeCmd(ctx context.Context, args []string) int {
+	flagArgs, execArgs := splitDoubleDash(args)
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
+	var requireFile, tcpPortsStr, httpURL string
+	var timeoutSec int
+	fs.StringVar(&requireFile, "require-file", "", "File path that must exist")
+	fs.StringVar(&tcpPortsStr, "tcp-ports", "", "Comma-separated localhost TCP ports to check")
+	fs.StringVar(&httpURL, "http-url", "", "Optional localhost HTTP(S) URL to GET")
+	fs.IntVar(&timeoutSec, "timeout-seconds", 4, "Probe timeout in seconds")
+	if err := fs.Parse(flagArgs); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "training-runtime probe: %v\n", err)
+		return 2
+	}
+	var ports []int
+	for part := range strings.SplitSeq(tcpPortsStr, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			_, _ = fmt.Fprintf(os.Stderr, "training-runtime probe: invalid tcp port %q\n", p)
+			return 2
+		}
+		ports = append(ports, n)
+	}
+	return runtimehelper.RunProbe(ctx, runtimehelper.ProbeConfig{
+		RequireFile: requireFile,
+		TCPPorts:    ports,
+		HTTPURL:     httpURL,
+		ExecArgs:    execArgs,
+		Timeout:     time.Duration(max(timeoutSec, 1)) * time.Second,
+	}, os.Stderr)
 }

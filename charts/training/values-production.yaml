@@ -2,6 +2,13 @@
 replicaCount: 2
 leaderElection: true
 
+controller:
+  # Align with scclabs/nodehealth Layer 1 deterministic conditions and confirmed unhealthy taint.
+  # Never include scclabs.dev/node-suspected here: suspected taints only block new scheduling
+  # and must not preempt healthy in-flight training pods.
+  unhealthyNodeConditions: "GPUXidError=True,RDMALinkDown=True,GPUHealthy=False"
+  unhealthyNodeTaints: "scclabs.dev/node-unhealthy"
+
 podDisruptionBudget:
   enabled: true
   minAvailable: 1

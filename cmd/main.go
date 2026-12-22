@@ -41,6 +41,7 @@ import (
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/controller"
 	"github.com/scclabs/training/internal/metrics"
+	"github.com/scclabs/training/internal/render"
 	webhookv1alpha1 "github.com/scclabs/training/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
@@ -192,6 +193,11 @@ func main() {
 		deleteFinishedPtr = &v
 	}
 
+	preflightSettle := -time.Second
+	if f.PreflightSettleSeconds > 0 {
+		preflightSettle = time.Duration(f.PreflightSettleSeconds) * time.Second
+	}
+
 	if err := (&controller.TrainTaskReconciler{
 		Client:                          mgr.GetClient(),
 		APIReader:                       mgr.GetAPIReader(),
@@ -207,6 +213,7 @@ func main() {
 		UnhealthyNodeConditions:         unhealthyConditionRules,
 		UnhealthyNodeTaints:             unhealthyTaintRules,
 		ExtraNodeFaultPatterns:          extraFaultPatterns,
+		PreflightSettleDuration:         preflightSettle,
 		MaxConcurrentReconciles:         f.ConcurrentTrainTaskReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "traintask")
@@ -215,17 +222,19 @@ func main() {
 
 	if f.EnableWebhook {
 		if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
-			DefaultQueueName:          f.DefaultQueueName,
-			EnforceDefaultQueue:       enforceQueue,
-			AllowCustomServiceAccount: f.AllowCustomServiceAccount,
-			AllowHostNetwork:          f.AllowHostNetwork,
-			RequireNonRoot:            f.RequireNonRoot,
-			DisableAutoSSHSecret:      !f.AutoSSHSecret,
-			DeniedPriorityClasses:     deniedPriorityClasses,
-			AllowedRuntimeClasses:     allowedRuntimeClasses,
-			AllowedSchedulers:         allowedSchedulers,
-			GPUResourceNames:          renderOpts.EffectiveGPUResourceNames(),
-			RDMAResourceName:          renderOpts.RDMAResourceName,
+			DefaultQueueName:            f.DefaultQueueName,
+			EnforceDefaultQueue:         enforceQueue,
+			AllowCustomServiceAccount:   f.AllowCustomServiceAccount,
+			AllowHostNetwork:            f.AllowHostNetwork,
+			RequireNonRoot:              f.RequireNonRoot,
+			DisableAutoSSHSecret:        !f.AutoSSHSecret,
+			RuntimeImageDisabled:        !render.UsesBuiltinRuntime(renderOpts),
+			DefaultPreflightMinReplicas: renderOpts.DefaultPreflightMinReplicas,
+			DeniedPriorityClasses:       deniedPriorityClasses,
+			AllowedRuntimeClasses:       allowedRuntimeClasses,
+			AllowedSchedulers:           allowedSchedulers,
+			GPUResourceNames:            renderOpts.EffectiveGPUResourceNames(),
+			RDMAResourceName:            renderOpts.RDMAResourceName,
 		}); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "TrainTask")
 			os.Exit(1)

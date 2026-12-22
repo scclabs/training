@@ -47,6 +47,21 @@ const (
 	// BootstrapConfigEnv carries the JSON-encoded BootstrapConfig to training-bootstrap.
 	BootstrapConfigEnv = "TRAINING_BOOTSTRAP_CONFIG"
 
+	// PreflightConfigPath is the JSON preflight config materialized by training-bootstrap.
+	PreflightConfigPath = naming.PlatformRuntimePath + "/preflight.json"
+
+	// PreflightPassedPath is created atomically once in-place preflight passes.
+	PreflightPassedPath = naming.PlatformRuntimePath + "/preflight.passed"
+
+	// PreflightResultPath is the structured JSON file custom preflight commands may write.
+	PreflightResultPath = naming.PlatformRuntimePath + "/preflight-result.json"
+
+	// PreflightResultEnv names the environment variable pointing to PreflightResultPath.
+	PreflightResultEnv = "TRAINING_PREFLIGHT_RESULT_FILE"
+
+	// PreflightFailPrefix prefixes single-line structured preflight failure termination messages.
+	PreflightFailPrefix = "TRAINING_PREFLIGHT_FAIL v1 "
+
 	// DefaultSSHPort is the default non-privileged SSH listening port.
 	DefaultSSHPort int32 = 2222
 
@@ -67,6 +82,32 @@ type BootstrapConfig struct {
 	Hostfile      *HostfileBootstrap  `json:"hostfile,omitempty"`
 	SSHClient     *SSHClientBootstrap `json:"sshClient,omitempty"`
 	SSHServer     *SSHServerBootstrap `json:"sshServer,omitempty"`
+	Preflight     *PreflightBootstrap `json:"preflight,omitempty"`
+}
+
+// PreflightStorageTarget describes one mount path verified by built-in storage preflight.
+type PreflightStorageTarget struct {
+	Path     string `json:"path"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
+}
+
+// PreflightBootstrap describes the in-place preflight configuration written to preflight.json.
+type PreflightBootstrap struct {
+	RoleName        string                   `json:"roleName,omitempty"`
+	TimeoutSeconds  int32                    `json:"timeoutSeconds,omitempty"`
+	CheckGPU        bool                     `json:"checkGPU,omitempty"`
+	ExpectedGPUs    int32                    `json:"expectedGPUs,omitempty"`
+	CheckRDMA       bool                     `json:"checkRDMA,omitempty"`
+	MinRDMAPorts    int32                    `json:"minRDMAPorts,omitempty"`
+	MinRDMARateGbps int32                    `json:"minRDMARateGbps,omitempty"`
+	CheckStorage    bool                     `json:"checkStorage,omitempty"`
+	CheckShm        bool                     `json:"checkShm,omitempty"`
+	StorageTargets  []PreflightStorageTarget `json:"storageTargets,omitempty"`
+	CustomCommand   []string                 `json:"customCommand,omitempty"`
+	CustomArgs      []string                 `json:"customArgs,omitempty"`
+	CustomScript    string                   `json:"customScript,omitempty"`
+	ResultFilePath  string                   `json:"resultFilePath,omitempty"`
+	PassedFilePath  string                   `json:"passedFilePath,omitempty"`
 }
 
 // HostfileBootstrap defines the deterministic hostfile and topology.json payload.

@@ -66,8 +66,9 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `controller.rdmaResourceName` / `rdmaPerWorker` | `""` / `1` | `rdma: true` 时补齐的默认 RDMA 设备资源名与数量（留空仅注入能力/网络，不强加不存在的扩展资源） |
 | `controller.defaultTTLSecondsAfterFinished` / `deleteFinishedTasksAfterSeconds` | `-1` / `-1` | 终态子资源默认 TTL 与终态 `TrainTask` CR 自动 GC 保留秒数（支持设为 `0` 立即回收，`-1` 关闭） |
 | `controller.configFile` | `""` | 可选结构化 YAML 配置文件路径（显式 CLI 参数优先生效） |
-| `controller.unhealthyNodeConditions` / `unhealthyNodeTaints` | `""` / `""` | 确认硬件故障的节点 Condition / 污点（如 `scclabs.dev/node-unhealthy`） |
+| `controller.unhealthyNodeConditions` / `unhealthyNodeTaints` | `""` / `""` | 确认硬件故障的节点 Condition / 污点（`values-production.yaml` 默认对齐 `nodehealth`：`GPUXidError=True,RDMALinkDown=True,GPUHealthy=False` 与 `scclabs.dev/node-unhealthy`；严禁写入 `scclabs.dev/node-suspected`） |
 | `controller.extraNodeFaultPatterns` | `[]` | 自定义灰故障正则表达式列表（扩展内置 NVIDIA/AMD/Ascend 规则） |
+| `controller.defaultPreflightMinReplicas` / `defaultPreflightTimeoutSeconds` / `preflightSettleSeconds` | `0` / `180` / `3` | 集群级默认就地预检副本阈值（`0` 关闭，开启后对 ≥N 副本 GPU/RDMA 角色自动注入内置快检，单任务可用 `spec.preflight.disabled=true` 退出）、默认预检超时（秒）与多副本预检失败聚合静默窗口（秒） |
 | `controller.watchNamespaces` | `""` | 可选限制 Informer 监听的命名空间白名单（留空为全集群） |
 | `metrics.enabled` / `metrics.secure` / `metrics.port` / `metrics.certManager.enabled` | `true` / `false` / `8080` / `false` | Prometheus 控制面指标（`values-production.yaml` 开启 `metrics.secure: true`、端口 `8443`、cert-manager TLS 证书与 `insecureSkipVerify: false`）；默认渲染 `metrics.networkPolicy.enabled=true` 的 NetworkPolicy，仅允许带 `metrics: enabled` 标签的命名空间抓取指标（可设为 `false` 关闭） |
 | `webhook.enabled` / `webhook.failurePolicy` | `false` / `Fail` | 全集群范围 `TrainTask` 准入校验 Webhook（`values-production.yaml` 设为 `true`，无命名空间豁免绕过） |

@@ -33,6 +33,7 @@ import (
 const (
 	labelReason         = "reason"
 	labelNamespace      = "namespace"
+	labelGPUType        = "gpu_type"
 	unknownLabel        = "unknown"
 	otherLabel          = "other"
 	noneLabel           = "none"
@@ -121,13 +122,26 @@ var (
 		Name:    "training_startup_seconds",
 		Help:    "Duration in seconds from admission until startup roles are Running.",
 		Buckets: []float64{5, 15, 30, 60, 120, 180, 300, 600, 900},
-	}, []string{"gpu_type"})
+	}, []string{labelGPUType})
 
 	// AdmissionRejectionsTotal counts deterministic JobSet admission rejections by API error reason.
 	AdmissionRejectionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "training_admission_rejections_total",
 		Help: "Total number of TrainTask rounds rejected by Kubernetes admission webhooks.",
 	}, []string{labelReason})
+
+	// PreflightDurationSeconds observes in-place preflight duration from admission until startup roles pass.
+	PreflightDurationSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "training_preflight_duration_seconds",
+		Help:    "Duration in seconds from admission until preflight-enabled roles become Ready.",
+		Buckets: []float64{2, 5, 10, 20, 45, 90, 180, 300, 600, 1200, 1800},
+	}, []string{labelGPUType})
+
+	// PreflightResultsTotal counts in-place preflight outcomes by result (passed/failed) and failure class.
+	PreflightResultsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "training_preflight_results_total",
+		Help: "Total number of TrainTask in-place preflight outcomes partitioned by result and failure class.",
+	}, []string{"result", "class"})
 
 	queueLabelSet   = newBoundedLabelSet(maxLabelCardinality, noneLabel, otherLabel)
 	gpuTypeLabelSet = newBoundedLabelSet(maxLabelCardinality, "cpu", "mixed", unknownLabel, otherLabel)
@@ -151,6 +165,25 @@ func ObserveStartup(gpuType string, seconds float64) {
 	StartupSeconds.WithLabelValues(gpuTypeLabelSet.sanitize(gpuType)).Observe(seconds)
 }
 
+// ObservePreflight records a bounded-cardinality preflight duration observation.
+func ObservePreflight(gpuType string, seconds float64) {
+	if gpuType == "" {
+		gpuType = unknownLabel
+	}
+	PreflightDurationSeconds.WithLabelValues(gpuTypeLabelSet.sanitize(gpuType)).Observe(seconds)
+}
+
+// RecordPreflightResult increments PreflightResultsTotal with fixed-vocabulary labels.
+func RecordPreflightResult(result, class string) {
+	if result == "" {
+		result = unknownLabel
+	}
+	if class == "" {
+		class = noneLabel
+	}
+	PreflightResultsTotal.WithLabelValues(result, class).Inc()
+}
+
 // RegisterWithCollector registers counters, histograms, and the O(1) incremental
 // metrics Store on the controller-runtime Prometheus registry.
 func RegisterWithCollector(collector prometheus.Collector) {
@@ -161,6 +194,8 @@ func RegisterWithCollector(collector prometheus.Collector) {
 			QueueWaitSeconds,
 			StartupSeconds,
 			AdmissionRejectionsTotal,
+			PreflightDurationSeconds,
+			PreflightResultsTotal,
 		)
 		if collector != nil {
 			ctrlmetrics.Registry.MustRegister(collector)
@@ -224,7 +259,7 @@ var (
 	activeGPUsByNamespaceDesc = prometheus.NewDesc(
 		"training_active_gpus_by_namespace",
 		"Total GPUs allocated to currently Running and DebugHolding TrainTasks partitioned by namespace and GPU type.",
-		[]string{labelNamespace, "gpu_type"}, nil,
+		[]string{labelNamespace, labelGPUType}, nil,
 	)
 )
 

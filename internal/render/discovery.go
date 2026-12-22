@@ -141,19 +141,20 @@ func isSSHClientRole(spec *trainingv1alpha1.TrainTaskSpec, roleName string) bool
 	return slices.Contains(spec.SSH.ClientRoles, roleName)
 }
 
-func needsRuntimeDiscovery(spec *trainingv1alpha1.TrainTaskSpec, roleName string) bool {
-	return spec.Hostfile != nil || isSSHServerRole(spec, roleName) || isSSHClientRole(spec, roleName)
+func needsRuntimeDiscovery(spec *trainingv1alpha1.TrainTaskSpec, roleName string, hasPreflight bool) bool {
+	return hasPreflight || spec.Hostfile != nil || isSSHServerRole(spec, roleName) || isSSHClientRole(spec, roleName)
 }
 
 func appendDiscoveryVolumes(
 	task *trainingv1alpha1.TrainTask,
 	roleName string,
+	hasPreflight bool,
 	volumes []corev1.Volume,
 	mounts []corev1.VolumeMount,
 	opts Options,
 ) ([]corev1.Volume, []corev1.VolumeMount, []corev1.VolumeMount) {
 	spec := &task.Spec
-	if !needsRuntimeDiscovery(spec, roleName) {
+	if !needsRuntimeDiscovery(spec, roleName, hasPreflight) {
 		return volumes, mounts, nil
 	}
 	lim := runtimeEmptyDirLimit
@@ -197,8 +198,14 @@ func appendDiscoveryVolumes(
 	return volumes, mounts, bootstrapMounts
 }
 
-func discoveryEnv(spec *trainingv1alpha1.TrainTaskSpec, roleName string, opts Options) []corev1.EnvVar {
+func discoveryEnv(spec *trainingv1alpha1.TrainTaskSpec, roleName string, hasPreflight bool, opts Options) []corev1.EnvVar {
 	var env []corev1.EnvVar
+	if hasPreflight {
+		env = append(env, corev1.EnvVar{
+			Name:  runtimehelper.PreflightResultEnv,
+			Value: runtimehelper.PreflightResultPath,
+		})
+	}
 	if spec.Hostfile != nil {
 		env = append(env,
 			corev1.EnvVar{Name: "TRAINING_HOSTFILE", Value: runtimeHostfilePath},
@@ -266,11 +273,12 @@ func renderBootstrapInitContainer(
 	roundName string,
 	rr resolvedRole,
 	allRoles []resolvedRole,
+	pf *runtimehelper.PreflightBootstrap,
 	mounts []corev1.VolumeMount,
 	opts Options,
 ) *corev1.Container {
 	spec := &task.Spec
-	if !needsRuntimeDiscovery(spec, rr.name) {
+	if !needsRuntimeDiscovery(spec, rr.name, pf != nil) {
 		return nil
 	}
 
@@ -279,8 +287,8 @@ func renderBootstrapInitContainer(
 		corev1.ResourceMemory: systemContainerMem.DeepCopy(),
 	}
 
-	if usesBuiltinBootstrap(spec, opts) {
-		return renderBuiltinBootstrapInitContainer(task, roundName, rr, allRoles, mounts, res, opts)
+	if pf != nil || usesBuiltinBootstrap(spec, opts) {
+		return renderBuiltinBootstrapInitContainer(task, roundName, rr, allRoles, pf, mounts, res, opts)
 	}
 
 	var b strings.Builder
@@ -321,6 +329,7 @@ func renderBuiltinBootstrapInitContainer(
 	roundName string,
 	rr resolvedRole,
 	allRoles []resolvedRole,
+	pf *runtimehelper.PreflightBootstrap,
 	mounts []corev1.VolumeMount,
 	res corev1.ResourceList,
 	opts Options,
@@ -329,7 +338,8 @@ func renderBuiltinBootstrapInitContainer(
 	cfg := runtimehelper.BootstrapConfig{
 		RuntimeDir:    naming.PlatformRuntimePath,
 		BinDir:        runtimehelper.RuntimeBinDir,
-		InstallBinary: usesBuiltinSSH(spec, opts),
+		InstallBinary: usesBuiltinSSH(spec, opts) || pf != nil,
+		Preflight:     pf,
 	}
 	if spec.Hostfile != nil {
 		format := string(spec.Hostfile.Format)

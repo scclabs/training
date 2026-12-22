@@ -770,6 +770,106 @@ func validateSSH(
 	return errs
 }
 
+// PreflightChecksApplyToRole reports whether built-in preflight checks apply to roleName.
+func PreflightChecksApplyToRole(pf *trainingv1alpha1.PreflightSpec, roleName string) bool {
+	if pf == nil || pf.Disabled {
+		return false
+	}
+	if len(pf.Roles) > 0 {
+		return slices.Contains(pf.Roles, roleName)
+	}
+	return true
+}
+
+// PreflightCommandAppliesToRole reports whether custom preflight command/script applies to roleName.
+func PreflightCommandAppliesToRole(pf *trainingv1alpha1.PreflightSpec, roleName string) bool {
+	if pf == nil || pf.Disabled {
+		return false
+	}
+	if pf.Script == "" && len(pf.Command) == 0 {
+		return false
+	}
+	if len(pf.CommandRoles) > 0 {
+		return slices.Contains(pf.CommandRoles, roleName)
+	}
+	return PreflightChecksApplyToRole(pf, roleName)
+}
+
+func validatePreflight(
+	p *field.Path,
+	spec *trainingv1alpha1.TrainTaskSpec,
+	definedRoles map[string]bool,
+	opts Options,
+) field.ErrorList {
+	pf := spec.Preflight
+	if pf == nil {
+		return nil
+	}
+	var errs field.ErrorList
+	if pf.Disabled {
+		if pf.Checks != nil || len(pf.Command) > 0 || len(pf.Args) > 0 || pf.Script != "" ||
+			len(pf.Roles) > 0 || len(pf.CommandRoles) > 0 {
+			errs = append(errs, field.Invalid(p.Child("disabled"), true,
+				"disabled=true cannot be combined with checks, command, args, script, roles, or commandRoles"))
+		}
+		return errs
+	}
+	if opts.RuntimeImageDisabled {
+		errs = append(errs, field.Forbidden(p,
+			"spec.preflight requires built-in runtime injection (--runtime-image cannot be disabled)"))
+	}
+	if pf.TimeoutSeconds != 0 && (pf.TimeoutSeconds < 10 || pf.TimeoutSeconds > 1800) {
+		errs = append(errs, field.Invalid(p.Child("timeoutSeconds"), pf.TimeoutSeconds,
+			"must be between 10 and 1800"))
+	}
+	switch pf.FailurePolicy {
+	case "", trainingv1alpha1.PreflightFailurePolicyIsolateAndRetry, trainingv1alpha1.PreflightFailurePolicyFailFast:
+	default:
+		errs = append(errs, field.Invalid(p.Child("failurePolicy"), pf.FailurePolicy,
+			"must be IsolateAndRetry or FailFast"))
+	}
+	if pf.Checks != nil {
+		cp := p.Child("checks")
+		if pf.Checks.MinRDMAPorts < 0 || pf.Checks.MinRDMAPorts > 32 {
+			errs = append(errs, field.Invalid(cp.Child("minRDMAPorts"), pf.Checks.MinRDMAPorts,
+				"must be between 1 and 32"))
+		}
+		if pf.Checks.MinRDMARateGbps < 0 || pf.Checks.MinRDMARateGbps > 1600 {
+			errs = append(errs, field.Invalid(cp.Child("minRDMARateGbps"), pf.Checks.MinRDMARateGbps,
+				"must be between 1 and 1600"))
+		}
+	}
+	errs = append(errs, validateRoleRefList(p.Child("roles"), pf.Roles, definedRoles)...)
+	errs = append(errs, validateRoleRefList(p.Child("commandRoles"), pf.CommandRoles, definedRoles)...)
+	if len(pf.Args) > 0 && len(pf.Command) == 0 {
+		errs = append(errs, field.Invalid(p.Child("args"), pf.Args, "preflight.args requires preflight.command"))
+	}
+	if len(pf.CommandRoles) > 0 && len(pf.Command) == 0 && pf.Script == "" {
+		errs = append(errs, field.Invalid(p.Child("commandRoles"), pf.CommandRoles,
+			"preflight.commandRoles requires preflight command or script"))
+	}
+	if len(pf.Script) > 32768 {
+		errs = append(errs, field.TooLong(p.Child("script"), "", 32768))
+	}
+	errs = append(errs, validateExecutionSpec(p, pf.Command, pf.Args, pf.Script, false)...)
+
+	for i := range spec.Roles {
+		role := &spec.Roles[i]
+		if !PreflightChecksApplyToRole(pf, role.Name) && !PreflightCommandAppliesToRole(pf, role.Name) {
+			continue
+		}
+		cmd, _, script := effectiveRoleExec(spec, role)
+		if script == "" && len(cmd) == 0 {
+			errs = append(errs, field.Invalid(p, role.Name,
+				fmt.Sprintf(
+					"role %q uses implicit image ENTRYPOINT (args-only); preflight requires explicit command or script",
+					role.Name,
+				)))
+		}
+	}
+	return errs
+}
+
 func validateRoleRefList(p *field.Path, refs []string, definedRoles map[string]bool) field.ErrorList {
 	var errs field.ErrorList
 	if len(refs) > 8 {
