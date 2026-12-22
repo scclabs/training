@@ -40,7 +40,7 @@ Queued → Starting → Running ────────────────
    └─────────┴──────────┴───┴→ Failed / Stopped / Interrupted
 ```
 
-- `Starting` 子步骤（`status.startingStep`）：`AllocatingResources` → `MountingStorage` → `PullingImage` → `StartingContainers`（只要任一 Pod 处于 `Unschedulable` 即保持 `AllocatingResources`）。
+- `Starting` 子步骤（`status.startingStep`）：`AllocatingResources` → `MountingStorage` → `PullingImage` → `StartingContainers` → `PreflightCheck`（只要任一 Pod 处于 `Unschedulable` 即保持 `AllocatingResources`）。
 - `DebugHolding`：worker 容器非 0 退出后保持存活等待排查，到达 `status.debugHoldUntil` 或设置新的 `spec.debug.releaseToken` 后结束本轮。
 - `Recovering`：±20% 抖动指数退避（最长 60s），`status.round` 自增并重建新一轮 `JobSet`（重建前自动清扫任何残留旧轮次 JobSet）。
 
@@ -52,6 +52,7 @@ Queued → Starting → Running ────────────────
 | `ExitCode` | `restartPolicy: Round` 角色容器非 0 退出（且节点健康、非硬件/集合通信灰故障） | `maxRestarts` | `DebugHolding` / `Recovering` / `Failed(RestartsExhausted)` |
 | `FastFailExitCode` | 非硬件故障退出码命中 `faultTolerance.fastFailExitCodes` | 无 | `Failed` |
 | `StartupCheckFailed` | 镜像拉取/配置错误、下游 `JobCreationFailed`/`FailedCreate` 确定性拒绝，或超 `startupTimeoutSeconds` 未就绪 | `maxRestarts` | `Recovering` / `Failed(RestartsExhausted)` |
+| `PreflightFailed` | 作业级就地预检失败且属于配置/脚本错误、多数派/全局失败或命中 `preflight.failurePolicy=FailFast`（少数派硬件/通信预检故障归入 `NodeFailure` 隔离节点重排，且失败预检不计 `meteredSeconds`） | `maxRestarts`（`FailFast` 直接终态） | `Recovering` / `Failed` |
 | `NodeFailure` | 节点失健（含 `Ready=Unknown` 超 1m 宽限期）、命中不健康 Condition/Taint、硬件/集合通信灰故障（Xid/ECC/NCCL/RDMA 等）或 `spec.excludedNodes` 命中运行节点 | `maxNodeFailures` | `Recovering`（排除节点）/ `Interrupted(NodeFailuresExhausted)` |
 | `Preempted` | Pod `Evicted`、Kueue 重新挂起、本轮 `JobSet` 或健康节点 Pod 被删除 | `maxPreemptions` | `Recovering` / `Interrupted(PreemptionsExhausted)` |
 | `MaxRuntimeExceeded` | `meteredSeconds` 达上限（或 `JobSet` `DeadlineExceeded`） | 无 | `Failed` |
@@ -67,6 +68,7 @@ Queued → Starting → Running ────────────────
   - `training_admission_rejections_total{reason}`
   - `training_queue_wait_seconds{queue}`
   - `training_startup_seconds{gpu_type}`
+  - `training_preflight_duration_seconds{gpu_type}`、`training_preflight_results_total{result,class}`
   - `training_tasks{phase}`
   - `training_active_gpus`、`training_active_gpus_by_namespace{namespace,gpu_type}`（统计 `Running` 与 `DebugHolding` 占卡量）
   - `training_excluded_nodes`（跨任务按唯一节点去重计数）

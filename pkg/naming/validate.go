@@ -26,20 +26,21 @@ import (
 
 var (
 	coreReservedEnvNames = map[string]bool{
-		"TASK_ID":                true,
-		"RUN_ID":                 true,
-		"RESTART_COUNT":          true,
-		"CHECKPOINT_DIR":         true,
-		"ROLE_NAME":              true,
-		"ROLE_INDEX":             true,
-		"ROLE_REPLICAS":          true,
-		"ROLE_LEADER_ADDR":       true,
-		"TOTAL_WORKERS":          true,
-		"LEADER_ADDR":            true,
-		"JOBSET_DNS_SUBDOMAIN":   true,
-		"TRAINING_HOSTFILE":      true,
-		"TRAINING_TOPOLOGY_FILE": true,
-		"TRAINING_SSH_CONFIG":    true,
+		"TASK_ID":                        true,
+		"RUN_ID":                         true,
+		"RESTART_COUNT":                  true,
+		"CHECKPOINT_DIR":                 true,
+		"ROLE_NAME":                      true,
+		"ROLE_INDEX":                     true,
+		"ROLE_REPLICAS":                  true,
+		"ROLE_LEADER_ADDR":               true,
+		"TOTAL_WORKERS":                  true,
+		"LEADER_ADDR":                    true,
+		"JOBSET_DNS_SUBDOMAIN":           true,
+		"TRAINING_HOSTFILE":              true,
+		"TRAINING_TOPOLOGY_FILE":         true,
+		"TRAINING_SSH_CONFIG":            true,
+		"TRAINING_PREFLIGHT_RESULT_FILE": true,
 	}
 
 	rendezvousReservedEnvNames = map[string]bool{

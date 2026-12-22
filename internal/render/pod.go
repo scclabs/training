@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/runtimehelper"
 	"github.com/scclabs/training/pkg/naming"
 	"github.com/scclabs/training/pkg/validation"
 )
@@ -108,6 +109,7 @@ func rolePodSpec(
 ) corev1.PodSpec {
 	spec := &task.Spec
 	resReqs, finalRes, memPtr, rdmaOn := resolveMainContainerResources(rr, opts, compiled)
+	preflightCfg := resolveRolePreflight(spec, rr, finalRes, rdmaOn, opts)
 
 	volumes := make([]corev1.Volume, 1, 1+len(spec.Volumes)+2)
 	volumes[0] = sharedMemoryVolume(memPtr, opts.SharedMemoryRatio, compiled.defaultSharedMemorySize)
@@ -118,9 +120,9 @@ func rolePodSpec(
 	}
 	volumes, mounts = appendRoleVolumes(volumes, mounts, spec.Volumes, rr.name)
 	var discoveryMounts []corev1.VolumeMount
-	volumes, mounts, discoveryMounts = appendDiscoveryVolumes(task, rr.name, volumes, mounts, opts)
+	volumes, mounts, discoveryMounts = appendDiscoveryVolumes(task, rr.name, preflightCfg != nil, volumes, mounts, opts)
 
-	baseEnv := rolePlatformEnv(task, r, roundName, rr, allRoles, totalWorkers, finalRes, opts, compiled)
+	baseEnv := rolePlatformEnv(task, r, roundName, rr, allRoles, totalWorkers, finalRes, preflightCfg != nil, opts, compiled)
 	allowRendezvous := rr.rendezvousScope == trainingv1alpha1.RendezvousScopeNone
 	env := mergeEnv(baseEnv, rr.env, allowRendezvous)
 
@@ -130,10 +132,10 @@ func rolePodSpec(
 	builtinInContainerSSHD := usesBuiltinInContainerSSHD(spec, rr, opts)
 	legacyInContainerSSHD := usesLegacyInContainerSSHD(spec, rr, opts)
 	inContainerSSHD := builtinInContainerSSHD || legacyInContainerSSHD
-	needsBuiltinSSHPath := usesBuiltinSSH(spec, opts) && isSSHClientRole(spec, rr.name) && !builtinInContainerSSHD
+	needsBuiltinSSHPath := usesBuiltinSSH(spec, opts) && isSSHClientRole(spec, rr.name) && !builtinInContainerSSHD && preflightCfg == nil
 	command, args, readinessProbe := buildMainContainerExec(
 		spec, rr, debugHoldActive, needsDynamicNproc, len(finalRes) == 0, compiled.defaultEnvs,
-		builtinInContainerSSHD, legacyInContainerSSHD, needsBuiltinSSHPath,
+		builtinInContainerSSHD, legacyInContainerSSHD, needsBuiltinSSHPath, preflightCfg,
 	)
 
 	grace := int64(30)
@@ -149,7 +151,12 @@ func rolePodSpec(
 	}
 
 	ports := renderContainerPorts(rr.ports)
-	startupProbe := buildStartupProbe(rr.readyCheck)
+	var startupProbe *corev1.Probe
+	if preflightCfg != nil {
+		startupProbe = buildPreflightStartupProbe(preflightCfg, rr.readyCheck, inContainerSSHD, spec.SSH)
+	} else {
+		startupProbe = buildStartupProbe(rr.readyCheck)
+	}
 	mainSecCtx := workerSecurityContext(opts, rdmaOn)
 	if inContainerSSHD {
 		ports = appendInContainerSSHDPort(ports, spec.SSH)
@@ -191,7 +198,7 @@ func rolePodSpec(
 	}
 
 	initContainers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Sidecars)+2)
-	if boot := renderBootstrapInitContainer(task, roundName, rr, allRoles, discoveryMounts, opts); boot != nil {
+	if boot := renderBootstrapInitContainer(task, roundName, rr, allRoles, preflightCfg, discoveryMounts, opts); boot != nil {
 		initContainers = append(initContainers, *boot)
 	}
 	initContainers = append(initContainers, renderInitContainers(spec, rr.name, rr.isLeader, rr.workingDir, mounts, baseEnv, opts)...)
@@ -284,6 +291,7 @@ func buildMainContainerExec(
 	debugHoldActive, needsDynamicNproc, emptyResources bool,
 	defaultEnvs []compiledResourceEnv,
 	builtinInContainerSSHD, legacyInContainerSSHD, needsBuiltinSSHPath bool,
+	preflightCfg *runtimehelper.PreflightBootstrap,
 ) ([]string, []string, *corev1.Probe) {
 	var command, args []string
 	var readinessProbe *corev1.Probe
@@ -313,7 +321,10 @@ func buildMainContainerExec(
 	default:
 		command, args = rr.command, rr.args
 	}
-	if builtinInContainerSSHD && len(command) > 0 {
+	switch {
+	case preflightCfg != nil && len(command) > 0:
+		command, args = wrapWithPreflight(spec.SSH, builtinInContainerSSHD, command, args)
+	case builtinInContainerSSHD && len(command) > 0:
 		command, args = wrapWithBuiltinSSHD(spec.SSH, command, args)
 	}
 	return command, args, readinessProbe
@@ -511,6 +522,7 @@ func rolePlatformEnv(
 	allRoles []resolvedRole,
 	totalWorkers int32,
 	finalRes corev1.ResourceList,
+	hasPreflight bool,
 	opts Options,
 	compiled *compiledOptions,
 ) []corev1.EnvVar {
@@ -566,7 +578,7 @@ func rolePlatformEnv(
 		}
 	}
 
-	env = append(env, discoveryEnv(&task.Spec, rr.name, opts)...)
+	env = append(env, discoveryEnv(&task.Spec, rr.name, hasPreflight, opts)...)
 
 	if len(allRoles) > 1 {
 		for _, peer := range allRoles {

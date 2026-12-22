@@ -268,6 +268,8 @@ func cmdStatus(ctx context.Context, c client.Client, namespace, name string, out
 	_, _ = fmt.Fprintf(out, "Phase:\t%s", t.Status.Phase)
 	if t.Status.Reason != "" {
 		_, _ = fmt.Fprintf(out, " (%s)", t.Status.Reason)
+	} else if t.Status.StartingStep != "" {
+		_, _ = fmt.Fprintf(out, " (%s)", t.Status.StartingStep)
 	}
 	_, _ = fmt.Fprintln(out)
 	if t.Status.Message != "" {

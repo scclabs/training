@@ -52,10 +52,16 @@ type terminalKey struct {
 	reason string
 }
 
+type preflightResultKey struct {
+	result string
+	class  string
+}
+
 type roundMetricDelta struct {
 	roundTerminations   map[string]int
 	taskTerminal        map[terminalKey]int
 	admissionRejections map[string]int
+	preflightResults    map[preflightResultKey]int
 	deletions           []render.Round
 	deleteStaleJobSets  bool
 	keepJobSetName      string
@@ -65,6 +71,7 @@ type roundMetricDelta struct {
 	transientEvents     []deferredEvent
 	queueWaits          []queueWaitObs
 	startups            []startupObs
+	preflightDurations  []startupObs
 }
 
 func (d *roundMetricDelta) deferDelete(round render.Round) {
@@ -120,6 +127,17 @@ func (d *roundMetricDelta) observeStartup(gpuType string, seconds float64) {
 	d.startups = append(d.startups, startupObs{gpuType: gpuType, seconds: seconds})
 }
 
+func (d *roundMetricDelta) observePreflight(gpuType string, seconds float64) {
+	d.preflightDurations = append(d.preflightDurations, startupObs{gpuType: gpuType, seconds: seconds})
+}
+
+func (d *roundMetricDelta) preflightResult(result, class string) {
+	if d.preflightResults == nil {
+		d.preflightResults = map[preflightResultKey]int{}
+	}
+	d.preflightResults[preflightResultKey{result: result, class: class}]++
+}
+
 func (d *roundMetricDelta) roundTermination(reason string) {
 	if d.roundTerminations == nil {
 		d.roundTerminations = map[string]int{}
@@ -157,15 +175,25 @@ func (d *roundMetricDelta) apply(r *TrainTaskReconciler, task *trainingv1alpha1.
 	for _, obs := range d.startups {
 		metrics.ObserveStartup(obs.gpuType, obs.seconds)
 	}
+	for _, obs := range d.preflightDurations {
+		metrics.ObservePreflight(obs.gpuType, obs.seconds)
+	}
+	for key, n := range d.preflightResults {
+		for range n {
+			metrics.RecordPreflightResult(key.result, key.class)
+		}
+	}
 	for _, ev := range d.events {
 		r.event(task, ev.related, ev.annotations, ev.eventType, ev.reason, ev.message)
 	}
 	clear(d.roundTerminations)
 	clear(d.taskTerminal)
 	clear(d.admissionRejections)
+	clear(d.preflightResults)
 	d.events = nil
 	d.queueWaits = nil
 	d.startups = nil
+	d.preflightDurations = nil
 }
 
 func (d *roundMetricDelta) applyTransientEvents(r *TrainTaskReconciler, task *trainingv1alpha1.TrainTask) {

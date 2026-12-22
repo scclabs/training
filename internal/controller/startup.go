@@ -78,7 +78,11 @@ func (r *TrainTaskReconciler) updateStartingStep(task *trainingv1alpha1.TrainTas
 				}
 			}
 		case corev1.PodRunning:
-			step = laterStep(step, trainingv1alpha1.StepStartingContainers)
+			if r.podInPreflight(task, p) {
+				step = laterStep(step, trainingv1alpha1.StepPreflightCheck)
+			} else {
+				step = laterStep(step, trainingv1alpha1.StepStartingContainers)
+			}
 		}
 	}
 	if hasUnschedulable {
@@ -88,11 +92,25 @@ func (r *TrainTaskReconciler) updateStartingStep(task *trainingv1alpha1.TrainTas
 	task.Status.Message = fmt.Sprintf("Starting: %s", step)
 }
 
+func (r *TrainTaskReconciler) podInPreflight(task *trainingv1alpha1.TrainTask, p *corev1.Pod) bool {
+	role := podRoleSpec(task, p)
+	if role == nil || !render.RoleHasPreflight(&task.Spec, role, r.Options) {
+		return false
+	}
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.Name == render.NodeContainerName && cs.State.Running != nil && cs.Started != nil && !*cs.Started {
+			return true
+		}
+	}
+	return false
+}
+
 var startingStepOrder = map[string]int{
 	trainingv1alpha1.StepAllocatingResources: 0,
 	trainingv1alpha1.StepMountingStorage:     1,
 	trainingv1alpha1.StepPullingImage:        2,
 	trainingv1alpha1.StepStartingContainers:  3,
+	trainingv1alpha1.StepPreflightCheck:      4,
 }
 
 func laterStep(cur, next string) string {
@@ -166,10 +184,29 @@ func readyCheckWindow(rc *trainingv1alpha1.ReadyCheckSpec) time.Duration {
 }
 
 func roleStartupTimeout(task *trainingv1alpha1.TrainTask, role *trainingv1alpha1.RoleSpec) time.Duration {
+	return roleStartupTimeoutWithOptions(task, role, render.Options{})
+}
+
+func (r *TrainTaskReconciler) roleStartupTimeout(task *trainingv1alpha1.TrainTask, role *trainingv1alpha1.RoleSpec) time.Duration {
+	return roleStartupTimeoutWithOptions(task, role, r.Options)
+}
+
+func roleStartupTimeoutWithOptions(
+	task *trainingv1alpha1.TrainTask,
+	role *trainingv1alpha1.RoleSpec,
+	opts render.Options,
+) time.Duration {
 	timeout := time.Duration(task.Spec.EffectiveStartupTimeoutSeconds()) * time.Second
 	if role != nil {
-		if w := readyCheckWindow(role.ReadyCheck); w > timeout {
-			timeout = w
+		rcWin := readyCheckWindow(role.ReadyCheck)
+		if rcWin > timeout {
+			timeout = rcWin
+		}
+		if pfSec := render.RolePreflightTimeoutSeconds(&task.Spec, role, opts); pfSec > 0 {
+			pfWin := time.Duration(pfSec)*time.Second + rcWin + 60*time.Second
+			if pfWin > timeout {
+				timeout = pfWin
+			}
 		}
 		leaderRole := render.EffectiveLeaderRole(task)
 		isLeader := role.Name == leaderRole
@@ -189,10 +226,10 @@ func roleStartupTimeout(task *trainingv1alpha1.TrainTask, role *trainingv1alpha1
 	return timeout
 }
 
-func minStartupTimeout(task *trainingv1alpha1.TrainTask) time.Duration {
+func (r *TrainTaskReconciler) minStartupTimeout(task *trainingv1alpha1.TrainTask) time.Duration {
 	var best time.Duration
 	for i := range task.Spec.Roles {
-		d := roleStartupTimeout(task, &task.Spec.Roles[i])
+		d := r.roleStartupTimeout(task, &task.Spec.Roles[i])
 		if best == 0 || d < best {
 			best = d
 		}
@@ -342,14 +379,14 @@ func recordStartupFailure(task *trainingv1alpha1.TrainTask, msg string) string {
 	return trainingv1alpha1.ReasonStartupCheckFailed
 }
 
-func anyInitialRoleTimedOut(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod, now time.Time) bool {
+func (r *TrainTaskReconciler) anyInitialRoleTimedOut(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod, now time.Time) bool {
 	hasDeps := hasRoleDependencies(task)
 	for i := range task.Spec.Roles {
 		role := &task.Spec.Roles[i]
 		if hasDeps && len(role.DependsOn) > 0 {
 			continue
 		}
-		timeout := roleStartupTimeout(task, role)
+		timeout := r.roleStartupTimeout(task, role)
 		rolePodCount := 0
 		for _, p := range pods {
 			if !podMatchesRole(task, p, role.Name) {
@@ -443,7 +480,7 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 		}
 	}
 
-	if anyInitialRoleTimedOut(task, pods, now) {
+	if r.anyInitialRoleTimedOut(task, pods, now) {
 		hasDeps := hasRoleDependencies(task)
 		for i := range task.Spec.Roles {
 			role := &task.Spec.Roles[i]
@@ -474,7 +511,7 @@ func (r *TrainTaskReconciler) detectDownstreamJobTimeout(
 		if len(role.DependsOn) == 0 || roleReadyOrSucceeded(task, pods, role) || !dependenciesSatisfied(task, role, h, pods) {
 			continue
 		}
-		timeout := roleStartupTimeout(task, role)
+		timeout := r.roleStartupTimeout(task, role)
 		for j := range jobs {
 			if jobs[j].Labels[jobsetv1alpha2.ReplicatedJobNameKey] != role.Name {
 				continue
@@ -506,7 +543,7 @@ func (r *TrainTaskReconciler) detectDownstreamStartupFailure(
 		if len(role.DependsOn) == 0 || roleReadyOrSucceeded(task, pods, role) {
 			continue
 		}
-		timeout := roleStartupTimeout(task, role)
+		timeout := r.roleStartupTimeout(task, role)
 		podRestart := role.EffectiveRestartPolicy() == trainingv1alpha1.RoleRestartPolicyPod
 		var rolePods int
 		for _, p := range pods {
@@ -563,7 +600,7 @@ func (r *TrainTaskReconciler) downstreamRequeueDuration(
 		if len(role.DependsOn) == 0 || roleReadyOrSucceeded(task, pods, role) {
 			continue
 		}
-		roleWait, rolePods := downstreamRolePodWait(task, role, pods, now)
+		roleWait, rolePods := r.downstreamRolePodWait(task, role, pods, now)
 		best = shorterWait(best, roleWait)
 		if rolePods < int(max(role.Replicas, 1)) && dependenciesSatisfied(task, role, h, pods) {
 			missingReadyRole = true
@@ -587,13 +624,13 @@ func shorterWait(cur, candidate time.Duration) time.Duration {
 	return cur
 }
 
-func downstreamRolePodWait(
+func (r *TrainTaskReconciler) downstreamRolePodWait(
 	task *trainingv1alpha1.TrainTask,
 	role *trainingv1alpha1.RoleSpec,
 	pods []*corev1.Pod,
 	now time.Time,
 ) (best time.Duration, count int) {
-	timeout := roleStartupTimeout(task, role)
+	timeout := r.roleStartupTimeout(task, role)
 	for _, p := range pods {
 		if !podMatchesRole(task, p, role.Name) {
 			continue
@@ -627,7 +664,7 @@ func (r *TrainTaskReconciler) downstreamJobsRequeueWait(
 		if len(role.DependsOn) == 0 || roleReadyOrSucceeded(task, pods, role) || !dependenciesSatisfied(task, role, h, pods) {
 			continue
 		}
-		timeout := roleStartupTimeout(task, role)
+		timeout := r.roleStartupTimeout(task, role)
 		for j := range jobs {
 			if jobs[j].Labels[jobsetv1alpha2.ReplicatedJobNameKey] != role.Name || jobs[j].CreationTimestamp.IsZero() {
 				continue

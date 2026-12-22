@@ -79,6 +79,9 @@ type managerFlags struct {
 	UnhealthyNodeConditions         string                       `json:"unhealthyNodeConditions,omitempty"`
 	UnhealthyNodeTaints             string                       `json:"unhealthyNodeTaints,omitempty"`
 	ExtraNodeFaultPatterns          []string                     `json:"extraNodeFaultPatterns,omitempty"`
+	DefaultPreflightMinReplicas     int                          `json:"defaultPreflightMinReplicas,omitempty"`
+	DefaultPreflightTimeoutSeconds  int                          `json:"defaultPreflightTimeoutSeconds,omitempty"`
+	PreflightSettleSeconds          int                          `json:"preflightSettleSeconds,omitempty"`
 	WatchNamespaces                 string                       `json:"watchNamespaces,omitempty"`
 	EnableWebhook                   bool                         `json:"enableWebhook,omitempty"`
 	KubeAPIQPS                      float64                      `json:"kubeAPIQPS,omitempty"`
@@ -117,6 +120,9 @@ func defaultManagerFlags() *managerFlags {
 		DefaultCheckpointGraceSeconds:   render.DefaultCheckpointGraceSeconds,
 		DefaultTTLSeconds:               -1,
 		DeleteFinishedTasksAfterSeconds: -1,
+		DefaultPreflightMinReplicas:     0,
+		DefaultPreflightTimeoutSeconds:  180,
+		PreflightSettleSeconds:          3,
 		EnableWebhook:                   false,
 		KubeAPIQPS:                      50,
 		KubeAPIBurst:                    100,
@@ -287,6 +293,12 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Comma-separated Node taint keys or key=value pairs marking a node unhealthy.")
 	fs.Var(&patternListFlag{target: &f.ExtraNodeFaultPatterns}, "extra-node-fault-patterns",
 		"Extra regex patterns (repeatable or JSON array) triggering suspected node isolation.")
+	fs.IntVar(&f.DefaultPreflightMinReplicas, "default-preflight-min-replicas", f.DefaultPreflightMinReplicas,
+		"Optional replica threshold to auto-enable built-in GPU/RDMA/storage preflight (0 disables).")
+	fs.IntVar(&f.DefaultPreflightTimeoutSeconds, "default-preflight-timeout-seconds", f.DefaultPreflightTimeoutSeconds,
+		"Default timeout in seconds for in-place preflight checks (10-1800).")
+	fs.IntVar(&f.PreflightSettleSeconds, "preflight-settle-seconds", f.PreflightSettleSeconds,
+		"Seconds to aggregate multi-replica preflight failures before isolating minority nodes (0-30).")
 	fs.StringVar(&f.WatchNamespaces, "watch-namespaces", f.WatchNamespaces,
 		"Optional comma-separated namespace list restricting informer watches for unitized deployments.")
 	fs.BoolVar(&f.EnableWebhook, "enable-webhook", f.EnableWebhook,
@@ -384,33 +396,47 @@ func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
 		return render.Options{}, false, fmt.Errorf(
 			"invalid --concurrent-traintask-reconciles %d: must be >= 1", f.ConcurrentTrainTaskReconciles)
 	}
+	if f.DefaultPreflightMinReplicas < 0 || f.DefaultPreflightMinReplicas > 256 {
+		return render.Options{}, false, fmt.Errorf(
+			"invalid --default-preflight-min-replicas %d: must be in [0, 256]", f.DefaultPreflightMinReplicas)
+	}
+	if f.DefaultPreflightTimeoutSeconds < 10 || f.DefaultPreflightTimeoutSeconds > 1800 {
+		return render.Options{}, false, fmt.Errorf(
+			"invalid --default-preflight-timeout-seconds %d: must be in [10, 1800]", f.DefaultPreflightTimeoutSeconds)
+	}
+	if f.PreflightSettleSeconds < 0 || f.PreflightSettleSeconds > 30 {
+		return render.Options{}, false, fmt.Errorf(
+			"invalid --preflight-settle-seconds %d: must be in [0, 30]", f.PreflightSettleSeconds)
+	}
 
 	enforceQueue := f.EnforceDefaultQueue && f.DefaultQueueName != "" && f.DefaultQueueName != render.NoQueue
 	opts := render.Options{
-		GPULabels:                     splitList(f.GPULabels),
-		GPUResourceNames:              splitList(f.GPUResourceNames),
-		TolerationByResource:          tolerationMap,
-		DefaultEnvByResource:          f.DefaultEnvByResource,
-		DefaultWorkerCPU:              defaultWorkerCPU,
-		DefaultWorkerMemory:           defaultWorkerMemory,
-		DefaultSchedulerName:          strings.TrimSpace(f.DefaultSchedulerName),
-		RuntimeImage:                  strings.TrimSpace(f.RuntimeImage),
-		BootstrapImage:                strings.TrimSpace(f.BootstrapImage),
-		SSHDImage:                     strings.TrimSpace(f.SSHDImage),
-		SharedMemoryRatio:             f.SharedMemoryRatio,
-		DefaultSharedMemorySize:       defaultShmSize,
-		ServiceAccountName:            f.WorkerServiceAccount,
-		AllowCustomServiceAccount:     f.AllowCustomServiceAccount,
-		DefaultQueueName:              f.DefaultQueueName,
-		EnforceDefaultQueue:           enforceQueue,
-		RDMAResourceName:              strings.TrimSpace(f.RDMAResourceName),
-		RDMAPerWorker:                 int32(f.RDMAPerWorker),
-		DefaultMasterPort:             int32(f.DefaultMasterPort),
-		DefaultCheckpointGraceSeconds: f.DefaultCheckpointGraceSeconds,
-		DisallowHostNetwork:           !f.AllowHostNetwork,
-		DisallowRDMAIPCLock:           !f.AllowRDMAIPCLock,
-		RelaxedWorkerSecurity:         !f.StrictWorkerSecurity,
-		PassthroughLabelPrefixes:      splitList(f.PassthroughLabelPrefixes),
+		GPULabels:                      splitList(f.GPULabels),
+		GPUResourceNames:               splitList(f.GPUResourceNames),
+		TolerationByResource:           tolerationMap,
+		DefaultEnvByResource:           f.DefaultEnvByResource,
+		DefaultWorkerCPU:               defaultWorkerCPU,
+		DefaultWorkerMemory:            defaultWorkerMemory,
+		DefaultSchedulerName:           strings.TrimSpace(f.DefaultSchedulerName),
+		RuntimeImage:                   strings.TrimSpace(f.RuntimeImage),
+		BootstrapImage:                 strings.TrimSpace(f.BootstrapImage),
+		SSHDImage:                      strings.TrimSpace(f.SSHDImage),
+		SharedMemoryRatio:              f.SharedMemoryRatio,
+		DefaultSharedMemorySize:        defaultShmSize,
+		ServiceAccountName:             f.WorkerServiceAccount,
+		AllowCustomServiceAccount:      f.AllowCustomServiceAccount,
+		DefaultQueueName:               f.DefaultQueueName,
+		EnforceDefaultQueue:            enforceQueue,
+		RDMAResourceName:               strings.TrimSpace(f.RDMAResourceName),
+		RDMAPerWorker:                  int32(f.RDMAPerWorker),
+		DefaultMasterPort:              int32(f.DefaultMasterPort),
+		DefaultCheckpointGraceSeconds:  f.DefaultCheckpointGraceSeconds,
+		DisallowHostNetwork:            !f.AllowHostNetwork,
+		DisallowRDMAIPCLock:            !f.AllowRDMAIPCLock,
+		RelaxedWorkerSecurity:          !f.StrictWorkerSecurity,
+		PassthroughLabelPrefixes:       splitList(f.PassthroughLabelPrefixes),
+		DefaultPreflightMinReplicas:    int32(f.DefaultPreflightMinReplicas),
+		DefaultPreflightTimeoutSeconds: int32(f.DefaultPreflightTimeoutSeconds),
 	}
 	opts.Compile()
 	return opts, enforceQueue, nil

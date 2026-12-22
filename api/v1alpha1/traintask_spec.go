@@ -372,7 +372,7 @@ func (p ContainerPortSpec) EffectiveExposeTarget() PortExposeTarget {
 // +kubebuilder:validation:XValidation:rule="!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('training.scclabs.dev/') && !k.startsWith('jobset.sigs.k8s.io/'))",message="role.podAnnotations cannot use reserved kueue.x-k8s.io/, training.scclabs.dev/, or jobset.sigs.k8s.io/ prefixes"
 // +kubebuilder:validation:XValidation:rule="!has(self.dependsOn) || self.dependsOn.all(d, d.role != self.name)",message="role cannot depend on itself"
 // +kubebuilder:validation:XValidation:rule="!has(self.maxPodFailures) || (has(self.restartPolicy) && self.restartPolicy == 'Pod')",message="role.maxPodFailures is only allowed when role.restartPolicy is Pod"
-// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN','TRAINING_HOSTFILE','TRAINING_TOPOLOGY_FILE','TRAINING_SSH_CONFIG']))",message="role.env cannot override reserved platform variables"
+// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN','TRAINING_HOSTFILE','TRAINING_TOPOLOGY_FILE','TRAINING_SSH_CONFIG','TRAINING_PREFLIGHT_RESULT_FILE']))",message="role.env cannot override reserved platform variables"
 // +kubebuilder:validation:XValidation:rule="(has(self.rendezvousScope) && self.rendezvousScope == 'None') || !has(self.env) || self.env.all(e, !(e.name in ['NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT']) && !e.name.startsWith('PET_'))",message="role.env cannot override rendezvous variables (NNODES, NODE_RANK, MASTER_ADDR, MASTER_PORT, PET_*) unless rendezvousScope is None"
 // +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each role.envFrom entry must set exactly one of configMapRef or secretRef"
 type RoleSpec struct {
@@ -551,7 +551,7 @@ func (r RoleSpec) HasExecutionSpec() bool {
 // +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="sidecar.script is mutually exclusive with sidecar.command and sidecar.args"
 // +kubebuilder:validation:XValidation:rule="(has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0) || (has(self.script) && size(self.script) > 0)",message="sidecar requires at least one of command, args, or script"
 // +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity('0')) > 0))",message="sidecar.resources entries must be > 0 and cannot request hugepages-*"
-// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN','TRAINING_HOSTFILE','TRAINING_TOPOLOGY_FILE','TRAINING_SSH_CONFIG']) && !e.name.startsWith('PET_'))",message="sidecar.env cannot override reserved platform variables or PET_* variables"
+// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN','TRAINING_HOSTFILE','TRAINING_TOPOLOGY_FILE','TRAINING_SSH_CONFIG','TRAINING_PREFLIGHT_RESULT_FILE']) && !e.name.startsWith('PET_'))",message="sidecar.env cannot override reserved platform variables or PET_* variables"
 // +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each sidecar.envFrom entry must set exactly one of configMapRef or secretRef"
 type SidecarSpec struct {
 	// Name identifies the sidecar container within the pod.
@@ -627,7 +627,7 @@ type SidecarSpec struct {
 // +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="initContainer.script is mutually exclusive with initContainer.command and initContainer.args"
 // +kubebuilder:validation:XValidation:rule="(has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0) || (has(self.script) && size(self.script) > 0)",message="initContainer requires at least one of command, args, or script"
 // +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity('0')) > 0))",message="initContainer.resources entries must be > 0 and cannot request hugepages-*"
-// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN','TRAINING_HOSTFILE','TRAINING_TOPOLOGY_FILE','TRAINING_SSH_CONFIG']) && !e.name.startsWith('PET_'))",message="initContainer.env cannot override reserved platform variables or PET_* variables"
+// +kubebuilder:validation:XValidation:rule="!has(self.env) || self.env.all(e, !(e.name in ['TASK_ID','RUN_ID','RESTART_COUNT','NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT','CHECKPOINT_DIR','ROLE_NAME','ROLE_INDEX','ROLE_REPLICAS','ROLE_LEADER_ADDR','TOTAL_WORKERS','LEADER_ADDR','JOBSET_DNS_SUBDOMAIN','TRAINING_HOSTFILE','TRAINING_TOPOLOGY_FILE','TRAINING_SSH_CONFIG','TRAINING_PREFLIGHT_RESULT_FILE']) && !e.name.startsWith('PET_'))",message="initContainer.env cannot override reserved platform variables or PET_* variables"
 // +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each initContainer.envFrom entry must set exactly one of configMapRef or secretRef"
 type InitContainerSpec struct {
 	// Name identifies the init container within the pod.
@@ -684,6 +684,126 @@ type InitContainerSpec struct {
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=8
 	Roles []string `json:"roles,omitempty"`
+}
+
+// PreflightFailurePolicy controls how the controller responds to preflight failures.
+// +kubebuilder:validation:Enum=IsolateAndRetry;FailFast
+type PreflightFailurePolicy string
+
+const (
+	// PreflightFailurePolicyIsolateAndRetry isolates minority faulty nodes into status.excludedNodes
+	// under the NodeFailure budget and reschedules, while avoiding node exclusion on majority/config errors.
+	PreflightFailurePolicyIsolateAndRetry PreflightFailurePolicy = "IsolateAndRetry"
+	// PreflightFailurePolicyFailFast ends the TrainTask immediately as Failed(PreflightFailed) without retrying.
+	PreflightFailurePolicyFailFast PreflightFailurePolicy = "FailFast"
+)
+
+// PreflightBuiltinChecks configures zero-dependency built-in hardware and mount checks
+// executed by training-runtime before any custom preflight command.
+type PreflightBuiltinChecks struct {
+	// GPU verifies accelerator device visibility and healthy count (defaults true when role uses GPUs).
+	// +optional
+	GPU *bool `json:"gpu,omitempty"`
+
+	// RDMA verifies InfiniBand/RoCE devices in /sys/class/infiniband and active port state
+	// (defaults true when role enables RDMA).
+	// +optional
+	RDMA *bool `json:"rdma,omitempty"`
+
+	// MinRDMAPorts optionally requires at least this many ACTIVE RDMA ports per pod (1-32).
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=32
+	MinRDMAPorts int32 `json:"minRDMAPorts,omitempty"`
+
+	// MinRDMARateGbps optionally requires each active RDMA port rate to be >= this value in Gbps (1-1600).
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1600
+	MinRDMARateGbps int32 `json:"minRDMARateGbps,omitempty"`
+
+	// Storage verifies declared volumes and local checkpoint.dir are mounted and writable as configured
+	// (defaults true when PVC volumes or local checkpoint.dir are present).
+	// +optional
+	Storage *bool `json:"storage,omitempty"`
+}
+
+// PreflightSpec configures in-place pre-start verification executed inside the main container
+// before the training workload begins, sharing the exact allocated GPUs, RDMA HCAs, and mounts.
+// +kubebuilder:validation:XValidation:rule="!(has(self.disabled) && self.disabled && (has(self.checks) || (has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0) || (has(self.script) && size(self.script) > 0) || (has(self.roles) && size(self.roles) > 0) || (has(self.commandRoles) && size(self.commandRoles) > 0)))",message="preflight.disabled=true cannot be combined with checks, command, args, script, roles, or commandRoles"
+// +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="preflight.script is mutually exclusive with preflight.command and preflight.args"
+// +kubebuilder:validation:XValidation:rule="!(has(self.args) && size(self.args) > 0) || (has(self.command) && size(self.command) > 0)",message="preflight.args requires preflight.command"
+// +kubebuilder:validation:XValidation:rule="!(has(self.commandRoles) && size(self.commandRoles) > 0) || (has(self.command) && size(self.command) > 0) || (has(self.script) && size(self.script) > 0)",message="preflight.commandRoles requires preflight command or script"
+type PreflightSpec struct {
+	// Disabled explicitly opts out of cluster-level default preflight when operator defaults are enabled.
+	// +optional
+	Disabled bool `json:"disabled,omitempty"`
+
+	// Roles restricts built-in preflight checks to the listed spec.roles[].name entries; empty applies to all roles.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=8
+	Roles []string `json:"roles,omitempty"`
+
+	// Checks configures built-in GPU, RDMA, and storage checks (auto-enabled when omitted and !Disabled).
+	// +optional
+	Checks *PreflightBuiltinChecks `json:"checks,omitempty"`
+
+	// Command sets a custom exec argv preflight check (e.g. NCCL bandwidth verifier). Mutually exclusive with Script.
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	Command []string `json:"command,omitempty"`
+
+	// Args sets arguments for Command. Requires Command and is mutually exclusive with Script.
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=128
+	Args []string `json:"args,omitempty"`
+
+	// Script runs a non-login POSIX shell custom preflight check. Mutually exclusive with Command and Args.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32768
+	Script string `json:"script,omitempty"`
+
+	// CommandRoles restricts custom command/args/script execution to specific roles (e.g. [launcher] in MPI topologies
+	// while workers run built-in checks). Empty defaults to Roles (or all roles if Roles is empty).
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=8
+	CommandRoles []string `json:"commandRoles,omitempty"`
+
+	// TimeoutSeconds bounds total preflight execution duration per pod (10-1800s, default 180s).
+	// +optional
+	// +kubebuilder:default=180
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=1800
+	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
+
+	// FailurePolicy selects IsolateAndRetry (default) or FailFast.
+	// +optional
+	// +kubebuilder:default=IsolateAndRetry
+	FailurePolicy PreflightFailurePolicy `json:"failurePolicy,omitempty"`
+}
+
+// EffectiveFailurePolicy returns IsolateAndRetry unless FailFast is explicitly selected.
+func (p *PreflightSpec) EffectiveFailurePolicy() PreflightFailurePolicy {
+	if p != nil && p.FailurePolicy == PreflightFailurePolicyFailFast {
+		return PreflightFailurePolicyFailFast
+	}
+	return PreflightFailurePolicyIsolateAndRetry
+}
+
+// EffectiveTimeoutSeconds returns TimeoutSeconds when positive, otherwise fallback (default 180).
+func (p *PreflightSpec) EffectiveTimeoutSeconds(fallback int32) int32 {
+	if p != nil && p.TimeoutSeconds > 0 {
+		return p.TimeoutSeconds
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return 180
 }
 
 // DebugSpec configures failure inspection ("hold-on-failure") behavior.
@@ -1031,6 +1151,10 @@ type TrainTaskSpec struct {
 	// SSH enables zero-Secret-RBAC SSH connectivity across roles via non-privileged sshd sidecars.
 	// +optional
 	SSH *SSHSpec `json:"ssh,omitempty"`
+
+	// Preflight configures optional in-place hardware, storage, and collective pre-start checks.
+	// +optional
+	Preflight *PreflightSpec `json:"preflight,omitempty"`
 
 	// TerminationGracePeriodSeconds sets the pod graceful shutdown window
 	// (default 30s; 120s when checkpoint or preStopCommand is set) to flush checkpoints on preemption or stop.

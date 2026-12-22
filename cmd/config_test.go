@@ -147,6 +147,9 @@ func TestBuildRenderOptionsFailFastValidation(t *testing.T) {
 		{"bad-qps", func(f *managerFlags) { f.KubeAPIQPS = 0 }},
 		{"bad-burst", func(f *managerFlags) { f.KubeAPIBurst = 0 }},
 		{"bad-concurrency", func(f *managerFlags) { f.ConcurrentTrainTaskReconciles = 0 }},
+		{"bad-preflight-min-replicas-neg", func(f *managerFlags) { f.DefaultPreflightMinReplicas = -1 }},
+		{"bad-preflight-timeout-low", func(f *managerFlags) { f.DefaultPreflightTimeoutSeconds = 5 }},
+		{"bad-preflight-settle-high", func(f *managerFlags) { f.PreflightSettleSeconds = 60 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -249,6 +252,11 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 		"--default-shared-memory-size=8Gi",
 		"--allow-host-network=false",
 		"--allow-rdma-ipc-lock=false",
+		"--unhealthy-node-conditions=GPUXidError=True,RDMALinkDown=True,GPUHealthy=False",
+		"--unhealthy-node-taints=scclabs.dev/node-unhealthy",
+		"--default-preflight-min-replicas=0",
+		"--default-preflight-timeout-seconds=180",
+		"--preflight-settle-seconds=3",
 		"--config=/etc/training/config.yaml",
 		"mountPath: /etc/training",
 	} {

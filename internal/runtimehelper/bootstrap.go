@@ -74,6 +74,24 @@ func RunBootstrap(cfg BootstrapConfig, selfExe string) error {
 			return err
 		}
 	}
+	if cfg.Preflight != nil {
+		if err := writePreflightConfig(runtimeDir, cfg.Preflight); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writePreflightConfig(runtimeDir string, pf *PreflightBootstrap) error {
+	raw, err := json.Marshal(pf)
+	if err != nil {
+		return fmt.Errorf("marshal preflight.json: %w", err)
+	}
+	raw = append(raw, '\n')
+	dst := filepath.Join(runtimeDir, "preflight.json")
+	if err := os.WriteFile(dst, raw, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", dst, err)
+	}
 	return nil
 }
 

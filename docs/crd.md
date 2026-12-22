@@ -208,7 +208,7 @@ spec:
 ### 平台保留环境变量
 
 以下变量由平台自动注入，禁止在 `spec.env` / `roles[].env` 中覆盖：
-- 始终保留：`TASK_ID`、`RUN_ID`、`RESTART_COUNT`、`CHECKPOINT_DIR`、`ROLE_NAME`、`ROLE_INDEX`、`ROLE_REPLICAS`、`ROLE_LEADER_ADDR`、`TOTAL_WORKERS`、`LEADER_ADDR`、`JOBSET_DNS_SUBDOMAIN`、`TRAINING_HOSTFILE`、`TRAINING_TOPOLOGY_FILE`、`TRAINING_SSH_CONFIG`。
+- 始终保留：`TASK_ID`、`RUN_ID`、`RESTART_COUNT`、`CHECKPOINT_DIR`、`ROLE_NAME`、`ROLE_INDEX`、`ROLE_REPLICAS`、`ROLE_LEADER_ADDR`、`TOTAL_WORKERS`、`LEADER_ADDR`、`JOBSET_DNS_SUBDOMAIN`、`TRAINING_HOSTFILE`、`TRAINING_TOPOLOGY_FILE`、`TRAINING_SSH_CONFIG`、`TRAINING_PREFLIGHT_RESULT_FILE`。
 - 当 `rendezvousScope != None` 时保留：`NNODES`、`NODE_RANK`、`MASTER_ADDR`、`MASTER_PORT` 及 `PET_*`（若全部角色均设为 `rendezvousScope: None`，允许在 `spec.env` 中显式传递这些变量）。
 
 > 角色名禁止与保留变量前缀碰撞（`role`、`pet`、`pet-*`）。多角色场景还会按角色注入可覆盖变量 `<ROLE>_HOST` 与 `<ROLE>_REPLICAS`。
@@ -235,6 +235,7 @@ spec:
 | `initContainers` / `sidecars` | list | — | 最多各 4 个，原生 `ResourceList`（最多 6 项）与 `command`/`args`/`script`，支持 `leaderOnly` / `roles[]`；`sidecars[]` 渲染为 K8s 原生 Sidecar 且支持 `readyCheck` |
 | `hostfile` | `*HostfileSpec` | — | `{format: OpenMPI\|Plain\|Both, roles: []string}`，通过 `training-bootstrap` initContainer 写入 `/var/run/training/hostfile` 与 `topology.json` |
 | `ssh` | `*SSHSpec` | — | `{secretName(可选，留空自动生成不可变 Ed25519 Secret), port(1024-65535, 默认 2222), serverRoles, clientRoles, image, privateKeyFile, authorizedKeysFile, hostKeyFile}`（文件名仅限 `[A-Za-z0-9._-]`，禁止路径穿越；默认注入纯 Go `ssh`/`sshd`，镜像无需预装 OpenSSH） |
+| `preflight` | `*PreflightSpec` | — | 作业级就地预检（`disabled`、`roles[]`、`checks.{gpu,rdma,minRDMAPorts,minRDMARateGbps,storage}`、`command`/`args`/`script`、`commandRoles[]`、`timeoutSeconds`(10–1800, 默认 180)、`failurePolicy`(`IsolateAndRetry\|FailFast`)），通过内置 `/training-runtime` 在主容器内共享真实 GPU/RDMA/挂载执行，失败不计 `meteredSeconds`、跳过 `DebugHolding` |
 | `topology` | `*TopologySpec` | — | `{required \| preferred \| unconstrained}`（Kueue TAS 注解，无队列降级为 `podAffinity`） |
 | `spreadPolicy` | enum | `Preferred` | `Preferred` / `Required` / `None`（主机级反亲和打散策略；在开启 Kueue TAS 的队列中，非满节点多副本角色请保持 `Preferred` 或 `None`，避免与 TAS 主机级 bin-packing 死锁） |
 | `checkpoint` / `preStopCommand` | struct / string | — | `checkpoint.dir` 注入 `CHECKPOINT_DIR`（非可写 PVC 本地路径在准入时返回 Warning），两者均将默认宽限期提升至 `120s` |

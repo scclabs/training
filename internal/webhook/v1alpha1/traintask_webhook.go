@@ -32,17 +32,19 @@ import (
 
 // TrainTaskWebhook validates TrainTask objects using the shared pkg/validation rules.
 type TrainTaskWebhook struct {
-	DefaultQueueName          string
-	EnforceDefaultQueue       bool
-	AllowCustomServiceAccount bool
-	AllowHostNetwork          bool
-	RequireNonRoot            bool
-	DisableAutoSSHSecret      bool
-	DeniedPriorityClasses     []string
-	AllowedRuntimeClasses     []string
-	AllowedSchedulers         []string
-	GPUResourceNames          []string
-	RDMAResourceName          string
+	DefaultQueueName            string
+	EnforceDefaultQueue         bool
+	AllowCustomServiceAccount   bool
+	AllowHostNetwork            bool
+	RequireNonRoot              bool
+	DisableAutoSSHSecret        bool
+	RuntimeImageDisabled        bool
+	DefaultPreflightMinReplicas int32
+	DeniedPriorityClasses       []string
+	AllowedRuntimeClasses       []string
+	AllowedSchedulers           []string
+	GPUResourceNames            []string
+	RDMAResourceName            string
 }
 
 var _ admission.Validator[*trainingv1alpha1.TrainTask] = &TrainTaskWebhook{}
@@ -61,17 +63,19 @@ func SetupTrainTaskWebhookWithValidator(mgr ctrl.Manager, validator *TrainTaskWe
 
 func (w *TrainTaskWebhook) options() validation.Options {
 	return validation.Options{
-		DefaultQueueName:          w.DefaultQueueName,
-		EnforceDefaultQueue:       w.EnforceDefaultQueue,
-		AllowCustomServiceAccount: w.AllowCustomServiceAccount,
-		AllowHostNetwork:          w.AllowHostNetwork,
-		RequireNonRoot:            w.RequireNonRoot,
-		DisableAutoSSHSecret:      w.DisableAutoSSHSecret,
-		DeniedPriorityClasses:     w.DeniedPriorityClasses,
-		AllowedRuntimeClasses:     w.AllowedRuntimeClasses,
-		AllowedSchedulers:         w.AllowedSchedulers,
-		GPUResourceNames:          w.GPUResourceNames,
-		RDMAResourceName:          w.RDMAResourceName,
+		DefaultQueueName:            w.DefaultQueueName,
+		EnforceDefaultQueue:         w.EnforceDefaultQueue,
+		AllowCustomServiceAccount:   w.AllowCustomServiceAccount,
+		AllowHostNetwork:            w.AllowHostNetwork,
+		RequireNonRoot:              w.RequireNonRoot,
+		DisableAutoSSHSecret:        w.DisableAutoSSHSecret,
+		RuntimeImageDisabled:        w.RuntimeImageDisabled,
+		DefaultPreflightMinReplicas: w.DefaultPreflightMinReplicas,
+		DeniedPriorityClasses:       w.DeniedPriorityClasses,
+		AllowedRuntimeClasses:       w.AllowedRuntimeClasses,
+		AllowedSchedulers:           w.AllowedSchedulers,
+		GPUResourceNames:            w.GPUResourceNames,
+		RDMAResourceName:            w.RDMAResourceName,
 	}
 }
 

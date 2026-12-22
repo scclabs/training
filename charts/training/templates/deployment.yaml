@@ -125,6 +125,9 @@ spec:
             {{- if .Values.controller.extraNodeFaultPatterns }}
             - {{ printf "--extra-node-fault-patterns=%s" (toJson .Values.controller.extraNodeFaultPatterns) | quote }}
             {{- end }}
+            - --default-preflight-min-replicas={{ .Values.controller.defaultPreflightMinReplicas | default 0 }}
+            - --default-preflight-timeout-seconds={{ .Values.controller.defaultPreflightTimeoutSeconds | default 180 }}
+            - --preflight-settle-seconds={{ if hasKey .Values.controller "preflightSettleSeconds" }}{{ .Values.controller.preflightSettleSeconds }}{{ else }}3{{ end }}
             {{- if .Values.controller.watchNamespaces }}
             - {{ printf "--watch-namespaces=%s" .Values.controller.watchNamespaces | quote }}
             {{- end }}
