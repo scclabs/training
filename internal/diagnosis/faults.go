@@ -115,9 +115,22 @@ type FirstFailure struct {
 	FinishedAt    time.Time
 }
 
+// EffectiveTerminatedState returns a container's current Terminated state, falling back
+// to LastTerminationState.Terminated when the container is not Ready (covering RestartPolicy
+// OnFailure/Always crash loops where kubelet has already moved to Waiting/Running).
+func EffectiveTerminatedState(cs corev1.ContainerStatus) *corev1.ContainerStateTerminated {
+	if cs.State.Terminated != nil {
+		return cs.State.Terminated
+	}
+	if !cs.Ready && cs.LastTerminationState.Terminated != nil {
+		return cs.LastTerminationState.Terminated
+	}
+	return nil
+}
+
 // ExtractFirstFailure locks onto the container that failed earliest across pods
-// (breaking timestamp ties deterministically by Pod name), preserving its hosting
-// node and exit code even when termination-log is empty.
+// (preferring non-zero exits over exit-0 terminations, inspecting both main and init/sidecar
+// containers, and breaking timestamp ties deterministically by Pod name).
 func ExtractFirstFailure(
 	pods []*corev1.Pod,
 	include func(*corev1.Pod) bool,
@@ -133,18 +146,16 @@ func ExtractFirstFailure(
 		found      bool
 		hasCode    bool
 	)
-	for _, p := range pods {
-		if include != nil && !include(p) {
-			continue
-		}
-		for _, cs := range p.Status.ContainerStatuses {
-			term := cs.State.Terminated
+	consider := func(p *corev1.Pod, statuses []corev1.ContainerStatus, allowZeroOnFailed bool) {
+		for _, cs := range statuses {
+			term := EffectiveTerminatedState(cs)
 			if term == nil {
 				continue
 			}
-			if term.ExitCode == 0 && p.Status.Phase != corev1.PodFailed {
+			if term.ExitCode == 0 && (!allowZeroOnFailed || p.Status.Phase != corev1.PodFailed) {
 				continue
 			}
+			isNonZero := term.ExitCode != 0
 			msg := strings.TrimSpace(term.Message)
 			if msg == "" {
 				if term.Reason != "" {
@@ -155,23 +166,36 @@ func ExtractFirstFailure(
 			}
 			finished := term.FinishedAt.Time
 			if found {
-				switch {
-				case finished.IsZero() && bestTime.IsZero():
-					if p.Name >= bestPod {
+				// Always prefer a non-zero failing exit over an exit-0 termination.
+				if hasCode && !isNonZero {
+					continue
+				}
+				if hasCode == isNonZero {
+					switch {
+					case finished.IsZero() && bestTime.IsZero():
+						if p.Name >= bestPod {
+							continue
+						}
+					case finished.IsZero():
+						continue
+					case !bestTime.IsZero() && finished.After(bestTime):
+						continue
+					case !bestTime.IsZero() && finished.Equal(bestTime) && p.Name >= bestPod:
 						continue
 					}
-				case finished.IsZero():
-					continue
-				case !bestTime.IsZero() && finished.After(bestTime):
-					continue
-				case !bestTime.IsZero() && finished.Equal(bestTime) && p.Name >= bestPod:
-					continue
 				}
 			}
 			best, bestReason, bestNode, bestPod, bestCont, bestCode, bestTime, found =
 				msg, term.Reason, p.Spec.NodeName, p.Name, cs.Name, term.ExitCode, finished, true
-			hasCode = term.ExitCode != 0
+			hasCode = isNonZero
 		}
+	}
+	for _, p := range pods {
+		if include != nil && !include(p) {
+			continue
+		}
+		consider(p, p.Status.ContainerStatuses, true)
+		consider(p, p.Status.InitContainerStatuses, false)
 	}
 	summary := naming.RedactAndTruncateTail(best, MaxFailureSummaryLen)
 	if bestReason == "OOMKilled" && summary != "" && !strings.Contains(strings.ToLower(summary), "oomkilled") {

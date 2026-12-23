@@ -63,7 +63,7 @@ func (r *TrainTaskReconciler) evaluatePreflightFailure(
 			return render.NodeContainerName
 		},
 		SkipPod: func(p *corev1.Pod) bool {
-			return isPodRestartRole(task, p)
+			return !h.done && isPodRestartRole(task, p)
 		},
 		GroupOf:            groupOf,
 		SuspectIndex:       diagnosis.BuildSuspectIndex(h.name, pods, groupOf),

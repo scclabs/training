@@ -25,6 +25,7 @@ spec:
       annotations:
         enhance.training.scclabs.dev/enabled: "true"
         enhance.training.scclabs.dev/preflight: "auto"
+        enhance.training.scclabs.dev/preflight-script: "echo preflight-ok && test -w /tmp"
         enhance.training.scclabs.dev/fast-fail-exit-codes: "2,126,127"
         enhance.training.scclabs.dev/ignore-preemption-restarts: "true"
     spec:

@@ -360,7 +360,7 @@ func taskActiveGPUs(t *trainingv1alpha1.TrainTask, gpuResourceNames []string) in
 	for i := range t.Spec.Roles {
 		r := &t.Spec.Roles[i]
 		g := extractRoleGPUs(r.Resources, gpuResourceNames)
-		if g == 0 && len(r.Resources) == 0 {
+		if g == 0 {
 			g = extractRoleGPUs(t.Spec.Resources, gpuResourceNames)
 		}
 		total += int64(max(r.Replicas, 1)) * int64(g)

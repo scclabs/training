@@ -40,10 +40,11 @@ import (
 )
 
 const (
-	testCLITaskName   = "hello"
-	testMultiTaskName = "multi"
-	testRoleHead      = "head"
-	testRoleWorker    = "worker"
+	testCLITaskName      = "hello"
+	testMultiTaskName    = "multi"
+	testRoleHead         = "head"
+	testRoleWorker       = "worker"
+	testCompletionIdxAnn = "batch.kubernetes.io/job-completion-index"
 )
 
 func TestCLIDeclarativeLifecycle(t *testing.T) {
@@ -84,7 +85,7 @@ func TestCLIDeclarativeLifecycle(t *testing.T) {
 				render.RoleLabel:  role,
 			},
 			Annotations: map[string]string{
-				"batch.kubernetes.io/job-completion-index": idx,
+				testCompletionIdxAnn: idx,
 			},
 			Spec: corev1.PodSpec{NodeName: node},
 		}
@@ -196,7 +197,7 @@ func TestCLIMultiRoleDefaultLeaderAndExcludeRetry(t *testing.T) {
 			render.RoundLabel: "1",
 			render.RoleLabel:  testRoleHead,
 		},
-		Annotations: map[string]string{"batch.kubernetes.io/job-completion-index": "0"},
+		Annotations: map[string]string{testCompletionIdxAnn: "0"},
 		Spec:        corev1.PodSpec{NodeName: "gn-head"},
 	}
 
@@ -273,5 +274,54 @@ func TestCLIMultiRoleDefaultLeaderAndExcludeRetry(t *testing.T) {
 	pod, err := findWorkerPod(context.Background(), c, &stTask, testRoleHead, 0, true)
 	if err != nil || pod == nil || pod.Name != "multi-head-0-0" {
 		t.Fatalf("expected Recovering logs fallback to round-1 pod multi-head-0-0, got pod=%v err=%v", pod, err)
+	}
+}
+
+func TestFindWorkerPodRankZeroDoesNotFallbackToOtherIndexedRank(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = trainingv1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	tk := &trainingv1alpha1.TrainTask{
+		Name:      testCLITaskName,
+		Namespace: "ml",
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			RunID: 1,
+			Roles: []trainingv1alpha1.RoleSpec{{Name: testRoleWorker, Replicas: 2}},
+		},
+		Status: trainingv1alpha1.TrainTaskStatus{RunID: 1, Round: 1},
+	}
+	// Only rank 1 exists (rank 0 is absent); rank 0 lookup must NOT return rank 1's node.
+	rank1Pod := &corev1.Pod{
+		Name:      "hello-worker-0-1",
+		Namespace: "ml",
+		Labels: map[string]string{
+			render.TaskLabel:  testCLITaskName,
+			render.RunIDLabel: "1",
+			render.RoundLabel: "1",
+			render.RoleLabel:  testRoleWorker,
+		},
+		Annotations: map[string]string{testCompletionIdxAnn: "1"},
+		Spec:        corev1.PodSpec{NodeName: "gn-healthy-1"},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tk, rank1Pod).Build()
+
+	pod, err := findWorkerPodForRound(context.Background(), c, tk, testRoleWorker, 0, 1)
+	if err != nil {
+		t.Fatalf("findWorkerPodForRound: %v", err)
+	}
+	if pod != nil {
+		t.Fatalf("rank 0 missing must not fall back to indexed rank 1 pod, got %s", pod.Name)
+	}
+
+	// Unknown subcommand and negative --rank must fail before kubeconfig client initialization.
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{"does-not-exist"}, &out, &errBuf); err == nil ||
+		!strings.Contains(err.Error(), "unknown subcommand") {
+		t.Fatalf("expected unknown subcommand error, got %v", err)
+	}
+	if err := run(context.Background(), []string{"logs", "hello", "--rank", "-1"}, &out, &errBuf); err == nil ||
+		!strings.Contains(err.Error(), "invalid --rank") {
+		t.Fatalf("expected invalid --rank error, got %v", err)
 	}
 }

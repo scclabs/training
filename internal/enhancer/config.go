@@ -186,18 +186,61 @@ type ResolvedPolicy struct {
 	WorkloadGroup            string
 }
 
-// IsTrainTaskOwned reports whether an object belongs to a TrainTask managed by TrainTaskReconciler.
-func IsTrainTaskOwned(meta metav1.ObjectMeta) bool {
-	if meta.Labels[render.TaskLabel] != "" {
-		return true
-	}
-	if meta.Labels[render.ManagedByLabel] == render.ManagedByValue {
-		return true
-	}
+var knownEnhancerKeys = map[string]struct{}{
+	AnnEnabled:                  {},
+	LabelPodEnabled:             {},
+	AnnPreflight:                {},
+	AnnPreflightTimeout:         {},
+	AnnPreflightMinRDMAPorts:    {},
+	AnnPreflightMinRDMARateGbps: {},
+	AnnPreflightRoles:           {},
+	AnnPreflightScript:          {},
+	AnnPreflightCommandRoles:    {},
+	AnnHostfile:                 {},
+	AnnHostfileRoles:            {},
+	AnnSSH:                      {},
+	AnnSSHSecret:                {},
+	AnnSSHPort:                  {},
+	AnnSSHServerRoles:           {},
+	AnnSSHClientRoles:           {},
+	AnnDebugHoldSeconds:         {},
+	AnnFastFailExitCodes:        {},
+	AnnIgnorePreemptionRestarts: {},
+	AnnExposePorts:              {},
+	AnnContainer:                {},
+	AnnGuardrails:               {},
+	AnnWorkloadGroup:            {},
+}
+
+// IsTrainTaskJobSet reports whether a JobSet is genuinely owned by a TrainTask controller
+// via an authoritative OwnerReference (preventing tenant label spoofing on JobSet admission).
+func IsTrainTaskJobSet(meta metav1.ObjectMeta) bool {
 	for _, ref := range meta.OwnerReferences {
 		if ref.Kind == "TrainTask" && strings.HasPrefix(ref.APIVersion, "training.scclabs.dev/") {
 			return true
 		}
+	}
+	return false
+}
+
+// HasJobOwnerReference reports whether a Pod is owned by a batch/v1 Job controller.
+func HasJobOwnerReference(meta metav1.ObjectMeta) bool {
+	for _, ref := range meta.OwnerReferences {
+		if ref.Kind == "Job" && (ref.APIVersion == "batch/v1" || strings.HasPrefix(ref.APIVersion, "batch/")) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTrainTaskOwned reports whether an object belongs to a TrainTask managed by TrainTaskReconciler.
+func IsTrainTaskOwned(meta metav1.ObjectMeta) bool {
+	if IsTrainTaskJobSet(meta) {
+		return true
+	}
+	if HasJobOwnerReference(meta) &&
+		(meta.Labels[render.TaskLabel] != "" || meta.Labels[render.ManagedByLabel] == render.ManagedByValue) {
+		return true
 	}
 	return false
 }
@@ -217,15 +260,45 @@ func lookupConfig(meta metav1.ObjectMeta, nsLabels map[string]string, key string
 	return "", false
 }
 
-func hasAnyEnhancerKey(m map[string]string, ignorePodOnly bool) bool {
+func isDisablingValue(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", valFalse, "0", valOff, string(PreflightModeDisabled), valNone:
+		return true
+	default:
+		return false
+	}
+}
+
+func isGuardrailsEnforced(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "enforce", valTrue, "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateKnownEnhancerKeys(m map[string]string) error {
 	for k := range m {
 		if !strings.HasPrefix(k, Prefix) {
 			continue
 		}
-		if k == AnnEnabled {
+		if _, ok := knownEnhancerKeys[k]; !ok {
+			return fmt.Errorf("unknown enhancer key %q", k)
+		}
+	}
+	return nil
+}
+
+func hasAnyActiveEnhancerKey(m map[string]string) bool {
+	for k, v := range m {
+		if !strings.HasPrefix(k, Prefix) {
 			continue
 		}
-		if ignorePodOnly && k == LabelPodEnabled {
+		if k == AnnEnabled || k == LabelPodEnabled {
+			continue
+		}
+		if isDisablingValue(v) {
 			continue
 		}
 		return true
@@ -244,30 +317,38 @@ func ResolvePolicy(
 	if IsTrainTaskOwned(meta) {
 		return ResolvedPolicy{}, nil
 	}
+	if err := validateKnownEnhancerKeys(meta.Annotations); err != nil {
+		return ResolvedPolicy{}, err
+	}
+	if err := validateKnownEnhancerKeys(meta.Labels); err != nil {
+		return ResolvedPolicy{}, err
+	}
 
-	// Explicit enabled=false on object or namespace always disables enhancement.
+	nsOptedIn := isTruthy(nsLabels[AnnEnabled]) ||
+		(forPod && isTruthy(nsLabels[LabelPodEnabled])) ||
+		hasAnyActiveEnhancerKey(nsLabels)
+	nsOrOpGuardrails := opts.EnforceGuardrails || isGuardrailsEnforced(nsLabels[AnnGuardrails])
+
+	// Explicit enabled=false on object disables mutations, but cannot disable cluster/namespace
+	// guardrails when the namespace itself opted into enhancement.
 	if raw, ok := lookupConfig(meta, nsLabels, AnnEnabled); ok {
 		switch strings.ToLower(raw) {
 		case valFalse, "0", valOff, string(PreflightModeDisabled):
-			return ResolvedPolicy{}, nil
+			return ResolvedPolicy{
+				Enabled:           false,
+				EnforceGuardrails: nsOptedIn && nsOrOpGuardrails,
+			}, nil
 		case valTrue, "1", "on", valEnabled:
 		default:
 			return ResolvedPolicy{}, fmt.Errorf("%s must be true or false, got %q", AnnEnabled, raw)
 		}
 	}
 
-	optedIn := false
-	if raw, ok := lookupConfig(meta, nsLabels, AnnEnabled); ok && isTruthy(raw) {
-		optedIn = true
-	}
-	if forPod && isTruthy(nsLabels[LabelPodEnabled]) {
-		optedIn = true
-	}
-	if hasAnyEnhancerKey(meta.Annotations, !forPod) ||
-		hasAnyEnhancerKey(meta.Labels, !forPod) ||
-		hasAnyEnhancerKey(nsLabels, !forPod) {
-		optedIn = true
-	}
+	optedIn := nsOptedIn ||
+		isTruthy(meta.Annotations[AnnEnabled]) ||
+		isTruthy(meta.Labels[AnnEnabled]) ||
+		hasAnyActiveEnhancerKey(meta.Annotations) ||
+		hasAnyActiveEnhancerKey(meta.Labels)
 	if !optedIn {
 		return ResolvedPolicy{}, nil
 	}
@@ -276,7 +357,7 @@ func ResolvePolicy(
 		Enabled:                 true,
 		PreflightTimeoutSeconds: opts.EffectivePreflightTimeout(),
 		SSHPort:                 runtimehelper.DefaultSSHPort,
-		EnforceGuardrails:       opts.EnforceGuardrails,
+		EnforceGuardrails:       nsOrOpGuardrails,
 	}
 
 	if err := resolvePreflightPolicy(&p, meta, nsLabels, opts); err != nil {
@@ -287,7 +368,7 @@ func ResolvePolicy(
 			return ResolvedPolicy{}, err
 		}
 	}
-	if err := resolveCommonPolicy(&p, meta, nsLabels); err != nil {
+	if err := resolveCommonPolicy(&p, meta, nsLabels, nsOrOpGuardrails); err != nil {
 		return ResolvedPolicy{}, err
 	}
 	return p, nil
@@ -501,6 +582,7 @@ func resolveCommonPolicy(
 	p *ResolvedPolicy,
 	meta metav1.ObjectMeta,
 	nsLabels map[string]string,
+	nsOrOpGuardrails bool,
 ) error {
 	if raw, ok := lookupConfig(meta, nsLabels, AnnDebugHoldSeconds); ok && raw != "" {
 		v, err := strconv.ParseInt(raw, 10, 64)
@@ -520,6 +602,9 @@ func resolveCommonPolicy(
 		case "enforce", valTrue, "on":
 			p.EnforceGuardrails = true
 		case valOff, valFalse, string(PreflightModeDisabled):
+			if nsOrOpGuardrails {
+				return fmt.Errorf("%s cannot disable guardrails enforced by operator or namespace policy", AnnGuardrails)
+			}
 			p.EnforceGuardrails = false
 		default:
 			return fmt.Errorf("%s must be enforce or off, got %q", AnnGuardrails, raw)
@@ -542,6 +627,7 @@ func ParseExposePorts(raw string) ([]ExposedPortSpec, error) {
 	}
 	out := make([]ExposedPortSpec, 0, len(entries))
 	seen := make(map[string]struct{}, len(entries))
+	seenNames := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
 		parts := strings.Split(entry, ":")
 		if len(parts) < 2 || len(parts) > 5 {
@@ -579,8 +665,10 @@ func ParseExposePorts(raw string) ([]ExposedPortSpec, error) {
 		appProto := ""
 		if len(parts) == 5 {
 			appProto = strings.TrimSpace(parts[4])
-			if len(appProto) > 63 || naming.HasControlOrNUL(appProto) {
-				return nil, fmt.Errorf("invalid appProtocol %q", appProto)
+			if appProto != "" {
+				if errs := k8svalidation.IsQualifiedName(appProto); len(errs) > 0 || naming.HasControlOrNUL(appProto) {
+					return nil, fmt.Errorf("invalid appProtocol %q", appProto)
+				}
 			}
 		}
 		dedupKey := fmt.Sprintf("%s/%s/%d", role, target, portNum)
@@ -588,6 +676,11 @@ func ParseExposePorts(raw string) ([]ExposedPortSpec, error) {
 			return nil, fmt.Errorf("duplicate exposed port %s", dedupKey)
 		}
 		seen[dedupKey] = struct{}{}
+		nameKey := fmt.Sprintf("%s/%s/%s", role, target, portName)
+		if _, dup := seenNames[nameKey]; dup {
+			return nil, fmt.Errorf("duplicate exposed port name %s", nameKey)
+		}
+		seenNames[nameKey] = struct{}{}
 		out = append(out, ExposedPortSpec{
 			Role:        role,
 			Port:        int32(portNum),
@@ -615,6 +708,7 @@ func parseExitCodes(raw string) ([]int32, error) {
 			out = append(out, c)
 		}
 	}
+	slices.Sort(out)
 	return out, nil
 }
 

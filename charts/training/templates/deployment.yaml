@@ -1,3 +1,21 @@
+{{- $traintaskEnabled := true }}
+{{- if and .Values.traintask (hasKey .Values.traintask "enabled") }}
+{{- $traintaskEnabled = .Values.traintask.enabled }}
+{{- end }}
+{{- $enhancerEnabled := false }}
+{{- if and .Values.enhancer (hasKey .Values.enhancer "enabled") }}
+{{- $enhancerEnabled = .Values.enhancer.enabled }}
+{{- end }}
+{{- $enhancerPodWebhook := true }}
+{{- if and .Values.enhancer .Values.enhancer.podWebhook (hasKey .Values.enhancer.podWebhook "enabled") }}
+{{- $enhancerPodWebhook = .Values.enhancer.podWebhook.enabled }}
+{{- end }}
+{{- if and (not $traintaskEnabled) (not $enhancerEnabled) }}
+{{- fail "at least one of traintask.enabled or enhancer.enabled must be true" }}
+{{- end }}
+{{- if and $enhancerEnabled (not .Values.webhook.enabled) }}
+{{- fail "enhancer.enabled=true requires webhook.enabled=true so JobSet/Pod admission webhooks are registered" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -50,6 +68,7 @@ spec:
             - --leader-elect
             {{- end }}
             - --health-probe-bind-address=:8081
+            {{- if not (and .Values.controller.configFile .Values.controller.configFileOnly) }}
             - --gpu-node-labels={{ .Values.controller.gpuNodeLabels }}
             - --gpu-resource-names={{ .Values.controller.gpuResourceNames | default "nvidia.com/gpu" }}
             - --toleration-by-resource={{ .Values.controller.tolerationByResource }}
@@ -104,7 +123,7 @@ spec:
             - --rdma-resource-name={{ .Values.controller.rdmaResourceName }}
             - --rdma-per-worker={{ .Values.controller.rdmaPerWorker }}
             - --default-master-port={{ .Values.controller.defaultMasterPort }}
-            - --default-checkpoint-grace-seconds={{ .Values.controller.defaultCheckpointGraceSeconds | default 120 }}
+            - --default-checkpoint-grace-seconds={{ if and (hasKey .Values.controller "defaultCheckpointGraceSeconds") (not (kindIs "invalid" .Values.controller.defaultCheckpointGraceSeconds)) }}{{ .Values.controller.defaultCheckpointGraceSeconds }}{{ else }}120{{ end }}
             {{- $defaultTTL := -1 }}
             {{- if and (hasKey .Values.controller "defaultTTLSecondsAfterFinished") (not (kindIs "invalid" .Values.controller.defaultTTLSecondsAfterFinished)) }}
             {{- $defaultTTL = int .Values.controller.defaultTTLSecondsAfterFinished }}
@@ -137,17 +156,19 @@ spec:
             - --kube-api-qps={{ .Values.controller.kubeAPIQPS | default 50 }}
             - --kube-api-burst={{ .Values.controller.kubeAPIBurst | default 100 }}
             - --concurrent-traintask-reconciles={{ .Values.controller.concurrentTrainTaskReconciles | default 16 }}
-            - --enable-traintask={{ if and .Values.traintask (hasKey .Values.traintask "enabled") }}{{ .Values.traintask.enabled }}{{ else }}true{{ end }}
-            - --enable-enhancer={{ if and .Values.enhancer (hasKey .Values.enhancer "enabled") }}{{ .Values.enhancer.enabled }}{{ else }}false{{ end }}
-            {{- if and .Values.enhancer .Values.enhancer.enabled }}
+            - --enable-traintask={{ $traintaskEnabled }}
+            - --enable-enhancer={{ $enhancerEnabled }}
+            {{- if $enhancerEnabled }}
             - --enhancer-default-preflight={{ .Values.enhancer.defaultPreflight | default false }}
             - --enhancer-enforce-guardrails={{ .Values.enhancer.enforceGuardrails | default false }}
+            - --enhancer-pod-webhook={{ $enhancerPodWebhook }}
             - --concurrent-enhancer-reconciles={{ .Values.enhancer.concurrentReconciles | default 8 }}
+            {{- end }}
             {{- end }}
             {{- if .Values.metrics.enabled }}
             - --metrics-bind-address=:{{ .Values.metrics.port }}
             - --metrics-secure={{ .Values.metrics.secure }}
-            {{- if and .Values.metrics.secure .Values.metrics.certManager.enabled }}
+            {{- if and .Values.metrics.secure (or .Values.metrics.certManager.enabled .Values.metrics.customCert) }}
             - --metrics-cert-path={{ .Values.metrics.certDir }}
             {{- end }}
             {{- else }}
@@ -156,7 +177,7 @@ spec:
             {{- if .Values.webhook.enabled }}
             - --enable-webhook=true
             - --webhook-port={{ .Values.webhook.port }}
-            {{- if .Values.webhook.certManager.enabled }}
+            {{- if .Values.webhook.certDir }}
             - --webhook-cert-path={{ .Values.webhook.certDir }}
             {{- end }}
             {{- else }}

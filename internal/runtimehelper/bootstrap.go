@@ -154,26 +154,33 @@ func writeHostfiles(runtimeDir string, hf *HostfileBootstrap) error {
 		Roles:  make([]topologyRoleJSON, 0, len(hf.Roles)),
 	}
 
+	subdomain := hf.Subdomain
+	if subdomain == "" {
+		subdomain = hf.JobSet
+	}
 	for _, role := range hf.Roles {
 		var roleLines strings.Builder
-		hosts := make([]string, 0, role.Replicas)
-		for i := range role.Replicas {
-			host := fmt.Sprintf("%s-%s-0-%d.%s", hf.JobSet, role.Name, i, hf.JobSet)
-			hosts = append(hosts, host)
-			switch format {
-			case "Plain":
-				line := host + "\n"
-				roleLines.WriteString(line)
-				allLines.WriteString(line)
-			case "Both":
-				line := fmt.Sprintf("%s slots=%d\n", host, role.Slots)
-				roleLines.WriteString(line)
-				allLines.WriteString(line)
-				plainLines.WriteString(host + "\n")
-			default:
-				line := fmt.Sprintf("%s slots=%d\n", host, role.Slots)
-				roleLines.WriteString(line)
-				allLines.WriteString(line)
+		jobReps := max(role.JobReplicas, 1)
+		hosts := make([]string, 0, int(jobReps)*int(role.Replicas))
+		for j := range jobReps {
+			for i := range role.Replicas {
+				host := fmt.Sprintf("%s-%s-%d-%d.%s", hf.JobSet, role.Name, j, i, subdomain)
+				hosts = append(hosts, host)
+				switch format {
+				case "Plain":
+					line := host + "\n"
+					roleLines.WriteString(line)
+					allLines.WriteString(line)
+				case "Both":
+					line := fmt.Sprintf("%s slots=%d\n", host, role.Slots)
+					roleLines.WriteString(line)
+					allLines.WriteString(line)
+					plainLines.WriteString(host + "\n")
+				default:
+					line := fmt.Sprintf("%s slots=%d\n", host, role.Slots)
+					roleLines.WriteString(line)
+					allLines.WriteString(line)
+				}
 			}
 		}
 		rolePath := filepath.Join(runtimeDir, "hostfile."+role.Name)
@@ -182,7 +189,7 @@ func writeHostfiles(runtimeDir string, hf *HostfileBootstrap) error {
 		}
 		topo.Roles = append(topo.Roles, topologyRoleJSON{
 			Name:     role.Name,
-			Replicas: role.Replicas,
+			Replicas: jobReps * role.Replicas,
 			Slots:    role.Slots,
 			Hosts:    hosts,
 		})

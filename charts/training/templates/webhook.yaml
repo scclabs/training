@@ -47,9 +47,14 @@ metadata:
   name: {{ printf "%s-traintask" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
     {{- include "training.labels" . | nindent 4 }}
-  {{- if .Values.webhook.certManager.enabled }}
+  {{- if or .Values.webhook.certManager.enabled .Values.webhook.annotations }}
   annotations:
+    {{- if .Values.webhook.certManager.enabled }}
     cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "training.webhookCertName" . }}
+    {{- end }}
+    {{- with .Values.webhook.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- end }}
 webhooks:
   - name: vtraintask.training.scclabs.dev
@@ -59,6 +64,9 @@ webhooks:
     matchPolicy: Equivalent
     timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
     clientConfig:
+      {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
+      caBundle: {{ .Values.webhook.caBundle }}
+      {{- end }}
       service:
         name: {{ include "training.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
@@ -79,9 +87,14 @@ metadata:
   name: {{ printf "%s-enhancer" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
     {{- include "training.labels" . | nindent 4 }}
-  {{- if .Values.webhook.certManager.enabled }}
+  {{- if or .Values.webhook.certManager.enabled .Values.webhook.annotations }}
   annotations:
+    {{- if .Values.webhook.certManager.enabled }}
     cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "training.webhookCertName" . }}
+    {{- end }}
+    {{- with .Values.webhook.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- end }}
 webhooks:
   - name: mjobset.enhancer.training.scclabs.dev
@@ -89,18 +102,16 @@ webhooks:
     sideEffects: None
     failurePolicy: {{ $enhancerFailurePolicy }}
     matchPolicy: Equivalent
-    reinvocationPolicy: IfNeeded
     timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
     namespaceSelector:
       matchExpressions:
         - key: kubernetes.io/metadata.name
           operator: NotIn
           values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
-    objectSelector:
-      matchExpressions:
-        - key: training.scclabs.dev/task
-          operator: DoesNotExist
     clientConfig:
+      {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
+      caBundle: {{ .Values.webhook.caBundle }}
+      {{- end }}
       service:
         name: {{ include "training.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
@@ -124,15 +135,23 @@ webhooks:
         - key: kubernetes.io/metadata.name
           operator: NotIn
           values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
+        - key: enhance.training.scclabs.dev/pod-enabled
+          operator: NotIn
+          values: ["true"]
     objectSelector:
       matchLabels:
         enhance.training.scclabs.dev/enabled: "true"
       matchExpressions:
+        - key: jobset.sigs.k8s.io/jobset-name
+          operator: DoesNotExist
         - key: training.scclabs.dev/task
           operator: DoesNotExist
         - key: training.scclabs.dev/managed-by
           operator: DoesNotExist
     clientConfig:
+      {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
+      caBundle: {{ .Values.webhook.caBundle }}
+      {{- end }}
       service:
         name: {{ include "training.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
@@ -159,11 +178,16 @@ webhooks:
           values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
     objectSelector:
       matchExpressions:
+        - key: jobset.sigs.k8s.io/jobset-name
+          operator: DoesNotExist
         - key: training.scclabs.dev/task
           operator: DoesNotExist
         - key: training.scclabs.dev/managed-by
           operator: DoesNotExist
     clientConfig:
+      {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
+      caBundle: {{ .Values.webhook.caBundle }}
+      {{- end }}
       service:
         name: {{ include "training.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
@@ -183,9 +207,14 @@ metadata:
   name: {{ printf "%s-enhancer" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
     {{- include "training.labels" . | nindent 4 }}
-  {{- if .Values.webhook.certManager.enabled }}
+  {{- if or .Values.webhook.certManager.enabled .Values.webhook.annotations }}
   annotations:
+    {{- if .Values.webhook.certManager.enabled }}
     cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "training.webhookCertName" . }}
+    {{- end }}
+    {{- with .Values.webhook.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- end }}
 webhooks:
   - name: vjobset.enhancer.training.scclabs.dev
@@ -199,11 +228,10 @@ webhooks:
         - key: kubernetes.io/metadata.name
           operator: NotIn
           values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
-    objectSelector:
-      matchExpressions:
-        - key: training.scclabs.dev/task
-          operator: DoesNotExist
     clientConfig:
+      {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
+      caBundle: {{ .Values.webhook.caBundle }}
+      {{- end }}
       service:
         name: {{ include "training.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
@@ -212,7 +240,7 @@ webhooks:
     rules:
       - apiGroups: ["jobset.x-k8s.io"]
         apiVersions: ["v1alpha2"]
-        operations: ["CREATE"]
+        operations: ["CREATE", "UPDATE"]
         resources: ["jobsets"]
         scope: Namespaced
   {{- if $enhancerPodWebhook }}
@@ -227,13 +255,19 @@ webhooks:
         - key: kubernetes.io/metadata.name
           operator: NotIn
           values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
+        - key: enhance.training.scclabs.dev/pod-enabled
+          operator: NotIn
+          values: ["true"]
     objectSelector:
       matchLabels:
         enhance.training.scclabs.dev/enabled: "true"
       matchExpressions:
-        - key: training.scclabs.dev/task
+        - key: jobset.sigs.k8s.io/jobset-name
           operator: DoesNotExist
     clientConfig:
+      {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
+      caBundle: {{ .Values.webhook.caBundle }}
+      {{- end }}
       service:
         name: {{ include "training.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
@@ -260,9 +294,12 @@ webhooks:
           values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
     objectSelector:
       matchExpressions:
-        - key: training.scclabs.dev/task
+        - key: jobset.sigs.k8s.io/jobset-name
           operator: DoesNotExist
     clientConfig:
+      {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
+      caBundle: {{ .Values.webhook.caBundle }}
+      {{- end }}
       service:
         name: {{ include "training.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}

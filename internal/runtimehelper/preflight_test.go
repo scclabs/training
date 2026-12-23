@@ -317,3 +317,59 @@ func TestRunProbe(t *testing.T) {
 		t.Fatalf("expected composite probe success, got rc=%d stderr=%s", rc, errBuf.String())
 	}
 }
+
+func TestPreflightAuditRegressions(t *testing.T) {
+	t.Run("custom preflight grandchild timeout does not hang", func(t *testing.T) {
+		tmp := t.TempDir()
+		var out, errBuf bytes.Buffer
+		start := time.Now()
+		fail := ExecutePreflight(context.Background(), PreflightBootstrap{
+			TimeoutSeconds: 1,
+			CustomScript:   "(sleep 30) & wait",
+			ResultFilePath: filepath.Join(tmp, "res.json"),
+		}, &out, &errBuf, PreflightEnv{ShmDir: tmp})
+		elapsed := time.Since(start)
+		if fail == nil || fail.Class != PreflightClassTimeout || fail.ExitCode != 124 {
+			t.Fatalf("expected timeout failure (124), got %+v", fail)
+		}
+		if elapsed > 6*time.Second {
+			t.Fatalf("custom preflight with grandchild took too long (%v); process group kill may have failed", elapsed)
+		}
+	})
+
+	t.Run("single-file subPath storage target succeeds", func(t *testing.T) {
+		tmp := t.TempDir()
+		fPath := filepath.Join(tmp, "config.yaml")
+		if err := os.WriteFile(fPath, []byte("k: v\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		fail := ExecutePreflight(context.Background(), PreflightBootstrap{
+			CheckStorage: true,
+			StorageTargets: []PreflightStorageTarget{
+				{Path: fPath, ReadOnly: true},
+			},
+		}, &out, &errBuf, PreflightEnv{ShmDir: tmp})
+		if fail != nil {
+			t.Fatalf("expected single-file storage target to pass preflight, got %+v", fail)
+		}
+	})
+
+	t.Run("classifyCustomPreflightFailure avoids bare substring false positives", func(t *testing.T) {
+		for _, benign := range []string{
+			"seccomp profile blocked syscall",
+			"maxid=100 ValueError in trainer",
+			"ImportError in nccl_check.py",
+		} {
+			if cls := classifyCustomPreflightFailure(1, benign); cls != PreflightClassCustom {
+				t.Fatalf("classifyCustomPreflightFailure(%q) = %q, want %q", benign, cls, PreflightClassCustom)
+			}
+		}
+		if cls := classifyCustomPreflightFailure(1, "NVRM: Xid 79 fallen off bus"); cls != PreflightClassHardware {
+			t.Fatalf("expected Xid 79 -> hardware, got %q", cls)
+		}
+		if cls := classifyCustomPreflightFailure(1, "NCCL error: unhandled system error"); cls != PreflightClassComm {
+			t.Fatalf("expected NCCL error -> comm, got %q", cls)
+		}
+	})
+}

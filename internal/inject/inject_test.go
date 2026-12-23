@@ -64,12 +64,14 @@ func TestBuildPreflightStartupProbePreservesExisting(t *testing.T) {
 	}
 }
 
+const testInjectWorkerRole = "worker"
+
 func TestInjectJobSetFailurePolicy(t *testing.T) {
 	js := &jobsetv1alpha2.JobSet{
 		Spec: jobsetv1alpha2.JobSetSpec{
 			FailurePolicy: &jobsetv1alpha2.FailurePolicy{MaxRestarts: 4},
 			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
-				Name: "worker",
+				Name: testInjectWorkerRole,
 				Template: batchv1.JobTemplateSpec{
 					Spec: batchv1.JobSpec{
 						Template: corev1.PodTemplateSpec{
@@ -106,7 +108,7 @@ func TestInjectJobSetFailurePolicy(t *testing.T) {
 	onFailJS := &jobsetv1alpha2.JobSet{
 		Spec: jobsetv1alpha2.JobSetSpec{
 			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
-				Name: "worker",
+				Name: testInjectWorkerRole,
 				Template: batchv1.JobTemplateSpec{
 					Spec: batchv1.JobSpec{
 						Template: corev1.PodTemplateSpec{
@@ -119,5 +121,55 @@ func TestInjectJobSetFailurePolicy(t *testing.T) {
 	}
 	if m2, s2 := InjectJobSetFailurePolicy(onFailJS, []int32{2}, true); m2 || !s2 {
 		t.Fatalf("expected OnFailure JobSet to be skipped safely, got (%v, %v)", m2, s2)
+	}
+
+	// Unsorted/duplicate exit codes must be sorted ascending and deduplicated for batch/v1 validation.
+	unsortedJS := &jobsetv1alpha2.JobSet{
+		Spec: jobsetv1alpha2.JobSetSpec{
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name: testInjectWorkerRole,
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever},
+						},
+					},
+				},
+			}},
+		},
+	}
+	if m, s := InjectJobSetFailurePolicy(unsortedJS, []int32{127, 2, 127, 126}, false); !m || s {
+		t.Fatalf("InjectJobSetFailurePolicy unsorted = (%v, %v)", m, s)
+	}
+	gotVals := unsortedJS.Spec.ReplicatedJobs[0].Template.Spec.PodFailurePolicy.Rules[0].OnExitCodes.Values
+	if !slices.Equal(gotVals, []int32{2, 126, 127}) {
+		t.Fatalf("expected sorted unique exit codes [2 126 127], got %v", gotVals)
+	}
+}
+
+func TestBuildPreflightStartupProbeNormalizesPathAndResolvesNamedPort(t *testing.T) {
+	existing := &corev1.Probe{
+		HTTPGet: &corev1.HTTPGetAction{
+			Port: intstr.FromString("health"),
+			Path: "healthz",
+		},
+	}
+	ports := []corev1.ContainerPort{{Name: "health", ContainerPort: 8080}}
+	probe := BuildPreflightStartupProbeForContainer(&runtimehelper.PreflightBootstrap{
+		TimeoutSeconds: 60,
+	}, existing, 0, ports)
+	joined := strings.Join(probe.Exec.Command, " ")
+	if !strings.Contains(joined, "--http-url http://127.0.0.1:8080/healthz") {
+		t.Fatalf("expected normalized URL with leading slash and resolved named port, got: %s", joined)
+	}
+
+	sc := HardenedSystemSecurityContext(false)
+	if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot || sc.SeccompProfile == nil {
+		t.Fatalf("HardenedSystemSecurityContext must set RunAsNonRoot=true and RuntimeDefault seccomp, got %+v", sc)
+	}
+	if got := PickSSHPortName(&corev1.PodSpec{
+		Containers: []corev1.Container{{Ports: []corev1.ContainerPort{{Name: "ssh", ContainerPort: 22}}}},
+	}); got != "training-ssh" {
+		t.Fatalf("PickSSHPortName = %q, want training-ssh", got)
 	}
 }

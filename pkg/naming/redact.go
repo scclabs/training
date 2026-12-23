@@ -32,7 +32,9 @@ var secretRules = []redactRule{
 		repl: "[REDACTED_PRIVATE_KEY]",
 	},
 	{
-		re:   regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*`),
+		re: regexp.MustCompile(
+			`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*(?:\r?\n(?:[A-Za-z0-9+/=]{8,}|(?:Proc-Type|DEK-Info):[^\r\n]*))*`,
+		),
 		repl: "[REDACTED_PRIVATE_KEY]",
 	},
 	// Authorization Bearer and Basic tokens.
@@ -40,10 +42,10 @@ var secretRules = []redactRule{
 		re:   regexp.MustCompile(`(?i)\b(bearer\s+|basic\s+)[A-Za-z0-9\-._~+/]+=*`),
 		repl: "${1}[REDACTED]",
 	},
-	// URL embedded credentials across any URI scheme: scheme://user:pass@host.
+	// URL embedded credentials across any URI scheme: scheme://[user]:pass@host.
 	{
 		re: regexp.MustCompile(
-			`(?i)\b([a-z][a-z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)`,
+			`(?i)\b([a-z][a-z0-9+.-]*://[^:\s/@]*:)([^@\s/]+)(@)`,
 		),
 		repl: "${1}[REDACTED]${3}",
 	},
@@ -68,9 +70,9 @@ var secretRules = []redactRule{
 	// (e.g. HF_TOKEN=..., {"api_key": "..."}, AWS_SECRET_ACCESS_KEY=..., WANDB_API_KEY=..., X-Auth-Token: ...).
 	{
 		re: regexp.MustCompile(
-			`(?i)(^|[\s?&;,{"'])((?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|secret(?:[_-]?access[_-]?key|[_-]?key)?|` +
+			`(?i)(^|[\s?&;,{"'(\[])((?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|secret(?:[_-]?access[_-]?key|[_-]?key)?|` +
 				`client[_-]?secret|token|api[_-]?key|access[_-]?key|private[_-]?key|` +
-				`x-amz-signature|hmac[_-]?sig|signature)["']?\s*[:=]\s*["']?)([^\s"',;}{&]+)`,
+				`x-amz-signature|hmac[_-]?sig|signature)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([^\s"',;}{&)\x5d\\]+)`,
 		),
 		repl: "${1}${2}[REDACTED]",
 	},

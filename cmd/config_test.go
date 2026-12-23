@@ -96,6 +96,19 @@ extraNodeFaultPatterns:
 	if f.DefaultEnvByResource["amd.com/gpu"]["RCCL_DEBUG"] != "WARN" {
 		t.Fatalf("defaultEnvByResource = %+v, want amd.com/gpu RCCL_DEBUG=WARN", f.DefaultEnvByResource)
 	}
+	if _, leaked := f.DefaultEnvByResource["nvidia.com/gpu"]; leaked {
+		t.Fatalf("defaultEnvByResource in config file must replace (not merge) default nvidia.com/gpu entry: %+v",
+			f.DefaultEnvByResource)
+	}
+	// Pattern flag must accept Go regexes starting with character class '['.
+	fsPat := flag.NewFlagSet("pat", flag.ContinueOnError)
+	fPat := bindFlags(fsPat)
+	if err := fsPat.Parse([]string{"--extra-node-fault-patterns=[Ee]rr_HCA"}); err != nil {
+		t.Fatalf("expected regex starting with '[' accepted, got %v", err)
+	}
+	if len(fPat.ExtraNodeFaultPatterns) != 1 || fPat.ExtraNodeFaultPatterns[0] != "[Ee]rr_HCA" {
+		t.Fatalf("unexpected ExtraNodeFaultPatterns = %v", fPat.ExtraNodeFaultPatterns)
+	}
 	if len(f.ExtraNodeFaultPatterns) != 1 || f.ExtraNodeFaultPatterns[0] != "(?i)xpu-fabric-fatal" {
 		t.Fatalf("extraNodeFaultPatterns = %v", f.ExtraNodeFaultPatterns)
 	}
@@ -279,6 +292,8 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 	for _, absent := range []string{
 		"kind: CustomResourceDefinition",
 		"vtraintask.training.scclabs.dev",
+		"reinvocationPolicy: IfNeeded",
+		"- traintasks\n",
 	} {
 		if strings.Contains(enhancerText, absent) {
 			t.Fatalf("values-enhancer.yaml must omit %q", absent)
@@ -289,15 +304,59 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 		"--enable-enhancer=true",
 		"--enhancer-default-preflight=true",
 		"--enhancer-enforce-guardrails=true",
+		"--enhancer-pod-webhook=true",
 		"kind: MutatingWebhookConfiguration",
 		"mjobset.enhancer.training.scclabs.dev",
 		"mpod-labeled.enhancer.training.scclabs.dev",
 		"mpod-ns.enhancer.training.scclabs.dev",
 		"vjobset.enhancer.training.scclabs.dev",
+		"jobset.sigs.k8s.io/jobset-name",
 		"operator: DoesNotExist",
+		"- namespaces\n",
 	} {
 		if !strings.Contains(enhancerText, want) {
 			t.Fatalf("enhancer rendered chart missing %q", want)
+		}
+	}
+	// Standalone default install (enhancer.enabled=false) must NOT request cluster-wide namespaces RBAC.
+	if strings.Contains(standaloneText, "- namespaces\n") {
+		t.Fatal("standalone TrainTask-only install must not grant namespaces RBAC")
+	}
+
+	const setFlag = "--set"
+	// Sprig falsy-zero guard: controller.defaultCheckpointGraceSeconds=0 must render 0, not 120.
+	zeroGraceOut, err := exec.Command(helmBin, "template", "tj", chartDir,
+		setFlag, "controller.defaultCheckpointGraceSeconds=0",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template zero checkpoint grace failed: %v\n%s", err, zeroGraceOut)
+	}
+	if !strings.Contains(string(zeroGraceOut), "--default-checkpoint-grace-seconds=0") {
+		t.Fatalf("expected --default-checkpoint-grace-seconds=0, got:\n%s", zeroGraceOut)
+	}
+
+	// configFileOnly=true omits default controller.* flags so YAML --config is authoritative.
+	cfgOnlyOut, err := exec.Command(helmBin, "template", "tj", chartDir,
+		setFlag, "controller.configFile=/etc/training/config.yaml",
+		setFlag, "controller.configFileOnly=true",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template configFileOnly failed: %v\n%s", err, cfgOnlyOut)
+	}
+	cfgOnlyText := string(cfgOnlyOut)
+	if !strings.Contains(cfgOnlyText, "--config=/etc/training/config.yaml") ||
+		strings.Contains(cfgOnlyText, "--default-worker-cpu=") {
+		t.Fatalf("configFileOnly=true should pass --config and omit default controller.* flags:\n%s", cfgOnlyText)
+	}
+
+	// Invalid dual-track Helm combinations must fail fast at template time.
+	for _, badArgs := range [][]string{
+		{setFlag, "traintask.enabled=false", setFlag, "enhancer.enabled=false"},
+		{setFlag, "enhancer.enabled=true", setFlag, "webhook.enabled=false"},
+	} {
+		args := append([]string{"template", "tj", chartDir}, badArgs...)
+		if out, err := exec.Command(helmBin, args...).CombinedOutput(); err == nil {
+			t.Fatalf("expected helm template %v to fail, got:\n%s", badArgs, out)
 		}
 	}
 }

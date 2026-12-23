@@ -99,6 +99,7 @@ type TrainTaskReconciler struct {
 
 	// Lock-free node health snapshot populated synchronously by the Node watch predicate
 	// (with cache fallback when SetupWithManager has not enabled the watch snapshot).
+	trackerOnce sync.Once
 	nodeTracker diagnosis.NodeHealthTracker
 
 	// Bounded per-JobSet throttle map for direct Event API lookups during startup diagnosis.
@@ -142,7 +143,7 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			// Preserve the active run intact when a rerun spec fails defense-in-depth validation.
 			beginRejected = true
 		} else {
-			r.beginRun(&task, delta)
+			r.beginRun(&task, now, delta)
 			prevObservedGen = 0
 		}
 	}
@@ -244,10 +245,15 @@ func (r *TrainTaskReconciler) applyResumeToken(task *trainingv1alpha1.TrainTask)
 
 func (r *TrainTaskReconciler) beginRun(
 	task *trainingv1alpha1.TrainTask,
+	now time.Time,
 	delta *roundMetricDelta,
 ) {
 	oldRun := task.Status.RunID
 	if oldRun != 0 {
+		if task.Status.SegmentStartedAt != nil {
+			r.closeSegment(task, now, trainingv1alpha1.ReasonUserStopped)
+			delta.roundTermination(trainingv1alpha1.ReasonUserStopped)
+		}
 		if task.Spec.WantsRunning() {
 			keepName := render.JobSetName(task, render.Round{RunID: task.Spec.RunID, Round: 1})
 			delta.deferDeleteStaleJobSets(keepName)
@@ -312,9 +318,10 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 	now time.Time,
 	delta *roundMetricDelta,
 ) (bool, ctrl.Result) {
-	if len(task.Spec.ExcludedNodes) == 0 {
+	if len(task.Spec.ExcludedNodes) == 0 && len(task.Status.ExcludedNodes) == 0 {
 		return false, ctrl.Result{}
 	}
+	var newlyAdded bool
 	var affectedRunning bool
 	for _, rawNode := range task.Spec.ExcludedNodes {
 		nodeName := strings.TrimSpace(rawNode)
@@ -322,14 +329,31 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 			continue
 		}
 		r.excludeNode(task, nodeName, delta)
-		if r.taskHasPodOnNode(ctx, task, round, nodeName) {
-			r.reportSuspectedNode(task, round, nodeName, "user", "UserExcludedNode",
-				fmt.Sprintf("user excluded node %s via spec.excludedNodes", nodeName), delta)
-			affectedRunning = true
+		newlyAdded = true
+	}
+	if !task.Status.Phase.IsTerminal() {
+		for _, nodeName := range task.Status.ExcludedNodes {
+			if nodeName == "" {
+				continue
+			}
+			if r.taskHasPodOnNode(ctx, task, round, nodeName) {
+				r.reportSuspectedNode(task, round, nodeName, "user", "UserExcludedNode",
+					fmt.Sprintf("user excluded node %s via spec.excludedNodes", nodeName), delta)
+				affectedRunning = true
+			}
 		}
 	}
 	if affectedRunning && !task.Status.Phase.IsTerminal() {
 		return true, r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonNodeFailure, "", delta)
+	}
+	// If new excluded nodes arrived while the round JobSet is still queued (suspended),
+	// recreate it so its NodeAffinity immediately reflects the updated exclusion list.
+	if newlyAdded && task.Status.Phase == trainingv1alpha1.PhaseQueued && task.Status.StartedRound == round.Round {
+		task.Status.StartedRound = 0
+		delta.deferDelete(round)
+		delta.deferEvent(corev1.EventTypeNormal, "ExcludedNodesUpdated",
+			"recreating queued JobSet with updated spec.excludedNodes")
+		return true, ctrl.Result{RequeueAfter: time.Second}
 	}
 	return false, ctrl.Result{}
 }

@@ -62,8 +62,10 @@ func ParseNodeTaintRules(entries []string) ([]NodeTaintRule, error) {
 }
 
 func (r *TrainTaskReconciler) tracker() *diagnosis.NodeHealthTracker {
-	r.nodeTracker.ConditionRules = r.UnhealthyNodeConditions
-	r.nodeTracker.TaintRules = r.UnhealthyNodeTaints
+	r.trackerOnce.Do(func() {
+		r.nodeTracker.ConditionRules = r.UnhealthyNodeConditions
+		r.nodeTracker.TaintRules = r.UnhealthyNodeTaints
+	})
 	return &r.nodeTracker
 }
 

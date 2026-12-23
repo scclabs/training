@@ -27,6 +27,8 @@ import (
 	"github.com/scclabs/training/internal/runtimehelper"
 )
 
+const testNodeContainer = "node"
+
 func TestGreyFaultPatternsAndRedaction(t *testing.T) {
 	if !IsSuspectedHardwareOrCommFault("NVRM: Xid (PCI:0000:1b:00): 79, GPU has fallen off the bus", nil) {
 		t.Fatal("expected Xid 79 to match grey fault")
@@ -62,7 +64,7 @@ func TestEvaluatePreflightFailuresMinorityVsMajorityAntiPoisoning(t *testing.T) 
 		if exitCode != 0 {
 			p.Status.Phase = corev1.PodFailed
 			p.Status.ContainerStatuses = []corev1.ContainerStatus{{
-				Name: "node",
+				Name: testNodeContainer,
 				State: corev1.ContainerState{
 					Terminated: &corev1.ContainerStateTerminated{
 						ExitCode:   exitCode,
@@ -132,5 +134,88 @@ func TestEvaluatePreflightFailuresMinorityVsMajorityAntiPoisoning(t *testing.T) 
 	})
 	if resSpoof.ShouldIsolate || len(resSpoof.SuspectNodes) != 0 {
 		t.Fatalf("expected spoofed suspect outside workload to be discarded: %+v", resSpoof)
+	}
+}
+
+func TestEvaluatePreflightSubNodeBinPackAndLastTerminationState(t *testing.T) {
+	now := time.Now()
+	finished := metav1.NewTime(now.Add(-5 * time.Second))
+	failMsg := runtimehelper.FormatPreflightFailure(runtimehelper.PreflightFailure{
+		Check: "gpu", Class: runtimehelper.PreflightClassHardware, ExitCode: 10, Detail: "broken image ABI",
+	})
+
+	// 16 pods bin-packed onto 2 nodes, all 16 fail -> must NOT isolate either node!
+	groupOf := func(_ *corev1.Pod) (string, int) { return "worker", 16 }
+	pods := make([]*corev1.Pod, 0, 16)
+	for i := range 16 {
+		node := "node-a"
+		if i >= 8 {
+			node = "node-b"
+		}
+		pods = append(pods, &corev1.Pod{
+			Name: "js-worker-0-" + string(rune('a'+i)),
+			Spec: corev1.PodSpec{NodeName: node},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning, // OnFailure CrashLoopBackOff reports via LastTerminationState
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  testNodeContainer,
+					Ready: false,
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+					LastTerminationState: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ExitCode:   10,
+							Message:    failMsg,
+							FinishedAt: finished,
+						},
+					},
+				}},
+			},
+		})
+	}
+	res := EvaluatePreflightFailures(PreflightEvalInput{
+		Pods:         pods,
+		Now:          now,
+		SettleWindow: 3 * time.Second,
+		GroupOf:      groupOf,
+		SuspectIndex: BuildSuspectIndexWithSubdomain("js", "custom-sub", pods, groupOf),
+	})
+	if !res.HasFailures {
+		t.Fatal("expected LastTerminationState preflight failures to be detected on OnFailure/CrashLoopBackOff pods")
+	}
+	if res.ShouldIsolate {
+		t.Fatalf("expected 16/16 failures across 2/2 nodes NOT to isolate any node, got %+v", res)
+	}
+
+	// ExtractFirstFailure must prefer non-zero failing container over earlier exit-0 helper container.
+	earlier := metav1.NewTime(now.Add(-10 * time.Second))
+	later := metav1.NewTime(now.Add(-2 * time.Second))
+	mixedPod := &corev1.Pod{
+		Name: "mixed-pod",
+		Spec: corev1.PodSpec{NodeName: "node-x"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "helper",
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: earlier},
+					},
+				},
+				{
+					Name: testNodeContainer,
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ExitCode:   134,
+							Message:    "NVRM: Xid 79 fallen off bus",
+							FinishedAt: later,
+						},
+					},
+				},
+			},
+		},
+	}
+	ff := ExtractFirstFailure([]*corev1.Pod{mixedPod}, nil)
+	if ff.ExitCode != 134 || ff.ContainerName != testNodeContainer {
+		t.Fatalf("expected non-zero container failure (134/node) to beat earlier exit-0 helper, got %+v", ff)
 	}
 }

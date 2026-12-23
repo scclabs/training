@@ -103,15 +103,22 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 	now time.Time,
 	delta *roundMetricDelta,
 ) (string, time.Duration) {
+	// Once SuccessPolicy is satisfied, JobSet terminates remaining/non-target pods immediately
+	// (causing SIGTERM/143 exits before JobSetCompleted arrives). Never misclassify that normal
+	// completion cleanup as ExitCode or Preemption.
+	if successPolicySatisfied(task, pods) {
+		return "", 0
+	}
+
 	var hasExitFailure bool
 	for _, p := range pods {
-		if classified := classifyPodFailureReason(p, task, r, delta); classified != "" {
-			return classified, 0
-		}
 		// Roles with restartPolicy: Pod self-heal via child Job backoffLimit; never abort the
-		// round on a transient PodFailed before Job controller creates the replacement pod.
+		// round on a transient Pod failure/eviction before Job controller creates the replacement pod.
 		if isPodRestartRole(task, p) {
 			continue
+		}
+		if classified := classifyPodFailureReason(p, task, r, delta); classified != "" {
+			return classified, 0
 		}
 		if p.Status.Phase == corev1.PodFailed {
 			hasExitFailure = true
@@ -149,12 +156,6 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 			return trainingv1alpha1.ReasonFastFailExitCode, 0
 		}
 		return trainingv1alpha1.ReasonExitCode, 0
-	}
-
-	// Once SuccessPolicy is satisfied, JobSet terminates remaining/non-target pods immediately.
-	// Never misclassify that normal cleanup as a Preemption.
-	if successPolicySatisfied(task, pods) {
-		return "", 0
 	}
 
 	for _, p := range pods {

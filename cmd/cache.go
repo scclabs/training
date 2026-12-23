@@ -277,10 +277,12 @@ func trimContainerStatuses(statuses []corev1.ContainerStatus) {
 	for i := range statuses {
 		s := &statuses[i]
 		statuses[i] = corev1.ContainerStatus{
-			Name:    s.Name,
-			Ready:   s.Ready,
-			Started: s.Started,
-			State:   s.State,
+			Name:                 s.Name,
+			Ready:                s.Ready,
+			Started:              s.Started,
+			RestartCount:         s.RestartCount,
+			State:                s.State,
+			LastTerminationState: s.LastTerminationState,
 		}
 	}
 }
@@ -360,15 +362,12 @@ func makeTransformJobSet(gpuLabels []string, keepEnhancer bool) func(any) (any, 
 
 		if len(js.Labels) > 0 {
 			var keptLabels map[string]string
-			if taskName, ok := js.Labels[render.TaskLabel]; ok {
-				keptLabels = map[string]string{render.TaskLabel: taskName}
-			}
-			if keepEnhancer {
-				if mb, ok := js.Labels[render.ManagedByLabel]; ok {
+			for _, k := range []string{render.TaskLabel, render.ManagedByLabel} {
+				if v, ok := js.Labels[k]; ok {
 					if keptLabels == nil {
 						keptLabels = make(map[string]string, 2)
 					}
-					keptLabels[render.ManagedByLabel] = mb
+					keptLabels[k] = v
 				}
 			}
 			js.Labels = keptLabels

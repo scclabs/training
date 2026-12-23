@@ -24,6 +24,12 @@ import (
 // SetupWebhooksWithManager registers JobSet and Pod mutating/validating webhooks
 // on the shared controller-runtime webhook server.
 func SetupWebhooksWithManager(mgr ctrl.Manager, opts Options) {
+	SetupWebhooksWithOptions(mgr, opts, true)
+}
+
+// SetupWebhooksWithOptions registers JobSet webhooks and optionally Pod webhooks
+// on the shared controller-runtime webhook server.
+func SetupWebhooksWithOptions(mgr ctrl.Manager, opts Options, enablePodWebhooks bool) {
 	srv := mgr.GetWebhookServer()
 	reader := mgr.GetClient()
 	srv.Register(PathMutateJobSet, &admission.Webhook{
@@ -32,10 +38,12 @@ func SetupWebhooksWithManager(mgr ctrl.Manager, opts Options) {
 	srv.Register(PathValidateJobSet, &admission.Webhook{
 		Handler: &JobSetValidator{Client: reader, Options: opts},
 	})
-	srv.Register(PathMutatePod, &admission.Webhook{
-		Handler: &PodMutator{Client: reader, Options: opts},
-	})
-	srv.Register(PathValidatePod, &admission.Webhook{
-		Handler: &PodValidator{Client: reader, Options: opts},
-	})
+	if enablePodWebhooks {
+		srv.Register(PathMutatePod, &admission.Webhook{
+			Handler: &PodMutator{Client: reader, Options: opts},
+		})
+		srv.Register(PathValidatePod, &admission.Webhook{
+			Handler: &PodValidator{Client: reader, Options: opts},
+		})
+	}
 }

@@ -26,9 +26,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -237,7 +239,9 @@ func RunWithPreflight(
 	_ = os.Setenv("PATH", PrependPath(os.Getenv("PATH"), binDir))
 
 	if sshdCfg != nil {
-		srv, err := StartSSHD(ctx, *sshdCfg)
+		sshdCtx, cancelSSHD := context.WithCancel(context.Background())
+		defer cancelSSHD()
+		srv, err := StartSSHD(sshdCtx, *sshdCfg)
 		if err != nil {
 			fail := PreflightFailure{
 				Class:    PreflightClassConfig,
@@ -341,12 +345,15 @@ func checkStoragePreflight(cfg PreflightBootstrap, env PreflightEnv) *PreflightF
 			}
 		}
 		if !st.IsDir() {
-			return &PreflightFailure{
-				Class:    PreflightClassStorage,
-				Check:    PreflightClassStorage,
-				ExitCode: 1,
-				Detail:   fmt.Sprintf("storage path %s is not a directory", target.Path),
+			if err := probeFileAccessible(target.Path, target.ReadOnly); err != nil {
+				return &PreflightFailure{
+					Class:    PreflightClassStorage,
+					Check:    PreflightClassStorage,
+					ExitCode: 1,
+					Detail:   fmt.Sprintf("storage file %s not accessible: %v", target.Path, err),
+				}
 			}
+			continue
 		}
 		if !target.ReadOnly {
 			if err := probeDirWritable(target.Path); err != nil {
@@ -652,6 +659,14 @@ func runCustomPreflight(
 	cmd.Stdout = io.MultiWriter(stdout, tail)
 	cmd.Stderr = io.MultiWriter(stderr, tail)
 	cmd.Env = os.Environ()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
 
 	err := cmd.Run()
 	if err == nil {
@@ -714,20 +729,48 @@ func runCustomPreflight(
 	}
 }
 
+var (
+	customHardwareFaultPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bxid(?:\s*\([^)]{1,32}\))?[\s:=#]*\d+\b`),
+		regexp.MustCompile(`(?i)\b(?:ecc error|uncorrectable.*ecc|ecc.*uncorrectable|hbm ecc)\b`),
+		regexp.MustCompile(`(?i)\bcuda error:\s*(?:hardware|ecc|illegal|uncorrectable|unknown|launch failure|devices-busy)`),
+		regexp.MustCompile(`(?i)\b(?:hip error|gpu reset|aicore error)\b`),
+	}
+	customCommFaultPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bnccl\b.*(?:error|unhandled|timeout|watchdog|remote|system error|internal error|failure|fault)`),
+		regexp.MustCompile(`(?i)\brccl\b.*(?:error|timeout|watchdog|fail)`),
+		regexp.MustCompile(`(?i)\bhccl\b.*(?:error|timeout|fail|abort)`),
+		regexp.MustCompile(`(?i)\brdma\b.*(?:error|fail|timeout|disconnect|broken|fatal|retry exceeded)`),
+		regexp.MustCompile(`(?i)\b(?:ibv_[a-z0-9_]+|mlx5_[a-z0-9_]*)\b.*(?:fail|err|timeout|fatal|local protection|retry exceeded)`),
+	}
+)
+
+func probeFileAccessible(filePath string, readOnly bool) error {
+	flag := os.O_RDONLY
+	if !readOnly {
+		flag = os.O_RDWR | os.O_APPEND
+	}
+	f, err := os.OpenFile(filePath, flag, 0)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 func classifyCustomPreflightFailure(exitCode int32, output string) string {
 	switch exitCode {
 	case 2, 126, 127:
 		return PreflightClassConfig
 	}
-	lower := strings.ToLower(output)
-	if strings.Contains(lower, "xid") || strings.Contains(lower, "ecc") ||
-		strings.Contains(lower, "cuda error") || strings.Contains(lower, "hip error") {
-		return PreflightClassHardware
+	for _, re := range customHardwareFaultPatterns {
+		if re.MatchString(output) {
+			return PreflightClassHardware
+		}
 	}
-	if strings.Contains(lower, "nccl") || strings.Contains(lower, "rccl") ||
-		strings.Contains(lower, "hccl") || strings.Contains(lower, "rdma") ||
-		strings.Contains(lower, "ibv_") || strings.Contains(lower, "mlx5") {
-		return PreflightClassComm
+	for _, re := range customCommFaultPatterns {
+		if re.MatchString(output) {
+			return PreflightClassComm
+		}
 	}
 	return PreflightClassCustom
 }

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -69,17 +70,30 @@ func (m *JobSetMutator) Handle(ctx context.Context, req admission.Request) admis
 	if err := json.Unmarshal(req.Object.Raw, &js); err != nil {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode JobSet: %w", err))
 	}
-	if IsTrainTaskOwned(js.ObjectMeta) {
+	if IsTrainTaskJobSet(js.ObjectMeta) {
 		return admission.Allowed("TrainTask-managed JobSet skipped")
 	}
 
-	nsLabels := loadNamespaceLabels(ctx, m.Client, req.Namespace)
+	// Strip untrusted tenant-supplied internal controller markers before evaluating opt-in.
+	strippedMarkers := stripInternalJobSetMarkers(&js)
+
+	nsLabels, err := loadNamespaceLabels(ctx, m.Client, req.Namespace)
+	if err != nil {
+		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
+	}
 	pol, err := ResolvePolicy(js.ObjectMeta, nsLabels, m.Options, false)
 	if err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
 	}
 	if !pol.Enabled {
-		return admission.Allowed("not opted in")
+		if !strippedMarkers {
+			return admission.Allowed("not opted in")
+		}
+		marshaled, marshalErr := json.Marshal(&js)
+		if marshalErr != nil {
+			return admission.Errored(http.StatusInternalServerError, fmt.Errorf("marshal sanitized JobSet: %w", marshalErr))
+		}
+		return admission.PatchResponseFromRaw(req.Object.Raw, marshaled)
 	}
 
 	warnings, err := m.mutateJobSet(&js, req.Namespace, pol)
@@ -96,6 +110,23 @@ func (m *JobSetMutator) Handle(ctx context.Context, req admission.Request) admis
 	return resp
 }
 
+func stripInternalJobSetMarkers(js *jobsetv1alpha2.JobSet) bool {
+	changed := false
+	if js.Labels != nil && js.Labels[render.ManagedByLabel] == ManagedByValue {
+		delete(js.Labels, render.ManagedByLabel)
+		changed = true
+	}
+	if js.Annotations != nil {
+		for _, k := range []string{EnhancerAppliedAnnotation, AutoSSHSecretAnnotation} {
+			if _, ok := js.Annotations[k]; ok {
+				delete(js.Annotations, k)
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
 // handleUpdate preserves enhancer-injected immutable fields when an upstream controller
 // (such as Kubeflow Trainer v2) re-applies the unmutated JobSet template via Server-Side Apply,
 // while letting legitimate mutable changes (such as Kueue toggling spec.suspend) pass through.
@@ -107,14 +138,11 @@ func (m *JobSetMutator) handleUpdate(req admission.Request) admission.Response {
 	if err := json.Unmarshal(req.OldObject.Raw, &oldJS); err != nil {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode old JobSet: %w", err))
 	}
-	if oldJS.Annotations[EnhancerAppliedAnnotation] != valTrue || IsTrainTaskOwned(oldJS.ObjectMeta) {
+	if oldJS.Annotations[EnhancerAppliedAnnotation] != valTrue || IsTrainTaskJobSet(oldJS.ObjectMeta) {
 		return admission.Allowed("")
 	}
 	if err := json.Unmarshal(req.Object.Raw, &newJS); err != nil {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode new JobSet: %w", err))
-	}
-	if IsTrainTaskOwned(newJS.ObjectMeta) {
-		return admission.Allowed("")
 	}
 
 	if !restoreJobSetEnhancements(&oldJS, &newJS) {
@@ -161,10 +189,16 @@ func (m *JobSetMutator) mutateJobSet(
 
 	var used roleMutationFlags
 	for i := range js.Spec.ReplicatedJobs {
-		roleWarns := m.mutateReplicatedJob(
+		roleWarns, roleErr := m.mutateReplicatedJob(
 			&js.Spec.ReplicatedJobs[i], js.Spec.ReplicatedJobs, pol, runtimeImg, sshSecretName, hostfileBoot, &used,
 		)
+		if roleErr != nil {
+			return nil, roleErr
+		}
 		warnings = append(warnings, roleWarns...)
+	}
+	if !used.ssh {
+		delete(js.Annotations, AutoSSHSecretAnnotation)
 	}
 
 	if len(pol.FastFailExitCodes) > 0 || pol.IgnorePreemptionRestarts {
@@ -198,15 +232,27 @@ func (m *JobSetMutator) validateRuntimePrereqs(pol ResolvedPolicy, runtimeImg st
 
 func resolveJobSetSSHSecret(js *jobsetv1alpha2.JobSet, namespace string, pol ResolvedPolicy) string {
 	if !pol.SSHBuiltin {
+		delete(js.Annotations, AutoSSHSecretAnnotation)
 		return ""
 	}
 	if pol.SSHSecret != "" {
+		delete(js.Annotations, AutoSSHSecretAnnotation)
 		return pol.SSHSecret
 	}
 	seed := fmt.Sprintf("%s/%s/%s", namespace, js.Name, randomHex8())
 	secretName := naming.AutoSSHSecretName(js.Name, seed)
 	js.Annotations[AutoSSHSecretAnnotation] = secretName
 	return secretName
+}
+
+func effectiveJobSetSubdomain(js *jobsetv1alpha2.JobSet) string {
+	if js != nil && js.Spec.Network != nil && js.Spec.Network.Subdomain != "" {
+		return js.Spec.Network.Subdomain
+	}
+	if js != nil {
+		return js.Name
+	}
+	return ""
 }
 
 func (m *JobSetMutator) buildJobSetHostfile(
@@ -228,15 +274,17 @@ func (m *JobSetMutator) buildJobSetHostfile(
 			continue
 		}
 		roles = append(roles, runtimehelper.HostfileRole{
-			Name:     rj.Name,
-			Replicas: replicatedJobCompletions(rj),
-			Slots:    replicatedJobSlots(rj, pol.ContainerName, m.Options.GPUResourceNames),
+			Name:        rj.Name,
+			Replicas:    replicatedJobCompletions(rj),
+			JobReplicas: max(rj.Replicas, 1),
+			Slots:       replicatedJobSlots(rj, pol.ContainerName, m.Options.GPUResourceNames),
 		})
 	}
 	return &runtimehelper.HostfileBootstrap{
-		JobSet: js.Name,
-		Format: pol.HostfileFormat,
-		Roles:  roles,
+		JobSet:    js.Name,
+		Subdomain: effectiveJobSetSubdomain(js),
+		Format:    pol.HostfileFormat,
+		Roles:     roles,
 	}, nil
 }
 
@@ -247,7 +295,7 @@ func (m *JobSetMutator) mutateReplicatedJob(
 	runtimeImg, sshSecretName string,
 	hostfileBoot *runtimehelper.HostfileBootstrap,
 	used *roleMutationFlags,
-) []string {
+) ([]string, error) {
 	podTpl := &rj.Template.Spec.Template
 	if podTpl.Labels == nil {
 		podTpl.Labels = make(map[string]string, 2)
@@ -259,7 +307,13 @@ func (m *JobSetMutator) mutateReplicatedJob(
 
 	cIdx := TargetContainerIndex(podTpl.Spec.Containers, pol.ContainerName)
 	if cIdx < 0 {
-		return nil
+		if pol.ContainerName != "" {
+			return []string{fmt.Sprintf(
+				"replicatedJob %q does not contain container %q specified by %s; skipped",
+				rj.Name, pol.ContainerName, AnnContainer,
+			)}, nil
+		}
+		return nil, nil
 	}
 	c := &podTpl.Spec.Containers[cIdx]
 	podTpl.Annotations[TargetContainerAnnotation] = c.Name
@@ -283,10 +337,14 @@ func (m *JobSetMutator) mutateReplicatedJob(
 	isSSHServer := pol.SSHBuiltin && roleMatchesSSHServer(pol.SSHServerRoles, rj.Name, allRoles)
 	isSSHClient := pol.SSHBuiltin && (len(pol.SSHClientRoles) == 0 || slices.Contains(pol.SSHClientRoles, rj.Name))
 	if pfBoot == nil && hostfileBoot == nil && !isSSHServer && !isSSHClient {
-		return warnings
+		return warnings, nil
 	}
 
-	m.injectRoleRuntime(podTpl, c, pol, runtimeImg, sshSecretName, hostfileBoot, pfBoot, isSSHServer, isSSHClient)
+	if err := m.injectRoleRuntime(
+		podTpl, c, pol, runtimeImg, sshSecretName, hostfileBoot, pfBoot, isSSHServer, isSSHClient,
+	); err != nil {
+		return nil, fmt.Errorf("replicatedJob %q: %w", rj.Name, err)
+	}
 	if pfBoot != nil {
 		used.preflight = true
 	}
@@ -296,7 +354,7 @@ func (m *JobSetMutator) mutateReplicatedJob(
 	if hostfileBoot != nil {
 		used.hostfile = true
 	}
-	return warnings
+	return warnings, nil
 }
 
 func (m *JobSetMutator) injectRoleRuntime(
@@ -307,8 +365,11 @@ func (m *JobSetMutator) injectRoleRuntime(
 	hostfileBoot *runtimehelper.HostfileBootstrap,
 	pfBoot *runtimehelper.PreflightBootstrap,
 	isSSHServer, isSSHClient bool,
-) {
-	bootstrapMounts := ensureRuntimeMounts(&podTpl.Spec, c, isSSHServer || isSSHClient, sshSecretName)
+) error {
+	bootstrapMounts, err := ensureRuntimeMounts(&podTpl.Spec, c, isSSHServer || isSSHClient, sshSecretName)
+	if err != nil {
+		return err
+	}
 	inContainerSSHD := isSSHServer && len(c.Command) > 0
 	var sshdArgs *inject.BuiltinSSHDArgs
 	if isSSHServer {
@@ -324,7 +385,7 @@ func (m *JobSetMutator) injectRoleRuntime(
 			probeSSHPort = pol.SSHPort
 		}
 		c.Command, c.Args = inject.WrapCommandWithPreflight(c.Command, c.Args, wrapSSH)
-		c.StartupProbe = inject.BuildPreflightStartupProbeFromExisting(pfBoot, c.StartupProbe, probeSSHPort)
+		c.StartupProbe = inject.BuildPreflightStartupProbeForContainer(pfBoot, c.StartupProbe, probeSSHPort, c.Ports)
 		podTpl.Annotations[PreflightEnabledAnnotation] = valTrue
 	} else if inContainerSSHD {
 		c.Command, c.Args = inject.WrapCommandWithBuiltinSSHD(c.Command, c.Args, *sshdArgs)
@@ -349,10 +410,15 @@ func (m *JobSetMutator) injectRoleRuntime(
 		runtimeImg, c.ImagePullPolicy, bootCfg, bootstrapMounts, sysSecCtx,
 	))
 	if isSSHServer && !inContainerSSHD {
-		appendInitContainerIfMissing(&podTpl.Spec, inject.BuiltinSSHDSidecar(
+		sidecar := inject.BuiltinSSHDSidecar(
 			runtimeImg, c.ImagePullPolicy, c.WorkingDir, *sshdArgs, c.VolumeMounts, c.Env, c.EnvFrom, sysSecCtx,
-		))
+		)
+		if len(sidecar.Ports) > 0 {
+			sidecar.Ports[0].Name = inject.PickSSHPortName(&podTpl.Spec)
+		}
+		appendInitContainerIfMissing(&podTpl.Spec, sidecar)
 	}
+	return nil
 }
 
 func buildBootstrapConfig(
@@ -504,13 +570,19 @@ func restoreJobSetEnhancements(oldJS, newJS *jobsetv1alpha2.JobSet) bool {
 		newJS.Annotations[EnhancerAppliedAnnotation] = valTrue
 		changed = true
 	}
-	if v := oldJS.Annotations[AutoSSHSecretAnnotation]; v != "" && newJS.Annotations[AutoSSHSecretAnnotation] != v {
-		newJS.Annotations[AutoSSHSecretAnnotation] = v
+	if v := oldJS.Annotations[AutoSSHSecretAnnotation]; v != "" {
+		if newJS.Annotations[AutoSSHSecretAnnotation] != v {
+			newJS.Annotations[AutoSSHSecretAnnotation] = v
+			changed = true
+		}
+	} else if _, has := newJS.Annotations[AutoSSHSecretAnnotation]; has {
+		delete(newJS.Annotations, AutoSSHSecretAnnotation)
 		changed = true
 	}
 
 	// Restore immutable ReplicatedJobs spec from oldJS when an upstream SSA update dropped
-	// enhancer-injected containers, volumes, or PodTemplate labels/annotations.
+	// enhancer-injected containers, volumes, probes, or PodTemplate labels/annotations,
+	// while preserving legitimate mutable JobSet/Kueue fields.
 	if len(oldJS.Spec.ReplicatedJobs) == len(newJS.Spec.ReplicatedJobs) {
 		for i := range oldJS.Spec.ReplicatedJobs {
 			oldRJ := &oldJS.Spec.ReplicatedJobs[i]
@@ -519,7 +591,7 @@ func restoreJobSetEnhancements(oldJS, newJS *jobsetv1alpha2.JobSet) bool {
 				continue
 			}
 			if !replicatedJobPreservesEnhancements(oldRJ, newRJ) {
-				newRJ.Template = *oldRJ.Template.DeepCopy()
+				restoreReplicatedJobTemplate(oldRJ, newRJ)
 				changed = true
 			}
 		}
@@ -535,35 +607,106 @@ func restoreJobSetEnhancements(oldJS, newJS *jobsetv1alpha2.JobSet) bool {
 	return changed
 }
 
+func restoreReplicatedJobTemplate(oldRJ, newRJ *jobsetv1alpha2.ReplicatedJob) {
+	// Capture legitimate mutable JobSet / Kueue / ElasticJobSet fields from newRJ before restoring.
+	newParallelism := newRJ.Template.Spec.Parallelism
+	newCompletions := newRJ.Template.Spec.Completions
+	newSuspend := newRJ.Template.Spec.Suspend
+	newActiveDeadline := newRJ.Template.Spec.ActiveDeadlineSeconds
+	newBackoffLimit := newRJ.Template.Spec.BackoffLimit
+	newTTL := newRJ.Template.Spec.TTLSecondsAfterFinished
+	newNodeSelector := newRJ.Template.Spec.Template.Spec.NodeSelector
+	newTolerations := newRJ.Template.Spec.Template.Spec.Tolerations
+	newSchedulingGates := newRJ.Template.Spec.Template.Spec.SchedulingGates
+	newLabels := newRJ.Template.Spec.Template.Labels
+	newAnns := newRJ.Template.Spec.Template.Annotations
+
+	restored := oldRJ.Template.DeepCopy()
+	restored.Spec.Parallelism = newParallelism
+	restored.Spec.Completions = newCompletions
+	restored.Spec.Suspend = newSuspend
+	restored.Spec.ActiveDeadlineSeconds = newActiveDeadline
+	restored.Spec.BackoffLimit = newBackoffLimit
+	restored.Spec.TTLSecondsAfterFinished = newTTL
+	if newNodeSelector != nil {
+		restored.Spec.Template.Spec.NodeSelector = newNodeSelector
+	}
+	if newTolerations != nil {
+		restored.Spec.Template.Spec.Tolerations = newTolerations
+	}
+	if newSchedulingGates != nil {
+		restored.Spec.Template.Spec.SchedulingGates = newSchedulingGates
+	}
+	if len(newLabels) > 0 {
+		if restored.Spec.Template.Labels == nil {
+			restored.Spec.Template.Labels = make(map[string]string, len(newLabels)+1)
+		}
+		for k, v := range newLabels {
+			if k == render.ManagedByLabel {
+				continue
+			}
+			restored.Spec.Template.Labels[k] = v
+		}
+	}
+	if len(newAnns) > 0 {
+		if restored.Spec.Template.Annotations == nil {
+			restored.Spec.Template.Annotations = make(map[string]string, len(newAnns)+3)
+		}
+		for k, v := range newAnns {
+			if k == TargetContainerAnnotation || k == PreflightEnabledAnnotation || k == inject.DebugHoldAnnotation {
+				continue
+			}
+			restored.Spec.Template.Annotations[k] = v
+		}
+	}
+	newRJ.Template = *restored
+}
+
 func hasEnhancerFailurePolicyRules(rules []jobsetv1alpha2.FailurePolicyRule) bool {
 	return findFailurePolicyRule(rules, inject.FailurePolicyRuleFastFail) != nil ||
 		findFailurePolicyRule(rules, inject.FailurePolicyRuleIgnorePreemption) != nil
 }
 
 func replicatedJobPreservesEnhancements(oldRJ, newRJ *jobsetv1alpha2.ReplicatedJob) bool {
-	if newRJ.Template.Spec.Template.Labels[render.ManagedByLabel] != ManagedByValue {
+	oldTpl := &oldRJ.Template.Spec.Template
+	newTpl := &newRJ.Template.Spec.Template
+	if newTpl.Labels[render.ManagedByLabel] != ManagedByValue {
 		return false
 	}
-	oldTarget := oldRJ.Template.Spec.Template.Annotations[TargetContainerAnnotation]
-	if oldTarget != "" && newRJ.Template.Spec.Template.Annotations[TargetContainerAnnotation] != oldTarget {
-		return false
-	}
-	if hasInitContainer(oldRJ.Template.Spec.Template.Spec.InitContainers, naming.ReservedContainerBootstrap) &&
-		!hasInitContainer(newRJ.Template.Spec.Template.Spec.InitContainers, naming.ReservedContainerBootstrap) {
-		return false
-	}
-	if hasInitContainer(oldRJ.Template.Spec.Template.Spec.InitContainers, naming.ReservedContainerSSHD) &&
-		!hasInitContainer(newRJ.Template.Spec.Template.Spec.InitContainers, naming.ReservedContainerSSHD) {
-		return false
-	}
-	if oldRJ.Template.Spec.PodFailurePolicy != nil && newRJ.Template.Spec.PodFailurePolicy == nil {
-		return false
-	}
-	if oldTarget != "" {
-		oldC := findContainer(oldRJ.Template.Spec.Template.Spec.Containers, oldTarget)
-		newC := findContainer(newRJ.Template.Spec.Template.Spec.Containers, oldTarget)
-		if oldC != nil && newC != nil && !slices.Equal(oldC.Command, newC.Command) {
+	for _, annKey := range []string{TargetContainerAnnotation, PreflightEnabledAnnotation, inject.DebugHoldAnnotation} {
+		if v := oldTpl.Annotations[annKey]; v != "" && newTpl.Annotations[annKey] != v {
 			return false
+		}
+	}
+	for _, initName := range []string{naming.ReservedContainerBootstrap, naming.ReservedContainerSSHD} {
+		oldInit := findContainer(oldTpl.Spec.InitContainers, initName)
+		newInit := findContainer(newTpl.Spec.InitContainers, initName)
+		if oldInit != nil && (newInit == nil || !apiequality.Semantic.DeepEqual(oldInit, newInit)) {
+			return false
+		}
+	}
+	for _, volName := range []string{naming.RuntimeVolumeName, naming.SSHKeyVolumeName} {
+		if hasVolume(oldTpl.Spec.Volumes, volName) && !hasVolume(newTpl.Spec.Volumes, volName) {
+			return false
+		}
+	}
+	if oldRJ.Template.Spec.PodFailurePolicy != nil &&
+		!apiequality.Semantic.DeepEqual(oldRJ.Template.Spec.PodFailurePolicy, newRJ.Template.Spec.PodFailurePolicy) {
+		return false
+	}
+	if oldTarget := oldTpl.Annotations[TargetContainerAnnotation]; oldTarget != "" {
+		oldC := findContainer(oldTpl.Spec.Containers, oldTarget)
+		newC := findContainer(newTpl.Spec.Containers, oldTarget)
+		if oldC != nil && newC != nil {
+			if !slices.Equal(oldC.Command, newC.Command) ||
+				!slices.Equal(oldC.Args, newC.Args) ||
+				!apiequality.Semantic.DeepEqual(oldC.StartupProbe, newC.StartupProbe) ||
+				!apiequality.Semantic.DeepEqual(oldC.ReadinessProbe, newC.ReadinessProbe) ||
+				!apiequality.Semantic.DeepEqual(oldC.Ports, newC.Ports) ||
+				!apiequality.Semantic.DeepEqual(oldC.Env, newC.Env) ||
+				!apiequality.Semantic.DeepEqual(oldC.VolumeMounts, newC.VolumeMounts) {
+				return false
+			}
 		}
 	}
 	return true
@@ -600,26 +743,37 @@ type JobSetValidator struct {
 
 var _ admission.Handler = &JobSetValidator{}
 
-// Handle implements admission.Handler for JobSet CREATE validation.
+// Handle implements admission.Handler for JobSet CREATE and UPDATE validation.
 func (v *JobSetValidator) Handle(ctx context.Context, req admission.Request) admission.Response {
-	if req.Operation != admissionv1.Create {
+	switch req.Operation {
+	case admissionv1.Create:
+		return v.handleCreate(ctx, req)
+	case admissionv1.Update:
+		return v.handleUpdate(ctx, req)
+	default:
 		return admission.Allowed("")
 	}
+}
+
+func (v *JobSetValidator) handleCreate(ctx context.Context, req admission.Request) admission.Response {
 	var js jobsetv1alpha2.JobSet
 	if err := json.Unmarshal(req.Object.Raw, &js); err != nil {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode JobSet: %w", err))
 	}
-	if IsTrainTaskOwned(js.ObjectMeta) {
+	if IsTrainTaskJobSet(js.ObjectMeta) {
 		return admission.Allowed("TrainTask-managed JobSet skipped")
 	}
+	if js.Labels[render.TaskLabel] != "" || js.Labels[render.ManagedByLabel] == render.ManagedByValue {
+		return admission.Denied("reserved TrainTask ownership labels cannot be set on non-TrainTask JobSets")
+	}
 
-	nsLabels := loadNamespaceLabels(ctx, v.Client, req.Namespace)
+	nsLabels, err := loadNamespaceLabels(ctx, v.Client, req.Namespace)
+	if err != nil {
+		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
+	}
 	pol, err := ResolvePolicy(js.ObjectMeta, nsLabels, v.Options, false)
 	if err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
-	}
-	if !pol.Enabled {
-		return admission.Allowed("not opted in")
 	}
 	if !pol.EnforceGuardrails {
 		return admission.Allowed("")
@@ -638,19 +792,71 @@ func (v *JobSetValidator) Handle(ctx context.Context, req admission.Request) adm
 	return admission.Allowed("")
 }
 
-func loadNamespaceLabels(ctx context.Context, r client.Reader, namespace string) map[string]string {
+func (v *JobSetValidator) handleUpdate(ctx context.Context, req admission.Request) admission.Response {
+	if len(req.OldObject.Raw) == 0 {
+		return admission.Allowed("")
+	}
+	var oldJS, newJS jobsetv1alpha2.JobSet
+	if err := json.Unmarshal(req.OldObject.Raw, &oldJS); err != nil {
+		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode old JobSet: %w", err))
+	}
+	if IsTrainTaskJobSet(oldJS.ObjectMeta) {
+		return admission.Allowed("TrainTask-managed JobSet skipped")
+	}
+	if err := json.Unmarshal(req.Object.Raw, &newJS); err != nil {
+		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode new JobSet: %w", err))
+	}
+	if newJS.Labels[render.TaskLabel] != oldJS.Labels[render.TaskLabel] ||
+		newJS.Labels[render.ManagedByLabel] != oldJS.Labels[render.ManagedByLabel] {
+		return admission.Denied("training.scclabs.dev ownership labels cannot be modified on JobSet UPDATE")
+	}
+	if newJS.Annotations[AutoSSHSecretAnnotation] != oldJS.Annotations[AutoSSHSecretAnnotation] ||
+		newJS.Annotations[EnhancerAppliedAnnotation] != oldJS.Annotations[EnhancerAppliedAnnotation] {
+		return admission.Denied("training.scclabs.dev internal enhancer annotations cannot be modified on JobSet UPDATE")
+	}
+	if raw := newJS.Annotations[AnnExposePorts]; raw != "" && raw != oldJS.Annotations[AnnExposePorts] {
+		if _, err := ParseExposePorts(raw); err != nil {
+			return admission.Denied(fmt.Sprintf("invalid %s: %v", AnnExposePorts, err))
+		}
+	}
+	if enhancerAnnotationsChanged(oldJS.Annotations, newJS.Annotations) {
+		nsLabels, err := loadNamespaceLabels(ctx, v.Client, req.Namespace)
+		if err != nil {
+			return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
+		}
+		if _, err := ResolvePolicy(newJS.ObjectMeta, nsLabels, v.Options, false); err != nil {
+			return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
+		}
+	}
+	return admission.Allowed("")
+}
+
+func enhancerAnnotationsChanged(oldAnns, newAnns map[string]string) bool {
+	for k, v := range newAnns {
+		if strings.HasPrefix(k, Prefix) && oldAnns[k] != v {
+			return true
+		}
+	}
+	for k, v := range oldAnns {
+		if strings.HasPrefix(k, Prefix) && newAnns[k] != v {
+			return true
+		}
+	}
+	return false
+}
+
+func loadNamespaceLabels(ctx context.Context, r client.Reader, namespace string) (map[string]string, error) {
 	if r == nil || namespace == "" {
-		return nil
+		return nil, nil
 	}
 	var ns corev1.Namespace
 	if err := r.Get(ctx, types.NamespacedName{Name: namespace}, &ns); err != nil {
-		if !apierrors.IsNotFound(err) {
-			enhancerWebhookLog.V(1).Info("Namespace lookup skipped during admission",
-				"namespace", namespace, "error", err.Error())
+		if apierrors.IsNotFound(err) {
+			return nil, nil
 		}
-		return nil
+		return nil, err
 	}
-	return ns.Labels
+	return ns.Labels, nil
 }
 
 func replicatedJobCompletions(rj *jobsetv1alpha2.ReplicatedJob) int32 {
@@ -660,7 +866,11 @@ func replicatedJobCompletions(rj *jobsetv1alpha2.ReplicatedJob) int32 {
 	if rj.Template.Spec.Parallelism != nil && *rj.Template.Spec.Parallelism > 0 {
 		return *rj.Template.Spec.Parallelism
 	}
-	return max(rj.Replicas, 1)
+	return 1
+}
+
+func replicatedJobTotalPods(rj *jobsetv1alpha2.ReplicatedJob) int32 {
+	return max(rj.Replicas, 1) * replicatedJobCompletions(rj)
 }
 
 func replicatedJobSlots(rj *jobsetv1alpha2.ReplicatedJob, explicitContainer string, gpuNames []string) int32 {
@@ -694,8 +904,12 @@ func ensureRuntimeMounts(
 	c *corev1.Container,
 	withSSH bool,
 	sshSecretName string,
-) []corev1.VolumeMount {
-	if !hasVolume(podSpec.Volumes, naming.RuntimeVolumeName) {
+) ([]corev1.VolumeMount, error) {
+	if existing := findVolume(podSpec.Volumes, naming.RuntimeVolumeName); existing != nil {
+		if existing.EmptyDir == nil {
+			return nil, fmt.Errorf("volume %q already exists and is not an EmptyDir", naming.RuntimeVolumeName)
+		}
+	} else {
 		podSpec.Volumes = append(podSpec.Volumes, inject.RuntimeEmptyDirVolume())
 	}
 	rtMount := inject.RuntimeVolumeMount()
@@ -705,7 +919,11 @@ func ensureRuntimeMounts(
 	bootMounts := []corev1.VolumeMount{rtMount}
 
 	if withSSH && sshSecretName != "" {
-		if !hasVolume(podSpec.Volumes, naming.SSHKeyVolumeName) {
+		if existing := findVolume(podSpec.Volumes, naming.SSHKeyVolumeName); existing != nil {
+			if existing.Secret == nil {
+				return nil, fmt.Errorf("volume %q already exists and is not a Secret", naming.SSHKeyVolumeName)
+			}
+		} else {
 			podSpec.Volumes = append(podSpec.Volumes, inject.SSHSecretVolume(sshSecretName, 0o444))
 		}
 		sshMount := inject.SSHKeyVolumeMount()
@@ -714,16 +932,20 @@ func ensureRuntimeMounts(
 		}
 		bootMounts = append(bootMounts, sshMount)
 	}
-	return bootMounts
+	return bootMounts, nil
+}
+
+func findVolume(vols []corev1.Volume, name string) *corev1.Volume {
+	for i := range vols {
+		if vols[i].Name == name {
+			return &vols[i]
+		}
+	}
+	return nil
 }
 
 func hasVolume(vols []corev1.Volume, name string) bool {
-	for i := range vols {
-		if vols[i].Name == name {
-			return true
-		}
-	}
-	return false
+	return findVolume(vols, name) != nil
 }
 
 func hasVolumeMount(mounts []corev1.VolumeMount, name string) bool {

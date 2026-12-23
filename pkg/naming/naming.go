@@ -83,7 +83,7 @@ func QualifiedNameWithLimit(prefix, suffix string, maxLen int) string {
 	cleanPrefix := Sanitize(prefix)
 	cleanSuffix := Sanitize(suffix)
 	full := cleanPrefix + "-" + cleanSuffix
-	if len(full) <= maxLen && full != "-" {
+	if len(full) <= maxLen && full != "-" && cleanPrefix == prefix && cleanSuffix == suffix {
 		return strings.Trim(full, "-")
 	}
 	sum := sha256.Sum256([]byte(prefix + "/" + suffix))

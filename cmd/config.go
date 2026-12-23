@@ -90,6 +90,7 @@ type managerFlags struct {
 	EnableEnhancer                  bool                         `json:"enableEnhancer,omitempty"`
 	EnhancerDefaultPreflight        bool                         `json:"enhancerDefaultPreflight,omitempty"`
 	EnhancerEnforceGuardrails       bool                         `json:"enhancerEnforceGuardrails,omitempty"`
+	EnhancerPodWebhook              bool                         `json:"enhancerPodWebhook,omitempty"`
 	KubeAPIQPS                      float64                      `json:"kubeAPIQPS,omitempty"`
 	KubeAPIBurst                    int                          `json:"kubeAPIBurst,omitempty"`
 	ConcurrentTrainTaskReconciles   int                          `json:"concurrentTrainTaskReconciles,omitempty"`
@@ -135,6 +136,7 @@ func defaultManagerFlags() *managerFlags {
 		EnableEnhancer:                  false,
 		EnhancerDefaultPreflight:        false,
 		EnhancerEnforceGuardrails:       false,
+		EnhancerPodWebhook:              true,
 		KubeAPIQPS:                      50,
 		KubeAPIBurst:                    100,
 		ConcurrentTrainTaskReconciles:   16,
@@ -196,12 +198,13 @@ func (p *patternListFlag) Set(val string) error {
 	}
 	if strings.HasPrefix(trimmed, "[") {
 		var list []string
-		if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
+		if err := json.Unmarshal([]byte(trimmed), &list); err == nil {
+			*p.target = list
+			p.seen = true
+			return nil
+		} else if strings.HasPrefix(trimmed, `["`) {
 			return fmt.Errorf("parse JSON string array: %w", err)
 		}
-		*p.target = list
-		p.seen = true
-		return nil
 	}
 	if !p.seen {
 		*p.target = nil
@@ -325,6 +328,8 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Auto-enable built-in GPU/RDMA/storage preflight on opted-in enhanced external workloads when annotation is omitted.")
 	fs.BoolVar(&f.EnhancerEnforceGuardrails, "enhancer-enforce-guardrails", f.EnhancerEnforceGuardrails,
 		"Enforce cluster PodSpec security guardrails on opted-in enhanced external workloads by default.")
+	fs.BoolVar(&f.EnhancerPodWebhook, "enhancer-pod-webhook", f.EnhancerPodWebhook,
+		"Enable Pod-layer enhancer webhooks and standalone PodGroupReconciler for non-JobSet training Pods.")
 	fs.Float64Var(&f.KubeAPIQPS, "kube-api-qps", f.KubeAPIQPS, "QPS limit for Kubernetes API client calls.")
 	fs.IntVar(&f.KubeAPIBurst, "kube-api-burst", f.KubeAPIBurst, "Burst limit for Kubernetes API client calls.")
 	fs.IntVar(&f.ConcurrentTrainTaskReconciles, "concurrent-traintask-reconciles", f.ConcurrentTrainTaskReconciles,
@@ -349,6 +354,12 @@ func applyConfigFile(fs *flag.FlagSet, f *managerFlags) error {
 		explicit[fl.Name] = fl.Value.String()
 	})
 	loaded := defaultManagerFlags()
+	var rawKeys map[string]any
+	if err := yaml.Unmarshal(raw, &rawKeys); err == nil {
+		if _, hasEnvMap := rawKeys["defaultEnvByResource"]; hasEnvMap {
+			loaded.DefaultEnvByResource = nil
+		}
+	}
 	if err := yaml.UnmarshalStrict(raw, loaded); err != nil {
 		return fmt.Errorf("parse config file %q: %w", path, err)
 	}

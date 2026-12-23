@@ -46,13 +46,13 @@ spec:
             summary: "Training round admission rejections elevated"
             description: "More than 5 TrainTask rounds were rejected by Kubernetes admission in the past 15m."
         - alert: TrainingReconcileErrorsHigh
-          expr: sum(rate(controller_runtime_reconcile_errors_total{controller="traintask"}[5m])) > 0.1
+          expr: sum(rate(controller_runtime_reconcile_errors_total{controller=~"traintask|enhancer-jobset|enhancer-pod"}[5m])) > 0.1
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: "TrainTask controller reconcile error rate elevated"
-            description: "TrainTask reconciler is returning sustained errors; inspect controller manager logs."
+            summary: "Training controller reconcile error rate elevated"
+            description: "Training reconciler is returning sustained errors; inspect controller manager logs."
         - alert: TrainingPreflightFailureSpike
           expr: sum(increase(training_preflight_results_total{result="failed"}[15m])) >= 3
           for: 5m
@@ -61,4 +61,20 @@ spec:
           annotations:
             summary: "Training in-place preflight failures elevated"
             description: "More than 3 TrainTask in-place preflight checks failed in the past 15m."
+        - alert: TrainingEnhancerPreflightFailureSpike
+          expr: sum(increase(training_enhancer_preflight_results_total{result="failed"}[15m])) >= 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Enhancer external workload preflight failures elevated"
+            description: "More than 3 enhanced external workload preflight checks failed in the past 15m."
+        - alert: TrainingEnhancerSuspectedNodeFaultSpike
+          expr: sum(increase(training_enhancer_suspected_faults_total[15m])) >= 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Enhancer suspected node faults elevated"
+            description: "More than 3 SuspectedNodeFault events were emitted for enhanced external workloads in the past 15m."
 {{- end }}

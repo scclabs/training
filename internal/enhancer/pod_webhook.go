@@ -56,23 +56,39 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	if err := json.Unmarshal(req.Object.Raw, &pod); err != nil {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode Pod: %w", err))
 	}
-	// Never double-mutate TrainTask pods or Pods already enhanced at the JobSet layer.
+	// Never double-mutate TrainTask pods or JobSet-owned Pods (handled at the JobSet layer).
 	if IsTrainTaskOwned(pod.ObjectMeta) ||
-		pod.Labels[render.ManagedByLabel] == ManagedByValue ||
-		pod.Annotations[EnhancerAppliedAnnotation] == valTrue {
-		return admission.Allowed("already managed or enhanced")
+		(pod.Labels[jobsetv1alpha2.JobSetNameKey] != "" && HasJobOwnerReference(pod.ObjectMeta)) ||
+		(pod.Labels[render.ManagedByLabel] == ManagedByValue && HasJobOwnerReference(pod.ObjectMeta)) {
+		return admission.Allowed("already managed or handled at JobSet layer")
 	}
 
-	nsLabels := loadNamespaceLabels(ctx, m.Client, req.Namespace)
+	// Strip untrusted tenant-supplied internal enhancer markers on standalone Pods.
+	strippedMarkers := stripInternalPodMarkers(&pod)
+
+	nsLabels, err := loadNamespaceLabels(ctx, m.Client, req.Namespace)
+	if err != nil {
+		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
+	}
 	pol, err := ResolvePolicy(pod.ObjectMeta, nsLabels, m.Options, true)
 	if err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
 	}
 	if !pol.Enabled {
-		return admission.Allowed("not opted in")
+		if !strippedMarkers {
+			return admission.Allowed("not opted in")
+		}
+		marshaled, marshalErr := json.Marshal(&pod)
+		if marshalErr != nil {
+			return admission.Errored(http.StatusInternalServerError, fmt.Errorf("marshal sanitized Pod: %w", marshalErr))
+		}
+		return admission.PatchResponseFromRaw(req.Object.Raw, marshaled)
 	}
 
-	warnings := m.mutatePod(&pod, pol)
+	warnings, err := m.mutatePod(&pod, pol)
+	if err != nil {
+		return admission.Denied(err.Error())
+	}
 	marshaled, err := json.Marshal(&pod)
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("marshal mutated Pod: %w", err))
@@ -82,7 +98,22 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	return resp
 }
 
-func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) []string {
+func stripInternalPodMarkers(pod *corev1.Pod) bool {
+	changed := false
+	if pod.Labels != nil && pod.Labels[render.ManagedByLabel] == ManagedByValue {
+		delete(pod.Labels, render.ManagedByLabel)
+		changed = true
+	}
+	if pod.Annotations != nil {
+		if _, ok := pod.Annotations[EnhancerAppliedAnnotation]; ok {
+			delete(pod.Annotations, EnhancerAppliedAnnotation)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) ([]string, error) {
 	if pod.Labels == nil {
 		pod.Labels = make(map[string]string, 2)
 	}
@@ -94,7 +125,13 @@ func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) []string {
 
 	cIdx := TargetContainerIndex(pod.Spec.Containers, pol.ContainerName)
 	if cIdx < 0 {
-		return nil
+		if pol.ContainerName != "" {
+			return []string{fmt.Sprintf(
+				"Pod does not contain container %q specified by %s; skipped",
+				pol.ContainerName, AnnContainer,
+			)}, nil
+		}
+		return nil, nil
 	}
 	c := &pod.Spec.Containers[cIdx]
 	pod.Annotations[TargetContainerAnnotation] = c.Name
@@ -116,9 +153,12 @@ func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) []string {
 		warnings = append(warnings, pfWarn)
 	}
 	if pfBoot != nil {
-		bootMounts := ensureRuntimeMounts(&pod.Spec, c, false, "")
+		bootMounts, err := ensureRuntimeMounts(&pod.Spec, c, false, "")
+		if err != nil {
+			return nil, err
+		}
 		c.Command, c.Args = inject.WrapCommandWithPreflight(c.Command, c.Args, nil)
-		c.StartupProbe = inject.BuildPreflightStartupProbeFromExisting(pfBoot, c.StartupProbe, 0)
+		c.StartupProbe = inject.BuildPreflightStartupProbeForContainer(pfBoot, c.StartupProbe, 0, c.Ports)
 		c.Env = inject.MergeMissingEnv(c.Env, inject.DiscoveryEnvVars(
 			true, false, "", false, false, m.Options.RelaxedWorkerSecurity,
 		))
@@ -138,7 +178,7 @@ func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) []string {
 		metrics.RecordEnhancerMutation("Pod", "preflight")
 	}
 
-	return warnings
+	return warnings, nil
 }
 
 func (m *PodMutator) resolvePodPreflight(
@@ -222,17 +262,23 @@ func (v *PodValidator) Handle(ctx context.Context, req admission.Request) admiss
 	if IsTrainTaskOwned(pod.ObjectMeta) {
 		return admission.Allowed("TrainTask-managed Pod skipped")
 	}
-	// Pods owned by an enhanced JobSet were already validated at JobSet admission.
-	if pod.Labels[jobsetv1alpha2.JobSetNameKey] != "" && pod.Labels[render.ManagedByLabel] == ManagedByValue {
-		return admission.Allowed("JobSet-enhanced Pod already validated")
+	if pod.Labels[render.TaskLabel] != "" || pod.Labels[render.ManagedByLabel] == render.ManagedByValue {
+		return admission.Denied("reserved TrainTask ownership labels cannot be set on non-TrainTask Pods")
+	}
+	// Pods owned by an enhanced JobSet (backed by a batch/v1 Job) were validated at JobSet admission.
+	if HasJobOwnerReference(pod.ObjectMeta) && pod.Labels[jobsetv1alpha2.JobSetNameKey] != "" {
+		return admission.Allowed("JobSet-owned Pod handled at JobSet admission")
 	}
 
-	nsLabels := loadNamespaceLabels(ctx, v.Client, req.Namespace)
+	nsLabels, err := loadNamespaceLabels(ctx, v.Client, req.Namespace)
+	if err != nil {
+		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
+	}
 	pol, err := ResolvePolicy(pod.ObjectMeta, nsLabels, v.Options, true)
 	if err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
 	}
-	if !pol.Enabled || !pol.EnforceGuardrails {
+	if !pol.EnforceGuardrails {
 		return admission.Allowed("")
 	}
 

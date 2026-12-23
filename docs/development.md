@@ -4,6 +4,7 @@
 
 ```text
 cmd/{main,config,cache}.go            training 控制器入口、YAML/CLI 配置加载与双轨缓存裁剪（TrainTask + Enhancer + Webhook + Metrics）
+cmd/training-runtime/                 内置零 OpenSSH 纯 Go 运行时辅助二进制（bootstrap / ssh / sshd / preflight-run / probe）
 cmd/kubectl-training/                 零外部耦合声明式 CLI 插件（list / status / stop / continue / rerun / exclude-node / report-worker / release-debug / logs）
 api/v1alpha1/                         TrainTask（traintask_spec.go / traintask_status.go / traintask_types.go）Schema 与 CEL 校验
 internal/controller/                  TrainTask 模块化调谐器（reconcile / backend / lifecycle / observe / node_health / startup / diagnosis / cleanup / metering / indexes / delta / queries）
