@@ -175,7 +175,7 @@ func TestE2E_TrainingRuntimeBinary_PositiveAndFaultPaths(t *testing.T) {
 		"--host-key", hostPriv,
 		"--bin-dir", binDir,
 		"--",
-		"/bin/sh", "-c", "sleep 30",
+		"/bin/sh", "-c", "exec sleep 30",
 	)
 	var sshdOut, sshdErr bytes.Buffer
 	sshdCmd.Stdout = &sshdOut
