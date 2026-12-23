@@ -437,14 +437,15 @@ type managerOpts struct {
 }
 
 type managerProcess struct {
-	cmd         *exec.Cmd
-	probeAddr   string
-	metricsAddr string
-	webhookPort int
-	webhookName string
-	logs        *syncBuffer
-	done        chan error
-	stopped     atomic.Bool
+	cmd          *exec.Cmd
+	probeAddr    string
+	metricsAddr  string
+	webhookPort  int
+	webhookCAPEM []byte
+	webhookName  string
+	logs         *syncBuffer
+	done         chan error
+	stopped      atomic.Bool
 }
 
 func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string {
@@ -552,12 +553,13 @@ func startManager(t *testing.T, opts managerOpts) *managerProcess {
 		t.Fatalf("start manager: %v", err)
 	}
 	proc := &managerProcess{
-		cmd:         cmd,
-		probeAddr:   probeAddr,
-		metricsAddr: metricsAddr,
-		webhookPort: webhookPort,
-		logs:        logs,
-		done:        make(chan error, 1),
+		cmd:          cmd,
+		probeAddr:    probeAddr,
+		metricsAddr:  metricsAddr,
+		webhookPort:  webhookPort,
+		webhookCAPEM: caPEM,
+		logs:         logs,
+		done:         make(chan error, 1),
 	}
 	go func() {
 		proc.done <- cmd.Wait()

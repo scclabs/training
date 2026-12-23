@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/inject"
 	"github.com/scclabs/training/internal/runtimehelper"
 	"github.com/scclabs/training/pkg/naming"
 )
@@ -199,60 +200,18 @@ func appendDiscoveryVolumes(
 }
 
 func discoveryEnv(spec *trainingv1alpha1.TrainTaskSpec, roleName string, hasPreflight bool, opts Options) []corev1.EnvVar {
-	var env []corev1.EnvVar
-	if hasPreflight {
-		env = append(env, corev1.EnvVar{
-			Name:  runtimehelper.PreflightResultEnv,
-			Value: runtimehelper.PreflightResultPath,
-		})
-	}
+	format := ""
 	if spec.Hostfile != nil {
-		env = append(env,
-			corev1.EnvVar{Name: "TRAINING_HOSTFILE", Value: runtimeHostfilePath},
-			corev1.EnvVar{Name: "TRAINING_TOPOLOGY_FILE", Value: runtimeTopologyJSONPath},
-			corev1.EnvVar{Name: "OMPI_MCA_orte_default_hostfile", Value: runtimeHostfilePath},
-			corev1.EnvVar{Name: "PRTE_MCA_prte_default_hostfile", Value: runtimeHostfilePath},
-		)
-		switch spec.Hostfile.Format {
-		case trainingv1alpha1.HostfileFormatPlain:
-			env = append(env,
-				corev1.EnvVar{Name: "HYDRA_HOST_FILE", Value: runtimeHostfilePath},
-				corev1.EnvVar{Name: "I_MPI_HYDRA_HOST_FILE", Value: runtimeHostfilePath},
-			)
-		case trainingv1alpha1.HostfileFormatBoth:
-			env = append(env,
-				corev1.EnvVar{Name: "HYDRA_HOST_FILE", Value: runtimeHostfilePlain},
-				corev1.EnvVar{Name: "I_MPI_HYDRA_HOST_FILE", Value: runtimeHostfilePlain},
-			)
-		}
+		format = string(spec.Hostfile.Format)
 	}
-	isClient := isSSHClientRole(spec, roleName)
-	if (spec.Hostfile != nil || isClient) && !opts.RelaxedWorkerSecurity {
-		env = append(env,
-			corev1.EnvVar{Name: "OMPI_MCA_hwloc_base_binding_policy", Value: "none"},
-			corev1.EnvVar{Name: "PRTE_MCA_hwloc_default_binding_policy", Value: "none"},
-		)
-	}
-	if isClient {
-		env = append(env,
-			corev1.EnvVar{Name: "TRAINING_SSH_CONFIG", Value: runtimeSSHConfigPath},
-			corev1.EnvVar{Name: "OMPI_MCA_plm_rsh_args", Value: "-F " + runtimeSSHConfigPath},
-			corev1.EnvVar{Name: "OMPI_MCA_orte_keep_fqdn_hostnames", Value: "1"},
-			corev1.EnvVar{Name: "PDSH_SSH_ARGS_APPEND", Value: "-F " + runtimeSSHConfigPath},
-		)
-		if usesBuiltinSSH(spec, opts) {
-			env = append(env,
-				corev1.EnvVar{Name: "OMPI_MCA_plm_rsh_agent", Value: runtimehelper.SSHClientBinaryPath},
-				corev1.EnvVar{Name: "PRTE_MCA_plm_ssh_agent", Value: runtimehelper.SSHClientBinaryPath},
-				corev1.EnvVar{Name: "HYDRA_LAUNCHER", Value: sshPortName},
-				corev1.EnvVar{Name: "HYDRA_LAUNCHER_EXEC", Value: runtimehelper.SSHClientBinaryPath},
-				corev1.EnvVar{Name: "I_MPI_HYDRA_BOOTSTRAP", Value: sshPortName},
-				corev1.EnvVar{Name: "I_MPI_HYDRA_BOOTSTRAP_EXEC", Value: runtimehelper.SSHClientBinaryPath},
-				corev1.EnvVar{Name: "PDSH_RCMD_TYPE", Value: sshPortName},
-			)
-		}
-	}
-	return env
+	return inject.DiscoveryEnvVars(
+		hasPreflight,
+		spec.Hostfile != nil,
+		format,
+		isSSHClientRole(spec, roleName),
+		usesBuiltinSSH(spec, opts),
+		opts.RelaxedWorkerSecurity,
+	)
 }
 
 func resolveRoleSlots(rr resolvedRole, opts Options) int32 {
@@ -561,18 +520,12 @@ func builtinRuntimePathPreamble() string {
 }
 
 func wrapWithBuiltinSSHD(ssh *trainingv1alpha1.SSHSpec, command, args []string) ([]string, []string) {
-	prefix := make([]string, 0, 10+len(command))
-	prefix = append(prefix,
-		runtimehelper.RuntimeBinaryPath,
-		"run-with-sshd",
-		"--port", strconv.Itoa(int(effectiveSSHPort(ssh))),
-		"--authorized-keys", runtimeSSHKeysDir+"/"+effectiveSSHAuthorizedKeysFile(ssh),
-		"--bin-dir", runtimehelper.RuntimeBinDir,
-	)
-	prefix = append(prefix, "--host-key", runtimeSSHKeysDir+"/"+effectiveSSHHostKeyFile(ssh))
-	prefix = append(prefix, "--")
-	prefix = append(prefix, command...)
-	return prefix, args
+	return inject.WrapCommandWithBuiltinSSHD(command, args, inject.BuiltinSSHDArgs{
+		Port:               effectiveSSHPort(ssh),
+		AuthorizedKeysPath: runtimeSSHKeysDir + "/" + effectiveSSHAuthorizedKeysFile(ssh),
+		HostKeyPath:        runtimeSSHKeysDir + "/" + effectiveSSHHostKeyFile(ssh),
+		BinDir:             runtimehelper.RuntimeBinDir,
+	})
 }
 
 func inContainerSSHDPreamble() string {

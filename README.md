@@ -1,6 +1,10 @@
 # Training
 
-基于原生 **JobSet** 的零外部平台耦合、可独立运行的云原生分布式训练任务编排内核（API Group：`training.scclabs.dev/v1alpha1`）。不绑定特定 AI 框架（PyTorch / Ray / MPI / RLHF），也不绑定任何外部平台 CRD——仅提供可组合的通用分布式机制，开箱即用；可选联动 Kueue（成组排队与 TAS），疑似节点故障统一通过标准 Kubernetes Warning Event（`SuspectedNodeFault`）对外暴露。
+基于原生 **JobSet** 的零外部平台耦合、可独立运行的云原生分布式训练任务编排与增强内核（API Group：`training.scclabs.dev/v1alpha1`）。采用**双轨共享内核**架构：
+- **轨道 A（`TrainTask` 全量编排，`traintask.enabled: true`）**：提供完整 1:N 多轮容错编排、三本独立预算、声明式生命周期与统一 `spec.roles[]` 异构拓扑。
+- **轨道 B（`Enhancer` 开源工作负载外置增强，`enhancer.enabled: true`）**：零外部框架 Go/CRD 依赖，通过精准作用域 Webhook + 旁路诊断控制器，直接为原生 **Kubeflow Trainer v2（`TrainJob` → `JobSet`）**、原生 `JobSet` 以及 **KubeRay / Volcano / `PyTorchJob` / `MPIJob` / 独立 Pod** 无侵入注入就地预检、内置纯 Go `ssh`/`sshd` + `hostfile`、失败保留现场、集群安全护栏、快速失败策略、受控端点 Service 与 `SuspectedNodeFault` 灰故障事件——既可与 `TrainTask` 双轨共存，也可零 CRD 纯外挂独立安装（`values-enhancer.yaml`）。
+
+不绑定特定 AI 框架（PyTorch / Ray / MPI / RLHF），也不绑定任何外部平台 CRD——仅提供可组合的通用分布式机制，开箱即用；可选联动 Kueue（成组排队与 TAS），疑似节点故障统一通过标准 Kubernetes Warning Event（`SuspectedNodeFault`）对外暴露。
 
 ## 核心能力与 CRD
 
@@ -32,6 +36,14 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
   -f charts/training/values-production.yaml
 ```
 
+仅作为开源训练框架（Kubeflow Trainer v2 / JobSet / KubeRay / Volcano）外置增强组件运行（零 `TrainTask` CRD，需 cert-manager）：
+
+```bash
+helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
+  --namespace training-system --create-namespace \
+  -f charts/training/values-enhancer.yaml
+```
+
 提交示例任务并观察状态：
 
 ```bash
@@ -50,6 +62,7 @@ kubectl -n training-demo get traintasks -w
 | [`docs/deployment.md`](docs/deployment.md) | 前置条件、Helm Overlay（standalone / production / workspace）、配置参数与安全边界 |
 | [`docs/operations.md`](docs/operations.md) | 常用检查命令、声明式生命周期控制（及 `kubectl-training`）与常见故障速查 |
 | [`docs/development.md`](docs/development.md) | 代码结构、测试与契约测试、Lint 及发布流程 |
+| [`docs/dual-track-enhancer-design.md`](docs/dual-track-enhancer-design.md) | 双轨共享内核与开源训练工作负载外置增强设计方案（配套示例见 [`examples/enhancer/`](examples/enhancer/)） |
 
 ## 许可
 

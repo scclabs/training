@@ -1,0 +1,184 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package inject
+
+import (
+	"fmt"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+
+	"github.com/scclabs/training/internal/runtimehelper"
+)
+
+const (
+	// DefaultPreflightTimeoutSeconds is the default per-pod in-place preflight deadline.
+	DefaultPreflightTimeoutSeconds int32 = 180
+	preflightRunSubcmd                   = "preflight-run"
+)
+
+// WrapCommandWithPreflight wraps an explicit exec argv command with training-runtime preflight-run
+// (and optional in-container pure-Go sshd).
+func WrapCommandWithPreflight(
+	command, args []string,
+	sshd *BuiltinSSHDArgs,
+) ([]string, []string) {
+	prefix := make([]string, 0, 14+len(command))
+	prefix = append(prefix,
+		runtimehelper.RuntimeBinaryPath,
+		preflightRunSubcmd,
+		"--config", runtimehelper.PreflightConfigPath,
+	)
+	if sshd != nil {
+		prefix = append(prefix,
+			"--with-sshd",
+			"--port", strconv.Itoa(int(sshd.effectivePort())),
+			"--authorized-keys", sshd.AuthorizedKeysPath,
+			"--bin-dir", sshd.effectiveBinDir(),
+			"--host-key", sshd.HostKeyPath,
+		)
+	}
+	prefix = append(prefix, "--")
+	prefix = append(prefix, command...)
+	return prefix, args
+}
+
+// BuildPreflightStartupProbeFromExisting constructs a StartupProbe that gates on
+// runtimehelper.PreflightPassedPath while preserving any existing TCP/HTTP/Exec StartupProbe
+// and optional in-container SSH port check.
+func BuildPreflightStartupProbeFromExisting(
+	pf *runtimehelper.PreflightBootstrap,
+	existing *corev1.Probe,
+	sshdPort int32,
+) *corev1.Probe {
+	cmd := []string{
+		runtimehelper.RuntimeBinaryPath,
+		"probe",
+		"--require-file", runtimehelper.PreflightPassedPath,
+	}
+
+	var tcpPorts []string
+	if sshdPort > 0 {
+		tcpPorts = append(tcpPorts, strconv.Itoa(int(sshdPort)))
+	}
+	if existing != nil && existing.TCPSocket != nil && existing.TCPSocket.Port.IntVal > 0 {
+		p := strconv.Itoa(int(existing.TCPSocket.Port.IntVal))
+		if !slices.Contains(tcpPorts, p) {
+			tcpPorts = append(tcpPorts, p)
+		}
+	}
+	if len(tcpPorts) > 0 {
+		cmd = append(cmd, "--tcp-ports", strings.Join(tcpPorts, ","))
+	}
+
+	if existing != nil && existing.HTTPGet != nil && existing.HTTPGet.Port.IntVal > 0 {
+		scheme := "http"
+		if existing.HTTPGet.Scheme == corev1.URISchemeHTTPS {
+			scheme = "https"
+		}
+		p := existing.HTTPGet.Path
+		if p == "" {
+			p = "/"
+		}
+		cmd = append(cmd, "--http-url", fmt.Sprintf("%s://127.0.0.1:%d%s", scheme, existing.HTTPGet.Port.IntVal, p))
+	}
+
+	period := int32(2)
+	timeout := int32(5)
+	initialDelay := int32(0)
+	baseThreshold := int32(30)
+	if existing != nil {
+		initialDelay = max(existing.InitialDelaySeconds, 0)
+		if existing.PeriodSeconds > 0 {
+			period = existing.PeriodSeconds
+		}
+		if existing.TimeoutSeconds > 0 {
+			timeout = existing.TimeoutSeconds
+		}
+		if existing.FailureThreshold > 0 {
+			baseThreshold = existing.FailureThreshold
+		}
+	}
+	cmd = append(cmd, "--timeout-seconds", strconv.Itoa(int(max(timeout-1, 1))))
+
+	if existing != nil && existing.Exec != nil && len(existing.Exec.Command) > 0 {
+		cmd = append(cmd, "--")
+		cmd = append(cmd, existing.Exec.Command...)
+	}
+
+	pfBudget := DefaultPreflightTimeoutSeconds
+	if pf != nil && pf.TimeoutSeconds > 0 {
+		pfBudget = pf.TimeoutSeconds
+	}
+	readyWindow := int32(0)
+	if existing != nil {
+		readyWindow = initialDelay + period*baseThreshold
+	}
+	totalWindow := pfBudget + readyWindow + 30
+	requiredThreshold := (totalWindow + period - 1) / period
+	failureThreshold := max(baseThreshold, requiredThreshold)
+
+	return &corev1.Probe{
+		Exec:                &corev1.ExecAction{Command: cmd},
+		InitialDelaySeconds: 0,
+		PeriodSeconds:       period,
+		TimeoutSeconds:      timeout,
+		FailureThreshold:    failureThreshold,
+	}
+}
+
+// CollectPVCStorageTargets discovers PVC-backed mount paths on container from podSpec.Volumes
+// for built-in storage preflight verification on arbitrary Kubernetes pods.
+func CollectPVCStorageTargets(
+	podSpec *corev1.PodSpec,
+	container *corev1.Container,
+) []runtimehelper.PreflightStorageTarget {
+	if podSpec == nil || container == nil {
+		return nil
+	}
+	pvcReadOnly := make(map[string]bool, len(podSpec.Volumes))
+	for i := range podSpec.Volumes {
+		v := &podSpec.Volumes[i]
+		if v.PersistentVolumeClaim != nil {
+			pvcReadOnly[v.Name] = v.PersistentVolumeClaim.ReadOnly
+		}
+	}
+	if len(pvcReadOnly) == 0 {
+		return nil
+	}
+	var targets []runtimehelper.PreflightStorageTarget
+	seen := make(map[string]struct{}, len(container.VolumeMounts))
+	for _, vm := range container.VolumeMounts {
+		volRO, isPVC := pvcReadOnly[vm.Name]
+		if !isPVC || vm.MountPath == "" {
+			continue
+		}
+		clean := path.Clean(vm.MountPath)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		targets = append(targets, runtimehelper.PreflightStorageTarget{
+			Path:     clean,
+			ReadOnly: vm.ReadOnly || volRO,
+		})
+	}
+	return targets
+}

@@ -1,0 +1,432 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package enhancer
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	admissionv1 "k8s.io/api/admission/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
+
+	"github.com/scclabs/training/internal/diagnosis"
+	"github.com/scclabs/training/internal/inject"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/internal/runtimehelper"
+	"github.com/scclabs/training/pkg/naming"
+	"github.com/scclabs/training/pkg/policy"
+)
+
+const (
+	testNS              = "ml-team"
+	testDefaultNS       = "default"
+	testJSName          = "kf-train-1"
+	testNodeName        = "node"
+	testHostfileOpenMPI = "OpenMPI"
+)
+
+func newTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := batchv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobsetv1alpha2.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestResolvePolicyPrecedenceAndValidation(t *testing.T) {
+	nsLabels := map[string]string{
+		AnnEnabled:          valTrue,
+		AnnPreflight:        "auto",
+		AnnPreflightTimeout: "120",
+		AnnGuardrails:       "enforce",
+	}
+	meta := metav1.ObjectMeta{
+		Name: "job-1",
+		Annotations: map[string]string{
+			AnnPreflightTimeout:         "240",
+			AnnHostfile:                 testHostfileOpenMPI,
+			AnnSSH:                      "builtin",
+			AnnFastFailExitCodes:        "2,126,127",
+			AnnIgnorePreemptionRestarts: valTrue,
+			AnnExposePorts:              "head:8265:Leader:dash:http,worker:6006:All",
+		},
+	}
+	pol, err := ResolvePolicy(meta, nsLabels, Options{DefaultPreflightTimeoutSeconds: 180}, false)
+	if err != nil {
+		t.Fatalf("ResolvePolicy: %v", err)
+	}
+	if !pol.Enabled || pol.PreflightMode != PreflightModeAuto || pol.PreflightTimeoutSeconds != 240 ||
+		pol.HostfileFormat != testHostfileOpenMPI || !pol.SSHBuiltin || !pol.IgnorePreemptionRestarts ||
+		len(pol.FastFailExitCodes) != 3 || len(pol.ExposePorts) != 2 || !pol.EnforceGuardrails {
+		t.Fatalf("unexpected resolved policy: %+v", pol)
+	}
+
+	// Explicit enabled=false on object overrides namespace opt-in.
+	optOut := metav1.ObjectMeta{Name: "job-2", Annotations: map[string]string{AnnEnabled: "false"}}
+	pol2, err := ResolvePolicy(optOut, nsLabels, Options{}, false)
+	if err != nil || pol2.Enabled {
+		t.Fatalf("expected enabled=false opt-out to win, got pol=%+v err=%v", pol2, err)
+	}
+
+	// TrainTask-owned object is always skipped.
+	ttMeta := metav1.ObjectMeta{Name: "job-3", Labels: map[string]string{render.TaskLabel: "my-task"}}
+	pol3, err := ResolvePolicy(ttMeta, nsLabels, Options{}, false)
+	if err != nil || pol3.Enabled {
+		t.Fatalf("expected TrainTask-owned object to be skipped, got pol=%+v err=%v", pol3, err)
+	}
+}
+
+func TestJobSetMutatorCreateAndSSAReconcilePreservation(t *testing.T) {
+	s := newTestScheme(t)
+	ns := &corev1.Namespace{
+		Name: testNS,
+		Labels: map[string]string{
+			AnnEnabled:   valTrue,
+			AnnPreflight: "auto",
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns).Build()
+
+	mutator := &JobSetMutator{
+		Client: c,
+		Options: Options{
+			RuntimeImage:     "ghcr.io/scclabs/training:test",
+			AutoSSHSecret:    true,
+			GPUResourceNames: []string{"nvidia.com/gpu"},
+		},
+	}
+
+	// Simulate Kubeflow Trainer v2 creating a JobSet for torch-distributed TrainJob.
+	rawJS := &jobsetv1alpha2.JobSet{
+		Name:      "pytorch-demo",
+		Namespace: testNS,
+		Annotations: map[string]string{
+			AnnHostfile:                 testHostfileOpenMPI,
+			AnnSSH:                      "builtin",
+			AnnDebugHoldSeconds:         "600",
+			AnnFastFailExitCodes:        "2,127",
+			AnnIgnorePreemptionRestarts: valTrue,
+		},
+		Spec: jobsetv1alpha2.JobSetSpec{
+			Suspend: new(true),
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name:     testNodeName,
+				Replicas: 1,
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Completions: new(int32(2)),
+						Parallelism: new(int32(2)),
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								RestartPolicy: corev1.RestartPolicyNever,
+								Containers: []corev1.Container{{
+									Name:    testNodeName,
+									Image:   "pytorch/pytorch:2.4.0",
+									Command: []string{"torchrun", "--nnodes=2", "train.py"},
+									Resources: corev1.ResourceRequirements{
+										Limits: corev1.ResourceList{
+											corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8"),
+										},
+									},
+								}},
+							},
+						},
+					},
+				},
+			}},
+		},
+	}
+
+	mutated := rawJS.DeepCopy()
+	warnings, err := mutator.mutateJobSet(mutated, testNS, func() ResolvedPolicy {
+		p, err := ResolvePolicy(rawJS.ObjectMeta, ns.Labels, mutator.Options, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}())
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("mutateJobSet failed: warnings=%v err=%v", warnings, err)
+	}
+	if mutated.Labels[render.ManagedByLabel] != ManagedByValue ||
+		mutated.Annotations[EnhancerAppliedAnnotation] != valTrue ||
+		mutated.Annotations[AutoSSHSecretAnnotation] == "" {
+		t.Fatalf("missing enhancer metadata on mutated JobSet: labels=%v anns=%v", mutated.Labels, mutated.Annotations)
+	}
+	rj := mutated.Spec.ReplicatedJobs[0]
+	if rj.Template.Spec.Template.Labels[render.ManagedByLabel] != ManagedByValue ||
+		rj.Template.Spec.Template.Annotations[PreflightEnabledAnnotation] != valTrue ||
+		rj.Template.Spec.Template.Annotations[inject.DebugHoldAnnotation] != valTrue {
+		t.Fatalf("missing podTemplate labels/annotations: %+v %+v",
+			rj.Template.Spec.Template.Labels, rj.Template.Spec.Template.Annotations)
+	}
+	if len(rj.Template.Spec.Template.Spec.InitContainers) != 1 ||
+		rj.Template.Spec.Template.Spec.InitContainers[0].Name != naming.ReservedContainerBootstrap {
+		t.Fatalf("expected training-bootstrap initContainer, got %+v", rj.Template.Spec.Template.Spec.InitContainers)
+	}
+	mainC := rj.Template.Spec.Template.Spec.Containers[0]
+	if mainC.Command[0] != runtimehelper.RuntimeBinaryPath || mainC.Command[1] != "preflight-run" {
+		t.Fatalf("expected preflight-run wrapper, got %v", mainC.Command)
+	}
+	if mainC.StartupProbe == nil || mainC.ReadinessProbe == nil {
+		t.Fatalf("expected both StartupProbe (preflight+sshd) and ReadinessProbe (debug hold)")
+	}
+	if mutated.Spec.FailurePolicy == nil || len(mutated.Spec.FailurePolicy.Rules) != 2 {
+		t.Fatalf("expected injected FailurePolicy rules, got %+v", mutated.Spec.FailurePolicy)
+	}
+
+	// Simulate Kubeflow Trainer v2 Server-Side Apply UPDATE that strips enhancer mutations
+	// while Kueue simultaneously toggles spec.suspend=false.
+	ssaIncoming := rawJS.DeepCopy()
+	ssaIncoming.Spec.Suspend = new(false)
+	oldBytes, _ := json.Marshal(mutated)
+	newBytes, _ := json.Marshal(ssaIncoming)
+	resp := mutator.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Update,
+		Namespace: testNS,
+		OldObject: runtime.RawExtension{Raw: oldBytes},
+		Object:    runtime.RawExtension{Raw: newBytes},
+	})
+	if !resp.Allowed || len(resp.Patches) == 0 {
+		t.Fatalf("expected SSA UPDATE preservation patch, got allowed=%v patches=%d result=%+v",
+			resp.Allowed, len(resp.Patches), resp.Result)
+	}
+
+	// Verify restoreJobSetEnhancements preserves spec.suspend=false AND restores all injected fields.
+	restored := ssaIncoming.DeepCopy()
+	if !restoreJobSetEnhancements(mutated, restored) {
+		t.Fatal("expected restoreJobSetEnhancements to report changes")
+	}
+	if restored.Spec.Suspend == nil || *restored.Spec.Suspend {
+		t.Fatal("restoreJobSetEnhancements must preserve Kueue spec.suspend=false")
+	}
+	if restored.Labels[render.ManagedByLabel] != ManagedByValue ||
+		restored.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.InitContainers[0].Name != naming.ReservedContainerBootstrap ||
+		len(restored.Spec.FailurePolicy.Rules) != 2 {
+		t.Fatalf("restoreJobSetEnhancements failed to restore injected fields: %+v", restored)
+	}
+}
+
+func TestJobSetAndPodValidatorsEnforceGuardrailsAndSkipTrainTask(t *testing.T) {
+	s := newTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(s).Build()
+	opts := Options{
+		EnforceGuardrails: true,
+		Guardrails: policy.GuardrailOptions{
+			RequireNonRoot:        true,
+			DeniedPriorityClasses: []string{"system-cluster-critical"},
+		},
+	}
+
+	podVal := &PodValidator{Client: c, Options: opts}
+	badPod := &corev1.Pod{
+		Name:      "bad-volcano-pod",
+		Namespace: testDefaultNS,
+		Labels:    map[string]string{AnnEnabled: valTrue},
+		Spec: corev1.PodSpec{
+			PriorityClassName: "system-cluster-critical",
+			Containers:        []corev1.Container{{Name: "trainer", Image: "busybox"}},
+		},
+	}
+	rawBad, _ := json.Marshal(badPod)
+	resp := podVal.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testDefaultNS,
+		Object:    runtime.RawExtension{Raw: rawBad},
+	})
+	if resp.Allowed || !strings.Contains(resp.Result.Message, "system-cluster-critical") {
+		t.Fatalf("expected PodValidator to deny bad Pod, got allowed=%v res=%+v", resp.Allowed, resp.Result)
+	}
+
+	// TrainTask-owned Pod must be skipped untouched.
+	ttPod := badPod.DeepCopy()
+	ttPod.Labels[render.TaskLabel] = "task-1"
+	rawTT, _ := json.Marshal(ttPod)
+	respTT := podVal.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testDefaultNS,
+		Object:    runtime.RawExtension{Raw: rawTT},
+	})
+	if !respTT.Allowed {
+		t.Fatalf("expected TrainTask-owned Pod to be skipped by Enhancer PodValidator, got %+v", respTT.Result)
+	}
+}
+
+func TestEnhancerReconcilerSecretServicesPreflightAndGreyFault(t *testing.T) {
+	s := newTestScheme(t)
+	now := time.Now()
+	finished := metav1.NewTime(now.Add(-5 * time.Second))
+
+	js := &jobsetv1alpha2.JobSet{
+		Name:      testJSName,
+		Namespace: testNS,
+		UID:       types.UID("js-uid-1"),
+		Labels:    map[string]string{render.ManagedByLabel: ManagedByValue},
+		Annotations: map[string]string{
+			EnhancerAppliedAnnotation: valTrue,
+			AutoSSHSecretAnnotation:   "kf-train-1-ssh-abcd1234",
+			AnnExposePorts:            "worker:8265:Leader:dash:http",
+		},
+		Spec: jobsetv1alpha2.JobSetSpec{
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name:     "worker",
+				Replicas: 1,
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Completions: new(int32(4)),
+					},
+				},
+			}},
+		},
+	}
+
+	pfFailMsg := runtimehelper.FormatPreflightFailure(runtimehelper.PreflightFailure{
+		Check: "gpu", Class: runtimehelper.PreflightClassHardware, ExitCode: 10, Detail: "GPU 2 ECC failure",
+	})
+	pod0 := &corev1.Pod{
+		Name:      "kf-train-1-worker-0-0",
+		Namespace: testNS,
+		Labels: map[string]string{
+			render.ManagedByLabel:                ManagedByValue,
+			jobsetv1alpha2.JobSetNameKey:         testJSName,
+			jobsetv1alpha2.ReplicatedJobNameKey:  "worker",
+			batchv1.JobCompletionIndexAnnotation: "0",
+		},
+		Annotations: map[string]string{TargetContainerAnnotation: testNodeName},
+		Spec:        corev1.PodSpec{NodeName: "gpu-node-bad"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: testNodeName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode:   10,
+						Message:    pfFailMsg,
+						FinishedAt: finished,
+					},
+				},
+			}},
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(js, pod0).
+		WithIndex(&corev1.Pod{}, PodJobSetNameIndexField, extractEnhancedPodJobSet).
+		WithIndex(&corev1.Service{}, ServiceEnhancedJobSetIndexField, extractEnhancedServiceJobSet).
+		Build()
+
+	rec := events.NewFakeRecorder(16)
+	r := &Reconciler{
+		Client:   c,
+		Scheme:   s,
+		Recorder: rec,
+		Options: Options{
+			AutoSSHSecret:           true,
+			PreflightSettleDuration: 3 * time.Second,
+		},
+		Now: func() time.Time { return now },
+	}
+
+	res, err := r.Reconcile(context.Background(), ctrl.Request{
+		Namespace: testNS, Name: testJSName,
+	})
+	if err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("Reconcile: res=%+v err=%v", res, err)
+	}
+
+	// Verify auto SSH Secret was blind-created with OwnerReference to JobSet.
+	var sec corev1.Secret
+	if err := c.Get(context.Background(), types.NamespacedName{
+		Namespace: testNS, Name: "kf-train-1-ssh-abcd1234",
+	}, &sec); err != nil {
+		t.Fatalf("expected auto SSH Secret created: %v", err)
+	}
+	if sec.Immutable == nil || !*sec.Immutable || len(sec.OwnerReferences) != 1 || sec.OwnerReferences[0].UID != js.UID {
+		t.Fatalf("unexpected auto SSH Secret metadata: %+v", sec)
+	}
+
+	// Verify endpoint ClusterIP Service was created targeting Leader index 0.
+	var svc corev1.Service
+	if err := c.Get(context.Background(), types.NamespacedName{
+		Namespace: testNS, Name: "kf-train-1-worker-svc",
+	}, &svc); err != nil {
+		t.Fatalf("expected endpoint Service created: %v", err)
+	}
+	if svc.Spec.Selector[batchv1.JobCompletionIndexAnnotation] != "0" || svc.Spec.Ports[0].Port != 8265 {
+		t.Fatalf("unexpected endpoint Service spec: %+v", svc.Spec)
+	}
+
+	// Verify standardized SuspectedNodeFault Warning Event was emitted once (deduped on 2nd reconcile).
+	select {
+	case ev := <-rec.Events:
+		if !strings.Contains(ev, diagnosis.SuspectedNodeFaultReason) || !strings.Contains(ev, "node=gpu-node-bad") {
+			t.Fatalf("unexpected event: %s", ev)
+		}
+	default:
+		t.Fatal("expected SuspectedNodeFault Warning Event to be emitted")
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		Namespace: testNS, Name: testJSName,
+	}); err != nil {
+		t.Fatalf("second Reconcile failed: %v", err)
+	}
+	select {
+	case ev := <-rec.Events:
+		t.Fatalf("expected duplicate SuspectedNodeFault to be suppressed, got %s", ev)
+	default:
+	}
+
+	// Mark JobSet Completed=True and verify enhancer endpoint Service is cleaned up.
+	js.Status.Conditions = []metav1.Condition{{
+		Type: string(jobsetv1alpha2.JobSetCompleted), Status: metav1.ConditionTrue,
+	}}
+	if err := c.Update(context.Background(), js); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		Namespace: testNS, Name: testJSName,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{
+		Namespace: testNS, Name: "kf-train-1-worker-svc",
+	}, &svc); err == nil {
+		t.Fatal("expected enhancer endpoint Service to be deleted once JobSet completes")
+	}
+}

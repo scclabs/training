@@ -1,0 +1,817 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package enhancer
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
+
+	"github.com/scclabs/training/internal/diagnosis"
+	"github.com/scclabs/training/internal/inject"
+	"github.com/scclabs/training/internal/metrics"
+	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
+)
+
+const (
+	// PodJobSetNameIndexField indexes enhanced JobSet pods by "<namespace>/<jobset-name>".
+	PodJobSetNameIndexField = "metadata.labels.enhancer-jobset"
+
+	// ServiceEnhancedJobSetIndexField indexes enhancer-owned Services by "<namespace>/<jobset-name>".
+	ServiceEnhancedJobSetIndexField = "metadata.labels.enhancer-service-jobset"
+
+	// PodWorkloadGroupIndexField indexes standalone enhanced pods by "<namespace>/<group-key>".
+	PodWorkloadGroupIndexField = "metadata.enhancer-workload-group"
+
+	// EnhancerPodNodeNameIndexField indexes active enhanced pods by spec.nodeName.
+	EnhancerPodNodeNameIndexField = "spec.enhancer-nodeName"
+
+	maxDedupEntries = 4096
+)
+
+// RegisterFieldIndexes registers O(1) field indexes used by the Enhancer controllers.
+func RegisterFieldIndexes(ctx context.Context, indexer client.FieldIndexer) error {
+	entries := []struct {
+		obj   client.Object
+		field string
+		fn    client.IndexerFunc
+	}{
+		{&corev1.Pod{}, PodJobSetNameIndexField, extractEnhancedPodJobSet},
+		{&corev1.Service{}, ServiceEnhancedJobSetIndexField, extractEnhancedServiceJobSet},
+		{&corev1.Pod{}, PodWorkloadGroupIndexField, extractStandalonePodGroup},
+		{&corev1.Pod{}, EnhancerPodNodeNameIndexField, extractEnhancedPodNodeName},
+	}
+	for _, e := range entries {
+		if err := indexer.IndexField(ctx, e.obj, e.field, e.fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func extractEnhancedPodJobSet(rawObj client.Object) []string {
+	pod, ok := rawObj.(*corev1.Pod)
+	if !ok || IsTrainTaskOwned(pod.ObjectMeta) || pod.Labels[render.ManagedByLabel] != ManagedByValue {
+		return nil
+	}
+	if jsName := pod.Labels[jobsetv1alpha2.JobSetNameKey]; jsName != "" {
+		return []string{pod.Namespace + "/" + jsName}
+	}
+	return nil
+}
+
+func extractEnhancedServiceJobSet(rawObj client.Object) []string {
+	svc, ok := rawObj.(*corev1.Service)
+	if !ok || svc.Labels[render.ManagedByLabel] != ManagedByValue {
+		return nil
+	}
+	if jsName := svc.Labels[EnhancedJobSetLabel]; jsName != "" {
+		return []string{svc.Namespace + "/" + jsName}
+	}
+	return nil
+}
+
+func extractStandalonePodGroup(rawObj client.Object) []string {
+	pod, ok := rawObj.(*corev1.Pod)
+	if !ok || IsTrainTaskOwned(pod.ObjectMeta) || pod.Labels[render.ManagedByLabel] != ManagedByValue {
+		return nil
+	}
+	if pod.Labels[jobsetv1alpha2.JobSetNameKey] != "" {
+		return nil
+	}
+	return []string{pod.Namespace + "/" + StandalonePodGroupKey(pod)}
+}
+
+func extractEnhancedPodNodeName(rawObj client.Object) []string {
+	pod, ok := rawObj.(*corev1.Pod)
+	if !ok || pod.Spec.NodeName == "" || IsTrainTaskOwned(pod.ObjectMeta) ||
+		pod.Labels[render.ManagedByLabel] != ManagedByValue {
+		return nil
+	}
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return nil
+	}
+	return []string{pod.Spec.NodeName}
+}
+
+// StandalonePodGroupKey derives a framework-agnostic peer group key for non-JobSet Pods
+// (supporting KubeRay, Volcano, legacy PyTorchJob/MPIJob, ReplicaSets/Jobs, and standalone Pods)
+// purely from standard labels and OwnerReferences without importing any external CRD.
+func StandalonePodGroupKey(pod *corev1.Pod) string {
+	if v := pod.Annotations[AnnWorkloadGroup]; v != "" {
+		return "custom:" + v
+	}
+	if v := pod.Labels[AnnWorkloadGroup]; v != "" {
+		return "custom:" + v
+	}
+	for _, key := range []struct {
+		label  string
+		prefix string
+	}{
+		{"ray.io/cluster", "ray:"},
+		{"volcano.sh/job-name", "vcjob:"},
+		{"training.kubeflow.org/job-name", "kfjob:"},
+		{"job-name", "job:"},
+	} {
+		if v := pod.Labels[key.label]; v != "" {
+			return key.prefix + v
+		}
+	}
+	for _, ref := range pod.OwnerReferences {
+		if ref.Controller != nil && *ref.Controller {
+			return "owner:" + ref.Kind + "/" + ref.Name
+		}
+	}
+	if len(pod.OwnerReferences) > 0 {
+		ref := pod.OwnerReferences[0]
+		return "owner:" + ref.Kind + "/" + ref.Name
+	}
+	return "pod:" + pod.Name
+}
+
+// boundedDedup tracks recently emitted events and preflight metric recordings with O(1) lookup
+// and bounded FIFO eviction so long-lived clusters never leak memory.
+type boundedDedup struct {
+	mu    sync.Mutex
+	seen  map[string]struct{}
+	order []string
+}
+
+func (d *boundedDedup) MarkOnce(key string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.seen == nil {
+		d.seen = make(map[string]struct{}, 128)
+		d.order = make([]string, 0, 128)
+	}
+	if _, exists := d.seen[key]; exists {
+		return false
+	}
+	if len(d.order) >= maxDedupEntries {
+		evict := d.order[0]
+		d.order = d.order[1:]
+		delete(d.seen, evict)
+	}
+	d.seen[key] = struct{}{}
+	d.order = append(d.order, key)
+	return true
+}
+
+// Reconciler provides side-channel governance for enhanced open-source JobSets
+// (auto SSH Secret blind-creation, exposed port Services, in-place preflight anti-poisoning
+// diagnosis, grey-fault SuspectedNodeFault events, and node health monitoring).
+type Reconciler struct {
+	client.Client
+	Scheme   *runtime.Scheme
+	Recorder recorder.EventRecorder
+	Options  Options
+
+	MaxConcurrentReconciles int
+	Now                     func() time.Time
+
+	nodeTracker diagnosis.NodeHealthTracker
+	dedup       boundedDedup
+}
+
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=create
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+
+func (r *Reconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *Reconciler) tracker() *diagnosis.NodeHealthTracker {
+	r.nodeTracker.ConditionRules = r.Options.UnhealthyNodeConditions
+	r.nodeTracker.TaintRules = r.Options.UnhealthyNodeTaints
+	return &r.nodeTracker
+}
+
+func (r *Reconciler) settleWindow() time.Duration {
+	if r.Options.PreflightSettleDuration < 0 {
+		return 0
+	}
+	if r.Options.PreflightSettleDuration > 0 {
+		return r.Options.PreflightSettleDuration
+	}
+	return diagnosis.DefaultPreflightSettleWindow
+}
+
+// SetupWithManager registers the JobSet Enhancer controller and standalone Pod Enhancer controller.
+func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorder("training-enhancer")
+	}
+	if err := RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return err
+	}
+	r.tracker().EnableSnapshot()
+
+	workers := r.MaxConcurrentReconciles
+	if workers <= 0 {
+		workers = 8
+	}
+
+	if err := ctrl.NewControllerManagedBy(mgr).
+		For(&jobsetv1alpha2.JobSet{}, builder.WithPredicates(enhancedJobSetPredicate())).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToJobSet),
+			builder.WithPredicates(enhancedJobSetPodPredicate())).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapNodeToJobSets),
+			builder.WithPredicates(r.tracker().TransitionPredicate(r.now))).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: workers}).
+		Named("enhancer-jobset").
+		Complete(r); err != nil {
+		return err
+	}
+
+	podRec := &PodGroupReconciler{parent: r}
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&corev1.Pod{}, builder.WithPredicates(enhancedStandalonePodPredicate())).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(podRec.mapNodeToPods),
+			builder.WithPredicates(r.tracker().TransitionPredicate(r.now))).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: workers}).
+		Named("enhancer-pod").
+		Complete(podRec)
+}
+
+// Reconcile drives side-channel enhancements for one external JobSet without ever mutating its spec or status.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+
+	var js jobsetv1alpha2.JobSet
+	if err := r.Get(ctx, req.NamespacedName, &js); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !js.DeletionTimestamp.IsZero() || IsTrainTaskOwned(js.ObjectMeta) ||
+		js.Labels[render.ManagedByLabel] != ManagedByValue {
+		return ctrl.Result{}, nil
+	}
+
+	// 1. Blind-create auto-generated immutable SSH Secret once the JobSet has a real UID.
+	if secretName := js.Annotations[AutoSSHSecretAnnotation]; secretName != "" && r.Options.AutoSSHSecret {
+		owner := metav1.OwnerReference{
+			APIVersion:         jobsetv1alpha2.GroupVersion.String(),
+			Kind:               "JobSet",
+			Name:               js.Name,
+			UID:                js.UID,
+			Controller:         new(false),
+			BlockOwnerDeletion: new(false),
+		}
+		created, err := inject.EnsureAutoSSHSecret(ctx, r.Client, js.Namespace, secretName, map[string]string{
+			"app.kubernetes.io/name":      "training",
+			"app.kubernetes.io/component": "enhancer-ssh",
+			render.ManagedByLabel:         ManagedByValue,
+			EnhancedJobSetLabel:           js.Name,
+		}, owner)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if created {
+			logger.V(1).Info("Created enhancer auto SSH Secret", "jobSet", js.Name, "secret", secretName)
+		}
+	}
+
+	done := jobSetIsTerminal(&js)
+
+	// 2. Reconcile exposed port ClusterIP Services (auto-cleanup when JobSet reaches terminal state).
+	if rawPorts := js.Annotations[AnnExposePorts]; rawPorts != "" {
+		if done {
+			if err := r.cleanupJobSetServices(ctx, js.Namespace, js.Name); err != nil {
+				return ctrl.Result{}, err
+			}
+		} else if portSpecs, err := ParseExposePorts(rawPorts); err == nil {
+			if err := r.ensureJobSetServices(ctx, &js, portSpecs); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+
+	// 3. Observe Pods for preflight outcomes, grey faults, and Node health transitions.
+	pods, err := r.listJobSetPods(ctx, js.Namespace, js.Name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(pods) == 0 {
+		return ctrl.Result{}, nil
+	}
+
+	now := r.now()
+	requeue := r.diagnoseJobSetPods(ctx, &js, pods, done, now)
+	if requeue > 0 {
+		return ctrl.Result{RequeueAfter: requeue}, nil
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *Reconciler) diagnoseJobSetPods(
+	ctx context.Context,
+	js *jobsetv1alpha2.JobSet,
+	pods []*corev1.Pod,
+	done bool,
+	now time.Time,
+) time.Duration {
+	replicasByRole := make(map[string]int, len(js.Spec.ReplicatedJobs))
+	for i := range js.Spec.ReplicatedJobs {
+		rj := &js.Spec.ReplicatedJobs[i]
+		replicasByRole[rj.Name] = int(replicatedJobCompletions(rj))
+	}
+	groupOf := func(p *corev1.Pod) (string, int) {
+		role := p.Labels[jobsetv1alpha2.ReplicatedJobNameKey]
+		if reps, ok := replicasByRole[role]; ok {
+			return role, reps
+		}
+		return role, 1
+	}
+	containerOf := func(p *corev1.Pod) string {
+		if c := p.Annotations[TargetContainerAnnotation]; c != "" {
+			return c
+		}
+		return naming.ReservedContainerNode
+	}
+
+	// Preflight evaluation with settle window and anti-poisoning bounds.
+	pfRes := diagnosis.EvaluatePreflightFailures(diagnosis.PreflightEvalInput{
+		Pods:               pods,
+		WorkloadDone:       done,
+		Now:                now,
+		SettleWindow:       r.settleWindow(),
+		ContainerNameOf:    containerOf,
+		GroupOf:            groupOf,
+		SuspectIndex:       diagnosis.BuildSuspectIndex(js.Name, pods, groupOf),
+		ExtraFaultPatterns: r.Options.ExtraNodeFaultPatterns,
+	})
+	if pfRes.HasFailures {
+		if pfRes.SettleWait > 0 {
+			return pfRes.SettleWait
+		}
+		if r.dedup.MarkOnce(fmt.Sprintf("pf-fail/%s/%s", js.UID, pfRes.Primary.Failure.Class)) {
+			metrics.RecordEnhancerPreflightResult("JobSet", "failed", pfRes.Primary.Failure.Class)
+		}
+		if pfRes.ShouldIsolate {
+			for _, nodeName := range pfRes.SuspectNodes {
+				r.emitSuspectedFault(js, "JobSet", string(js.UID),
+					fmt.Sprintf("jobset=%s/%s", js.Namespace, js.Name),
+					nodeName, "enhancer-preflight", pfRes.EventReason, pfRes.Summary)
+			}
+		}
+		return 0
+	}
+
+	// Record preflight passed once all preflight-enabled pods reach Ready.
+	r.maybeRecordJobSetPreflightPassed(js, pods, replicasByRole)
+
+	// Grey hardware/collective fault detection on earliest failed container.
+	firstFail := diagnosis.ExtractFirstFailure(pods, nil)
+	if firstFail.NodeName != "" &&
+		diagnosis.IsSuspectedHardwareOrCommFault(firstFail.Summary, r.Options.ExtraNodeFaultPatterns) {
+		r.emitSuspectedFault(js, "JobSet", string(js.UID),
+			fmt.Sprintf("jobset=%s/%s", js.Namespace, js.Name),
+			firstFail.NodeName, "enhancer", "SuspectedHardwareOrCommFault", firstFail.Summary)
+	}
+
+	// Proactive Node health monitoring on active running/pending pods.
+	if !done {
+		return r.checkActivePodNodes(ctx, js, "JobSet", string(js.UID),
+			fmt.Sprintf("jobset=%s/%s", js.Namespace, js.Name), pods, now)
+	}
+	return 0
+}
+
+func (r *Reconciler) maybeRecordJobSetPreflightPassed(
+	js *jobsetv1alpha2.JobSet,
+	pods []*corev1.Pod,
+	replicasByRole map[string]int,
+) {
+	var expected int
+	for i := range js.Spec.ReplicatedJobs {
+		rj := &js.Spec.ReplicatedJobs[i]
+		if rj.Template.Spec.Template.Annotations[PreflightEnabledAnnotation] == valTrue {
+			expected += replicasByRole[rj.Name]
+		}
+	}
+	if expected == 0 {
+		return
+	}
+	readyCount := 0
+	for _, p := range pods {
+		if p.Annotations[PreflightEnabledAnnotation] != valTrue {
+			continue
+		}
+		if p.Status.Phase == corev1.PodSucceeded || (p.Status.Phase == corev1.PodRunning && diagnosis.PodReady(p)) {
+			readyCount++
+		}
+	}
+	if readyCount >= expected && r.dedup.MarkOnce(fmt.Sprintf("pf-pass/%s", js.UID)) {
+		metrics.RecordEnhancerPreflightResult("JobSet", "passed", "all")
+	}
+}
+
+func (r *Reconciler) checkActivePodNodes(
+	ctx context.Context,
+	regarding runtime.Object,
+	kind, uid, workloadTag string,
+	pods []*corev1.Pod,
+	now time.Time,
+) time.Duration {
+	trk := r.tracker()
+	var minWait time.Duration
+	checked := make(map[string]struct{}, len(pods))
+	for _, p := range pods {
+		if p.Spec.NodeName == "" || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if _, dup := checked[p.Spec.NodeName]; dup {
+			continue
+		}
+		entry, ok := trk.CheckEntry(ctx, r.Client, p.Spec.NodeName)
+		if !ok {
+			checked[p.Spec.NodeName] = struct{}{}
+			continue
+		}
+		unhealthy, wait := diagnosis.EntryHealthForPod(entry, now, p, true)
+		if unhealthy {
+			checked[p.Spec.NodeName] = struct{}{}
+			r.emitSuspectedFault(regarding, kind, uid, workloadTag,
+				p.Spec.NodeName, "enhancer-node-health", "NodeUnhealthy",
+				fmt.Sprintf("node %s became unhealthy while hosting active pod %s", p.Spec.NodeName, p.Name))
+			continue
+		}
+		if wait > 0 && (minWait == 0 || wait < minWait) {
+			minWait = wait
+		}
+		if !entry.HasUnhealthyCondition() {
+			checked[p.Spec.NodeName] = struct{}{}
+		}
+	}
+	return minWait
+}
+
+func (r *Reconciler) emitSuspectedFault(
+	regarding runtime.Object,
+	kind, uid, workloadTag, nodeName, source, reason, evidence string,
+) {
+	if nodeName == "" || r.Recorder == nil {
+		return
+	}
+	dedupKey := fmt.Sprintf("fault/%s/%s/%s/%s", kind, uid, nodeName, reason)
+	if !r.dedup.MarkOnce(dedupKey) {
+		return
+	}
+	related, anns, msg := diagnosis.BuildSuspectedNodeFaultEvent(
+		nodeName, workloadTag, source, reason, "", evidence,
+	)
+	r.Recorder.AnnotatedEventf(
+		regarding, related, anns,
+		corev1.EventTypeWarning, diagnosis.SuspectedNodeFaultReason, diagnosis.SuspectedNodeFaultReason,
+		"%s", msg,
+	)
+	metrics.RecordEnhancerSuspectedFault(kind, reason)
+}
+
+func (r *Reconciler) ensureJobSetServices(
+	ctx context.Context,
+	js *jobsetv1alpha2.JobSet,
+	specs []ExposedPortSpec,
+) error {
+	desired := BuildJobSetServices(js, specs)
+	for _, svc := range desired {
+		var existing corev1.Service
+		err := r.Get(ctx, client.ObjectKeyFromObject(svc), &existing)
+		switch {
+		case apierrors.IsNotFound(err):
+			if err := r.Create(ctx, svc); err != nil && !apierrors.IsAlreadyExists(err) {
+				return fmt.Errorf("create enhancer service %s: %w", svc.Name, err)
+			}
+		case err != nil:
+			return fmt.Errorf("get enhancer service %s: %w", svc.Name, err)
+		case existing.Labels[render.ManagedByLabel] == ManagedByValue &&
+			existing.Labels[EnhancedJobSetLabel] == js.Name:
+			if !apiequality.Semantic.DeepEqual(existing.Spec.Selector, svc.Spec.Selector) ||
+				!apiequality.Semantic.DeepEqual(existing.Spec.Ports, svc.Spec.Ports) {
+				orig := existing.DeepCopy()
+				existing.Spec.Selector = svc.Spec.Selector
+				existing.Spec.Ports = svc.Spec.Ports
+				if err := r.Patch(ctx, &existing, client.MergeFrom(orig)); err != nil {
+					return fmt.Errorf("patch enhancer service %s: %w", svc.Name, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Reconciler) cleanupJobSetServices(ctx context.Context, namespace, jsName string) error {
+	var list corev1.ServiceList
+	if err := r.List(ctx, &list,
+		client.InNamespace(namespace),
+		client.MatchingFields{ServiceEnhancedJobSetIndexField: namespace + "/" + jsName},
+	); err != nil {
+		return err
+	}
+	for i := range list.Items {
+		svc := &list.Items[i]
+		if svc.Labels[render.ManagedByLabel] != ManagedByValue {
+			continue
+		}
+		if err := client.IgnoreNotFound(r.Delete(ctx, svc)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Reconciler) listJobSetPods(ctx context.Context, namespace, jsName string) ([]*corev1.Pod, error) {
+	var list corev1.PodList
+	if err := r.List(ctx, &list,
+		client.InNamespace(namespace),
+		client.MatchingFields{PodJobSetNameIndexField: namespace + "/" + jsName},
+	); err != nil {
+		return nil, err
+	}
+	out := make([]*corev1.Pod, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, &list.Items[i])
+	}
+	return out, nil
+}
+
+func (r *Reconciler) mapPodToJobSet(_ context.Context, obj client.Object) []reconcile.Request {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok || IsTrainTaskOwned(pod.ObjectMeta) || pod.Labels[render.ManagedByLabel] != ManagedByValue {
+		return nil
+	}
+	if jsName := pod.Labels[jobsetv1alpha2.JobSetNameKey]; jsName != "" {
+		return []reconcile.Request{{Namespace: pod.Namespace, Name: jsName}}
+	}
+	return nil
+}
+
+func (r *Reconciler) mapNodeToJobSets(ctx context.Context, obj client.Object) []reconcile.Request {
+	var list corev1.PodList
+	if err := r.List(ctx, &list, client.MatchingFields{EnhancerPodNodeNameIndexField: obj.GetName()}); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	seen := make(map[types.NamespacedName]struct{}, len(list.Items))
+	for i := range list.Items {
+		p := &list.Items[i]
+		jsName := p.Labels[jobsetv1alpha2.JobSetNameKey]
+		if jsName == "" {
+			continue
+		}
+		key := types.NamespacedName{Namespace: p.Namespace, Name: jsName}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		reqs = append(reqs, reconcile.Request{NamespacedName: key})
+	}
+	return reqs
+}
+
+func jobSetIsTerminal(js *jobsetv1alpha2.JobSet) bool {
+	for _, c := range js.Status.Conditions {
+		if (c.Type == string(jobsetv1alpha2.JobSetCompleted) || c.Type == string(jobsetv1alpha2.JobSetFailed)) &&
+			c.Status == metav1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+// PodGroupReconciler performs side-channel preflight anti-poisoning attribution, grey-fault
+// detection, and node health monitoring for non-JobSet enhanced Pods (KubeRay, Volcano,
+// legacy PyTorchJob/MPIJob, and standalone training Pods).
+type PodGroupReconciler struct {
+	parent *Reconciler
+}
+
+// Reconcile diagnoses a standalone enhanced Pod together with its inferred workload peer group.
+func (p *PodGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	r := p.parent
+	var pod corev1.Pod
+	if err := r.Get(ctx, req.NamespacedName, &pod); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !pod.DeletionTimestamp.IsZero() || IsTrainTaskOwned(pod.ObjectMeta) ||
+		pod.Labels[render.ManagedByLabel] != ManagedByValue ||
+		pod.Labels[jobsetv1alpha2.JobSetNameKey] != "" {
+		return ctrl.Result{}, nil
+	}
+
+	groupKey := StandalonePodGroupKey(&pod)
+	var list corev1.PodList
+	if err := r.List(ctx, &list,
+		client.InNamespace(pod.Namespace),
+		client.MatchingFields{PodWorkloadGroupIndexField: pod.Namespace + "/" + groupKey},
+	); err != nil {
+		return ctrl.Result{}, err
+	}
+	pods := make([]*corev1.Pod, 0, len(list.Items))
+	for i := range list.Items {
+		pods = append(pods, &list.Items[i])
+	}
+	if len(pods) == 0 {
+		pods = []*corev1.Pod{&pod}
+	}
+
+	now := r.now()
+	groupReplicas := max(len(pods), 1)
+	groupOf := func(_ *corev1.Pod) (string, int) {
+		return groupKey, groupReplicas
+	}
+	containerOf := func(item *corev1.Pod) string {
+		if c := item.Annotations[TargetContainerAnnotation]; c != "" {
+			return c
+		}
+		return naming.ReservedContainerNode
+	}
+
+	pfRes := diagnosis.EvaluatePreflightFailures(diagnosis.PreflightEvalInput{
+		Pods:               pods,
+		WorkloadDone:       allPodsTerminal(pods),
+		Now:                now,
+		SettleWindow:       r.settleWindow(),
+		ContainerNameOf:    containerOf,
+		GroupOf:            groupOf,
+		SuspectIndex:       diagnosis.BuildSuspectIndex("", pods, groupOf),
+		ExtraFaultPatterns: r.Options.ExtraNodeFaultPatterns,
+	})
+	groupUID := pod.Namespace + "/" + groupKey
+	if pfRes.HasFailures {
+		if pfRes.SettleWait > 0 {
+			return ctrl.Result{RequeueAfter: pfRes.SettleWait}, nil
+		}
+		if r.dedup.MarkOnce(fmt.Sprintf("pod-pf-fail/%s/%s", groupUID, pfRes.Primary.Failure.Class)) {
+			metrics.RecordEnhancerPreflightResult("Pod", "failed", pfRes.Primary.Failure.Class)
+		}
+		if pfRes.ShouldIsolate {
+			for _, nodeName := range pfRes.SuspectNodes {
+				r.emitSuspectedFault(&pod, "Pod", groupUID,
+					fmt.Sprintf("pod=%s/%s group=%s", pod.Namespace, pod.Name, groupKey),
+					nodeName, "enhancer-preflight", pfRes.EventReason, pfRes.Summary)
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+
+	if pod.Annotations[PreflightEnabledAnnotation] == valTrue &&
+		(pod.Status.Phase == corev1.PodSucceeded || (pod.Status.Phase == corev1.PodRunning && diagnosis.PodReady(&pod))) {
+		if r.dedup.MarkOnce(fmt.Sprintf("pod-pf-pass/%s", pod.UID)) {
+			metrics.RecordEnhancerPreflightResult("Pod", "passed", "all")
+		}
+	}
+
+	firstFail := diagnosis.ExtractFirstFailure([]*corev1.Pod{&pod}, nil)
+	if firstFail.NodeName != "" &&
+		diagnosis.IsSuspectedHardwareOrCommFault(firstFail.Summary, r.Options.ExtraNodeFaultPatterns) {
+		r.emitSuspectedFault(&pod, "Pod", string(pod.UID),
+			fmt.Sprintf("pod=%s/%s group=%s", pod.Namespace, pod.Name, groupKey),
+			firstFail.NodeName, "enhancer", "SuspectedHardwareOrCommFault", firstFail.Summary)
+	}
+
+	if wait := r.checkActivePodNodes(ctx, &pod, "Pod", string(pod.UID),
+		fmt.Sprintf("pod=%s/%s group=%s", pod.Namespace, pod.Name, groupKey),
+		[]*corev1.Pod{&pod}, now); wait > 0 {
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
+	return ctrl.Result{}, nil
+}
+
+func (p *PodGroupReconciler) mapNodeToPods(ctx context.Context, obj client.Object) []reconcile.Request {
+	var list corev1.PodList
+	if err := p.parent.List(ctx, &list, client.MatchingFields{EnhancerPodNodeNameIndexField: obj.GetName()}); err != nil {
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		pod := &list.Items[i]
+		if pod.Labels[jobsetv1alpha2.JobSetNameKey] != "" {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pod)})
+	}
+	return reqs
+}
+
+func allPodsTerminal(pods []*corev1.Pod) bool {
+	for _, p := range pods {
+		if p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
+			return false
+		}
+	}
+	return len(pods) > 0
+}
+
+func enhancedJobSetPredicate() predicate.Predicate {
+	isEnhanced := func(obj client.Object) bool {
+		if obj == nil {
+			return false
+		}
+		labels := obj.GetLabels()
+		return labels[render.ManagedByLabel] == ManagedByValue && labels[render.TaskLabel] == ""
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool { return isEnhanced(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool { return isEnhanced(e.ObjectNew) },
+		DeleteFunc: func(_ event.DeleteEvent) bool { return false },
+		GenericFunc: func(_ event.GenericEvent) bool {
+			return false
+		},
+	}
+}
+
+func enhancedJobSetPodPredicate() predicate.Predicate {
+	return enhancedPodPredicate(true)
+}
+
+func enhancedStandalonePodPredicate() predicate.Predicate {
+	return enhancedPodPredicate(false)
+}
+
+func enhancedPodPredicate(requireJobSet bool) predicate.Predicate {
+	match := func(obj client.Object) bool {
+		if obj == nil {
+			return false
+		}
+		labels := obj.GetLabels()
+		if labels[render.ManagedByLabel] != ManagedByValue || labels[render.TaskLabel] != "" {
+			return false
+		}
+		hasJS := labels[jobsetv1alpha2.JobSetNameKey] != ""
+		return hasJS == requireJobSet
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool { return match(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if !match(e.ObjectNew) {
+				return false
+			}
+			oldP, ok1 := e.ObjectOld.(*corev1.Pod)
+			newP, ok2 := e.ObjectNew.(*corev1.Pod)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return oldP.Status.Phase != newP.Status.Phase ||
+				oldP.Spec.NodeName != newP.Spec.NodeName ||
+				diagnosis.PodReady(oldP) != diagnosis.PodReady(newP) ||
+				!slices.EqualFunc(oldP.Status.ContainerStatuses, newP.Status.ContainerStatuses, containerTermEqual)
+		},
+		DeleteFunc:  func(_ event.DeleteEvent) bool { return false },
+		GenericFunc: func(_ event.GenericEvent) bool { return false },
+	}
+}
+
+func containerTermEqual(a, b corev1.ContainerStatus) bool {
+	if a.Ready != b.Ready || (a.State.Terminated == nil) != (b.State.Terminated == nil) {
+		return false
+	}
+	if a.State.Terminated != nil && b.State.Terminated != nil {
+		return a.State.Terminated.ExitCode == b.State.Terminated.ExitCode &&
+			a.State.Terminated.Reason == b.State.Terminated.Reason
+	}
+	return true
+}

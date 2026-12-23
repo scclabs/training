@@ -26,12 +26,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/inject"
 	"github.com/scclabs/training/internal/runtimehelper"
 	"github.com/scclabs/training/pkg/validation"
 )
 
 const (
-	defaultPreflightTimeoutSeconds int32 = 180
+	defaultPreflightTimeoutSeconds int32 = inject.DefaultPreflightTimeoutSeconds
 	preflightRunSubcmd                   = "preflight-run"
 )
 
@@ -245,24 +246,16 @@ func wrapWithPreflight(
 	withBuiltinSSHD bool,
 	command, args []string,
 ) ([]string, []string) {
-	prefix := make([]string, 0, 14+len(command))
-	prefix = append(prefix,
-		runtimehelper.RuntimeBinaryPath,
-		preflightRunSubcmd,
-		"--config", runtimehelper.PreflightConfigPath,
-	)
+	var sshd *inject.BuiltinSSHDArgs
 	if withBuiltinSSHD {
-		prefix = append(prefix,
-			"--with-sshd",
-			"--port", strconv.Itoa(int(effectiveSSHPort(ssh))),
-			"--authorized-keys", runtimeSSHKeysDir+"/"+effectiveSSHAuthorizedKeysFile(ssh),
-			"--bin-dir", runtimehelper.RuntimeBinDir,
-			"--host-key", runtimeSSHKeysDir+"/"+effectiveSSHHostKeyFile(ssh),
-		)
+		sshd = &inject.BuiltinSSHDArgs{
+			Port:               effectiveSSHPort(ssh),
+			AuthorizedKeysPath: runtimeSSHKeysDir + "/" + effectiveSSHAuthorizedKeysFile(ssh),
+			HostKeyPath:        runtimeSSHKeysDir + "/" + effectiveSSHHostKeyFile(ssh),
+			BinDir:             runtimehelper.RuntimeBinDir,
+		}
 	}
-	prefix = append(prefix, "--")
-	prefix = append(prefix, command...)
-	return prefix, args
+	return inject.WrapCommandWithPreflight(command, args, sshd)
 }
 
 func buildPreflightStartupProbe(

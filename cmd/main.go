@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -40,9 +41,11 @@ import (
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/controller"
+	"github.com/scclabs/training/internal/enhancer"
 	"github.com/scclabs/training/internal/metrics"
 	"github.com/scclabs/training/internal/render"
 	webhookv1alpha1 "github.com/scclabs/training/internal/webhook/v1alpha1"
+	"github.com/scclabs/training/pkg/policy"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -134,7 +137,12 @@ func main() {
 		metricsServerOptions.KeyName = f.MetricsCertKey
 	}
 
-	cacheOpts := buildManagerCacheOptions(splitList(f.WatchNamespaces), renderOpts.EffectiveGPULabels())
+	cacheOpts := buildManagerCacheOptionsWithModes(
+		splitList(f.WatchNamespaces),
+		renderOpts.EffectiveGPULabels(),
+		f.EnableTrainTask,
+		f.EnableEnhancer,
+	)
 
 	restCfg := ctrl.GetConfigOrDie()
 	restCfg.QPS = float32(f.KubeAPIQPS)
@@ -159,86 +167,13 @@ func main() {
 
 	signalCtx := ctrl.SetupSignalHandler()
 
-	metricsStore := metrics.NewStore(renderOpts.EffectiveGPUResourceNames()...)
-	if f.EnableLeaderElection {
-		metricsStore.SetLeader(false)
-		go func() {
-			select {
-			case <-mgr.Elected():
-				metricsStore.SetLeader(true)
-			case <-signalCtx.Done():
-			}
-		}()
-	}
-	metrics.RegisterWithCollector(metricsStore)
-
-	taskInformer, infErr := mgr.GetCache().GetInformer(context.Background(), &trainingv1alpha1.TrainTask{})
-	if infErr != nil {
-		setupLog.Error(infErr, "Failed to get TrainTask informer for incremental metrics store")
+	if err := setupControllersAndWebhooks(
+		signalCtx, mgr, f, renderOpts, enforceQueue,
+		unhealthyConditionRules, unhealthyTaintRules, extraFaultPatterns,
+		deniedPriorityClasses, allowedRuntimeClasses, allowedSchedulers,
+	); err != nil {
+		setupLog.Error(err, "Failed to configure controllers or webhooks")
 		os.Exit(1)
-	}
-	if _, err := taskInformer.AddEventHandler(metricsStore.EventHandler()); err != nil {
-		setupLog.Error(err, "Failed to attach metrics store handler to TrainTask informer")
-		os.Exit(1)
-	}
-
-	var defaultTTLPtr *int32
-	if f.DefaultTTLSeconds >= 0 {
-		v := int32(f.DefaultTTLSeconds)
-		defaultTTLPtr = &v
-	}
-	var deleteFinishedPtr *int32
-	if f.DeleteFinishedTasksAfterSeconds >= 0 {
-		v := int32(f.DeleteFinishedTasksAfterSeconds)
-		deleteFinishedPtr = &v
-	}
-
-	preflightSettle := -time.Second
-	if f.PreflightSettleSeconds > 0 {
-		preflightSettle = time.Duration(f.PreflightSettleSeconds) * time.Second
-	}
-
-	if err := (&controller.TrainTaskReconciler{
-		Client:                          mgr.GetClient(),
-		APIReader:                       mgr.GetAPIReader(),
-		Scheme:                          mgr.GetScheme(),
-		Options:                         renderOpts,
-		RequireNonRoot:                  f.RequireNonRoot,
-		DisableAutoSSHSecret:            !f.AutoSSHSecret,
-		DeniedPriorityClasses:           deniedPriorityClasses,
-		AllowedRuntimeClasses:           allowedRuntimeClasses,
-		AllowedSchedulers:               allowedSchedulers,
-		DefaultTTLSecondsAfterFinished:  defaultTTLPtr,
-		DeleteFinishedTasksAfterSeconds: deleteFinishedPtr,
-		UnhealthyNodeConditions:         unhealthyConditionRules,
-		UnhealthyNodeTaints:             unhealthyTaintRules,
-		ExtraNodeFaultPatterns:          extraFaultPatterns,
-		PreflightSettleDuration:         preflightSettle,
-		MaxConcurrentReconciles:         f.ConcurrentTrainTaskReconciles,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "traintask")
-		os.Exit(1)
-	}
-
-	if f.EnableWebhook {
-		if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
-			DefaultQueueName:            f.DefaultQueueName,
-			EnforceDefaultQueue:         enforceQueue,
-			AllowCustomServiceAccount:   f.AllowCustomServiceAccount,
-			AllowHostNetwork:            f.AllowHostNetwork,
-			RequireNonRoot:              f.RequireNonRoot,
-			DisableAutoSSHSecret:        !f.AutoSSHSecret,
-			RuntimeImageDisabled:        !render.UsesBuiltinRuntime(renderOpts),
-			DefaultPreflightMinReplicas: renderOpts.DefaultPreflightMinReplicas,
-			DeniedPriorityClasses:       deniedPriorityClasses,
-			AllowedRuntimeClasses:       allowedRuntimeClasses,
-			AllowedSchedulers:           allowedSchedulers,
-			GPUResourceNames:            renderOpts.EffectiveGPUResourceNames(),
-			RDMAResourceName:            renderOpts.RDMAResourceName,
-		}); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "TrainTask")
-			os.Exit(1)
-		}
 	}
 	// +kubebuilder:scaffold:builder
 
@@ -257,9 +192,148 @@ func main() {
 		}
 	}
 
-	setupLog.Info("Starting manager", "gpuLabels", f.GPULabels, "webhook", f.EnableWebhook)
+	setupLog.Info("Starting manager", "gpuLabels", f.GPULabels, "webhook", f.EnableWebhook,
+		"traintask", f.EnableTrainTask, "enhancer", f.EnableEnhancer)
 	if err := mgr.Start(signalCtx); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+func setupControllersAndWebhooks(
+	signalCtx context.Context,
+	mgr ctrl.Manager,
+	f *managerFlags,
+	renderOpts render.Options,
+	enforceQueue bool,
+	unhealthyConditionRules []controller.NodeConditionRule,
+	unhealthyTaintRules []controller.NodeTaintRule,
+	extraFaultPatterns []*regexp.Regexp,
+	deniedPriorityClasses, allowedRuntimeClasses, allowedSchedulers []string,
+) error {
+	var metricsCollector *metrics.Store
+	if f.EnableTrainTask {
+		metricsStore := metrics.NewStore(renderOpts.EffectiveGPUResourceNames()...)
+		if f.EnableLeaderElection {
+			metricsStore.SetLeader(false)
+			go func() {
+				select {
+				case <-mgr.Elected():
+					metricsStore.SetLeader(true)
+				case <-signalCtx.Done():
+				}
+			}()
+		}
+		metricsCollector = metricsStore
+
+		taskInformer, err := mgr.GetCache().GetInformer(context.Background(), &trainingv1alpha1.TrainTask{})
+		if err != nil {
+			return err
+		}
+		if _, err := taskInformer.AddEventHandler(metricsStore.EventHandler()); err != nil {
+			return err
+		}
+	}
+	metrics.RegisterWithCollector(metricsCollector)
+
+	var defaultTTLPtr *int32
+	if f.DefaultTTLSeconds >= 0 {
+		v := int32(f.DefaultTTLSeconds)
+		defaultTTLPtr = &v
+	}
+	var deleteFinishedPtr *int32
+	if f.DeleteFinishedTasksAfterSeconds >= 0 {
+		v := int32(f.DeleteFinishedTasksAfterSeconds)
+		deleteFinishedPtr = &v
+	}
+
+	preflightSettle := -time.Second
+	if f.PreflightSettleSeconds > 0 {
+		preflightSettle = time.Duration(f.PreflightSettleSeconds) * time.Second
+	}
+
+	if f.EnableTrainTask {
+		if err := (&controller.TrainTaskReconciler{
+			Client:                          mgr.GetClient(),
+			APIReader:                       mgr.GetAPIReader(),
+			Scheme:                          mgr.GetScheme(),
+			Options:                         renderOpts,
+			RequireNonRoot:                  f.RequireNonRoot,
+			DisableAutoSSHSecret:            !f.AutoSSHSecret,
+			DeniedPriorityClasses:           deniedPriorityClasses,
+			AllowedRuntimeClasses:           allowedRuntimeClasses,
+			AllowedSchedulers:               allowedSchedulers,
+			DefaultTTLSecondsAfterFinished:  defaultTTLPtr,
+			DeleteFinishedTasksAfterSeconds: deleteFinishedPtr,
+			UnhealthyNodeConditions:         unhealthyConditionRules,
+			UnhealthyNodeTaints:             unhealthyTaintRules,
+			ExtraNodeFaultPatterns:          extraFaultPatterns,
+			PreflightSettleDuration:         preflightSettle,
+			MaxConcurrentReconciles:         f.ConcurrentTrainTaskReconciles,
+		}).SetupWithManager(mgr); err != nil {
+			return err
+		}
+	}
+
+	enhancerOpts := enhancer.Options{
+		RuntimeImage:                   renderOpts.RuntimeImage,
+		AutoSSHSecret:                  f.AutoSSHSecret,
+		RelaxedWorkerSecurity:          renderOpts.RelaxedWorkerSecurity,
+		GPUResourceNames:               renderOpts.EffectiveGPUResourceNames(),
+		RDMAResourceName:               renderOpts.RDMAResourceName,
+		DefaultPreflight:               f.EnhancerDefaultPreflight,
+		DefaultPreflightMinReplicas:    renderOpts.DefaultPreflightMinReplicas,
+		DefaultPreflightTimeoutSeconds: renderOpts.DefaultPreflightTimeoutSeconds,
+		PreflightSettleDuration:        preflightSettle,
+		EnforceGuardrails:              f.EnhancerEnforceGuardrails,
+		Guardrails: policy.GuardrailOptions{
+			RequireNonRoot:            f.RequireNonRoot,
+			AllowHostNetwork:          f.AllowHostNetwork,
+			AllowCustomServiceAccount: f.AllowCustomServiceAccount,
+			DefaultServiceAccount:     f.WorkerServiceAccount,
+			DeniedPriorityClasses:     deniedPriorityClasses,
+			AllowedRuntimeClasses:     allowedRuntimeClasses,
+			AllowedSchedulers:         allowedSchedulers,
+		},
+		UnhealthyNodeConditions: unhealthyConditionRules,
+		UnhealthyNodeTaints:     unhealthyTaintRules,
+		ExtraNodeFaultPatterns:  extraFaultPatterns,
+	}
+
+	if f.EnableEnhancer {
+		if err := (&enhancer.Reconciler{
+			Client:                  mgr.GetClient(),
+			Scheme:                  mgr.GetScheme(),
+			Options:                 enhancerOpts,
+			MaxConcurrentReconciles: f.ConcurrentEnhancerReconciles,
+		}).SetupWithManager(mgr); err != nil {
+			return err
+		}
+	}
+
+	if f.EnableWebhook {
+		if f.EnableTrainTask {
+			if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
+				DefaultQueueName:            f.DefaultQueueName,
+				EnforceDefaultQueue:         enforceQueue,
+				AllowCustomServiceAccount:   f.AllowCustomServiceAccount,
+				AllowHostNetwork:            f.AllowHostNetwork,
+				RequireNonRoot:              f.RequireNonRoot,
+				DisableAutoSSHSecret:        !f.AutoSSHSecret,
+				RuntimeImageDisabled:        !render.UsesBuiltinRuntime(renderOpts),
+				DefaultPreflightMinReplicas: renderOpts.DefaultPreflightMinReplicas,
+				DeniedPriorityClasses:       deniedPriorityClasses,
+				AllowedRuntimeClasses:       allowedRuntimeClasses,
+				AllowedSchedulers:           allowedSchedulers,
+				GPUResourceNames:            renderOpts.EffectiveGPUResourceNames(),
+				RDMAResourceName:            renderOpts.RDMAResourceName,
+			}); err != nil {
+				return err
+			}
+		}
+		if f.EnableEnhancer {
+			enhancer.SetupWebhooksWithManager(mgr, enhancerOpts)
+		}
+	}
+	return nil
 }

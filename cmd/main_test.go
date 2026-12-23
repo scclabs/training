@@ -33,6 +33,7 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/enhancer"
 	"github.com/scclabs/training/internal/render"
 )
 
@@ -46,6 +47,7 @@ const (
 	testTrainerAPIGroup    = "trainer.kubeflow.org"
 	testNodeName           = "node"
 	testRoleWorker         = "worker"
+	testValTrue            = "true"
 )
 
 func TestManagerSchemeCoversWatchedTypes(t *testing.T) {
@@ -209,6 +211,92 @@ func TestManagerCacheWatchNamespaces(t *testing.T) {
 	opts := buildManagerCacheOptions([]string{"ns-a", "ns-b"}, nil)
 	if len(opts.DefaultNamespaces) != 2 {
 		t.Fatalf("DefaultNamespaces = %v, want 2 namespaces", opts.DefaultNamespaces)
+	}
+}
+
+func TestManagerCacheDualTrackAndEnhancerModes(t *testing.T) {
+	dual := buildManagerCacheOptionsWithModes(nil, nil, true, true)
+	var foundNS, foundPod, foundJS bool
+	for k, v := range dual.ByObject {
+		switch k.(type) {
+		case *corev1.Namespace:
+			foundNS = true
+			ns := &corev1.Namespace{
+				Name: "team-a",
+				Labels: map[string]string{
+					enhancer.AnnEnabled: testValTrue,
+					"unrelated":         "drop-me",
+				},
+			}
+			out, err := v.Transform(ns)
+			if err != nil {
+				t.Fatalf("transformNamespace: %v", err)
+			}
+			gotNS := out.(*corev1.Namespace)
+			if gotNS.Labels[enhancer.AnnEnabled] != testValTrue || gotNS.Labels["unrelated"] != "" {
+				t.Fatalf("transformNamespace unexpected labels: %+v", gotNS.Labels)
+			}
+		case *corev1.Pod:
+			foundPod = true
+			if !strings.Contains(v.Label.String(), enhancer.ManagedByValue) ||
+				!strings.Contains(v.Label.String(), render.ManagedByValue) {
+				t.Fatalf("dual-track Pod label selector must include both managed-by values, got %q", v.Label.String())
+			}
+			p := &corev1.Pod{
+				Name: "p1",
+				Labels: map[string]string{
+					render.ManagedByLabel: enhancer.ManagedByValue,
+					"volcano.sh/job-name": "vc-1",
+					"drop-label":          "x",
+				},
+				Annotations: map[string]string{
+					enhancer.TargetContainerAnnotation:  "trainer",
+					enhancer.PreflightEnabledAnnotation: testValTrue,
+					"drop-ann":                          "y",
+				},
+			}
+			out, err := v.Transform(p)
+			if err != nil {
+				t.Fatalf("transformPodWithEnhancer: %v", err)
+			}
+			gotP := out.(*corev1.Pod)
+			if gotP.Labels["volcano.sh/job-name"] != "vc-1" || gotP.Labels["drop-label"] != "" ||
+				gotP.Annotations[enhancer.TargetContainerAnnotation] != "trainer" || gotP.Annotations["drop-ann"] != "" {
+				t.Fatalf("transformPodWithEnhancer unexpected metadata: labels=%v anns=%v", gotP.Labels, gotP.Annotations)
+			}
+		case *jobsetv1alpha2.JobSet:
+			foundJS = true
+			js := &jobsetv1alpha2.JobSet{
+				Name:   "kf-1",
+				Labels: map[string]string{render.ManagedByLabel: enhancer.ManagedByValue},
+				Annotations: map[string]string{
+					enhancer.AutoSSHSecretAnnotation: "kf-1-ssh-1234",
+					enhancer.AnnExposePorts:          "node:8080",
+					"drop-ann":                       "z",
+				},
+			}
+			out, err := v.Transform(js)
+			if err != nil {
+				t.Fatalf("makeTransformJobSet(enhancer): %v", err)
+			}
+			gotJS := out.(*jobsetv1alpha2.JobSet)
+			if gotJS.Labels[render.ManagedByLabel] != enhancer.ManagedByValue ||
+				gotJS.Annotations[enhancer.AutoSSHSecretAnnotation] != "kf-1-ssh-1234" ||
+				gotJS.Annotations[enhancer.AnnExposePorts] != "node:8080" ||
+				gotJS.Annotations["drop-ann"] != "" {
+				t.Fatalf("makeTransformJobSet(enhancer) unexpected metadata: labels=%v anns=%v", gotJS.Labels, gotJS.Annotations)
+			}
+		}
+	}
+	if !foundNS || !foundPod || !foundJS {
+		t.Fatalf("expected Namespace, Pod, and JobSet in dual-track cache: ns=%v pod=%v js=%v", foundNS, foundPod, foundJS)
+	}
+
+	enhancerOnly := buildManagerCacheOptionsWithModes(nil, nil, false, true)
+	for k := range enhancerOnly.ByObject {
+		if _, isJob := k.(*batchv1.Job); isJob {
+			t.Fatal("pure enhancer mode must not cache batchv1.Job")
+		}
 	}
 }
 

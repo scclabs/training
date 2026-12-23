@@ -145,6 +145,27 @@ metrics:
     enabled: false
     additionalLabels: {}
 
+# Dual-track kernel toggles:
+# - traintask.enabled: full 1:N multi-round TrainTask CRD orchestration on native JobSet
+# - enhancer.enabled: zero-CRD-coupling webhooks & side-channel diagnosis for open-source
+#   Kubeflow Trainer v2 / JobSet and KubeRay / Volcano / PyTorchJob / MPIJob Pods.
+traintask:
+  enabled: true
+
+enhancer:
+  enabled: false
+  # Auto-enable built-in GPU/RDMA/storage preflight on opted-in external workloads when annotation is omitted.
+  defaultPreflight: false
+  # Enforce cluster PodSpec security guardrails on opted-in external workloads by default.
+  enforceGuardrails: false
+  concurrentReconciles: 8
+  # Ignore by default so external open-source workloads are never blocked during controller upgrades;
+  # set Fail when strict admission guardrail enforcement is required.
+  webhookFailurePolicy: Ignore
+  podWebhook:
+    # Enable tightly scoped Pod opt-in webhooks (for KubeRay/Volcano/PyTorchJob/MPIJob/standalone Pods).
+    enabled: true
+
 webhook:
   # Disabled by default so standalone clusters without cert-manager work out-of-the-box
   # (CRD CEL + controller defense-in-depth enforce validation). Enable via values-production.yaml.

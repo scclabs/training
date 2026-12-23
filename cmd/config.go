@@ -86,9 +86,14 @@ type managerFlags struct {
 	PreflightSettleSeconds          int                          `json:"preflightSettleSeconds,omitempty"`
 	WatchNamespaces                 string                       `json:"watchNamespaces,omitempty"`
 	EnableWebhook                   bool                         `json:"enableWebhook,omitempty"`
+	EnableTrainTask                 bool                         `json:"enableTrainTask,omitempty"`
+	EnableEnhancer                  bool                         `json:"enableEnhancer,omitempty"`
+	EnhancerDefaultPreflight        bool                         `json:"enhancerDefaultPreflight,omitempty"`
+	EnhancerEnforceGuardrails       bool                         `json:"enhancerEnforceGuardrails,omitempty"`
 	KubeAPIQPS                      float64                      `json:"kubeAPIQPS,omitempty"`
 	KubeAPIBurst                    int                          `json:"kubeAPIBurst,omitempty"`
 	ConcurrentTrainTaskReconciles   int                          `json:"concurrentTrainTaskReconciles,omitempty"`
+	ConcurrentEnhancerReconciles    int                          `json:"concurrentEnhancerReconciles,omitempty"`
 }
 
 func defaultManagerFlags() *managerFlags {
@@ -126,9 +131,14 @@ func defaultManagerFlags() *managerFlags {
 		DefaultPreflightTimeoutSeconds:  180,
 		PreflightSettleSeconds:          3,
 		EnableWebhook:                   false,
+		EnableTrainTask:                 true,
+		EnableEnhancer:                  false,
+		EnhancerDefaultPreflight:        false,
+		EnhancerEnforceGuardrails:       false,
 		KubeAPIQPS:                      50,
 		KubeAPIBurst:                    100,
 		ConcurrentTrainTaskReconciles:   16,
+		ConcurrentEnhancerReconciles:    8,
 	}
 }
 
@@ -306,11 +316,21 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 	fs.StringVar(&f.WatchNamespaces, "watch-namespaces", f.WatchNamespaces,
 		"Optional comma-separated namespace list restricting informer watches for unitized deployments.")
 	fs.BoolVar(&f.EnableWebhook, "enable-webhook", f.EnableWebhook,
-		"Serve TrainTask admission webhook.")
+		"Serve admission webhooks (TrainTask and/or Enhancer depending on enabled tracks).")
+	fs.BoolVar(&f.EnableTrainTask, "enable-traintask", f.EnableTrainTask,
+		"Enable the TrainTask CRD controller and validation webhook.")
+	fs.BoolVar(&f.EnableEnhancer, "enable-enhancer", f.EnableEnhancer,
+		"Enable the external workload Enhancer (JobSet/Kubeflow Trainer v2 and Pod webhooks + side-channel diagnosis).")
+	fs.BoolVar(&f.EnhancerDefaultPreflight, "enhancer-default-preflight", f.EnhancerDefaultPreflight,
+		"Auto-enable built-in GPU/RDMA/storage preflight on opted-in enhanced external workloads when annotation is omitted.")
+	fs.BoolVar(&f.EnhancerEnforceGuardrails, "enhancer-enforce-guardrails", f.EnhancerEnforceGuardrails,
+		"Enforce cluster PodSpec security guardrails on opted-in enhanced external workloads by default.")
 	fs.Float64Var(&f.KubeAPIQPS, "kube-api-qps", f.KubeAPIQPS, "QPS limit for Kubernetes API client calls.")
 	fs.IntVar(&f.KubeAPIBurst, "kube-api-burst", f.KubeAPIBurst, "Burst limit for Kubernetes API client calls.")
 	fs.IntVar(&f.ConcurrentTrainTaskReconciles, "concurrent-traintask-reconciles", f.ConcurrentTrainTaskReconciles,
 		"Maximum concurrent reconciles for TrainTask.")
+	fs.IntVar(&f.ConcurrentEnhancerReconciles, "concurrent-enhancer-reconciles", f.ConcurrentEnhancerReconciles,
+		"Maximum concurrent reconciles for the external workload Enhancer.")
 }
 
 // applyConfigFile loads an optional YAML config file into f while preserving
@@ -396,9 +416,16 @@ func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
 	if f.KubeAPIBurst <= 0 {
 		return render.Options{}, false, fmt.Errorf("invalid --kube-api-burst %d: must be > 0", f.KubeAPIBurst)
 	}
+	if !f.EnableTrainTask && !f.EnableEnhancer {
+		return render.Options{}, false, fmt.Errorf("at least one of --enable-traintask or --enable-enhancer must be true")
+	}
 	if f.ConcurrentTrainTaskReconciles < 1 {
 		return render.Options{}, false, fmt.Errorf(
 			"invalid --concurrent-traintask-reconciles %d: must be >= 1", f.ConcurrentTrainTaskReconciles)
+	}
+	if f.ConcurrentEnhancerReconciles < 1 {
+		return render.Options{}, false, fmt.Errorf(
+			"invalid --concurrent-enhancer-reconciles %d: must be >= 1", f.ConcurrentEnhancerReconciles)
 	}
 	if f.DefaultPreflightMinReplicas < 0 || f.DefaultPreflightMinReplicas > 256 {
 		return render.Options{}, false, fmt.Errorf(
