@@ -17,6 +17,8 @@ limitations under the License.
 package render
 
 import (
+	"math"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -34,7 +36,7 @@ func sharedMemoryVolume(memory *resource.Quantity, ratio float64, fallbackSize *
 		Medium: corev1.StorageMediumMemory,
 	}
 	if memory != nil && memory.Sign() > 0 {
-		if ratio <= 0 || ratio > 1 {
+		if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio <= 0 || ratio > 1 {
 			ratio = DefaultSharedMemoryRatio
 		}
 		ed.SizeLimit = resource.NewQuantity(int64(float64(memory.Value())*ratio), resource.BinarySI)
@@ -53,6 +55,7 @@ func appendRoleVolumes(
 	mounts []corev1.VolumeMount,
 	items []trainingv1alpha1.TrainTaskVolume,
 	roleName string,
+	podSecCtx *trainingv1alpha1.PodSecurityContextSpec,
 ) ([]corev1.Volume, []corev1.VolumeMount) {
 	for i := range items {
 		v := &items[i]
@@ -71,6 +74,13 @@ func appendRoleVolumes(
 			sec := v.Secret.DeepCopy()
 			if sec.DefaultMode == nil {
 				mode := int32(0o400)
+				if podRunsNonRoot(podSecCtx) {
+					if podSecCtx != nil && podSecCtx.FSGroup != nil {
+						mode = 0o440
+					} else {
+						mode = 0o444
+					}
+				}
 				sec.DefaultMode = &mode
 			}
 			readOnly = true

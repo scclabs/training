@@ -46,7 +46,9 @@ func (r *TrainTaskReconciler) reconcile(
 	delta *roundMetricDelta,
 ) (ctrl.Result, error) {
 	if !task.Spec.WantsRunning() {
-		if task.Status.Phase != trainingv1alpha1.PhaseStopped {
+		// Never overwrite already-finished terminal phases (Succeeded/Failed/Interrupted) with
+		// PhaseStopped on suspend=true, which would erase CompletionTime and silently re-run on unsuspend.
+		if !task.Status.Phase.IsTerminal() {
 			r.stopRound(task, now, trainingv1alpha1.ReasonUserStopped, delta)
 			task.Status.Phase = trainingv1alpha1.PhaseStopped
 			task.Status.Reason = trainingv1alpha1.ReasonUserStopped
@@ -86,16 +88,17 @@ func (r *TrainTaskReconciler) reconcile(
 		return r.maybeCleanupTTL(ctx, task, now, delta), nil
 	}
 
-	if !r.validateDefenseInDepth(task, prevObservedGen) {
-		return ctrl.Result{}, nil
-	}
-
-	// Enforce MaxRuntimeSeconds before touching any round workload so runtime ceilings
-	// are always respected on active tasks.
+	// Enforce MaxRuntimeSeconds BEFORE defense-in-depth validation so an invalid metadata/spec
+	// edit can never bypass runtime ceilings on an actively running workload.
 	liveSec := task.Status.LiveMeteredSeconds(now)
 	if limit := task.Spec.EffectiveMaxRuntimeSeconds(); limit > 0 && liveSec >= limit {
 		r.endRun(task, now, trainingv1alpha1.ReasonMaxRuntimeExceeded, delta)
 		return r.maybeCleanupTTL(ctx, task, now, delta), nil
+	}
+
+	specValid := r.validateDefenseInDepth(task, prevObservedGen)
+	if !specValid && task.Status.StartedRound == 0 {
+		return ctrl.Result{}, nil
 	}
 
 	if task.Status.Phase == trainingv1alpha1.PhaseRecovering && task.Status.NextRoundAfter != nil {
@@ -124,6 +127,9 @@ func (r *TrainTaskReconciler) reconcile(
 				"trainTask", task.Name, "round", round.Round, "phase", task.Status.Phase)
 			return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonPreempted,
 				fmt.Sprintf("round %d was removed by the platform", round.Round), delta), nil
+		}
+		if !specValid {
+			return ctrl.Result{}, nil
 		}
 		return r.prepareAndStartRound(ctx, task, round, now, delta)
 	}
@@ -174,7 +180,29 @@ func canDeleteForeignJobSet(js *jobsetv1alpha2.JobSet, task *trainingv1alpha1.Tr
 			ref.Name == task.Name &&
 			ref.UID != task.UID
 	}
-	return js.Labels[render.ManagedByLabel] == render.ManagedByValue
+	taskLbl := js.Labels[render.TaskLabel]
+	return js.Labels[render.ManagedByLabel] == render.ManagedByValue &&
+		(taskLbl == "" || taskLbl == task.Name)
+}
+
+func (r *TrainTaskReconciler) hasStaleOwnedJobSet(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	keepName string,
+) bool {
+	jss, err := r.listTaskJobSets(ctx, task)
+	if err != nil {
+		return false
+	}
+	for i := range jss {
+		if keepName != "" && jss[i].Name == keepName {
+			continue
+		}
+		if metav1.IsControlledBy(&jss[i], task) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *TrainTaskReconciler) prepareAndStartRound(
@@ -187,12 +215,18 @@ func (r *TrainTaskReconciler) prepareAndStartRound(
 	round.ExcludedNodes = task.Status.ExcludedNodes
 	task.Status.Round = round.Round
 	task.Status.RunID = task.Spec.RunID
+	keepName := render.JobSetName(task, round)
 
-	// Self-heal any stale-round owned JobSets left behind if the controller crashed between
-	// status patch and deferred deletion. When beginRun queued post-patch stale deletion for a
-	// new runID, preserve that deferred ordering until the new status commits.
-	if !delta.deleteStaleJobSets {
-		if err := r.deleteOwnedJobSetsExcept(ctx, task, render.JobSetName(task, round)); err != nil {
+	// When beginRun queued post-patch stale deletion for a new runID and an old-run JobSet is
+	// still active, commit status + delete old JobSet first so old and new runs never double-book GPUs.
+	if delta.deleteStaleJobSets {
+		if r.hasStaleOwnedJobSet(ctx, task, keepName) {
+			return ctrl.Result{RequeueAfter: 500 * time.Millisecond}, nil
+		}
+	} else {
+		// Self-heal any stale-round owned JobSets left behind if the controller crashed between
+		// status patch and deferred deletion.
+		if err := r.deleteOwnedJobSetsExcept(ctx, task, keepName); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -394,8 +428,14 @@ func (r *TrainTaskReconciler) startOrQueue(
 		return r.maybeCleanupTTL(ctx, task, now, delta), nil
 	}
 
-	h, err := r.startRound(ctx, task, round)
+	h, err := r.startRound(ctx, task, round, delta)
 	if err != nil {
+		if isWorkloadNameCollision(err) {
+			log.FromContext(ctx).Info("Refusing to overwrite foreign JobSet with colliding name",
+				"trainTask", task.Name, "jobSet", render.JobSetName(task, round))
+			delta.deferTransientEvent(corev1.EventTypeWarning, "WorkloadNameCollision", err.Error())
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		}
 		if isAdmissionRejection(err) {
 			return r.recordAdmissionRejection(ctx, task, round, now, err, delta), nil
 		}
@@ -460,6 +500,7 @@ func (r *TrainTaskReconciler) startRound(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
 	round render.Round,
+	delta *roundMetricDelta,
 ) (roundJobSet, error) {
 	// Create JobSet before endpoint Services so admission rejections never leak orphan Services.
 	h, err := r.createRoundJobSet(ctx, task, round, r.Options)
@@ -467,7 +508,12 @@ func (r *TrainTaskReconciler) startRound(
 		return roundJobSet{}, err
 	}
 	if err := r.ensureTaskServices(ctx, task, round); err != nil {
-		return roundJobSet{}, err
+		// Never fail round tracking after JobSet creation succeeded; observeRound will retry
+		// endpoint reconciliation while keeping lifecycle and metering active.
+		log.FromContext(ctx).Info("Failed to reconcile endpoint Services after JobSet creation; will retry",
+			"trainTask", task.Name, "round", round.Round, "error", err.Error())
+		delta.deferTransientEvent(corev1.EventTypeWarning, "EndpointServiceError",
+			naming.RedactAndTruncateHead(err.Error(), maxAdmissionMessageBytes))
 	}
 	return h, nil
 }
@@ -498,10 +544,19 @@ func (r *TrainTaskReconciler) observeRound(
 	now time.Time,
 	delta *roundMetricDelta,
 ) (ctrl.Result, error) {
-	// Self-heal endpoint Services if a transient error occurred after JobSet creation.
+	// Self-heal any stale owned JobSets from previous runs/rounds that survived a deferred-delete error.
+	if !delta.deleteStaleJobSets && r.hasStaleOwnedJobSet(ctx, task, h.name) {
+		delta.deferDeleteStaleJobSets(h.name)
+	}
+
+	// Self-heal endpoint Services if a transient error occurred after JobSet creation; never
+	// block lifecycle/metering observation of a live GPU JobSet when Service creation fails.
 	if !h.done && len(task.Status.Endpoints) == 0 && taskHasExposedPorts(task) {
 		if err := r.ensureTaskServices(ctx, task, round); err != nil {
-			return ctrl.Result{}, err
+			log.FromContext(ctx).Info("Failed to reconcile endpoint Services for active round; continuing observation",
+				"trainTask", task.Name, "round", round.Round, "error", err.Error())
+			delta.deferTransientEvent(corev1.EventTypeWarning, "EndpointServiceError",
+				naming.RedactAndTruncateHead(err.Error(), maxAdmissionMessageBytes))
 		}
 	}
 
@@ -517,9 +572,17 @@ func (r *TrainTaskReconciler) observeRound(
 		return res, nil
 	}
 
-	if h.suspended {
-		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonPreempted,
-			"Kueue suspended the JobSet to reclaim its quota", delta), nil
+	// If the owned JobSet already completed cleanly, let concludeRound record Succeeded even if
+	// suspend was toggled simultaneously; otherwise handle external deletion or preemption first.
+	if !h.done || h.outcomeReason != trainingv1alpha1.ReasonSucceeded {
+		if h.deleting {
+			return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonPreempted,
+				fmt.Sprintf("round %d JobSet is being deleted externally", round.Round), delta), nil
+		}
+		if h.suspended {
+			return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonPreempted,
+				"Kueue suspended the JobSet to reclaim its quota", delta), nil
+		}
 	}
 
 	r.refreshWorkers(task, pods)
@@ -599,12 +662,17 @@ func (r *TrainTaskReconciler) observeStartingRound(
 ) ctrl.Result {
 	if h.done {
 		if h.outcomeReason != trainingv1alpha1.ReasonSucceeded {
-			if pfReason, _, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight && pfReason != "" {
-				return r.concludeRound(ctx, task, round, now, pfReason, delta)
+			if pfReason, pfSettle, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight {
+				if pfReason != "" {
+					return r.concludeRound(ctx, task, round, now, pfReason, delta)
+				}
+				if pfSettle > 0 {
+					return ctrl.Result{RequeueAfter: pfSettle}
+				}
 			}
 		}
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
-		r.openSegmentFromPods(task, pods, now)
+		r.openSegmentFromPods(task, pods, now, reason == trainingv1alpha1.ReasonSucceeded)
 		return r.concludeRound(ctx, task, round, now, reason, delta)
 	}
 	wantStartupWorkers := expectedStartupWorkers(task)
@@ -614,13 +682,13 @@ func (r *TrainTaskReconciler) observeStartingRound(
 			gpuType := metrics.StartupGPUTypeLabel(task, r.EffectiveGPUResourceNames()...)
 			elapsed := max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0)
 			delta.observeStartup(gpuType, elapsed)
-			if render.TaskHasPreflight(&task.Spec, r.Options) {
+			if r.rootRolesHavePreflight(task) {
 				delta.observePreflight(gpuType, elapsed)
 				delta.preflightResult("passed", "all")
 			}
 		}
 		if anyPodSucceeded(pods) {
-			r.openSegmentFromPods(task, pods, now)
+			r.openSegmentFromPods(task, pods, now, true)
 		}
 		r.markRunning(task, now)
 		eventMsg := "all workers are running"
@@ -639,24 +707,45 @@ func (r *TrainTaskReconciler) observeStartingRound(
 			return ctrl.Result{RequeueAfter: pfSettle}
 		}
 	}
-	holdPod, holdWait := detectDebugHoldPod(task, pods, now)
-	if holdPod != nil {
-		r.openSegmentFromPods(task, pods, now)
-		return r.enterDebugHolding(task, holdPod, now, delta)
+	if unhealthy, unknownWait := r.excludeUnhealthyPodNodes(ctx, task, pods, now, true, delta); unhealthy {
+		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonNodeFailure, "", delta)
+	} else {
+		holdPod, holdWait := detectDebugHoldPod(task, pods, now)
+		if holdPod != nil {
+			r.openSegmentFromPods(task, pods, now, false)
+			return r.enterDebugHolding(task, holdPod, now, delta)
+		}
+		r.updateStartingStep(task, pods)
+		stepFailed, eventDelay := r.detectStartupFailure(ctx, task, h, round, pods, now, delta)
+		if stepFailed != "" {
+			return r.finishRound(ctx, task, round, now, stepFailed, "", delta)
+		}
+		res := r.startingRequeueResult(task, pods, now)
+		if len(pods) < wantStartupWorkers && eventDelay > 0 && (res.RequeueAfter == 0 || eventDelay < res.RequeueAfter) {
+			res.RequeueAfter = eventDelay
+		}
+		if holdWait > 0 && (res.RequeueAfter == 0 || holdWait < res.RequeueAfter) {
+			res.RequeueAfter = holdWait
+		}
+		if unknownWait > 0 && (res.RequeueAfter == 0 || unknownWait < res.RequeueAfter) {
+			res.RequeueAfter = unknownWait
+		}
+		return res
 	}
-	r.updateStartingStep(task, pods)
-	stepFailed, eventDelay := r.detectStartupFailure(ctx, task, h, round, pods, now, delta)
-	if stepFailed != "" {
-		return r.finishRound(ctx, task, round, now, stepFailed, "", delta)
+}
+
+func (r *TrainTaskReconciler) rootRolesHavePreflight(task *trainingv1alpha1.TrainTask) bool {
+	hasDeps := hasRoleDependencies(task)
+	for i := range task.Spec.Roles {
+		role := &task.Spec.Roles[i]
+		if hasDeps && len(role.DependsOn) > 0 {
+			continue
+		}
+		if render.RoleHasPreflight(&task.Spec, role, r.Options) {
+			return true
+		}
 	}
-	res := r.startingRequeueResult(task, pods, now)
-	if len(pods) < wantStartupWorkers && eventDelay > 0 && (res.RequeueAfter == 0 || eventDelay < res.RequeueAfter) {
-		res.RequeueAfter = eventDelay
-	}
-	if holdWait > 0 && (res.RequeueAfter == 0 || holdWait < res.RequeueAfter) {
-		res.RequeueAfter = holdWait
-	}
-	return res
+	return false
 }
 
 func (r *TrainTaskReconciler) startingRequeueResult(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod, now time.Time) ctrl.Result {

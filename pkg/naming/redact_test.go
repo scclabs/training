@@ -155,3 +155,23 @@ func FuzzValidateMountPath(f *testing.F) {
 		_ = RedactSecrets(p)
 	})
 }
+
+func TestRedactSecretsDeepReviewRegressions(t *testing.T) {
+	in := "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n" +
+		"EncryptedKeyBodyBase64Line1234567890\n" +
+		`{"accessToken":"camelTok123","dbPassword":"camelPass456","webhookSecret":"camelSec789"} ` +
+		"Authorization: Token tok_header_val11 Authorization: ApiKey key_header_val22"
+	out := RedactSecrets(in)
+	for _, leaked := range []string{
+		"EncryptedKeyBodyBase64Line1234567890",
+		"camelTok123",
+		"camelPass456",
+		"camelSec789",
+		"tok_header_val11",
+		"key_header_val22",
+	} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("RedactSecrets leaked %q in %q", leaked, out)
+		}
+	}
+}

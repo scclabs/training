@@ -1,6 +1,8 @@
 # Example 1: Enhance open-source Kubeflow Trainer v2 without changing user TrainJob YAML or Python SDK.
 #
-# Option A (Zero user changes): label the target namespace:
+# Option A (Zero user changes): label the target namespace (note: ignore-preemption-restarts=true
+# and fast-fail-exit-codes require PodTemplate restartPolicy: Never on the target runtime, as shown
+# in Option B below):
 #   kubectl label namespace <ns> \
 #     enhance.training.scclabs.dev/enabled=true \
 #     enhance.training.scclabs.dev/preflight=auto \

@@ -27,12 +27,26 @@ extract_rules() {
     }
     function classify(b) {
       if (b ~ /\n  - secrets\n/) return "secrets"
-      if (b ~ /\n  - namespaces\n/) return "enhancer"
       if (b ~ /\n  - traintasks\n/ || b ~ /\n  - traintasks\/status\n/ || b ~ /\n  - jobs\n/) return "traintask"
       if (b ~ /\n  - jobsets\n/) return "jobsets"
       return "common"
     }
-    function emit(b,    c) {
+    function emit(b,    c, without_ns, ns_only) {
+      # controller-gen merges core resources sharing identical verbs (e.g. namespaces, nodes, pods).
+      # Split namespaces out into the enhancer-only track so nodes and pods always stay common.
+      if (b ~ /\n  - namespaces\n/ && (b ~ /\n  - nodes\n/ || b ~ /\n  - pods\n/)) {
+        without_ns = b
+        sub(/\n  - namespaces\n/, "\n", without_ns)
+        ns_only = b
+        sub(/resources:\n(  - [^\n]+\n)+/, "resources:\n  - namespaces\n", ns_only)
+        if (want == "common") printf "%s", without_ns
+        if (want == "enhancer") printf "%s", ns_only
+        return
+      }
+      if (b ~ /\n  - namespaces\n/) {
+        if (want == "enhancer") printf "%s", b
+        return
+      }
       c = classify(b)
       if (c == want) printf "%s", b
     }

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 
@@ -390,6 +391,66 @@ func splitList(v string) []string {
 	return out
 }
 
+func validateManagerFlags(f *managerFlags) error {
+	if math.IsNaN(f.SharedMemoryRatio) || math.IsInf(f.SharedMemoryRatio, 0) ||
+		f.SharedMemoryRatio <= 0 || f.SharedMemoryRatio > 1 {
+		return fmt.Errorf("invalid --shared-memory-ratio %v: must be in (0, 1]", f.SharedMemoryRatio)
+	}
+	if f.WebhookPort < -1 || f.WebhookPort > 65535 {
+		return fmt.Errorf("invalid --webhook-port %d: must be -1 or in [0, 65535]", f.WebhookPort)
+	}
+	if f.DefaultMasterPort < 1024 || f.DefaultMasterPort > 65535 {
+		return fmt.Errorf("invalid --default-master-port %d: must be in [1024, 65535]", f.DefaultMasterPort)
+	}
+	if f.RDMAPerWorker < 1 || f.RDMAPerWorker > math.MaxInt32 {
+		return fmt.Errorf(
+			"invalid --rdma-per-worker %d: must be in [1, %d]", f.RDMAPerWorker, math.MaxInt32)
+	}
+	if f.DefaultTTLSeconds > math.MaxInt32 {
+		return fmt.Errorf(
+			"invalid --default-ttl-seconds-after-finished %d: exceeds int32 maximum", f.DefaultTTLSeconds)
+	}
+	if f.DeleteFinishedTasksAfterSeconds > math.MaxInt32 {
+		return fmt.Errorf(
+			"invalid --delete-finished-tasks-after-seconds %d: exceeds int32 maximum",
+			f.DeleteFinishedTasksAfterSeconds)
+	}
+	if f.DefaultCheckpointGraceSeconds < 0 {
+		return fmt.Errorf(
+			"invalid --default-checkpoint-grace-seconds %d: must be >= 0", f.DefaultCheckpointGraceSeconds)
+	}
+	if math.IsNaN(f.KubeAPIQPS) || math.IsInf(f.KubeAPIQPS, 0) || f.KubeAPIQPS <= 0 {
+		return fmt.Errorf("invalid --kube-api-qps %v: must be finite and > 0", f.KubeAPIQPS)
+	}
+	if f.KubeAPIBurst <= 0 {
+		return fmt.Errorf("invalid --kube-api-burst %d: must be > 0", f.KubeAPIBurst)
+	}
+	if !f.EnableTrainTask && !f.EnableEnhancer {
+		return fmt.Errorf("at least one of --enable-traintask or --enable-enhancer must be true")
+	}
+	if f.ConcurrentTrainTaskReconciles < 1 {
+		return fmt.Errorf(
+			"invalid --concurrent-traintask-reconciles %d: must be >= 1", f.ConcurrentTrainTaskReconciles)
+	}
+	if f.ConcurrentEnhancerReconciles < 1 {
+		return fmt.Errorf(
+			"invalid --concurrent-enhancer-reconciles %d: must be >= 1", f.ConcurrentEnhancerReconciles)
+	}
+	if f.DefaultPreflightMinReplicas < 0 || f.DefaultPreflightMinReplicas > 256 {
+		return fmt.Errorf(
+			"invalid --default-preflight-min-replicas %d: must be in [0, 256]", f.DefaultPreflightMinReplicas)
+	}
+	if f.DefaultPreflightTimeoutSeconds < 10 || f.DefaultPreflightTimeoutSeconds > 1800 {
+		return fmt.Errorf(
+			"invalid --default-preflight-timeout-seconds %d: must be in [10, 1800]", f.DefaultPreflightTimeoutSeconds)
+	}
+	if f.PreflightSettleSeconds < 0 || f.PreflightSettleSeconds > 30 {
+		return fmt.Errorf(
+			"invalid --preflight-settle-seconds %d: must be in [0, 30]", f.PreflightSettleSeconds)
+	}
+	return nil
+}
+
 func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
 	tolerationMap, err := parseResourceTolerationMap(f.TolerationByResource)
 	if err != nil {
@@ -407,48 +468,8 @@ func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
 	if err != nil {
 		return render.Options{}, false, fmt.Errorf("invalid --default-shared-memory-size: %w", err)
 	}
-	if f.SharedMemoryRatio <= 0 || f.SharedMemoryRatio > 1 {
-		return render.Options{}, false, fmt.Errorf("invalid --shared-memory-ratio %v: must be in (0, 1]", f.SharedMemoryRatio)
-	}
-	if f.DefaultMasterPort < 1024 || f.DefaultMasterPort > 65535 {
-		return render.Options{}, false, fmt.Errorf(
-			"invalid --default-master-port %d: must be in [1024, 65535]", f.DefaultMasterPort)
-	}
-	if f.RDMAPerWorker < 1 {
-		return render.Options{}, false, fmt.Errorf("invalid --rdma-per-worker %d: must be >= 1", f.RDMAPerWorker)
-	}
-	if f.DefaultCheckpointGraceSeconds < 0 {
-		return render.Options{}, false, fmt.Errorf(
-			"invalid --default-checkpoint-grace-seconds %d: must be >= 0", f.DefaultCheckpointGraceSeconds)
-	}
-	if f.KubeAPIQPS <= 0 {
-		return render.Options{}, false, fmt.Errorf("invalid --kube-api-qps %v: must be > 0", f.KubeAPIQPS)
-	}
-	if f.KubeAPIBurst <= 0 {
-		return render.Options{}, false, fmt.Errorf("invalid --kube-api-burst %d: must be > 0", f.KubeAPIBurst)
-	}
-	if !f.EnableTrainTask && !f.EnableEnhancer {
-		return render.Options{}, false, fmt.Errorf("at least one of --enable-traintask or --enable-enhancer must be true")
-	}
-	if f.ConcurrentTrainTaskReconciles < 1 {
-		return render.Options{}, false, fmt.Errorf(
-			"invalid --concurrent-traintask-reconciles %d: must be >= 1", f.ConcurrentTrainTaskReconciles)
-	}
-	if f.ConcurrentEnhancerReconciles < 1 {
-		return render.Options{}, false, fmt.Errorf(
-			"invalid --concurrent-enhancer-reconciles %d: must be >= 1", f.ConcurrentEnhancerReconciles)
-	}
-	if f.DefaultPreflightMinReplicas < 0 || f.DefaultPreflightMinReplicas > 256 {
-		return render.Options{}, false, fmt.Errorf(
-			"invalid --default-preflight-min-replicas %d: must be in [0, 256]", f.DefaultPreflightMinReplicas)
-	}
-	if f.DefaultPreflightTimeoutSeconds < 10 || f.DefaultPreflightTimeoutSeconds > 1800 {
-		return render.Options{}, false, fmt.Errorf(
-			"invalid --default-preflight-timeout-seconds %d: must be in [10, 1800]", f.DefaultPreflightTimeoutSeconds)
-	}
-	if f.PreflightSettleSeconds < 0 || f.PreflightSettleSeconds > 30 {
-		return render.Options{}, false, fmt.Errorf(
-			"invalid --preflight-settle-seconds %d: must be in [0, 30]", f.PreflightSettleSeconds)
+	if err := validateManagerFlags(f); err != nil {
+		return render.Options{}, false, err
 	}
 
 	recoveryPriorityClass := strings.TrimSpace(f.RecoveryPriorityClass)

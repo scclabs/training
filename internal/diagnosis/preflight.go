@@ -167,12 +167,20 @@ func EvaluatePreflightFailures(in PreflightEvalInput) PreflightEvalResult {
 	redacted := naming.RedactAndTruncateTail(detail, MaxFailureSummaryLen)
 
 	suspectSet := make(map[string]struct{}, len(failures))
+	failedPods := make(map[*corev1.Pod]struct{}, len(failures))
+	for _, f := range failures {
+		failedPods[f.Pod] = struct{}{}
+	}
 	targetGroup := primary.GroupName
 	targetReplicas := max(primary.Replicas, 1)
 	foundPeerTarget := false
 	unresolvedSuspectPods := 0
 
 	for _, f := range failures {
+		// Never pollute suspect isolation with unrelated non-isolatable classes (e.g. config or benign custom errors).
+		if f.Failure.Class != primary.Failure.Class {
+			continue
+		}
 		if len(f.Failure.Suspects) > 0 {
 			resolvedAny := false
 			for _, rawSuspect := range f.Failure.Suspects {
@@ -216,14 +224,14 @@ func EvaluatePreflightFailures(in PreflightEvalInput) PreflightEvalResult {
 	distinctGroupNodes := countDistinctGroupNodes(in, targetGroup)
 	maxIsolate := min(max(1, targetReplicas/4), MaxPreflightIsolatedNodes)
 
-	// Wait a short settle window when a multi-replica group fails before the workload
-	// terminates so widespread failures (script bugs, bad thresholds, global outages)
-	// cannot be misclassified as a minority failure due to Informer arrival order.
-	if !in.WorkloadDone && in.SettleWindow > 0 && failingGroupReplicas > 1 &&
+	// Wait a short settle window when a multi-replica group fails (even if JobSet already flipped
+	// to Failed under BackoffLimit=0) so widespread failures (script bugs, bad thresholds, global
+	// outages) cannot be misclassified as a minority failure due to Informer arrival order.
+	if in.SettleWindow > 0 && failingGroupReplicas > 1 &&
 		primary.Failure.Class != runtimehelper.PreflightClassConfig &&
 		len(suspectNodes) <= maxIsolate && failingGroupPods < targetReplicas && !primary.FinishedAt.IsZero() {
 		if elapsed := in.Now.Sub(primary.FinishedAt); elapsed < in.SettleWindow {
-			rem := max(in.SettleWindow-elapsed, 500*time.Millisecond)
+			rem := min(max(in.SettleWindow-elapsed, 500*time.Millisecond), in.SettleWindow)
 			return PreflightEvalResult{
 				HasFailures: true,
 				SettleWait:  rem,
@@ -234,7 +242,7 @@ func EvaluatePreflightFailures(in PreflightEvalInput) PreflightEvalResult {
 	}
 
 	shouldIsolate := shouldIsolatePreflightNodes(
-		in, targetGroup, primary, suspectNodes, targetReplicas, distinctGroupNodes,
+		in, targetGroup, primary, suspectNodes, failedPods, targetReplicas, distinctGroupNodes,
 		failingGroupPods, unresolvedSuspectPods, maxIsolate,
 	)
 
@@ -355,6 +363,7 @@ func shouldIsolatePreflightNodes(
 	targetGroup string,
 	primary PreflightPodFailure,
 	suspectNodes []string,
+	failedPods map[*corev1.Pod]struct{},
 	targetReplicas int,
 	distinctGroupNodes int,
 	failingGroupPods int,
@@ -377,12 +386,12 @@ func shouldIsolatePreflightNodes(
 		if targetReplicas < 2 || !withinBounds {
 			return false
 		}
-		return hasNonFailingGroupPeer(in, targetGroup, suspectNodes)
+		return hasHealthyGroupPeer(in, targetGroup, suspectNodes, failedPods)
 	case runtimehelper.PreflightClassTimeout:
 		if targetReplicas < 2 || !withinBounds {
 			return false
 		}
-		return hasReadyOrRunningGroupPeer(in, targetGroup, suspectNodes)
+		return hasHealthyGroupPeer(in, targetGroup, suspectNodes, failedPods)
 	case runtimehelper.PreflightClassCustom:
 		if !IsSuspectedHardwareOrCommFault(primary.Failure.Detail, in.ExtraFaultPatterns) {
 			return false
@@ -401,23 +410,16 @@ func podInGroup(in PreflightEvalInput, p *corev1.Pod, targetGroup string) bool {
 	return gName == targetGroup
 }
 
-func hasNonFailingGroupPeer(in PreflightEvalInput, targetGroup string, suspectNodes []string) bool {
+func hasHealthyGroupPeer(
+	in PreflightEvalInput,
+	targetGroup string,
+	suspectNodes []string,
+	failedPods map[*corev1.Pod]struct{},
+) bool {
 	for _, p := range in.Pods {
-		if !podInGroup(in, p, targetGroup) {
+		if _, failed := failedPods[p]; failed {
 			continue
 		}
-		if p.Spec.NodeName != "" && slices.Contains(suspectNodes, p.Spec.NodeName) {
-			continue
-		}
-		if p.Status.Phase == corev1.PodRunning || p.Status.Phase == corev1.PodSucceeded {
-			return true
-		}
-	}
-	return false
-}
-
-func hasReadyOrRunningGroupPeer(in PreflightEvalInput, targetGroup string, suspectNodes []string) bool {
-	for _, p := range in.Pods {
 		if !podInGroup(in, p, targetGroup) {
 			continue
 		}

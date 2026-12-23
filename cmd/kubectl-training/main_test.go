@@ -324,4 +324,12 @@ func TestFindWorkerPodRankZeroDoesNotFallbackToOtherIndexedRank(t *testing.T) {
 		!strings.Contains(err.Error(), "invalid --rank") {
 		t.Fatalf("expected invalid --rank error, got %v", err)
 	}
+	// Help flag exits cleanly (nil error), and trailing extra positional args are rejected.
+	if err := run(context.Background(), []string{"status", "-h"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected -h to exit cleanly with nil error, got: %v", err)
+	}
+	if err := run(context.Background(), []string{"status", "hello", "extra-arg"}, &out, &errBuf); err == nil ||
+		!strings.Contains(err.Error(), "usage:") {
+		t.Fatalf("expected extra positional args usage error, got: %v", err)
+	}
 }

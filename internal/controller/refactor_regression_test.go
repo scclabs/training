@@ -191,19 +191,20 @@ func TestStartupTimeoutStragglerHeuristic(t *testing.T) {
 		js := &jobsetv1alpha2.JobSet{
 			Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
 		}
-		objs := make([]client.Object, 0, 6)
+		objs := make([]client.Object, 0, 10)
 		objs = append(objs, tk, js)
 		for i := range 3 {
-			p := workerPod(tk.Name, 1, "gn-ok-"+string(rune('0'+i)))
+			nodeName := "gn-ok-" + string(rune('0'+i))
+			p := workerPod(tk.Name, 1, nodeName)
 			p.Name = tk.Name + "-w-" + string(rune('0'+i))
 			p.Annotations["batch.kubernetes.io/job-completion-index"] = string(rune('0' + i))
-			objs = append(objs, p)
+			objs = append(objs, p, gpuNode(nodeName, 8))
 		}
 		stuck := workerPod(tk.Name, 1, "gn-stuck")
 		stuck.Name = tk.Name + "-w-3"
 		stuck.Annotations["batch.kubernetes.io/job-completion-index"] = "3"
 		stuck.Status = corev1.PodStatus{Phase: corev1.PodPending}
-		objs = append(objs, stuck)
+		objs = append(objs, stuck, gpuNode("gn-stuck", 8))
 
 		r, c := newReconciler(t, objs...)
 		reconcileOnce(t, r, tk.Name)
@@ -226,13 +227,14 @@ func TestStartupTimeoutStragglerHeuristic(t *testing.T) {
 		js := &jobsetv1alpha2.JobSet{
 			Name: render.JobSetName(tk, render.Round{RunID: 1, Round: 1}), Namespace: tk.Namespace,
 		}
-		objs := make([]client.Object, 0, 6)
+		objs := make([]client.Object, 0, 10)
 		objs = append(objs, tk, js)
 		for i := range 4 {
-			p := workerPod(tk.Name, 1, "gn-all-"+string(rune('0'+i)))
+			nodeName := "gn-all-" + string(rune('0'+i))
+			p := workerPod(tk.Name, 1, nodeName)
 			p.Name = tk.Name + "-w-" + string(rune('0'+i))
 			p.Status = corev1.PodStatus{Phase: corev1.PodPending}
-			objs = append(objs, p)
+			objs = append(objs, p, gpuNode(nodeName, 8))
 		}
 		r, c := newReconciler(t, objs...)
 		reconcileOnce(t, r, tk.Name)

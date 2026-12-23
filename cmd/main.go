@@ -281,6 +281,7 @@ func setupControllersAndWebhooks(
 	enhancerOpts := enhancer.Options{
 		RuntimeImage:                   renderOpts.RuntimeImage,
 		AutoSSHSecret:                  f.AutoSSHSecret,
+		DisableTrainTaskOwnership:      !f.EnableTrainTask,
 		RelaxedWorkerSecurity:          renderOpts.RelaxedWorkerSecurity,
 		GPUResourceNames:               renderOpts.EffectiveGPUResourceNames(),
 		RDMAResourceName:               renderOpts.RDMAResourceName,
@@ -315,7 +316,7 @@ func setupControllersAndWebhooks(
 		}
 	}
 
-	if f.EnableWebhook {
+	if f.EnableWebhook && f.WebhookPort >= 0 {
 		if f.EnableTrainTask {
 			if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
 				DefaultQueueName:            f.DefaultQueueName,

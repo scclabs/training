@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"syscall"
 	"time"
 )
 
@@ -78,6 +79,10 @@ func RunProbe(ctx context.Context, cfg ProbeConfig, stderr io.Writer) int {
 		}
 		hc := &http.Client{
 			Timeout: timeout,
+			// Match kubelet HTTPGetAction: accept 200-399 directly without following redirects off-host.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
 				// Match kubelet HTTPGetAction localhost probe behavior for self-signed HTTPS endpoints.
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // localhost probe
@@ -99,6 +104,14 @@ func RunProbe(ctx context.Context, cfg ProbeConfig, stderr io.Writer) int {
 	if len(cfg.ExecArgs) > 0 {
 		cmd := exec.CommandContext(probeCtx, cfg.ExecArgs[0], cfg.ExecArgs[1:]...)
 		cmd.Stderr = stderr
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if cmd.Process != nil {
+				return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+			return nil
+		}
+		cmd.WaitDelay = time.Second
 		if err := cmd.Run(); err != nil {
 			rc := int(exitCodeFromError(err))
 			if rc == 0 {

@@ -18,6 +18,8 @@ package inject
 
 import (
 	"slices"
+	"strconv"
+	"strings"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +32,8 @@ const (
 
 	// FailurePolicyRuleIgnorePreemption names the JobSet FailurePolicyRule exempting pod disruptions from maxRestarts.
 	FailurePolicyRuleIgnorePreemption = "TrainingIgnorePreemption"
+
+	maxPodFailurePolicyRules = 20
 )
 
 // InjectJobSetFailurePolicy enhances an external JobSet with Kubernetes PodFailurePolicy rules
@@ -44,18 +48,35 @@ func InjectJobSetFailurePolicy(
 		return false, false
 	}
 
-	// Kubernetes requires PodSpec.RestartPolicy == Never whenever Job.Spec.PodFailurePolicy is set.
-	// Inspect every ReplicatedJob first so we never partially mutate a JobSet whose jobs use OnFailure.
+	// Kubernetes requires PodSpec.RestartPolicy == Never and PodReplacementPolicy != TerminatingOrFailed
+	// whenever Job.Spec.PodFailurePolicy is set. Inspect every ReplicatedJob up front so we never
+	// partially mutate an incompatible JobSet.
 	for i := range js.Spec.ReplicatedJobs {
-		rp := js.Spec.ReplicatedJobs[i].Template.Spec.Template.Spec.RestartPolicy
+		jobSpec := &js.Spec.ReplicatedJobs[i].Template.Spec
+		rp := jobSpec.Template.Spec.RestartPolicy
 		if rp != "" && rp != corev1.RestartPolicyNever {
+			return false, true
+		}
+		if jobSpec.PodReplacementPolicy != nil && *jobSpec.PodReplacementPolicy == batchv1.TerminatingOrFailed {
 			return false, true
 		}
 	}
 
 	var pfpRules []batchv1.PodFailurePolicyRule
+	// Evaluate DisruptionTarget BEFORE fast-fail exit codes so a preempted pod exiting with a
+	// fast-fail code on SIGTERM is still classified as preemption rather than fast-failing the JobSet.
+	if ignorePreemptionRestarts {
+		pfpRules = append(pfpRules, batchv1.PodFailurePolicyRule{
+			Action: batchv1.PodFailurePolicyActionFailJob,
+			OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{{
+				Type:   corev1.DisruptionTarget,
+				Status: corev1.ConditionTrue,
+			}},
+		})
+	}
+	var sortedCodes []int32
 	if len(fastFailExitCodes) > 0 {
-		sortedCodes := slices.Clone(fastFailExitCodes)
+		sortedCodes = slices.Clone(fastFailExitCodes)
 		slices.Sort(sortedCodes)
 		sortedCodes = slices.Compact(sortedCodes)
 		pfpRules = append(pfpRules, batchv1.PodFailurePolicyRule{
@@ -64,15 +85,6 @@ func InjectJobSetFailurePolicy(
 				Operator: batchv1.PodFailurePolicyOnExitCodesOpIn,
 				Values:   sortedCodes,
 			},
-		})
-	}
-	if ignorePreemptionRestarts {
-		pfpRules = append(pfpRules, batchv1.PodFailurePolicyRule{
-			Action: batchv1.PodFailurePolicyActionFailJob,
-			OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{{
-				Type:   corev1.DisruptionTarget,
-				Status: corev1.ConditionTrue,
-			}},
 		})
 	}
 
@@ -84,11 +96,15 @@ func InjectJobSetFailurePolicy(
 		if rj.Template.Spec.PodFailurePolicy == nil {
 			rj.Template.Spec.PodFailurePolicy = &batchv1.PodFailurePolicy{}
 		}
+		var toPrepend []batchv1.PodFailurePolicyRule
 		for _, rule := range pfpRules {
 			if !hasEquivalentPodFailureRule(rj.Template.Spec.PodFailurePolicy.Rules, rule) {
-				rj.Template.Spec.PodFailurePolicy.Rules = append(rj.Template.Spec.PodFailurePolicy.Rules, *rule.DeepCopy())
-				mutated = true
+				toPrepend = append(toPrepend, *rule.DeepCopy())
 			}
+		}
+		if len(toPrepend) > 0 && len(rj.Template.Spec.PodFailurePolicy.Rules)+len(toPrepend) <= maxPodFailurePolicyRules {
+			rj.Template.Spec.PodFailurePolicy.Rules = append(toPrepend, rj.Template.Spec.PodFailurePolicy.Rules...)
+			mutated = true
 		}
 	}
 
@@ -97,20 +113,24 @@ func InjectJobSetFailurePolicy(
 	}
 
 	var injectedRules []jobsetv1alpha2.FailurePolicyRule
-	if len(fastFailExitCodes) > 0 && !hasJobSetRule(js.Spec.FailurePolicy.Rules, FailurePolicyRuleFastFail) {
-		injectedRules = append(injectedRules, jobsetv1alpha2.FailurePolicyRule{
-			Name:                        FailurePolicyRuleFastFail,
-			Action:                      jobsetv1alpha2.FailJobSet,
-			OnJobFailureReasons:         []string{batchv1.JobReasonPodFailurePolicy},
-			OnJobFailureMessagePatterns: []string{"failed with exit code"},
-		})
-	}
 	if ignorePreemptionRestarts && !hasJobSetRule(js.Spec.FailurePolicy.Rules, FailurePolicyRuleIgnorePreemption) {
 		injectedRules = append(injectedRules, jobsetv1alpha2.FailurePolicyRule{
 			Name:                        FailurePolicyRuleIgnorePreemption,
 			Action:                      jobsetv1alpha2.RestartJobSetAndIgnoreMaxRestarts,
 			OnJobFailureReasons:         []string{batchv1.JobReasonPodFailurePolicy},
 			OnJobFailureMessagePatterns: []string{string(corev1.DisruptionTarget)},
+		})
+	}
+	if len(sortedCodes) > 0 && !hasJobSetRule(js.Spec.FailurePolicy.Rules, FailurePolicyRuleFastFail) {
+		codeStrs := make([]string, len(sortedCodes))
+		for i, c := range sortedCodes {
+			codeStrs[i] = strconv.Itoa(int(c))
+		}
+		injectedRules = append(injectedRules, jobsetv1alpha2.FailurePolicyRule{
+			Name:                        FailurePolicyRuleFastFail,
+			Action:                      jobsetv1alpha2.FailJobSet,
+			OnJobFailureReasons:         []string{batchv1.JobReasonPodFailurePolicy},
+			OnJobFailureMessagePatterns: []string{`failed with exit code (?:` + strings.Join(codeStrs, "|") + `)\b`},
 		})
 	}
 	if len(injectedRules) > 0 {

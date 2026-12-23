@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -103,6 +104,12 @@ func (r *TrainTaskReconciler) roundNameAvailable(
 	return len(jobs) == 0, nil
 }
 
+var errWorkloadNameCollision = errors.New("workload name collision")
+
+func isWorkloadNameCollision(err error) bool {
+	return errors.Is(err, errWorkloadNameCollision)
+}
+
 func (r *TrainTaskReconciler) createRoundJobSet(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
@@ -121,12 +128,23 @@ func (r *TrainTaskReconciler) createRoundJobSet(
 			return roundJobSet{}, fmt.Errorf("create jobset: %w", err)
 		}
 		var existing jobsetv1alpha2.JobSet
-		if getErr := r.Get(ctx, client.ObjectKeyFromObject(js), &existing); getErr != nil {
+		getErr := r.Get(ctx, client.ObjectKeyFromObject(js), &existing)
+		if apierrors.IsNotFound(getErr) && r.APIReader != nil {
+			// Unmanaged foreign JobSets are excluded from the label-filtered informer cache;
+			// fall back to a direct point read so name collisions are reported cleanly instead
+			// of spinning in a Create(409) -> Cache Get(404) loop.
+			getErr = r.APIReader.Get(ctx, client.ObjectKeyFromObject(js), &existing)
+		}
+		if getErr != nil {
+			if apierrors.IsNotFound(getErr) {
+				return roundJobSet{}, fmt.Errorf("%w: existing JobSet %s is not owned by TrainTask %s",
+					errWorkloadNameCollision, js.Name, task.Name)
+			}
 			return roundJobSet{}, fmt.Errorf("get existing jobset: %w", getErr)
 		}
 		if !metav1.IsControlledBy(&existing, task) {
-			return roundJobSet{}, fmt.Errorf("jobset %s already exists and is not owned by TrainTask %s",
-				js.Name, task.Name)
+			return roundJobSet{}, fmt.Errorf("%w: existing JobSet %s is not owned by TrainTask %s",
+				errWorkloadNameCollision, js.Name, task.Name)
 		}
 		js = &existing
 	}

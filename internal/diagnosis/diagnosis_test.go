@@ -219,3 +219,80 @@ func TestEvaluatePreflightSubNodeBinPackAndLastTerminationState(t *testing.T) {
 		t.Fatalf("expected non-zero container failure (134/node) to beat earlier exit-0 helper, got %+v", ff)
 	}
 }
+
+func TestDiagnosisDeepReviewRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	const grpName = "pf-worker"
+	groupOf := func(*corev1.Pod) (string, int) { return grpName, 4 }
+
+	// 1. WorkloadDone=true must STILL enforce SettleWindow (BackoffLimit=0 race).
+	hwFail := runtimehelper.FormatPreflightFailure(runtimehelper.PreflightFailure{
+		Class: runtimehelper.PreflightClassHardware, Check: "gpu-dev", ExitCode: 10, Detail: "missing GPU",
+	})
+	pods := []*corev1.Pod{
+		{
+			Name: "w-0", Spec: corev1.PodSpec{NodeName: "pf-node-0"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodFailed,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: testNodeContainer,
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 10, Message: hwFail, FinishedAt: metav1.NewTime(now.Add(-time.Second)),
+						},
+					},
+				}},
+			},
+		},
+		{Name: "w-1", Spec: corev1.PodSpec{NodeName: "pf-node-1"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+		{Name: "w-2", Spec: corev1.PodSpec{NodeName: "pf-node-2"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+		{Name: "w-3", Spec: corev1.PodSpec{NodeName: "pf-node-3"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+	}
+	res := EvaluatePreflightFailures(PreflightEvalInput{
+		Pods:         pods,
+		Now:          now,
+		SettleWindow: 3 * time.Second,
+		WorkloadDone: true,
+		GroupOf:      groupOf,
+	})
+	if res.SettleWait <= 0 || res.ShouldIsolate {
+		t.Fatalf("expected settle window active even when WorkloadDone=true, got %+v", res)
+	}
+
+	// 2. Storage preflight isolation requires a Ready peer (unready/still-failing peers must not isolate).
+	stFail := runtimehelper.FormatPreflightFailure(runtimehelper.PreflightFailure{
+		Class: runtimehelper.PreflightClassStorage, Check: "storage", ExitCode: 10, Detail: "mount RO",
+	})
+	stPods := []*corev1.Pod{
+		{
+			Name: "s-0", Spec: corev1.PodSpec{NodeName: "st-node-0"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodFailed,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: testNodeContainer,
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 10, Message: stFail, FinishedAt: metav1.NewTime(now.Add(-10 * time.Second)),
+						},
+					},
+				}},
+			},
+		},
+		{
+			Name: "s-1", Spec: corev1.PodSpec{NodeName: "st-node-1"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			},
+		},
+	}
+	stRes := EvaluatePreflightFailures(PreflightEvalInput{
+		Pods:         stPods,
+		Now:          now,
+		SettleWindow: 3 * time.Second,
+		GroupOf:      func(*corev1.Pod) (string, int) { return grpName, 2 },
+	})
+	if stRes.ShouldIsolate {
+		t.Fatalf("storage failure without Ready peer must not isolate node, got %+v", stRes)
+	}
+}

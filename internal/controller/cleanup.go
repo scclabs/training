@@ -101,13 +101,24 @@ func (r *TrainTaskReconciler) sweepTerminalOrphans(
 			delta.deferNetworkCleanup()
 		}
 	}
-	// Preserve Succeeded round JobSet until TTL clears StartedRound; for all other terminal
-	// phases or post-TTL Succeeded (StartedRound == 0), sweep any lingering owned JobSets.
-	if task.Status.StartedRound == 0 && !delta.deleteStaleJobSets && len(delta.deletions) == 0 {
+	// Preserve only the active Succeeded round JobSet until TTL clears StartedRound;
+	// sweep any other lingering owned JobSets (e.g. from prior runs or failed deferred deletes).
+	if !delta.deleteStaleJobSets && len(delta.deletions) == 0 {
+		keepName := ""
+		if task.Status.StartedRound != 0 && task.Status.Phase == trainingv1alpha1.PhaseSucceeded {
+			keepName = render.JobSetName(task, render.Round{RunID: task.Status.RunID, Round: task.Status.StartedRound})
+		}
 		if jss, err := r.listTaskJobSets(ctx, task); err == nil {
 			for i := range jss {
+				if keepName != "" && jss[i].Name == keepName {
+					continue
+				}
 				if metav1.IsControlledBy(&jss[i], task) && jss[i].DeletionTimestamp.IsZero() {
-					delta.deferDeleteAllJobSets()
+					if keepName != "" {
+						delta.deferDeleteStaleJobSets(keepName)
+					} else {
+						delta.deferDeleteAllJobSets()
+					}
 					break
 				}
 			}

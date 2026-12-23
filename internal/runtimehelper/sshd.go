@@ -34,6 +34,13 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+const (
+	maxSSHConns           = 128
+	maxSSHSessionsPerConn = 64
+	maxSSHEnvVars         = 256
+	maxSSHEnvBytes        = 32768
+)
+
 // SSHDConfig configures the in-process pure-Go SSH server.
 type SSHDConfig struct {
 	Port               int32
@@ -123,17 +130,35 @@ func StartSSHD(ctx context.Context, cfg SSHDConfig) (*SSHDServer, error) {
 		errOut = os.Stderr
 	}
 
+	connSem := make(chan struct{}, maxSSHConns)
 	srv.wg.Go(func() {
+		backoff := 5 * time.Millisecond
 		for {
 			conn, acceptErr := ln.Accept()
 			if acceptErr != nil {
 				if srvCtx.Err() != nil || errors.Is(acceptErr, net.ErrClosed) {
 					return
 				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-srvCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				backoff = min(backoff*2, time.Second)
+				continue
+			}
+			backoff = 5 * time.Millisecond
+			select {
+			case connSem <- struct{}{}:
+			default:
+				_ = conn.Close()
 				continue
 			}
 			srv.wg.Go(func() {
-				handleSSHConn(srvCtx, conn, serverCfg, cfg.BinDir, cfg.BaseEnv, errOut)
+				defer func() { <-connSem }()
+				handleSSHConn(srvCtx, &srv.wg, conn, serverCfg, cfg.BinDir, cfg.BaseEnv, errOut)
 			})
 		}
 	})
@@ -150,14 +175,16 @@ func loadAuthorizedKeys(path string) ([][]byte, error) {
 		return nil, fmt.Errorf("read authorized_keys %s: %w", path, err)
 	}
 	var keys [][]byte
-	rest := bytes.TrimSpace(raw)
-	for len(rest) > 0 {
-		pub, _, _, remaining, parseErr := ssh.ParseAuthorizedKey(rest)
+	for rawLine := range bytes.SplitSeq(raw, []byte{'\n'}) {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 || line[0] == '#' {
+			continue
+		}
+		pub, _, _, _, parseErr := ssh.ParseAuthorizedKey(line)
 		if parseErr != nil {
 			return nil, fmt.Errorf("parse authorized_keys %s: %w", path, parseErr)
 		}
 		keys = append(keys, pub.Marshal())
-		rest = bytes.TrimSpace(remaining)
 	}
 	if len(keys) == 0 {
 		return nil, fmt.Errorf("authorized_keys %s contains no public keys", path)
@@ -184,6 +211,7 @@ func loadOrGenerateHostSigner(hostKeyPath string) (ssh.Signer, error) {
 
 func handleSSHConn(
 	parentCtx context.Context,
+	wg *sync.WaitGroup,
 	netConn net.Conn,
 	serverCfg *ssh.ServerConfig,
 	binDir string,
@@ -221,16 +249,27 @@ func handleSSHConn(
 		cancel()
 	}()
 
+	sessSem := make(chan struct{}, maxSSHSessionsPerConn)
 	for newChan := range chans {
 		if newChan.ChannelType() != "session" {
 			_ = newChan.Reject(ssh.UnknownChannelType, "only session channels are supported")
 			continue
 		}
-		ch, chReqs, acceptErr := newChan.Accept()
-		if acceptErr != nil {
+		select {
+		case sessSem <- struct{}{}:
+		default:
+			_ = newChan.Reject(ssh.ResourceShortage, "too many concurrent sessions")
 			continue
 		}
-		go handleSSHSession(connCtx, ch, chReqs, binDir, baseEnv, errOut)
+		ch, chReqs, acceptErr := newChan.Accept()
+		if acceptErr != nil {
+			<-sessSem
+			continue
+		}
+		wg.Go(func() {
+			defer func() { <-sessSem }()
+			handleSSHSession(connCtx, wg, ch, chReqs, binDir, baseEnv, errOut)
+		})
 	}
 }
 
@@ -253,13 +292,18 @@ type exitStatusPayload struct {
 
 func handleSSHSession(
 	connCtx context.Context,
+	wg *sync.WaitGroup,
 	ch ssh.Channel,
 	reqs <-chan *ssh.Request,
 	binDir string,
 	baseEnv []string,
 	errOut io.Writer,
 ) {
+	sessCtx, sessCancel := context.WithCancel(connCtx)
+	defer sessCancel()
+
 	sessionEnv := make(map[string]string)
+	envBytes := 0
 	var cmdMu sync.Mutex
 	var runningCmd *exec.Cmd
 	started := false
@@ -267,16 +311,36 @@ func handleSSHSession(
 	for req := range reqs {
 		switch req.Type {
 		case "env":
+			if started {
+				replyIfWanted(req, false)
+				continue
+			}
 			var p envRequestPayload
 			if err := ssh.Unmarshal(req.Payload, &p); err != nil {
 				replyIfWanted(req, false)
 				continue
 			}
-			if !IsAllowedSSHEnv(p.Name) || strings.ContainsRune(p.Value, '\x00') {
+			if !IsAllowedSSHEnv(p.Name) ||
+				strings.ContainsAny(p.Name, "\x00=") ||
+				strings.ContainsRune(p.Value, '\x00') {
+				replyIfWanted(req, false)
+				continue
+			}
+			prevVal, exists := sessionEnv[p.Name]
+			delta := len(p.Value) - len(prevVal)
+			if !exists {
+				if len(sessionEnv) >= maxSSHEnvVars {
+					replyIfWanted(req, false)
+					continue
+				}
+				delta += len(p.Name)
+			}
+			if envBytes+delta > maxSSHEnvBytes {
 				replyIfWanted(req, false)
 				continue
 			}
 			sessionEnv[p.Name] = p.Value
+			envBytes += delta
 			replyIfWanted(req, true)
 
 		case "exec":
@@ -290,7 +354,7 @@ func handleSSHSession(
 				continue
 			}
 			started = true
-			cmd, ioWg, startErr := startSessionCommand(ch, p.Command, baseEnv, sessionEnv, binDir)
+			cmd, startErr := startSessionCommand(ch, p.Command, baseEnv, sessionEnv, binDir)
 			if startErr != nil {
 				_, _ = fmt.Fprintf(errOut, "training-sshd: start exec failed: %v\n", startErr)
 				replyIfWanted(req, false)
@@ -301,7 +365,9 @@ func handleSSHSession(
 			runningCmd = cmd
 			cmdMu.Unlock()
 			replyIfWanted(req, true)
-			go waitSessionCommand(connCtx, ch, cmd, ioWg, &cmdMu, &runningCmd)
+			wg.Go(func() {
+				waitSessionCommand(sessCtx, ch, cmd, &cmdMu, &runningCmd)
+			})
 
 		case "shell":
 			if started {
@@ -309,7 +375,7 @@ func handleSSHSession(
 				continue
 			}
 			started = true
-			cmd, ioWg, startErr := startSessionCommand(ch, "", baseEnv, sessionEnv, binDir)
+			cmd, startErr := startSessionCommand(ch, "", baseEnv, sessionEnv, binDir)
 			if startErr != nil {
 				_, _ = fmt.Fprintf(errOut, "training-sshd: start shell failed: %v\n", startErr)
 				replyIfWanted(req, false)
@@ -320,7 +386,9 @@ func handleSSHSession(
 			runningCmd = cmd
 			cmdMu.Unlock()
 			replyIfWanted(req, true)
-			go waitSessionCommand(connCtx, ch, cmd, ioWg, &cmdMu, &runningCmd)
+			wg.Go(func() {
+				waitSessionCommand(sessCtx, ch, cmd, &cmdMu, &runningCmd)
+			})
 
 		case "signal":
 			var p signalRequestPayload
@@ -351,28 +419,26 @@ func startSessionCommand(
 	baseEnv []string,
 	sessionEnv map[string]string,
 	binDir string,
-) (*exec.Cmd, *sync.WaitGroup, error) {
+) (*exec.Cmd, error) {
 	cmd := buildShellOrExecCmd(command)
 	if baseEnv == nil {
 		baseEnv = os.Environ()
 	}
 	cmd.Env = mergeSessionEnv(baseEnv, sessionEnv, binDir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Assign channel directly and bound pipe drain via WaitDelay so setsid background
+	// grandchildren never cause permanent zombie, goroutine, or pipe FD leaks.
+	cmd.Stdout = ch
+	cmd.Stderr = ch.Stderr()
+	cmd.WaitDelay = 3 * time.Second
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, nil, err
-	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, nil, err
+		_ = stdinPipe.Close()
+		return nil, err
 	}
 
 	// Copy SSH channel stdin to child stdin and propagate EOF without waiting on exit.
@@ -381,32 +447,20 @@ func startSessionCommand(
 		_ = stdinPipe.Close()
 	}()
 
-	var ioWg sync.WaitGroup
-	ioWg.Add(2)
-	go func() {
-		defer ioWg.Done()
-		_, _ = io.Copy(ch, stdoutPipe)
-	}()
-	go func() {
-		defer ioWg.Done()
-		_, _ = io.Copy(ch.Stderr(), stderrPipe)
-	}()
-
-	return cmd, &ioWg, nil
+	return cmd, nil
 }
 
 func waitSessionCommand(
-	connCtx context.Context,
+	sessCtx context.Context,
 	ch ssh.Channel,
 	cmd *exec.Cmd,
-	ioWg *sync.WaitGroup,
 	cmdMu *sync.Mutex,
 	runningCmd **exec.Cmd,
 ) {
 	done := make(chan struct{})
 	go func() {
 		select {
-		case <-connCtx.Done():
+		case <-sessCtx.Done():
 			cmdMu.Lock()
 			c := *runningCmd
 			if c != nil && c.Process != nil {
@@ -429,8 +483,6 @@ func waitSessionCommand(
 		}
 	}()
 
-	// Always drain stdout/stderr pipes before cmd.Wait() per os/exec contract.
-	ioWg.Wait()
 	waitErr := cmd.Wait()
 	cmdMu.Lock()
 	*runningCmd = nil

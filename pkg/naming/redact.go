@@ -33,13 +33,16 @@ var secretRules = []redactRule{
 	},
 	{
 		re: regexp.MustCompile(
-			`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*(?:\r?\n(?:[A-Za-z0-9+/=]{8,}|(?:Proc-Type|DEK-Info):[^\r\n]*))*`,
+			`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*(?:\r?\n(?:(?:Proc-Type|DEK-Info):[^\r\n]*|))*(?:\r?\n)*` +
+				`(?:[A-Za-z0-9+/=]{8,}(?:\r?\n[A-Za-z0-9+/=]{8,})*)?`,
 		),
 		repl: "[REDACTED_PRIVATE_KEY]",
 	},
-	// Authorization Bearer and Basic tokens.
+	// Authorization Bearer, Basic, Token, and ApiKey headers/credentials.
 	{
-		re:   regexp.MustCompile(`(?i)\b(bearer\s+|basic\s+)[A-Za-z0-9\-._~+/]+=*`),
+		re: regexp.MustCompile(
+			`(?i)\b(bearer\s+|basic\s+|authorization\s*:\s*(?:token|apikey|api-key)\s+)[A-Za-z0-9\-._~+/]+=*`,
+		),
 		repl: "${1}[REDACTED]",
 	},
 	// URL embedded credentials across any URI scheme: scheme://[user]:pass@host.
@@ -66,13 +69,22 @@ var secretRules = []redactRule{
 		),
 		repl: "[REDACTED]",
 	},
-	// Key-value, JSON, prefixed env var, header & query-parameter secret assignments
-	// (e.g. HF_TOKEN=..., {"api_key": "..."}, AWS_SECRET_ACCESS_KEY=..., WANDB_API_KEY=..., X-Auth-Token: ...).
+	// Key-value, JSON, camelCase/prefixed env var, header & query-parameter secret assignments
+	// (e.g. HF_TOKEN=..., {"api_key": "..."}, {"accessToken": "..."}, AWS_SECRET_ACCESS_KEY=..., X-Auth-Token: ...).
 	{
 		re: regexp.MustCompile(
 			`(?i)(^|[\s?&;,{"'(\[])((?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|secret(?:[_-]?access[_-]?key|[_-]?key)?|` +
 				`client[_-]?secret|token|api[_-]?key|access[_-]?key|private[_-]?key|` +
 				`x-amz-signature|hmac[_-]?sig|signature)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([^\s"',;}{&)\x5d\\]+)`,
+		),
+		repl: "${1}${2}[REDACTED]",
+	},
+	// CamelCase secret fields without separators (e.g. accessToken, dbPassword, webhookSecret, clientApiKey).
+	{
+		re: regexp.MustCompile(
+			`(^|[\s?&;,{"'(\[])([A-Za-z0-9.-]*(?:[a-z0-9](?:Password|Passwd|Secret(?:AccessKey|Key)?|` +
+				`Token|ApiKey|AccessKey|PrivateKey|Signature))` +
+				`(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([^\s"',;}{&)\x5d\\]+)`,
 		),
 		repl: "${1}${2}[REDACTED]",
 	},

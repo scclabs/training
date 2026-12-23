@@ -370,9 +370,16 @@ func rolePodAnnotations(
 	}
 	if queueEnabled {
 		topoKey, required, unconstrained := effectiveTopology(task, rr)
+		hasRoleOverride := rr.topology != nil
+		clearTAS := func() {
+			delete(podAnnotations, KueueRequiredTopologyAnnotation)
+			delete(podAnnotations, KueuePreferredTopologyAnnotation)
+			delete(podAnnotations, KueueUnconstrainedTopologyAnnotation)
+		}
 		switch {
 		case unconstrained:
 			ensureMap()
+			clearTAS()
 			podAnnotations[KueueUnconstrainedTopologyAnnotation] = "true"
 		case topoKey != "":
 			ensureMap()
@@ -380,7 +387,13 @@ func rolePodAnnotations(
 			if required {
 				annKey = KueueRequiredTopologyAnnotation
 			}
-			if _, exists := podAnnotations[annKey]; !exists {
+			// Preserve an explicit matching task-level annotation unless the role declares its own override,
+			// while always clearing mutually exclusive Kueue TAS topology annotations.
+			existingVal, hadSame := podAnnotations[annKey]
+			clearTAS()
+			if hadSame && !hasRoleOverride {
+				podAnnotations[annKey] = existingVal
+			} else {
 				podAnnotations[annKey] = topoKey
 			}
 		}

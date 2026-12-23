@@ -48,19 +48,28 @@ type GuardrailOptions struct {
 }
 
 var forbiddenCapabilities = map[string]struct{}{
-	"ALL":             {},
-	"SYS_ADMIN":       {},
-	"SYS_PTRACE":      {},
-	"SYS_MODULE":      {},
-	"NET_ADMIN":       {},
-	"DAC_OVERRIDE":    {},
-	"DAC_READ_SEARCH": {},
-	"SYS_RAWIO":       {},
-	"SYS_BOOT":        {},
-	"MAC_ADMIN":       {},
-	"MAC_OVERRIDE":    {},
-	"BPF":             {},
-	"PERFMON":         {},
+	"ALL":                {},
+	"SYS_ADMIN":          {},
+	"SYS_PTRACE":         {},
+	"SYS_MODULE":         {},
+	"SYS_CHROOT":         {},
+	"SYS_RAWIO":          {},
+	"SYS_BOOT":           {},
+	"SYS_RESOURCE":       {},
+	"SYS_TIME":           {},
+	"NET_ADMIN":          {},
+	"DAC_OVERRIDE":       {},
+	"DAC_READ_SEARCH":    {},
+	"SETUID":             {},
+	"SETGID":             {},
+	"MKNOD":              {},
+	"MAC_ADMIN":          {},
+	"MAC_OVERRIDE":       {},
+	"AUDIT_CONTROL":      {},
+	"SYSLOG":             {},
+	"BPF":                {},
+	"PERFMON":            {},
+	"CHECKPOINT_RESTORE": {},
 }
 
 // ValidatePodSpec enforces operator security guardrails on a standard Kubernetes PodSpec.
@@ -119,6 +128,13 @@ func ValidatePodSpec(spec *corev1.PodSpec, p *field.Path, opts GuardrailOptions)
 		}
 	}
 
+	if !opts.AllowPrivileged && spec.SecurityContext != nil {
+		if spec.SecurityContext.SELinuxOptions != nil && spec.SecurityContext.SELinuxOptions.Type == "spc_t" {
+			errs = append(errs, field.Forbidden(p.Child("securityContext", "seLinuxOptions", "type"),
+				"SELinux type spc_t is forbidden by operator policy"))
+		}
+	}
+
 	if opts.RequireNonRoot {
 		errs = append(errs, validatePodNonRoot(spec, p)...)
 	}
@@ -174,19 +190,35 @@ func validateContainers(
 	for i := range containers {
 		c := &containers[i]
 		cp := p.Index(i)
+		if !opts.AllowHostNetwork {
+			for pi, port := range c.Ports {
+				if port.HostPort != 0 {
+					errs = append(errs, field.Forbidden(cp.Child("ports").Index(pi).Child("hostPort"),
+						"hostPort is forbidden when hostNetwork is disabled by operator policy"))
+				}
+			}
+		}
 		if !opts.AllowPrivileged && c.SecurityContext != nil {
 			sc := c.SecurityContext
 			if sc.Privileged != nil && *sc.Privileged {
 				errs = append(errs, field.Forbidden(cp.Child("securityContext", "privileged"),
 					"privileged containers are forbidden by operator policy"))
 			}
+			if sc.AllowPrivilegeEscalation != nil && *sc.AllowPrivilegeEscalation {
+				errs = append(errs, field.Forbidden(cp.Child("securityContext", "allowPrivilegeEscalation"),
+					"allowPrivilegeEscalation=true is forbidden by operator policy"))
+			}
 			if sc.ProcMount != nil && *sc.ProcMount == corev1.UnmaskedProcMount {
 				errs = append(errs, field.Forbidden(cp.Child("securityContext", "procMount"),
 					"unmasked procMount is forbidden by operator policy"))
 			}
+			if sc.SELinuxOptions != nil && sc.SELinuxOptions.Type == "spc_t" {
+				errs = append(errs, field.Forbidden(cp.Child("securityContext", "seLinuxOptions", "type"),
+					"SELinux type spc_t is forbidden by operator policy"))
+			}
 			if sc.Capabilities != nil {
 				for ci, capName := range sc.Capabilities.Add {
-					norm := strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(string(capName)), "CAP_"))
+					norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(string(capName))), "CAP_")
 					if _, bad := forbiddenCapabilities[norm]; bad {
 						errs = append(errs, field.Forbidden(
 							cp.Child("securityContext", "capabilities", "add").Index(ci),
@@ -196,7 +228,7 @@ func validateContainers(
 			}
 		}
 		for mi, vm := range c.VolumeMounts {
-			if isForbiddenExternalMountPath(vm.MountPath, vm.Name, volByName) {
+			if isForbiddenExternalMountPath(vm, volByName) {
 				errs = append(errs, field.Forbidden(cp.Child("volumeMounts").Index(mi).Child("mountPath"),
 					fmt.Sprintf("cannot mount over kernel pseudo-filesystem or reserved path %q", vm.MountPath)))
 			}
@@ -209,33 +241,43 @@ func isPathEqualOrUnder(candidate, base string) bool {
 	return candidate == base || strings.HasPrefix(candidate, base+"/")
 }
 
-func isForbiddenExternalMountPath(rawPath, volName string, volByName map[string]*corev1.Volume) bool {
-	if rawPath == "" {
+const runtimeSSHKeysPath = naming.PlatformRuntimePath + "/ssh-keys"
+
+func isForbiddenExternalMountPath(vm corev1.VolumeMount, volByName map[string]*corev1.Volume) bool {
+	if vm.MountPath == "" {
 		return false
 	}
-	cleaned := path.Clean(rawPath)
+	cleaned := path.Clean(vm.MountPath)
 	if cleaned == "/" {
 		return true
 	}
 	if isPathEqualOrUnder(cleaned, naming.PlatformShmPath) {
-		if v, ok := volByName[volName]; ok && v != nil && v.EmptyDir == nil {
-			return true
+		if v, ok := volByName[vm.Name]; ok {
+			return v == nil || v.EmptyDir == nil
 		}
-		return false
+		return len(volByName) > 0
 	}
-	if isPathEqualOrUnder(cleaned, naming.PlatformRuntimePath) {
-		// Permit only operator-injected training-runtime (EmptyDir) / training-ssh-key (Secret) volumes.
-		switch volName {
+	if naming.PathOverlaps(cleaned, naming.PlatformRuntimePath) {
+		// Permit only operator-injected training-runtime (EmptyDir at exact runtime path)
+		// and training-ssh-key (read-only Secret at ssh-keys subdir); reject parent shadowing
+		// (e.g. /var or /var/run) and arbitrary sub-path hijacking (e.g. /var/run/training/bin).
+		switch vm.Name {
 		case naming.RuntimeVolumeName:
-			if v, ok := volByName[volName]; ok && v != nil && v.EmptyDir == nil {
+			if cleaned != naming.PlatformRuntimePath {
 				return true
 			}
-			return false
+			if v, ok := volByName[vm.Name]; ok {
+				return v == nil || v.EmptyDir == nil
+			}
+			return len(volByName) > 0
 		case naming.SSHKeyVolumeName:
-			if v, ok := volByName[volName]; ok && v != nil && v.Secret == nil {
+			if !vm.ReadOnly || !isPathEqualOrUnder(cleaned, runtimeSSHKeysPath) {
 				return true
 			}
-			return false
+			if v, ok := volByName[vm.Name]; ok {
+				return v == nil || v.Secret == nil
+			}
+			return len(volByName) > 0
 		default:
 			return true
 		}

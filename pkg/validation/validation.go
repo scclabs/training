@@ -170,15 +170,28 @@ func ValidateTrainTaskCreate(task *trainingv1alpha1.TrainTask, opts Options) fie
 
 // ValidateTrainTaskUpdate validates an update transition from oldTask to newTask.
 func ValidateTrainTaskUpdate(oldTask, newTask *trainingv1alpha1.TrainTask, opts Options) field.ErrorList {
-	errs := ValidateTrainTaskCreate(newTask, opts)
+	// Always allow deletion/finalizer updates so terminating tasks are never stuck after policy tightening.
+	if !newTask.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	var errs field.ErrorList
 	if newTask.Spec.RunID < oldTask.Spec.RunID {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "runID"), newTask.Spec.RunID,
 			"runID cannot decrease"))
 	}
 	if newTask.Spec.RunID == oldTask.Spec.RunID {
-		errs = append(errs, ValidateRunIDImmutability(&oldTask.Spec, &newTask.Spec)...)
+		immutErrs := ValidateRunIDImmutability(&oldTask.Spec, &newTask.Spec)
+		errs = append(errs, immutErrs...)
+		// Allow suspending a running task within the same runID even if operator security guardrails
+		// were tightened after creation, as long as no frozen fields changed and metadata/mutable fields are valid.
+		if newTask.Spec.Suspend && !oldTask.Spec.Suspend && len(immutErrs) == 0 {
+			errs = append(errs, validateMetadata(newTask, opts)...)
+			errs = append(errs, validateFaultTolerance(field.NewPath("spec", "faultTolerance"), newTask.Spec.FaultTolerance)...)
+			errs = append(errs, validateExcludedNodes(field.NewPath("spec", "excludedNodes"), newTask.Spec.ExcludedNodes)...)
+			return errs
+		}
 	}
-	return errs
+	return append(ValidateTrainTaskCreate(newTask, opts), errs...)
 }
 
 // ValidateRunIDImmutability enforces that runtime fields do not mutate within the same runID.
@@ -424,7 +437,8 @@ func CollectWarnings(task *trainingv1alpha1.TrainTask, opts ...Options) []string
 		defaultQueue = strings.TrimSpace(opts[0].DefaultQueueName)
 	}
 	queueLabel := strings.TrimSpace(task.Labels[QueueNameLabel])
-	queueActive := (queueLabel != "" && queueLabel != NoQueue) || (queueLabel == "" && defaultQueue != "")
+	queueActive := (queueLabel != "" && queueLabel != NoQueue) ||
+		(queueLabel == "" && defaultQueue != "" && defaultQueue != NoQueue)
 	if queueActive {
 		for i := range spec.Roles {
 			role := &spec.Roles[i]
@@ -453,6 +467,9 @@ func CollectWarnings(task *trainingv1alpha1.TrainTask, opts ...Options) []string
 			if role.Replicas < opts[0].DefaultPreflightMinReplicas {
 				continue
 			}
+			if !roleUsesAcceleratorOrRDMA(spec, role, opts[0]) {
+				continue
+			}
 			cmd, _, script := effectiveRoleExec(spec, role)
 			if script == "" && len(cmd) == 0 {
 				warnings = append(warnings, fmt.Sprintf(
@@ -467,11 +484,34 @@ func CollectWarnings(task *trainingv1alpha1.TrainTask, opts ...Options) []string
 	return warnings
 }
 
+func roleUsesAcceleratorOrRDMA(
+	spec *trainingv1alpha1.TrainTaskSpec,
+	role *trainingv1alpha1.RoleSpec,
+	opts Options,
+) bool {
+	merged := MergeResourceLists(spec.Resources, role.Resources)
+	for k, qty := range merged {
+		if qty.Sign() > 0 &&
+			(IsAcceleratorResourceName(k, opts.GPUResourceNames) || IsRDMAResourceName(k, opts.RDMAResourceName)) {
+			return true
+		}
+	}
+	if role.RDMA != nil {
+		return *role.RDMA
+	}
+	return spec.RDMA != nil && *spec.RDMA
+}
+
 func validateMetadata(task *trainingv1alpha1.TrainTask, opts Options) field.ErrorList {
 	var errs field.ErrorList
-	if task.Name != "" && (task.Name[0] < 'a' || task.Name[0] > 'z') {
-		errs = append(errs, field.Invalid(field.NewPath("metadata", "name"), task.Name,
-			"metadata.name must start with a lowercase letter [a-z] for JobSet DNS-1035 compatibility"))
+	if task.Name != "" {
+		if len(task.Name) > naming.MaxDNSLabelLen {
+			errs = append(errs, field.TooLong(field.NewPath("metadata", "name"), task.Name, naming.MaxDNSLabelLen))
+		}
+		if task.Name[0] < 'a' || task.Name[0] > 'z' {
+			errs = append(errs, field.Invalid(field.NewPath("metadata", "name"), task.Name,
+				"metadata.name must start with a lowercase letter [a-z] for JobSet DNS-1035 compatibility"))
+		}
 	}
 	labelsPath := field.NewPath("metadata", "labels")
 	for k, v := range task.Labels {

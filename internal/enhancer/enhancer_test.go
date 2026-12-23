@@ -515,3 +515,152 @@ func TestEnhancerReconcilerSecretServicesPreflightAndGreyFault(t *testing.T) {
 		t.Fatal("expected enhancer endpoint Service to be deleted once JobSet completes")
 	}
 }
+
+func TestEnhancerDeepReviewRegressions(t *testing.T) {
+	const (
+		roleTrainer = "trainer"
+		imgAlpine   = "alpine:3.20"
+	)
+
+	// 1. ParseExposePorts rejects numeric-only and "--" port names (RFC 6335 / IANA).
+	for _, bad := range []string{"trainer:8080:Leader:1234", "trainer:8080:Leader:a--b"} {
+		if _, err := ParseExposePorts(bad); err == nil {
+			t.Fatalf("expected ParseExposePorts(%q) to fail", bad)
+		}
+	}
+
+	// 2. ContainerResources merges Requests and Limits (Limits override Requests per key).
+	cRes := ContainerResources(&corev1.Container{
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("4"),
+				corev1.ResourceMemory: resource.MustParse("8Gi"),
+			},
+			Limits: corev1.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("8"),
+			},
+		},
+	})
+	gpuQty := cRes["nvidia.com/gpu"]
+	if cRes.Cpu().Value() != 4 || gpuQty.Value() != 8 {
+		t.Fatalf("ContainerResources merge failed: %+v", cRes)
+	}
+
+	// 3. ResolvePolicy respects pod-enabled=true combined with enabled=false on Namespace.
+	nsPol, err := ResolvePolicy(
+		metav1.ObjectMeta{},
+		map[string]string{LabelPodEnabled: valTrue, AnnEnabled: valFalse},
+		Options{}, true,
+	)
+	if err != nil || !nsPol.Enabled {
+		t.Fatalf("expected pod-enabled=true namespace to enable Pod enhancement even when enabled=false, got err=%v enabled=%v",
+			err, nsPol.Enabled)
+	}
+
+	// 4. Leader vs All Service names never collide (-svc vs -svc-all).
+	js := &jobsetv1alpha2.JobSet{
+		Name: "js-svc", Namespace: testNS, UID: "js-uid-svc",
+		Annotations: map[string]string{AnnExposePorts: "trainer:8080:Leader:http,trainer:9090:All:metrics"},
+		Spec: jobsetv1alpha2.JobSetSpec{
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{Name: roleTrainer}},
+		},
+	}
+	svcs := BuildJobSetServices(js, MustParseExposePorts(t, js.Annotations[AnnExposePorts]))
+	if len(svcs) != 2 || svcs[0].Name == svcs[1].Name {
+		t.Fatalf("expected 2 distinct Services (Leader vs All), got: %+v", svcs)
+	}
+
+	// 5. restoreReplicatedJobTemplate clears nil scheduling fields and replaces deleted labels.
+	oldRJ := &jobsetv1alpha2.ReplicatedJob{
+		Name: roleTrainer,
+		Template: batchv1.JobTemplateSpec{
+			Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							render.ManagedByLabel: ManagedByValue,
+							"user-lbl":            "old",
+						},
+					},
+					Spec: corev1.PodSpec{
+						NodeSelector: map[string]string{"gpu": "h100"},
+						Containers:   []corev1.Container{{Name: "node", Image: "img:1", Command: []string{"sh"}}},
+					},
+				},
+			},
+		},
+	}
+	newRJ := oldRJ.DeepCopy()
+	newRJ.Template.Spec.Template.Labels = map[string]string{"new-lbl": "v2"}
+	newRJ.Template.Spec.Template.Spec.NodeSelector = nil
+	restoreReplicatedJobTemplate(oldRJ, newRJ)
+	if newRJ.Template.Spec.Template.Spec.NodeSelector != nil {
+		t.Fatalf("expected nil NodeSelector preserved on UPDATE, got %+v", newRJ.Template.Spec.Template.Spec.NodeSelector)
+	}
+	if _, resurrected := newRJ.Template.Spec.Template.Labels["user-lbl"]; resurrected {
+		t.Fatalf("deleted user label must not be resurrected on UPDATE: %+v", newRJ.Template.Spec.Template.Labels)
+	}
+	if newRJ.Template.Spec.Template.Labels[render.ManagedByLabel] != ManagedByValue {
+		t.Fatalf("managed-by label must be preserved on UPDATE: %+v", newRJ.Template.Spec.Template.Labels)
+	}
+
+	// 6. PodValidator rejects UPDATE tampering with managed-by marker and CREATE spoofing jobset-name.
+	s := newTestScheme(t)
+	nsObj := &corev1.Namespace{
+		Name:   testNS,
+		Labels: map[string]string{LabelPodEnabled: valTrue, AnnGuardrails: "enforce"},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(nsObj).Build()
+	pv := &PodValidator{
+		Client:    cl,
+		APIReader: cl,
+		Options:   Options{EnforceGuardrails: true},
+	}
+	spoofPod := &corev1.Pod{
+		Name: "spoof-pod", Namespace: testNS,
+		Labels: map[string]string{
+			jobsetv1alpha2.JobSetNameKey: "nonexistent-js",
+			AnnEnabled:                   valTrue,
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "app", Image: imgAlpine,
+			SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
+		}}},
+	}
+	rawSpoof, _ := json.Marshal(spoofPod)
+	resp := pv.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testNS,
+		Object:    runtime.RawExtension{Raw: rawSpoof},
+	})
+	if resp.Allowed {
+		t.Fatal("expected privileged pod spoofing nonexistent jobset-name to be DENIED")
+	}
+
+	oldPod := &corev1.Pod{
+		Name: "p-upd", Namespace: testNS,
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: imgAlpine}}},
+	}
+	newPod := oldPod.DeepCopy()
+	newPod.Labels = map[string]string{render.ManagedByLabel: ManagedByValue}
+	rawOld, _ := json.Marshal(oldPod)
+	rawNew, _ := json.Marshal(newPod)
+	updResp := pv.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Update,
+		Namespace: testNS,
+		OldObject: runtime.RawExtension{Raw: rawOld},
+		Object:    runtime.RawExtension{Raw: rawNew},
+	})
+	if updResp.Allowed {
+		t.Fatal("expected Pod UPDATE injecting managed-by=training-enhancer to be DENIED")
+	}
+}
+
+func MustParseExposePorts(t *testing.T, raw string) []ExposedPortSpec {
+	t.Helper()
+	ports, err := ParseExposePorts(raw)
+	if err != nil {
+		t.Fatalf("ParseExposePorts(%q): %v", raw, err)
+	}
+	return ports
+}

@@ -134,6 +134,13 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 	if !strings.Contains(rbacText, ".Values.rbac.autoSSHSecret") {
 		t.Errorf("Gate 4: charts/training/templates/rbac.yaml must guard secrets create RBAC with .Values.rbac.autoSSHSecret")
 	}
+	// Core nodes/pods must remain outside the enhancerEnabled conditional so default TrainTask installs work.
+	if enhIdx := strings.Index(rbacText, "{{- if $enhancerEnabled }}"); enhIdx > 0 {
+		commonPart := rbacText[:enhIdx]
+		if !strings.Contains(commonPart, "- nodes\n") || !strings.Contains(commonPart, "- pods\n") {
+			t.Errorf("Gate 4: charts/training/templates/rbac.yaml must grant nodes and pods outside $enhancerEnabled")
+		}
+	}
 	metricsAuthBytes, err := os.ReadFile(filepath.Join("..", "..", "charts", "training", "templates", "metrics-auth-rbac.yaml"))
 	if err != nil {
 		t.Fatalf("read helm metrics-auth-rbac.yaml: %v", err)

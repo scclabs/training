@@ -96,9 +96,10 @@ spec:
                     reserved paths or an object storage URI (s3/oss/gs/cos/az://...)
                   rule: (self.dir.startsWith('/') && self.dir != '/' && !self.dir.endsWith('/')
                     && !self.dir.contains('//') && !self.dir.split('/').exists(seg,
-                    seg == '.' || seg == '..') && !['/dev/shm', '/var/run/training',
-                    '/proc', '/sys', '/dev'].exists(p, self.dir == p || self.dir.startsWith(p
-                    + '/'))) || self.dir.matches('^(s3|oss|gs|cos|az)://[^ \t\n\r]+$')
+                    seg == '.' || seg == '..') && !(self.dir in ['/var', '/var/run'])
+                    && !['/dev/shm', '/var/run/training', '/proc', '/sys', '/dev'].exists(p,
+                    self.dir == p || self.dir.startsWith(p + '/'))) || self.dir.matches('^(s3|oss|gs|cos|az)://[^
+                    \t\n\r]+$')
               command:
                 description: |-
                   Command sets the default Kubernetes-native exec argv inherited by roles without execution overrides.
@@ -2238,6 +2239,12 @@ spec:
                 required:
                 - serverRoles
                 type: object
+                x-kubernetes-validations:
+                - message: SSH key filenames must not be '.' or '..'
+                  rule: (!has(self.privateKeyFile) || !(self.privateKeyFile in ['.',
+                    '..'])) && (!has(self.authorizedKeysFile) || !(self.authorizedKeysFile
+                    in ['.', '..'])) && (!has(self.hostKeyFile) || !(self.hostKeyFile
+                    in ['.', '..']))
               successPolicy:
                 description: |-
                   SuccessPolicy controls round completion evaluation (All/Any across TargetRoles).
@@ -2638,9 +2645,11 @@ spec:
                   - message: volumes[].emptyDir.sizeLimit must be > 0
                     rule: '!has(self.emptyDir) || !has(self.emptyDir.sizeLimit) ||
                       (type(self.emptyDir.sizeLimit) == int ? self.emptyDir.sizeLimit
-                      > 0 : !self.emptyDir.sizeLimit.startsWith(''-'') && !(self.emptyDir.sizeLimit
-                      in [''0'', ''0m'', ''0Ki'', ''0Mi'', ''0Gi'', ''0Ti'', ''0k'',
-                      ''0M'', ''0G'', ''0T'']))'
+                      > 0 : (size(self.emptyDir.sizeLimit) > 0 && !self.emptyDir.sizeLimit.startsWith(''-'')
+                      && !(self.emptyDir.sizeLimit in [''0'', ''0.0'', ''00'', ''0n'',
+                      ''0u'', ''0m'', ''0k'', ''0M'', ''0G'', ''0T'', ''0P'', ''0E'',
+                      ''0Ki'', ''0Mi'', ''0Gi'', ''0Ti'', ''0Pi'', ''0Ei'', ''0.0Ki'',
+                      ''0.0Mi'', ''0.0Gi'', ''0.0Ti''])))'
                   - message: volumes[].subPath must be a clean relative path without
                       leading/trailing '/', '//', '.' or '..'
                     rule: '!has(self.subPath) || size(self.subPath) == 0 || (!self.subPath.startsWith(''/'')
@@ -2656,9 +2665,9 @@ spec:
                       seg == ''..'')'
                   - message: volumes[].mountPath must not shadow or mount inside reserved
                       operator or kernel pseudo-filesystem paths
-                    rule: '![''/dev/shm'', ''/var/run/training'', ''/proc'', ''/sys'',
-                      ''/dev''].exists(p, self.mountPath == p || self.mountPath.startsWith(p
-                      + ''/''))'
+                    rule: '!(self.mountPath in [''/var'', ''/var/run'']) && ![''/dev/shm'',
+                      ''/var/run/training'', ''/proc'', ''/sys'', ''/dev''].exists(p,
+                      self.mountPath == p || self.mountPath.startsWith(p + ''/''))'
                 maxItems: 32
                 type: array
                 x-kubernetes-list-map-keys:
@@ -3316,9 +3325,10 @@ spec:
             type: object
         type: object
         x-kubernetes-validations:
-        - message: metadata.name must start with a lowercase letter [a-z] to satisfy
-            Kubernetes JobSet DNS-1035 hostname requirements
-          rule: '!has(self.metadata.name) || self.metadata.name == '''' || self.metadata.name.matches(''^[a-z].*'')'
+        - message: metadata.name must be <= 63 characters and start with a lowercase
+            letter [a-z] to satisfy Kubernetes label and JobSet DNS-1035 requirements
+          rule: '!has(self.metadata.name) || self.metadata.name == '''' || (size(self.metadata.name)
+            <= 63 && self.metadata.name.matches(''^[a-z].*''))'
     served: true
     storage: true
     subresources:

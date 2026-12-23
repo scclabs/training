@@ -101,7 +101,12 @@ func usesBuiltinSSH(spec *trainingv1alpha1.TrainTaskSpec, opts Options) bool {
 }
 
 func usesBuiltinBootstrap(spec *trainingv1alpha1.TrainTaskSpec, opts Options) bool {
-	return usesBuiltinSSH(spec, opts) || (usesBuiltinRuntime(opts) && opts.BootstrapImage == "")
+	if usesBuiltinSSH(spec, opts) {
+		return true
+	}
+	// Legacy OpenSSH (spec.ssh.image or --sshd-image) mounts the SSH key Secret 0400 (root:root),
+	// which distroless UID 65532 training-bootstrap cannot read. Use the shell bootstrap in that case.
+	return spec.SSH == nil && usesBuiltinRuntime(opts) && opts.BootstrapImage == ""
 }
 
 func isSSHServerRole(spec *trainingv1alpha1.TrainTaskSpec, roleName string) bool {
@@ -214,7 +219,7 @@ func discoveryEnv(spec *trainingv1alpha1.TrainTaskSpec, roleName string, hasPref
 	)
 }
 
-func resolveRoleSlots(rr resolvedRole, opts Options) int32 {
+func resolveRoleSlots(rr resolvedRole, opts Options, compiled *compiledOptions) int32 {
 	if rr.slots != nil && *rr.slots > 0 {
 		return *rr.slots
 	}
@@ -223,6 +228,9 @@ func resolveRoleSlots(rr resolvedRole, opts Options) int32 {
 	}
 	if cpu, ok := rr.resources[corev1.ResourceCPU]; ok && cpu.Value() > 0 {
 		return int32(cpu.Value())
+	}
+	if compiled != nil && compiled.defaultWorkerCPU != nil && compiled.defaultWorkerCPU.Value() > 0 {
+		return int32(compiled.defaultWorkerCPU.Value())
 	}
 	return 1
 }
@@ -235,6 +243,7 @@ func renderBootstrapInitContainer(
 	pf *runtimehelper.PreflightBootstrap,
 	mounts []corev1.VolumeMount,
 	opts Options,
+	compiled *compiledOptions,
 ) *corev1.Container {
 	spec := &task.Spec
 	if !needsRuntimeDiscovery(spec, rr.name, pf != nil) {
@@ -247,7 +256,7 @@ func renderBootstrapInitContainer(
 	}
 
 	if pf != nil || usesBuiltinBootstrap(spec, opts) {
-		return renderBuiltinBootstrapInitContainer(task, roundName, rr, allRoles, pf, mounts, res, opts)
+		return renderBuiltinBootstrapInitContainer(task, roundName, rr, allRoles, pf, mounts, res, opts, compiled)
 	}
 
 	var b strings.Builder
@@ -255,7 +264,7 @@ func renderBootstrapInitContainer(
 	b.WriteString("mkdir -p " + naming.PlatformRuntimePath + "\n")
 
 	if spec.Hostfile != nil {
-		writeHostfileBootstrap(&b, spec.Hostfile, roundName, allRoles, opts)
+		writeHostfileBootstrap(&b, spec.Hostfile, roundName, allRoles, opts, compiled)
 	}
 	if isSSHClientRole(spec, rr.name) {
 		writeSSHClientBootstrap(&b, spec.SSH)
@@ -273,6 +282,7 @@ func renderBootstrapInitContainer(
 		Image:           img,
 		ImagePullPolicy: spec.ImagePullPolicy,
 		Command:         []string{posixShell, "-c", b.String()},
+		Env:             []corev1.EnvVar{{Name: nvidiaVisibleDevicesEnv, Value: nvidiaVisibleDevicesVoid}},
 		VolumeMounts:    mounts,
 		Resources: corev1.ResourceRequirements{
 			Requests: res,
@@ -292,6 +302,7 @@ func renderBuiltinBootstrapInitContainer(
 	mounts []corev1.VolumeMount,
 	res corev1.ResourceList,
 	opts Options,
+	compiled *compiledOptions,
 ) *corev1.Container {
 	spec := &task.Spec
 	cfg := runtimehelper.BootstrapConfig{
@@ -311,7 +322,7 @@ func renderBuiltinBootstrapInitContainer(
 				roles = append(roles, runtimehelper.HostfileRole{
 					Name:     r.name,
 					Replicas: r.replicas,
-					Slots:    resolveRoleSlots(r, opts),
+					Slots:    resolveRoleSlots(r, opts, compiled),
 				})
 			}
 		}
@@ -365,6 +376,7 @@ func writeHostfileBootstrap(
 	roundName string,
 	allRoles []resolvedRole,
 	opts Options,
+	compiled *compiledOptions,
 ) {
 	format := hf.Format
 	if format == "" {
@@ -383,7 +395,7 @@ func writeHostfileBootstrap(
 	}
 	b.WriteString("printf '{\"jobSet\":\"%s\",\"roles\":[' '" + roundName + "' > " + runtimeTopologyJSONPath + "\n")
 	for idx, role := range included {
-		slots := resolveRoleSlots(role, opts)
+		slots := resolveRoleSlots(role, opts, compiled)
 		roleFile := runtimeHostfilePath + "." + role.name
 		b.WriteString(": > " + roleFile + "\n")
 		if idx > 0 {
@@ -569,9 +581,7 @@ func renderSSHDSidecar(
 	}
 	sidecarEnv := make([]corev1.EnvVar, len(env), len(env)+1)
 	copy(sidecarEnv, env)
-	if !slices.ContainsFunc(sidecarEnv, func(e corev1.EnvVar) bool { return e.Name == "NVIDIA_VISIBLE_DEVICES" }) {
-		sidecarEnv = append(sidecarEnv, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"})
-	}
+	sidecarEnv = appendVoidNVIDIAVisibleDevices(sidecarEnv)
 
 	var img string
 	var cmd []string
@@ -609,7 +619,7 @@ func renderSSHDSidecar(
 		Env:             sidecarEnv,
 		EnvFrom:         rr.envFrom,
 		Ports: []corev1.ContainerPort{{
-			Name:          sshPortName,
+			Name:          pickUniqueRoleSSHPortName(spec, rr),
 			ContainerPort: port,
 			Protocol:      corev1.ProtocolTCP,
 		}},

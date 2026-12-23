@@ -231,30 +231,23 @@ func collectPreflightStorageTargets(
 	}
 	if spec.Checkpoint != nil && strings.HasPrefix(spec.Checkpoint.Dir, "/") {
 		clean := path.Clean(spec.Checkpoint.Dir)
-		coveredByRolePVC := false
-		coveredByOtherRolePVC := false
 		for _, v := range spec.Volumes {
-			if v.PersistentVolumeClaim == nil {
+			if v.EmptyDir == nil {
+				continue
+			}
+			if len(v.Roles) > 0 && !slices.Contains(v.Roles, roleName) {
 				continue
 			}
 			mountClean := path.Clean(v.MountPath)
 			if clean == mountClean || strings.HasPrefix(clean, mountClean+"/") {
-				if len(v.Roles) == 0 || slices.Contains(v.Roles, roleName) {
-					coveredByRolePVC = true
-				} else {
-					coveredByOtherRolePVC = true
+				if _, dup := seen[mountClean]; !dup {
+					seen[mountClean] = struct{}{}
+					targets = append(targets, runtimehelper.PreflightStorageTarget{
+						Path:     mountClean,
+						ReadOnly: v.ReadOnly,
+					})
 				}
-			}
-		}
-		// If a PVC mounted on this role covers checkpoint.dir (e.g. PVC /data and checkpoint.dir
-		// /data/exp-1), the PVC root is already verified in targets so non-existent subdirs do not
-		// cause false preflight failures; if the PVC is scoped only to other roles, skip this role.
-		if !coveredByRolePVC && !coveredByOtherRolePVC {
-			if _, dup := seen[clean]; !dup {
-				targets = append(targets, runtimehelper.PreflightStorageTarget{
-					Path:     clean,
-					ReadOnly: false,
-				})
+				break
 			}
 		}
 	}

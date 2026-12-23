@@ -459,14 +459,20 @@ func (r *TrainTaskReconciler) detectStartupFailure(
 	now time.Time,
 	delta *roundMetricDelta,
 ) (string, time.Duration) {
+	if successPolicySatisfied(task, pods) {
+		return "", 0
+	}
 	for _, p := range pods {
 		if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) {
 			continue
 		}
-		if reason := classifyPodFailureReason(p, task, r, delta); reason != "" {
-			return reason, 0
+		podRestart := isPodRestartRole(task, p)
+		if !podRestart {
+			if reason := classifyPodFailureReason(p, task, r, delta); reason != "" {
+				return reason, 0
+			}
 		}
-		if msg := podStartupContainerFailure(task, p, isPodRestartRole(task, p)); msg != "" {
+		if msg := podStartupContainerFailure(task, p, podRestart); msg != "" {
 			return recordStartupFailure(task, msg), 0
 		}
 	}
@@ -516,6 +522,11 @@ func (r *TrainTaskReconciler) detectDownstreamJobTimeout(
 			if jobs[j].Labels[jobsetv1alpha2.ReplicatedJobNameKey] != role.Name {
 				continue
 			}
+			// Once the Job has already started/completed/failed pods, it is past initial Job creation;
+			// do not mistake a later restartPolicy: Pod retry after >startupTimeoutSeconds for a stuck Job.
+			if jobs[j].Status.Active > 0 || jobs[j].Status.Succeeded > 0 || jobs[j].Status.Failed > 0 {
+				continue
+			}
 			if !jobs[j].CreationTimestamp.IsZero() && now.Sub(jobs[j].CreationTimestamp.Time) > timeout {
 				msg := fmt.Sprintf("downstream role %s job %s exceeded startup timeout (%s)", role.Name, jobs[j].Name, timeout)
 				return recordStartupFailure(task, msg)
@@ -537,6 +548,10 @@ func (r *TrainTaskReconciler) detectDownstreamStartupFailure(
 	now time.Time,
 	delta *roundMetricDelta,
 ) (string, time.Duration) {
+	if successPolicySatisfied(task, pods) {
+		return "", 0
+	}
+	debugHoldEnabled := task.Spec.Debug != nil && task.Spec.Debug.RetainOnFailureSeconds > 0
 	var missingReadyRole bool
 	for i := range task.Spec.Roles {
 		role := &task.Spec.Roles[i]
@@ -553,6 +568,17 @@ func (r *TrainTaskReconciler) detectDownstreamStartupFailure(
 			rolePods++
 			if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) ||
 				(p.Status.Phase == corev1.PodRunning && podReady(p)) {
+				continue
+			}
+			// Under restartPolicy: Pod, a previously running pod that failed is waiting for
+			// child Job backoffLimit replacement — never kill the entire round as StartupTimeout.
+			if podRestart && p.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			// When DebugHolding is enabled and the main container already passed StartupProbe
+			// (Started == true), let detectDebugHoldPod handle its grace window instead of
+			// killing the round as StartupTimeout.
+			if debugHoldEnabled && !podRestart && podMainContainerStartedRunning(p) {
 				continue
 			}
 			if msg := podStartupContainerFailure(task, p, podRestart); msg != "" {
@@ -622,6 +648,19 @@ func shorterWait(cur, candidate time.Duration) time.Duration {
 		return candidate
 	}
 	return cur
+}
+
+func podMainContainerStartedRunning(p *corev1.Pod) bool {
+	if p.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.Name == render.NodeContainerName && cs.State.Running != nil &&
+			(cs.Started == nil || *cs.Started) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *TrainTaskReconciler) downstreamRolePodWait(

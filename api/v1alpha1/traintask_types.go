@@ -31,7 +31,7 @@ import (
 // +kubebuilder:printcolumn:name="Preemptions",type=integer,JSONPath=`.status.preemptionCount`
 // +kubebuilder:printcolumn:name="NodeFailures",type=integer,JSONPath=`.status.nodeFailureCount`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-// +kubebuilder:validation:XValidation:rule="!has(self.metadata.name) || self.metadata.name == '' || self.metadata.name.matches('^[a-z].*')",message="metadata.name must start with a lowercase letter [a-z] to satisfy Kubernetes JobSet DNS-1035 hostname requirements"
+// +kubebuilder:validation:XValidation:rule="!has(self.metadata.name) || self.metadata.name == '' || (size(self.metadata.name) <= 63 && self.metadata.name.matches('^[a-z].*'))",message="metadata.name must be <= 63 characters and start with a lowercase letter [a-z] to satisfy Kubernetes label and JobSet DNS-1035 requirements"
 
 // TrainTask is the Schema for the traintasks API.
 // It orchestrates distributed training and RL workloads on native JobSet with

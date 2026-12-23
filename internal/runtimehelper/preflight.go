@@ -98,7 +98,18 @@ func defaultPreflightEnv() PreflightEnv {
 		Getenv:             os.Getenv,
 		LookPath:           exec.LookPath,
 		RunSMI: func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, name, args...).CombinedOutput()
+			cmd := exec.CommandContext(ctx, name, args...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			if err != nil {
+				if stderr.Len() > 0 {
+					return stderr.Bytes(), err
+				}
+				return stdout.Bytes(), err
+			}
+			return stdout.Bytes(), nil
 		},
 	}
 }
@@ -268,12 +279,21 @@ func RunWithPreflight(
 	_ = os.Setenv(PreflightResultEnv, resultPath)
 	_ = os.Remove(resultPath)
 
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return 143
+	}
 	if fail := ExecutePreflight(ctx, pfCfg, stdout, stderr, env); fail != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return 143
+		}
 		writePreflightTermination(*fail, env.TerminationLogPath, stderr)
 		if fail.ExitCode > 0 && fail.ExitCode <= 255 {
 			return int(fail.ExitCode)
 		}
 		return 1
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return 143
 	}
 
 	if err := writePassedMarker(passedPath); err != nil {
@@ -307,7 +327,7 @@ func ExecutePreflight(
 	defer cancel()
 
 	if cfg.CheckStorage || cfg.CheckShm {
-		if fail := checkStoragePreflight(cfg, env); fail != nil {
+		if fail := checkStoragePreflightWithContext(pfCtx, cfg, env); fail != nil {
 			return fail
 		}
 	}
@@ -326,8 +346,32 @@ func ExecutePreflight(
 			return fail
 		}
 	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil
+	}
 	_, _ = fmt.Fprintln(stdout, "[training-preflight] all checks passed")
 	return nil
+}
+
+func checkStoragePreflightWithContext(ctx context.Context, cfg PreflightBootstrap, env PreflightEnv) *PreflightFailure {
+	done := make(chan *PreflightFailure, 1)
+	go func() {
+		done <- checkStoragePreflight(cfg, env)
+	}()
+	select {
+	case fail := <-done:
+		return fail
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil
+		}
+		return &PreflightFailure{
+			Class:    PreflightClassTimeout,
+			Check:    PreflightClassStorage,
+			ExitCode: 124,
+			Detail:   fmt.Sprintf("storage preflight timed out after %ds", cfg.TimeoutSeconds),
+		}
+	}
 }
 
 func checkStoragePreflight(cfg PreflightBootstrap, env PreflightEnv) *PreflightFailure {
@@ -415,6 +459,9 @@ func checkGPUPreflight(ctx context.Context, cfg PreflightBootstrap, env Prefligh
 			"--format=csv,noheader")
 		cancel()
 		if runErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return nil
+			}
 			return &PreflightFailure{
 				Class:    PreflightClassHardware,
 				Check:    preflightCheckGPU,
@@ -428,17 +475,21 @@ func checkGPUPreflight(ctx context.Context, cfg PreflightBootstrap, env Prefligh
 			if line == "" {
 				continue
 			}
-			count++
 			parts := strings.Split(line, ",")
-			if len(parts) >= 2 {
-				eccStr := strings.TrimSpace(parts[1])
-				if n, err := strconv.ParseInt(eccStr, 10, 64); err == nil && n > 0 {
-					return &PreflightFailure{
-						Class:    PreflightClassHardware,
-						Check:    preflightCheckGPU,
-						ExitCode: 1,
-						Detail:   fmt.Sprintf("GPU %s reported %d uncorrected volatile ECC errors", strings.TrimSpace(parts[0]), n),
-					}
+			if len(parts) < 2 {
+				continue
+			}
+			if _, err := strconv.Atoi(strings.TrimSpace(parts[0])); err != nil {
+				continue
+			}
+			count++
+			eccStr := strings.TrimSpace(parts[1])
+			if n, err := strconv.ParseInt(eccStr, 10, 64); err == nil && n > 0 {
+				return &PreflightFailure{
+					Class:    PreflightClassHardware,
+					Check:    preflightCheckGPU,
+					ExitCode: 1,
+					Detail:   fmt.Sprintf("GPU %s reported %d uncorrected volatile ECC errors", strings.TrimSpace(parts[0]), n),
 				}
 			}
 		}
@@ -459,6 +510,9 @@ func checkGPUPreflight(ctx context.Context, cfg PreflightBootstrap, env Prefligh
 		out, runErr := env.RunSMI(smiCtx, "rocm-smi", "--showid")
 		cancel()
 		if runErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return nil
+			}
 			return &PreflightFailure{
 				Class:    PreflightClassHardware,
 				Check:    preflightCheckGPU,
@@ -474,6 +528,9 @@ func checkGPUPreflight(ctx context.Context, cfg PreflightBootstrap, env Prefligh
 		out, runErr := env.RunSMI(smiCtx, "npu-smi", "info")
 		cancel()
 		if runErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return nil
+			}
 			return &PreflightFailure{
 				Class:    PreflightClassHardware,
 				Check:    preflightCheckGPU,
@@ -591,10 +648,13 @@ func checkRDMAPreflight(cfg PreflightBootstrap, env PreflightEnv) *PreflightFail
 			}
 			activePorts++
 			if cfg.MinRDMARateGbps > 0 {
-				if rateRaw, rateErr := os.ReadFile(filepath.Join(portPath, "rate")); rateErr == nil {
-					if rate, ok := parseRDMARateGbps(string(rateRaw)); ok && rate < float64(cfg.MinRDMARateGbps) {
-						slowSummary = append(slowSummary, fmt.Sprintf("%s:%s(%.0fGb/s)", hca.Name(), port.Name(), rate))
-					}
+				rateRaw, rateErr := os.ReadFile(filepath.Join(portPath, "rate"))
+				if rateErr != nil {
+					slowSummary = append(slowSummary, fmt.Sprintf("%s:%s(unreadable)", hca.Name(), port.Name()))
+				} else if rate, ok := parseRDMARateGbps(string(rateRaw)); !ok {
+					slowSummary = append(slowSummary, fmt.Sprintf("%s:%s(%s)", hca.Name(), port.Name(), strings.TrimSpace(string(rateRaw))))
+				} else if rate < float64(cfg.MinRDMARateGbps) {
+					slowSummary = append(slowSummary, fmt.Sprintf("%s:%s(%.0fGb/s)", hca.Name(), port.Name(), rate))
 				}
 			}
 		}
@@ -670,6 +730,9 @@ func runCustomPreflight(
 
 	err := cmd.Run()
 	if err == nil {
+		return nil
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return nil
 	}
 
@@ -776,7 +839,12 @@ func classifyCustomPreflightFailure(exitCode int32, output string) string {
 }
 
 func readPreflightResultFile(path string) (PreflightResultFile, bool) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return PreflightResultFile{}, false
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, 16385))
 	if err != nil || len(raw) == 0 || len(raw) > 16384 {
 		return PreflightResultFile{}, false
 	}
