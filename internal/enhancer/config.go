@@ -22,6 +22,7 @@ package enhancer
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -100,6 +101,7 @@ const (
 type Options struct {
 	RuntimeImage                   string
 	AutoSSHSecret                  bool
+	DisableTrainTaskOwnership      bool
 	RelaxedWorkerSecurity          bool
 	GPUResourceNames               []string
 	RDMAResourceName               string
@@ -331,8 +333,21 @@ func ResolvePolicy(
 
 	// Explicit enabled=false on object disables mutations, but cannot disable cluster/namespace
 	// guardrails when the namespace itself opted into enhancement.
-	if raw, ok := lookupConfig(meta, nsLabels, AnnEnabled); ok {
-		switch strings.ToLower(raw) {
+	// Note: for Pod admission, a namespace opting out JobSets via enabled=false does not override
+	// namespace pod-enabled=true unless the Pod itself explicitly sets enabled=false.
+	var enabledRaw string
+	var hasEnabled bool
+	if v, ok := meta.Annotations[AnnEnabled]; ok {
+		enabledRaw, hasEnabled = strings.TrimSpace(v), true
+	} else if v, ok := meta.Labels[AnnEnabled]; ok {
+		enabledRaw, hasEnabled = strings.TrimSpace(v), true
+	} else if !forPod || !isTruthy(nsLabels[LabelPodEnabled]) {
+		if v, ok := nsLabels[AnnEnabled]; ok {
+			enabledRaw, hasEnabled = strings.TrimSpace(v), true
+		}
+	}
+	if hasEnabled {
+		switch strings.ToLower(enabledRaw) {
 		case valFalse, "0", valOff, string(PreflightModeDisabled):
 			return ResolvedPolicy{
 				Enabled:           false,
@@ -340,7 +355,7 @@ func ResolvePolicy(
 			}, nil
 		case valTrue, "1", "on", valEnabled:
 		default:
-			return ResolvedPolicy{}, fmt.Errorf("%s must be true or false, got %q", AnnEnabled, raw)
+			return ResolvedPolicy{}, fmt.Errorf("%s must be true or false, got %q", AnnEnabled, enabledRaw)
 		}
 	}
 
@@ -655,10 +670,7 @@ func ParseExposePorts(raw string) ([]ExposedPortSpec, error) {
 		portName := fmt.Sprintf("p%d", portNum)
 		if len(parts) >= 4 && strings.TrimSpace(parts[3]) != "" {
 			portName = strings.TrimSpace(parts[3])
-			if len(portName) > 15 {
-				return nil, fmt.Errorf("port name %q exceeds 15 characters", portName)
-			}
-			if errs := k8svalidation.IsDNS1123Label(portName); len(errs) > 0 {
+			if errs := k8svalidation.IsValidPortName(portName); len(errs) > 0 {
 				return nil, fmt.Errorf("invalid port name %q: %s", portName, strings.Join(errs, "; "))
 			}
 		}
@@ -753,15 +765,21 @@ func TargetContainerIndex(containers []corev1.Container, explicit string) int {
 	return 0
 }
 
-// ContainerResources returns the effective resource map (Limits preferred, else Requests).
+// ContainerResources returns the merged effective resource map (Limits override Requests per key).
 func ContainerResources(c *corev1.Container) corev1.ResourceList {
 	if c == nil {
 		return nil
 	}
-	if len(c.Resources.Limits) > 0 {
+	if len(c.Resources.Limits) == 0 {
+		return c.Resources.Requests
+	}
+	if len(c.Resources.Requests) == 0 {
 		return c.Resources.Limits
 	}
-	return c.Resources.Requests
+	merged := make(corev1.ResourceList, len(c.Resources.Requests)+len(c.Resources.Limits))
+	maps.Copy(merged, c.Resources.Requests)
+	maps.Copy(merged, c.Resources.Limits)
+	return merged
 }
 
 // ExtractContainerGPUs counts configured accelerator resources requested by container c.

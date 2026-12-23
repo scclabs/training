@@ -249,6 +249,7 @@ type HostfileSpec struct {
 // the TrainTask via garbage collection) using write-only secrets create RBAC. When Image
 // and --sshd-image are unset and --runtime-image is configured, the operator injects a
 // pure-Go static ssh/sshd helper so user images need not pre-install OpenSSH.
+// +kubebuilder:validation:XValidation:rule="(!has(self.privateKeyFile) || !(self.privateKeyFile in ['.', '..'])) && (!has(self.authorizedKeysFile) || !(self.authorizedKeysFile in ['.', '..'])) && (!has(self.hostKeyFile) || !(self.hostKeyFile in ['.', '..']))",message="SSH key filenames must not be '.' or '..'"
 type SSHSpec struct {
 	// SecretName optionally names an existing Secret in the same namespace containing SSH keys.
 	// When omitted, the controller auto-generates an immutable Ed25519 keypair Secret for the task.
@@ -832,11 +833,11 @@ type DebugSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.configMap) || (has(self.configMap.name) && self.configMap.name.size() > 0)",message="volumes[].configMap.name is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.emptyDir.medium) || size(self.emptyDir.medium) == 0 || self.emptyDir.medium == 'Memory'",message="volumes[].emptyDir.medium must be empty or Memory (HugePages is forbidden)"
 // +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.emptyDir.medium) || self.emptyDir.medium != 'Memory' || has(self.emptyDir.sizeLimit)",message="volumes[].emptyDir.sizeLimit is required when medium is Memory"
-// +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.emptyDir.sizeLimit) || (type(self.emptyDir.sizeLimit) == int ? self.emptyDir.sizeLimit > 0 : !self.emptyDir.sizeLimit.startsWith('-') && !(self.emptyDir.sizeLimit in ['0', '0m', '0Ki', '0Mi', '0Gi', '0Ti', '0k', '0M', '0G', '0T']))",message="volumes[].emptyDir.sizeLimit must be > 0"
+// +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.emptyDir.sizeLimit) || (type(self.emptyDir.sizeLimit) == int ? self.emptyDir.sizeLimit > 0 : (size(self.emptyDir.sizeLimit) > 0 && !self.emptyDir.sizeLimit.startsWith('-') && !(self.emptyDir.sizeLimit in ['0', '0.0', '00', '0n', '0u', '0m', '0k', '0M', '0G', '0T', '0P', '0E', '0Ki', '0Mi', '0Gi', '0Ti', '0Pi', '0Ei', '0.0Ki', '0.0Mi', '0.0Gi', '0.0Ti'])))",message="volumes[].emptyDir.sizeLimit must be > 0"
 // +kubebuilder:validation:XValidation:rule="!has(self.subPath) || size(self.subPath) == 0 || (!self.subPath.startsWith('/') && !self.subPath.endsWith('/') && !self.subPath.contains('//') && !self.subPath.split('/').exists(seg, seg == '.' || seg == '..'))",message="volumes[].subPath must be a clean relative path without leading/trailing '/', '//', '.' or '..'"
 // +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/') && self.mountPath != '/'",message="volumes[].mountPath must be a non-root absolute path"
 // +kubebuilder:validation:XValidation:rule="!self.mountPath.endsWith('/') && !self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '.' || seg == '..')",message="volumes[].mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"
-// +kubebuilder:validation:XValidation:rule="!['/dev/shm', '/var/run/training', '/proc', '/sys', '/dev'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/'))",message="volumes[].mountPath must not shadow or mount inside reserved operator or kernel pseudo-filesystem paths"
+// +kubebuilder:validation:XValidation:rule="!(self.mountPath in ['/var', '/var/run']) && !['/dev/shm', '/var/run/training', '/proc', '/sys', '/dev'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/'))",message="volumes[].mountPath must not shadow or mount inside reserved operator or kernel pseudo-filesystem paths"
 type TrainTaskVolume struct {
 	// Name identifies the volume and must follow DNS-1123 label rules.
 	// +kubebuilder:validation:MinLength=1
@@ -887,7 +888,7 @@ type TrainTaskVolume struct {
 }
 
 // CheckpointSpec coordinates CHECKPOINT_DIR injection and extended graceful shutdown windows.
-// +kubebuilder:validation:XValidation:rule="(self.dir.startsWith('/') && self.dir != '/' && !self.dir.endsWith('/') && !self.dir.contains('//') && !self.dir.split('/').exists(seg, seg == '.' || seg == '..') && !['/dev/shm', '/var/run/training', '/proc', '/sys', '/dev'].exists(p, self.dir == p || self.dir.startsWith(p + '/'))) || self.dir.matches('^(s3|oss|gs|cos|az)://[^ \\t\\n\\r]+$')",message="checkpoint.dir must be a clean non-root local path outside reserved paths or an object storage URI (s3/oss/gs/cos/az://...)"
+// +kubebuilder:validation:XValidation:rule="(self.dir.startsWith('/') && self.dir != '/' && !self.dir.endsWith('/') && !self.dir.contains('//') && !self.dir.split('/').exists(seg, seg == '.' || seg == '..') && !(self.dir in ['/var', '/var/run']) && !['/dev/shm', '/var/run/training', '/proc', '/sys', '/dev'].exists(p, self.dir == p || self.dir.startsWith(p + '/'))) || self.dir.matches('^(s3|oss|gs|cos|az)://[^ \\t\\n\\r]+$')",message="checkpoint.dir must be a clean non-root local path outside reserved paths or an object storage URI (s3/oss/gs/cos/az://...)"
 type CheckpointSpec struct {
 	// Dir is the checkpoint directory path or object storage URI injected as CHECKPOINT_DIR.
 	// +kubebuilder:validation:MinLength=1

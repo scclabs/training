@@ -113,6 +113,11 @@ func (r *TrainTaskReconciler) excludeUnhealthyPodNodes(
 	trk := r.tracker()
 	var condCache map[string]diagnosis.NodeHealthEntry
 	for _, p := range pods {
+		// Never abort or misclassify a multi-stage/multi-shard run because a node that hosted
+		// an already-completed (PodSucceeded) pod scaled down or became unhealthy later.
+		if p.Status.Phase == corev1.PodSucceeded || mainContainerSucceeded(p) {
+			continue
+		}
 		nodeName := p.Spec.NodeName
 		if nodeName == "" || isSettled(nodeName) {
 			continue
@@ -153,12 +158,40 @@ func (r *TrainTaskReconciler) excludeUnhealthyPodNodes(
 	return foundUnhealthy, minUnknownWait
 }
 
+// pruneExcludedNodes clamps auto-excluded (non-user-pinned) entries to maxAutoExcludedNodes
+// so status.excludedNodes remains strictly O(1) bounded even across repeated spec.excludedNodes edits.
+func (r *TrainTaskReconciler) pruneExcludedNodes(task *trainingv1alpha1.TrainTask) {
+	if len(task.Status.ExcludedNodes) <= maxAutoExcludedNodes {
+		return
+	}
+	var autoCount int
+	for _, existing := range task.Status.ExcludedNodes {
+		if !slices.Contains(task.Spec.ExcludedNodes, existing) {
+			autoCount++
+		}
+	}
+	excess := autoCount - maxAutoExcludedNodes
+	if excess <= 0 {
+		return
+	}
+	kept := make([]string, 0, len(task.Status.ExcludedNodes)-excess)
+	for _, existing := range task.Status.ExcludedNodes {
+		if excess > 0 && !slices.Contains(task.Spec.ExcludedNodes, existing) {
+			excess--
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	task.Status.ExcludedNodes = kept
+}
+
 // excludeNode adds node to status.excludedNodes using an independent FIFO cap
 // for auto-excluded nodes so user-pinned spec.excludedNodes never starve auto-exclusion.
 func (r *TrainTaskReconciler) excludeNode(task *trainingv1alpha1.TrainTask, node string, delta *roundMetricDelta) {
 	if slices.Contains(task.Status.ExcludedNodes, node) {
 		return
 	}
+	r.pruneExcludedNodes(task)
 	isUserPinned := slices.Contains(task.Spec.ExcludedNodes, node)
 	if !isUserPinned {
 		var autoCount int

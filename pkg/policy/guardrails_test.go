@@ -165,3 +165,87 @@ func TestValidatePodSpecBlocksHardenedBypassVectors(t *testing.T) {
 		t.Errorf("IPC_LOCK should remain allowed for RDMA workloads, got: %s", errText)
 	}
 }
+
+func TestDeepReviewGuardrailRegressions(t *testing.T) {
+	const (
+		containerName = "worker"
+		containerImg  = "pytorch:2.5"
+	)
+	p := field.NewPath("spec")
+
+	// 1. Case-insensitive capability normalization (cap_sys_admin, Cap_ALL, SETUID, MKNOD).
+	capPod := &corev1.PodSpec{
+		Containers: []corev1.Container{{
+			Name:  containerName,
+			Image: containerImg,
+			SecurityContext: &corev1.SecurityContext{
+				Capabilities: &corev1.Capabilities{
+					Add: []corev1.Capability{"cap_sys_admin", "Cap_ALL", "cap_setuid", "mknod"},
+				},
+			},
+		}},
+	}
+	capErrs := ValidatePodSpec(capPod, p, GuardrailOptions{}).ToAggregate().Error()
+	for _, want := range []string{`"cap_sys_admin"`, `"Cap_ALL"`, `"cap_setuid"`, `"mknod"`} {
+		if !strings.Contains(capErrs, want) {
+			t.Errorf("expected capability %s to be denied, got: %s", want, capErrs)
+		}
+	}
+
+	// 2. HostPort denied when !AllowHostNetwork, allowed when AllowHostNetwork=true.
+	hpPod := &corev1.PodSpec{
+		Containers: []corev1.Container{{
+			Name:  containerName,
+			Image: containerImg,
+			Ports: []corev1.ContainerPort{{ContainerPort: 8080, HostPort: 8080}},
+		}},
+	}
+	if errs := ValidatePodSpec(hpPod, p, GuardrailOptions{}); len(errs) == 0 {
+		t.Fatal("expected hostPort to be denied when AllowHostNetwork is false")
+	}
+	if errs := ValidatePodSpec(hpPod, p, GuardrailOptions{AllowHostNetwork: true}); len(errs) != 0 {
+		t.Fatalf("expected hostPort allowed when AllowHostNetwork is true, got: %v", errs)
+	}
+
+	// 3. Explicit AllowPrivilegeEscalation=true and SELinux spc_t denied when !AllowPrivileged.
+	privPod := &corev1.PodSpec{
+		SecurityContext: &corev1.PodSecurityContext{
+			SELinuxOptions: &corev1.SELinuxOptions{Type: "spc_t"},
+		},
+		Containers: []corev1.Container{{
+			Name:  containerName,
+			Image: containerImg,
+			SecurityContext: &corev1.SecurityContext{
+				AllowPrivilegeEscalation: new(true),
+			},
+		}},
+	}
+	privErrs := ValidatePodSpec(privPod, p, GuardrailOptions{}).ToAggregate().Error()
+	if !strings.Contains(privErrs, "allowPrivilegeEscalation") || !strings.Contains(privErrs, "spc_t") {
+		t.Fatalf("expected allowPrivilegeEscalation and spc_t rejections, got: %s", privErrs)
+	}
+
+	// 4. Symmetric parent overlap (/var, /var/run) and runtime/ssh volume hijack blocked.
+	mountPod := &corev1.PodSpec{
+		Volumes: []corev1.Volume{
+			{Name: "v1", EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			{Name: naming.RuntimeVolumeName, EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			{Name: naming.SSHKeyVolumeName, Secret: &corev1.SecretVolumeSource{SecretName: "k"}},
+		},
+		Containers: []corev1.Container{{
+			Name:  containerName,
+			Image: containerImg,
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "v1", MountPath: "/var/run"},
+				{Name: naming.RuntimeVolumeName, MountPath: "/var/run/training/bin"},
+				{Name: naming.SSHKeyVolumeName, MountPath: runtimeSSHKeysPath, ReadOnly: false},
+			},
+		}},
+	}
+	mountErrs := ValidatePodSpec(mountPod, p, GuardrailOptions{}).ToAggregate().Error()
+	for _, want := range []string{"/var/run", "/var/run/training/bin", runtimeSSHKeysPath} {
+		if !strings.Contains(mountErrs, want) {
+			t.Errorf("expected mount rejection for %q, got: %s", want, mountErrs)
+		}
+	}
+}

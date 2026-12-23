@@ -117,7 +117,16 @@ func affinity(
 		},
 	}
 
-	if rr.replicas > 1 {
+	if useHostNetwork && totalWorkers > 1 {
+		// HostNetwork pods across any role in the same round share host ports (SSH, rendezvous),
+		// so require anti-affinity across all roles in the round even for single-replica roles.
+		a.PodAntiAffinity = &corev1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+				LabelSelector: roundSelector.DeepCopy(),
+				TopologyKey:   HostnameLabel,
+			}},
+		}
+	} else if rr.replicas > 1 {
 		spread := effectiveSpreadPolicy(task, rr, useHostNetwork)
 		if spread != trainingv1alpha1.SpreadPolicyNone {
 			antiSelector := roundSelector.DeepCopy()

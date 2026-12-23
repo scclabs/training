@@ -26,6 +26,7 @@ import (
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/runtimehelper"
+	"github.com/scclabs/training/pkg/naming"
 )
 
 func TestWorkerPodSecurityHardening(t *testing.T) {
@@ -302,6 +303,86 @@ func TestSSHBootstrapPinsHostKeyForVerification(t *testing.T) {
 	} {
 		if !strings.Contains(clientScript, want) {
 			t.Fatalf("legacy client bootstrap script missing %q:\n%s", want, clientScript)
+		}
+	}
+}
+
+func TestRenderDeepReviewRegressions(t *testing.T) {
+	// 1. User sidecars & initContainers do not mount training-ssh-key and always set NVIDIA_VISIBLE_DEVICES=void.
+	tk := baseTask(2, 0)
+	tk.Spec.Image = testMPIImage
+	tk.Spec.SSH = &trainingv1alpha1.SSHSpec{SecretName: "ssh-k", Port: 2222, ServerRoles: []string{testRoleWorker}}
+	tk.Spec.Env = []corev1.EnvVar{{Name: "CUSTOM_DUP", Value: "user-val"}}
+	tk.Spec.InitContainers = []trainingv1alpha1.InitContainerSpec{{
+		Name: "init-prep", Image: testMPIImage, Command: []string{"/bin/true"},
+	}}
+	tk.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
+		Name: "tail-log", Image: testMPIImage, Command: []string{"/bin/sh", "-c", "tail -f /dev/null"},
+		Ports: []trainingv1alpha1.ContainerPortSpec{{Name: sshPortName, ContainerPort: 2200}},
+	}}
+	opts := Options{
+		RuntimeImage:         "ghcr.io/scclabs/training:test",
+		DefaultEnvByResource: map[string]map[string]string{string(GPUKey): {"CUSTOM_DUP": "default-val"}},
+		DefaultWorkerCPU:     "8",
+		DefaultWorkerMemory:  "16Gi",
+		DisallowHostNetwork:  false,
+	}
+	opts.Compile()
+	ps := WorkerPodSpec(tk, Round{RunID: 1, Round: 1}, opts)
+
+	for _, p := range ps.Containers[0].Ports {
+		if p.ContainerPort == 2222 && p.Name == sshPortName {
+			t.Fatalf("main container SSH port collided with sidecar port named 'ssh': %+v", ps.Containers[0].Ports)
+		}
+	}
+	for _, ic := range ps.InitContainers {
+		if ic.Name != "init-prep" && ic.Name != "tail-log" {
+			continue
+		}
+		for _, vm := range ic.VolumeMounts {
+			if vm.Name == naming.SSHKeyVolumeName {
+				t.Fatalf("user aux container %q must not mount training-ssh-key", ic.Name)
+			}
+		}
+		if !slices.ContainsFunc(ic.Env, func(e corev1.EnvVar) bool {
+			return e.Name == nvidiaVisibleDevicesEnv && e.Value == nvidiaVisibleDevicesVoid
+		}) {
+			t.Fatalf("user aux container %q must set NVIDIA_VISIBLE_DEVICES=void, got %+v", ic.Name, ic.Env)
+		}
+	}
+
+	// 2. Multi-role HostNetwork injects task-wide PodAntiAffinity.
+	multiHN := baseTask(1, 0)
+	multiHN.Spec.RDMA = new(true)
+	multiHN.Spec.Roles = []trainingv1alpha1.RoleSpec{
+		{Name: "head", Replicas: 1, Script: testSleepInfinity},
+		{Name: testRoleWorker, Replicas: 1, Script: testSleepInfinity},
+	}
+	jsHN := JobSet(multiHN, Round{RunID: 1, Round: 1}, Options{DisallowHostNetwork: false})
+	aff := jsHN.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Affinity
+	if aff == nil || aff.PodAntiAffinity == nil ||
+		len(aff.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) == 0 {
+		t.Fatalf("expected task-wide PodAntiAffinity for multi-role HostNetwork task, got %+v", aff)
+	}
+
+	// 3. Non-root Secret defaultMode uses 0440 when fsGroup set and 0444 when non-root without fsGroup.
+	const secVolName = "sec-creds"
+	secTk := baseTask(1, 0)
+	secTk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+		Name: secVolName, MountPath: "/sec-creds", Secret: &corev1.SecretVolumeSource{SecretName: "my-sec"},
+	}}
+	secTk.Spec.SecurityContext = &trainingv1alpha1.PodSecurityContextSpec{RunAsNonRoot: new(true)}
+	psNR := WorkerPodSpec(secTk, Round{RunID: 1, Round: 1}, Options{})
+	for _, v := range psNR.Volumes {
+		if v.Name == secVolName && (v.Secret.DefaultMode == nil || *v.Secret.DefaultMode != 0o444) {
+			t.Fatalf("non-root secret without fsGroup should default to 0444, got %v", v.Secret.DefaultMode)
+		}
+	}
+	secTk.Spec.SecurityContext.FSGroup = new(int64(1000))
+	psFS := WorkerPodSpec(secTk, Round{RunID: 1, Round: 1}, Options{})
+	for _, v := range psFS.Volumes {
+		if v.Name == secVolName && (v.Secret.DefaultMode == nil || *v.Secret.DefaultMode != 0o440) {
+			t.Fatalf("non-root secret with fsGroup should default to 0440, got %v", v.Secret.DefaultMode)
 		}
 	}
 }

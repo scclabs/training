@@ -47,6 +47,7 @@ type sshClientArgs struct {
 	port           int
 	identityFiles  []string
 	user           string
+	cliUserFlag    bool
 	connectTimeout int
 	sendEnvs       []string
 	noStdin        bool
@@ -54,6 +55,7 @@ type sshClientArgs struct {
 	quiet          bool
 	printVersion   bool
 	host           string
+	origHost       string
 	hostNameSet    bool
 	remoteArgs     []string
 
@@ -92,7 +94,13 @@ func RunSSHClient(
 		return 255
 	}
 
-	cfg := resolveSSHClientConfig(parsed)
+	cfg, err := resolveSSHClientConfig(parsed)
+	if err != nil {
+		if !parsed.quiet {
+			_, _ = fmt.Fprintf(stderr, "ssh: %v\n", err)
+		}
+		return 255
+	}
 	signers, err := loadClientSigners(cfg.identityFiles)
 	if err != nil {
 		if !parsed.quiet {
@@ -140,10 +148,27 @@ func RunSSHClient(
 	defer func() { _ = client.Close() }()
 
 	if parsed.noCommand {
-		<-ctx.Done()
-		return 0
+		waitCh := make(chan error, 1)
+		go func() { waitCh <- client.Wait() }()
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-waitCh:
+			return 255
+		}
 	}
 
+	return runSSHSession(ctx, client, parsed, cfg, stdin, stdout, stderr)
+}
+
+func runSSHSession(
+	ctx context.Context,
+	client *ssh.Client,
+	parsed sshClientArgs,
+	cfg sshClientArgs,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+) int {
 	session, err := client.NewSession()
 	if err != nil {
 		if !parsed.quiet {
@@ -172,7 +197,13 @@ func RunSSHClient(
 		select {
 		case <-ctx.Done():
 			_ = session.Signal(ssh.SIGTERM)
-			_ = session.Close()
+			grace := time.NewTimer(5 * time.Second)
+			defer grace.Stop()
+			select {
+			case <-done:
+			case <-grace.C:
+				_ = session.Close()
+			}
 		case <-done:
 		}
 	}()
@@ -234,13 +265,15 @@ func parseSSHClientArgs(args []string) (sshClientArgs, error) {
 		arg := args[i]
 		if arg == "--" {
 			if i+1 < len(args) {
-				out.host, out.user = splitUserHost(args[i+1], out.user)
+				out.host, out.user = splitUserHost(args[i+1], out.user, out.cliUserFlag)
+				out.origHost = out.host
 				out.remoteArgs = args[i+2:]
 			}
 			return out, nil
 		}
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			out.host, out.user = splitUserHost(arg, out.user)
+			out.host, out.user = splitUserHost(arg, out.user, out.cliUserFlag)
+			out.origHost = out.host
 			out.remoteArgs = args[i+1:]
 			return out, nil
 		}
@@ -309,16 +342,19 @@ func applySSHValueFlag(flag byte, val string, out *sshClientArgs) error {
 		out.identityFiles = append(out.identityFiles, val)
 	case 'l':
 		out.user = val
+		out.cliUserFlag = true
 	case 'o':
-		applySSHConfigOption(val, out, true)
+		// OpenSSH applies first-obtained-value-wins across -o and config directives.
+		applySSHConfigOption(val, out, false)
 	}
 	return nil
 }
 
-func splitUserHost(raw, existingUser string) (host, userName string) {
+func splitUserHost(raw, existingUser string, cliUserFlag bool) (host, userName string) {
 	userName = existingUser
 	if u, h, ok := strings.Cut(raw, "@"); ok {
-		if userName == "" {
+		// -l overrides user@host, while user@host overrides -o User=...
+		if !cliUserFlag || userName == "" {
 			userName = u
 		}
 		return h, userName
@@ -326,8 +362,12 @@ func splitUserHost(raw, existingUser string) (host, userName string) {
 	return raw, userName
 }
 
-func resolveSSHClientConfig(cli sshClientArgs) sshClientArgs {
+func resolveSSHClientConfig(cli sshClientArgs) (sshClientArgs, error) {
 	cfg := cli
+	if cfg.origHost == "" {
+		cfg.origHost = cfg.host
+	}
+	explicitCfg := cli.configFile != ""
 	cfgPath := cli.configFile
 	if cfgPath == "" {
 		cfgPath = os.Getenv("TRAINING_SSH_CONFIG")
@@ -338,7 +378,9 @@ func resolveSSHClientConfig(cli sshClientArgs) sshClientArgs {
 		}
 	}
 	if cfgPath != "" && cfgPath != "none" {
-		applySSHConfigFile(cfgPath, &cfg)
+		if err := applySSHConfigFile(cfgPath, &cfg); err != nil && explicitCfg {
+			return cfg, err
+		}
 	}
 	if cfg.port <= 0 {
 		cfg.port = int(DefaultSSHPort)
@@ -358,16 +400,20 @@ func resolveSSHClientConfig(cli sshClientArgs) sshClientArgs {
 			cfg.user = "root"
 		}
 	}
-	return cfg
+	return cfg, nil
 }
 
-func applySSHConfigFile(cfgPath string, cfg *sshClientArgs) {
+func applySSHConfigFile(cfgPath string, cfg *sshClientArgs) error {
 	f, err := os.Open(cfgPath)
 	if err != nil {
-		return
+		return fmt.Errorf("read config file %s: %w", cfgPath, err)
 	}
 	defer func() { _ = f.Close() }()
 
+	matchTarget := cfg.origHost
+	if matchTarget == "" {
+		matchTarget = cfg.host
+	}
 	matchingHost := true
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -380,7 +426,7 @@ func applySSHConfigFile(cfgPath string, cfg *sshClientArgs) {
 			continue
 		}
 		if strings.EqualFold(key, "Host") {
-			matchingHost = hostPatternsMatch(cfg.host, strings.Fields(val))
+			matchingHost = hostPatternsMatch(matchTarget, strings.Fields(val))
 			continue
 		}
 		if !matchingHost {
@@ -388,6 +434,7 @@ func applySSHConfigFile(cfgPath string, cfg *sshClientArgs) {
 		}
 		applySSHConfigOption(key+"="+val, cfg, false)
 	}
+	return nil
 }
 
 func splitConfigDirective(line string) (string, string) {

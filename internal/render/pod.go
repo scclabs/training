@@ -17,7 +17,9 @@ limitations under the License.
 package render
 
 import (
+	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -119,23 +121,24 @@ func rolePodSpec(
 		Name:      SharedMemoryVolumeName,
 		MountPath: naming.PlatformShmPath,
 	}
-	volumes, mounts = appendRoleVolumes(volumes, mounts, spec.Volumes, rr.name)
+	volumes, mounts = appendRoleVolumes(volumes, mounts, spec.Volumes, rr.name, spec.SecurityContext)
 	var discoveryMounts []corev1.VolumeMount
 	volumes, mounts, discoveryMounts = appendDiscoveryVolumes(task, rr.name, preflightCfg != nil, volumes, mounts, opts)
 
-	baseEnv := rolePlatformEnv(task, r, roundName, rr, allRoles, totalWorkers, finalRes, preflightCfg != nil, opts, compiled)
+	hasCompute := hasComputeResources(finalRes, opts)
+	baseEnv := rolePlatformEnv(task, r, roundName, rr, allRoles, totalWorkers, finalRes, hasCompute, preflightCfg != nil, opts, compiled)
 	allowRendezvous := rr.rendezvousScope == trainingv1alpha1.RendezvousScopeNone
 	env := mergeEnv(baseEnv, rr.env, allowRendezvous)
 
 	debugHoldActive := spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 &&
 		rr.restartPolicy != trainingv1alpha1.RoleRestartPolicyPod
-	needsDynamicNproc := rr.rendezvousScope != trainingv1alpha1.RendezvousScopeNone && len(finalRes) == 0
+	needsDynamicNproc := rr.rendezvousScope != trainingv1alpha1.RendezvousScopeNone && !hasCompute
 	builtinInContainerSSHD := usesBuiltinInContainerSSHD(spec, rr, opts)
 	legacyInContainerSSHD := usesLegacyInContainerSSHD(spec, rr, opts)
 	inContainerSSHD := builtinInContainerSSHD || legacyInContainerSSHD
 	needsBuiltinSSHPath := usesBuiltinSSH(spec, opts) && isSSHClientRole(spec, rr.name) && !builtinInContainerSSHD && preflightCfg == nil
 	command, args, readinessProbe := buildMainContainerExec(
-		spec, rr, debugHoldActive, needsDynamicNproc, len(finalRes) == 0, compiled.defaultEnvs,
+		spec, rr, debugHoldActive, needsDynamicNproc, !hasCompute, compiled.defaultEnvs,
 		builtinInContainerSSHD, legacyInContainerSSHD, needsBuiltinSSHPath, preflightCfg,
 	)
 
@@ -160,7 +163,7 @@ func rolePodSpec(
 	}
 	mainSecCtx := workerSecurityContext(opts, rdmaOn)
 	if inContainerSSHD {
-		ports = appendInContainerSSHDPort(ports, spec.SSH)
+		ports = appendInContainerSSHDPort(ports, spec, rr)
 		if startupProbe == nil {
 			startupProbe = sshdStartupProbe(spec.SSH)
 		}
@@ -199,14 +202,15 @@ func rolePodSpec(
 	}
 
 	initContainers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Sidecars)+2)
-	if boot := renderBootstrapInitContainer(task, roundName, rr, allRoles, preflightCfg, discoveryMounts, opts); boot != nil {
+	if boot := renderBootstrapInitContainer(task, roundName, rr, allRoles, preflightCfg, discoveryMounts, opts, compiled); boot != nil {
 		initContainers = append(initContainers, *boot)
 	}
-	initContainers = append(initContainers, renderInitContainers(spec, rr.name, rr.isLeader, rr.workingDir, mounts, baseEnv, opts)...)
+	auxMounts := mountsWithoutSSHKey(mounts)
+	initContainers = append(initContainers, renderInitContainers(spec, rr.name, rr.isLeader, rr.workingDir, auxMounts, baseEnv, opts)...)
 	if sshd := renderSSHDSidecar(spec, rr, mounts, env, opts); sshd != nil {
 		initContainers = append(initContainers, *sshd)
 	}
-	initContainers = append(initContainers, renderSidecars(spec, rr.name, rr.isLeader, rr.workingDir, mounts, baseEnv, opts)...)
+	initContainers = append(initContainers, renderSidecars(spec, rr.name, rr.isLeader, rr.workingDir, auxMounts, baseEnv, opts)...)
 
 	useHostNetwork := rdmaOn && !opts.DisallowHostNetwork
 
@@ -264,23 +268,94 @@ func rolePodSpec(
 	return podSpec
 }
 
-func appendInContainerSSHDPort(ports []corev1.ContainerPort, ssh *trainingv1alpha1.SSHSpec) []corev1.ContainerPort {
-	sshPort := effectiveSSHPort(ssh)
-	sshNameTaken := false
+func hasComputeResources(res corev1.ResourceList, opts Options) bool {
+	if len(res) == 0 {
+		return false
+	}
+	if ExtractRoleGPUs(res, opts) > 0 {
+		return true
+	}
+	if cpu, ok := res[corev1.ResourceCPU]; ok && cpu.Sign() > 0 {
+		return true
+	}
+	if mem, ok := res[corev1.ResourceMemory]; ok && mem.Sign() > 0 {
+		return true
+	}
+	return false
+}
+
+func mountsWithoutSSHKey(mounts []corev1.VolumeMount) []corev1.VolumeMount {
+	if !slices.ContainsFunc(mounts, func(m corev1.VolumeMount) bool { return m.Name == naming.SSHKeyVolumeName }) {
+		return mounts
+	}
+	out := make([]corev1.VolumeMount, 0, len(mounts)-1)
+	for _, m := range mounts {
+		if m.Name == naming.SSHKeyVolumeName {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+const (
+	nvidiaVisibleDevicesEnv  = "NVIDIA_VISIBLE_DEVICES"
+	nvidiaVisibleDevicesVoid = "void"
+)
+
+func appendVoidNVIDIAVisibleDevices(env []corev1.EnvVar) []corev1.EnvVar {
+	if slices.ContainsFunc(env, func(e corev1.EnvVar) bool { return e.Name == nvidiaVisibleDevicesEnv }) {
+		return env
+	}
+	return append(env, corev1.EnvVar{Name: nvidiaVisibleDevicesEnv, Value: nvidiaVisibleDevicesVoid})
+}
+
+func pickUniqueRoleSSHPortName(spec *trainingv1alpha1.TrainTaskSpec, rr resolvedRole) string {
+	used := make(map[string]struct{}, len(rr.ports)+4)
+	for _, p := range rr.ports {
+		if p.Name != "" {
+			used[p.Name] = struct{}{}
+		}
+	}
+	if spec != nil {
+		for _, sc := range spec.Sidecars {
+			if !validation.SidecarAppliesToRole(sc, rr.name, rr.isLeader) {
+				continue
+			}
+			for _, p := range sc.Ports {
+				if p.Name != "" {
+					used[p.Name] = struct{}{}
+				}
+			}
+		}
+	}
+	if _, taken := used[sshPortName]; !taken {
+		return sshPortName
+	}
+	if _, taken := used[sshPortFallback]; !taken {
+		return sshPortFallback
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("tr-ssh-%d", n)
+		if _, taken := used[cand]; !taken {
+			return cand
+		}
+	}
+}
+
+func appendInContainerSSHDPort(
+	ports []corev1.ContainerPort,
+	spec *trainingv1alpha1.TrainTaskSpec,
+	rr resolvedRole,
+) []corev1.ContainerPort {
+	sshPort := effectiveSSHPort(spec.SSH)
 	for _, p := range ports {
 		if p.ContainerPort == sshPort {
 			return ports
 		}
-		if p.Name == sshPortName {
-			sshNameTaken = true
-		}
-	}
-	portName := sshPortName
-	if sshNameTaken {
-		portName = sshPortFallback
 	}
 	return append(ports, corev1.ContainerPort{
-		Name:          portName,
+		Name:          pickUniqueRoleSSHPortName(spec, rr),
 		ContainerPort: sshPort,
 		Protocol:      corev1.ProtocolTCP,
 	})
@@ -430,7 +505,7 @@ func renderSidecars(
 			Command:                  cmd,
 			Args:                     args,
 			RestartPolicy:            &always,
-			Env:                      mergeEnv(baseEnv, sc.Env, false),
+			Env:                      appendVoidNVIDIAVisibleDevices(mergeEnv(baseEnv, sc.Env, false)),
 			EnvFrom:                  sc.EnvFrom,
 			Ports:                    renderContainerPorts(sc.Ports),
 			VolumeMounts:             mounts,
@@ -474,7 +549,7 @@ func renderInitContainers(
 			ImagePullPolicy:          spec.ImagePullPolicy,
 			Command:                  cmd,
 			Args:                     args,
-			Env:                      mergeEnv(baseEnv, ic.Env, false),
+			Env:                      appendVoidNVIDIAVisibleDevices(mergeEnv(baseEnv, ic.Env, false)),
 			EnvFrom:                  ic.EnvFrom,
 			VolumeMounts:             mounts,
 			Resources:                buildAuxResources(ic.Resources, defaultInitCPU, defaultInitMemory),
@@ -516,6 +591,7 @@ func rolePlatformEnv(
 	allRoles []resolvedRole,
 	totalWorkers int32,
 	finalRes corev1.ResourceList,
+	hasCompute bool,
 	hasPreflight bool,
 	opts Options,
 	compiled *compiledOptions,
@@ -558,7 +634,7 @@ func rolePlatformEnv(
 		gpus := ExtractRoleGPUs(finalRes, opts)
 		if gpus > 0 {
 			env = append(env, corev1.EnvVar{Name: "PET_NPROC_PER_NODE", Value: strconv.Itoa(int(gpus))})
-		} else if len(finalRes) > 0 {
+		} else if hasCompute {
 			env = append(env, corev1.EnvVar{Name: "PET_NPROC_PER_NODE", Value: "1"})
 		}
 	}
@@ -587,7 +663,24 @@ func rolePlatformEnv(
 	if task.Spec.Checkpoint != nil && task.Spec.Checkpoint.Dir != "" {
 		env = append(env, corev1.EnvVar{Name: "CHECKPOINT_DIR", Value: task.Spec.Checkpoint.Dir})
 	}
-	return env
+	return dedupEnvLastWins(env)
+}
+
+func dedupEnvLastWins(in []corev1.EnvVar) []corev1.EnvVar {
+	if len(in) <= 1 {
+		return in
+	}
+	idxByName := make(map[string]int, len(in))
+	out := make([]corev1.EnvVar, 0, len(in))
+	for _, ev := range in {
+		if idx, exists := idxByName[ev.Name]; exists {
+			out[idx] = ev
+			continue
+		}
+		idxByName[ev.Name] = len(out)
+		out = append(out, ev)
+	}
+	return out
 }
 
 func workerSecurityContext(opts Options, rdmaOn bool) *corev1.SecurityContext {

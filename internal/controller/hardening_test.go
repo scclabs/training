@@ -274,7 +274,7 @@ func TestB11OpenSegmentUsesContainerStartedAt(t *testing.T) {
 	tk := task("b11-meter", 2, 4)
 	tk.Status.SegmentStartedAt = nil
 	r, _ := newReconciler(t, tk)
-	r.openSegmentFromPods(tk, pods, fixedNow)
+	r.openSegmentFromPods(tk, pods, fixedNow, false)
 	if tk.Status.SegmentStartedAt == nil || !tk.Status.SegmentStartedAt.Time.Equal(containerStarted) {
 		t.Fatalf("B11: SegmentStartedAt = %v, want container StartedAt %v (not pod StartTime %v)",
 			tk.Status.SegmentStartedAt, containerStarted, podScheduled)

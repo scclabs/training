@@ -243,7 +243,7 @@ func writeSSHClientConfig(cfg *SSHClientBootstrap) error {
 			}
 			strict = strictHostKeyCheckingYes
 			userKnownHosts = knownHostsPath
-		} else if !os.IsNotExist(err) {
+		} else if !os.IsNotExist(err) && !os.IsPermission(err) {
 			return fmt.Errorf("read host key %s: %w", cfg.HostKeyPath, err)
 		}
 	}

@@ -59,14 +59,10 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 		MatchExpressions: []metav1.LabelSelectorRequirement{
 			{Key: jobsetv1alpha2.JobSetNameKey, Operator: metav1.LabelSelectorOpDoesNotExist},
 			{Key: render.TaskLabel, Operator: metav1.LabelSelectorOpDoesNotExist},
-			{Key: render.ManagedByLabel, Operator: metav1.LabelSelectorOpDoesNotExist},
 		},
 	}
 	labeledPodValSel := &metav1.LabelSelector{
 		MatchLabels: map[string]string{enhancer.AnnEnabled: "true"},
-		MatchExpressions: []metav1.LabelSelectorRequirement{
-			{Key: jobsetv1alpha2.JobSetNameKey, Operator: metav1.LabelSelectorOpDoesNotExist},
-		},
 	}
 
 	mJobSetURL := fmt.Sprintf("https://127.0.0.1:%d%s", port, enhancer.PathMutateJobSet)
@@ -114,7 +110,10 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 					CABundle: caPEM,
 				},
 				Rules: []admissionregistrationv1.RuleWithOperations{{
-					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Operations: []admissionregistrationv1.OperationType{
+						admissionregistrationv1.Create,
+						admissionregistrationv1.Update,
+					},
 					Rule: admissionregistrationv1.Rule{
 						APIGroups:   []string{""},
 						APIVersions: []string{"v1"},
@@ -166,7 +165,10 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 					CABundle: caPEM,
 				},
 				Rules: []admissionregistrationv1.RuleWithOperations{{
-					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Operations: []admissionregistrationv1.OperationType{
+						admissionregistrationv1.Create,
+						admissionregistrationv1.Update,
+					},
 					Rule: admissionregistrationv1.Rule{
 						APIGroups:   []string{""},
 						APIVersions: []string{"v1"},

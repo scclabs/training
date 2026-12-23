@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"syscall"
+	"time"
 )
 
 // RunWithSSHD starts the pure-Go SSH server in-process on cfg.Port, ensures
@@ -88,15 +89,38 @@ func execWithSignalForwarding(
 		for {
 			select {
 			case sig := <-sigCh:
+				// If ctx cancellation already forwarded a synthetic SIGTERM from this same
+				// signal delivery, skip sending a duplicate signal.
+				if forwarded && ctxDone == nil {
+					continue
+				}
 				forwarded = true
 				if cmd.Process != nil {
 					_ = cmd.Process.Signal(sig)
 				}
 			case <-ctxDone:
 				ctxDone = nil
-				if !forwarded && cmd.Process != nil {
+				if forwarded {
+					continue
+				}
+				// Wait briefly for sigCh when ctx was canceled via signal.NotifyContext so
+				// the exact OS signal (e.g. SIGINT vs SIGTERM) is forwarded exactly once.
+				timer := time.NewTimer(10 * time.Millisecond)
+				select {
+				case sig := <-sigCh:
+					timer.Stop()
 					forwarded = true
-					_ = cmd.Process.Signal(syscall.SIGTERM)
+					if cmd.Process != nil {
+						_ = cmd.Process.Signal(sig)
+					}
+				case <-timer.C:
+					forwarded = true
+					if cmd.Process != nil {
+						_ = cmd.Process.Signal(syscall.SIGTERM)
+					}
+				case <-done:
+					timer.Stop()
+					return
 				}
 			case <-done:
 				return

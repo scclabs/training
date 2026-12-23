@@ -26,6 +26,15 @@ rules:
   - apiGroups:
     - ""
     resources:
+    - nodes
+    - pods
+    verbs:
+    - get
+    - list
+    - watch
+  - apiGroups:
+    - ""
+    resources:
     - services
     verbs:
     - create
@@ -94,8 +103,6 @@ rules:
     - ""
     resources:
     - namespaces
-    - nodes
-    - pods
     verbs:
     - get
     - list

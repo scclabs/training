@@ -215,7 +215,7 @@ spec:
 
 ## CRD 字段参考
 
-### `TrainTask` (`training.scclabs.dev/v1alpha1`, Namespaced, shortName: `tt`)
+### `TrainTask` (`training.scclabs.dev/v1alpha1`, Namespaced, shortName: `tt`, `metadata.name` ≤ 63 字符)
 
 **`spec` 主要字段**：
 
@@ -227,12 +227,12 @@ spec:
 | `image` | string | — | 顶层默认镜像（`roles[].image` 未设时必填） |
 | `command` / `args` / `script` | `[]string` / `[]string` / `string` | — | 顶层默认执行入口；`command`/`args` 为原生 exec argv，与 `script`（POSIX shell）互斥；角色级声明任一项即原子替换顶层入口 |
 | `resources` | `ResourceList` | — | 顶层默认 K8s `ResourceList`（最多 12 项，正值，禁止 `hugepages-*`），按 key 与 `roles[].resources` 合并后对称渲染 Requests == Limits |
-| `podLabels` / `podAnnotations` | `map[string]string` | — | 透传至全部角色 PodTemplate（最多 32 项，禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`app.kubernetes.io/`、`jobset.sigs.k8s.io/` 保留前缀） |
+| `podLabels` / `podAnnotations` | `map[string]string` | — | 透传至全部角色 PodTemplate（最多 32 项，须命中 `--passthrough-label-prefixes` 白名单；`podLabels` 禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`app.kubernetes.io/`、`jobset.sigs.k8s.io/` 保留前缀，`podAnnotations` 禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`jobset.sigs.k8s.io/` 保留前缀） |
 | `nodeSelector` / `tolerations` | map / list | — | 原生节点筛选（最多 32 项）与污点容忍（最多 32 项，按角色合并/追加） |
 | `schedulerName` / `priorityClassName` | string | — | 原生调度器名（Volcano/YuniKorn 等，受 `--allowed-schedulers` 护栏约束）与 Pod 优先级类（受 `--denied-priority-classes` 护栏约束，默认拒绝 `system-cluster-critical`/`system-node-critical`） |
 | `securityContext` | `*PodSecurityContextSpec` | — | 受控 Pod 级 UID/GID（`runAsUser`、`runAsGroup`、`fsGroup`、`runAsNonRoot`；受 `--require-non-root` 护栏约束） |
 | `volumes` | `[]TrainTaskVolume` | — | 最多 32 项，每项一选一 `persistentVolumeClaim`/`secret`/`configMap`/`emptyDir`，支持 `roles[]` 定向挂载，禁止重叠 `/dev/shm`、`/var/run/training` 及内核路径 |
-| `initContainers` / `sidecars` | list | — | 最多各 4 个，原生 `ResourceList`（最多 6 项）与 `command`/`args`/`script`，支持 `leaderOnly` / `roles[]`；`sidecars[]` 渲染为 K8s 原生 Sidecar 且支持 `readyCheck` |
+| `initContainers` / `sidecars` | list | — | 最多各 4 个，原生 `ResourceList`（最多 6 项，单容器上限 `cpu <= 16`、`memory <= 64Gi`、`ephemeral-storage <= 200Gi`）与 `command`/`args`/`script`，支持 `leaderOnly` / `roles[]`；`sidecars[]` 渲染为 K8s 原生 Sidecar 且支持 `readyCheck` |
 | `hostfile` | `*HostfileSpec` | — | `{format: OpenMPI\|Plain\|Both, roles: []string}`，通过 `training-bootstrap` initContainer 写入 `/var/run/training/hostfile` 与 `topology.json` |
 | `ssh` | `*SSHSpec` | — | `{secretName(可选，留空自动生成不可变 Ed25519 Secret), port(1024-65535, 默认 2222), serverRoles, clientRoles, image, privateKeyFile, authorizedKeysFile, hostKeyFile}`（文件名仅限 `[A-Za-z0-9._-]`，禁止路径穿越；默认注入纯 Go `ssh`/`sshd`，镜像无需预装 OpenSSH） |
 | `preflight` | `*PreflightSpec` | — | 作业级就地预检（`disabled`、`roles[]`、`checks.{gpu,rdma,minRDMAPorts,minRDMARateGbps,storage}`、`command`/`args`/`script`、`commandRoles[]`、`timeoutSeconds`(10–1800, 默认 180)、`failurePolicy`(`IsolateAndRetry\|FailFast`)），通过内置 `/training-runtime` 在主容器内共享真实 GPU/RDMA/挂载执行，失败不计 `meteredSeconds`、跳过 `DebugHolding` |

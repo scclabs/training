@@ -220,3 +220,66 @@ func TestTrackerConcurrentAccessAndKueueForbiddenAnnotationChange(t *testing.T) 
 		t.Fatal("expected kueueAnnotationsChanged to detect removal of forbidden kueue.x-k8s.io/* annotation")
 	}
 }
+
+func TestControllerDeepReviewRegressions(t *testing.T) {
+	// 1. Setting spec.suspend=true on an already Succeeded task must NOT overwrite PhaseSucceeded.
+	tkSucc := task("succ-susp", 1, 0)
+	tkSucc.Spec.Suspend = true
+	tkSucc.Status.Phase = trainingv1alpha1.PhaseSucceeded
+	tkSucc.Status.Reason = trainingv1alpha1.ReasonSucceeded
+	tkSucc.Status.RunID = 1
+	tkSucc.Status.Round = 1
+	r1, c1 := newReconciler(t, tkSucc)
+	reconcileOnce(t, r1, tkSucc.Name)
+	got1 := getTask(t, c1, tkSucc.Name)
+	if got1.Status.Phase != trainingv1alpha1.PhaseSucceeded {
+		t.Fatalf("suspend=true on Succeeded task overwrote phase to %q", got1.Status.Phase)
+	}
+
+	// 2. PhaseStarting proactively detects unhealthy Node and fails over to Recovering/NodeFailure.
+	tkStart := task("start-bad-node", 1, 0)
+	tkStart.Status.Phase = trainingv1alpha1.PhaseStarting
+	tkStart.Status.RunID = 1
+	tkStart.Status.Round = 1
+	tkStart.Status.StartedRound = 1
+	tkStart.Status.StartingSince = timePtr(fixedNow.Add(-10 * time.Second))
+	jsStart := render.JobSet(tkStart, render.Round{RunID: 1, Round: 1}, render.Options{})
+	jsStart.UID = types.UID("js-start-bad")
+	pStart := workerPod(tkStart.Name, 1, "gn-bad")
+	pStart.Labels[jobsetv1alpha2.JobSetUIDKey] = string(jsStart.UID)
+	pStart.Status.Phase = corev1.PodPending
+	badNode := gpuNode("gn-bad", 8)
+	badNode.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	r2, c2 := newReconciler(t, tkStart, jsStart, pStart, badNode)
+	reconcileOnce(t, r2, tkStart.Name)
+	got2 := getTask(t, c2, tkStart.Name)
+	if got2.Status.Reason != trainingv1alpha1.ReasonNodeFailure {
+		t.Fatalf("PhaseStarting unhealthy node: reason=%q, want NodeFailure", got2.Status.Reason)
+	}
+
+	// 3. podIsNewer breaks same-second CreationTimestamp ties by preferring non-PodFailed replacement.
+	ts := metav1.NewTime(fixedNow)
+	failedAttempt := &corev1.Pod{
+		Name: "pod-z", UID: "z", CreationTimestamp: ts,
+		Status: corev1.PodStatus{Phase: corev1.PodFailed},
+	}
+	liveReplacement := &corev1.Pod{
+		Name: "pod-a", UID: "a", CreationTimestamp: ts,
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	if !podIsNewer(liveReplacement, failedAttempt) || podIsNewer(failedAttempt, liveReplacement) {
+		t.Fatal("podIsNewer must prefer live replacement over same-second PodFailed attempt")
+	}
+
+	// 4. pruneExcludedNodes keeps auto-excluded entries bounded O(1).
+	tkPrune := task("prune-excl", 1, 0)
+	tkPrune.Spec.ExcludedNodes = []string{"pinned-1"}
+	for i := range maxAutoExcludedNodes + 10 {
+		tkPrune.Status.ExcludedNodes = append(tkPrune.Status.ExcludedNodes, "auto-"+string(rune('a'+i%26))+string(rune('0'+i/26)))
+	}
+	tkPrune.Status.ExcludedNodes = append(tkPrune.Status.ExcludedNodes, "pinned-1")
+	r1.pruneExcludedNodes(tkPrune)
+	if len(tkPrune.Status.ExcludedNodes) > maxAutoExcludedNodes+1 {
+		t.Fatalf("pruneExcludedNodes failed to bound excludedNodes: len=%d", len(tkPrune.Status.ExcludedNodes))
+	}
+}

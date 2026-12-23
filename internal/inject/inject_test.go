@@ -90,12 +90,14 @@ func TestInjectJobSetFailurePolicy(t *testing.T) {
 	if len(js.Spec.FailurePolicy.Rules) != 2 {
 		t.Fatalf("expected 2 FailurePolicy rules, got %+v", js.Spec.FailurePolicy.Rules)
 	}
-	if js.Spec.FailurePolicy.Rules[0].Action != jobsetv1alpha2.FailJobSet ||
-		js.Spec.FailurePolicy.Rules[1].Action != jobsetv1alpha2.RestartJobSetAndIgnoreMaxRestarts {
-		t.Fatalf("unexpected rule actions: %+v", js.Spec.FailurePolicy.Rules)
+	if js.Spec.FailurePolicy.Rules[0].Action != jobsetv1alpha2.RestartJobSetAndIgnoreMaxRestarts ||
+		js.Spec.FailurePolicy.Rules[1].Action != jobsetv1alpha2.FailJobSet {
+		t.Fatalf("unexpected rule actions (DisruptionTarget must precede FastFail): %+v", js.Spec.FailurePolicy.Rules)
 	}
 	pfp := js.Spec.ReplicatedJobs[0].Template.Spec.PodFailurePolicy
-	if pfp == nil || len(pfp.Rules) != 2 || !slices.Equal(pfp.Rules[0].OnExitCodes.Values, []int32{2, 127}) {
+	if pfp == nil || len(pfp.Rules) != 2 ||
+		len(pfp.Rules[0].OnPodConditions) != 1 || pfp.Rules[0].OnPodConditions[0].Type != corev1.DisruptionTarget ||
+		pfp.Rules[1].OnExitCodes == nil || !slices.Equal(pfp.Rules[1].OnExitCodes.Values, []int32{2, 127}) {
 		t.Fatalf("unexpected PodFailurePolicy: %+v", pfp)
 	}
 
@@ -171,5 +173,94 @@ func TestBuildPreflightStartupProbeNormalizesPathAndResolvesNamedPort(t *testing
 		Containers: []corev1.Container{{Ports: []corev1.ContainerPort{{Name: "ssh", ContainerPort: 22}}}},
 	}); got != "training-ssh" {
 		t.Fatalf("PickSSHPortName = %q, want training-ssh", got)
+	}
+}
+
+func TestInjectDeepReviewRegressions(t *testing.T) {
+	// 1. HardenedSystemSecurityContext pins UID/GID 65532 so root podSecurityContext cannot override it.
+	sc := HardenedSystemSecurityContext(false)
+	if sc.RunAsUser == nil || *sc.RunAsUser != 65532 || sc.RunAsGroup == nil || *sc.RunAsGroup != 65532 {
+		t.Fatalf("HardenedSystemSecurityContext must pin UID/GID 65532, got %+v", sc)
+	}
+
+	// 2. InjectJobSetFailurePolicy safely skips PodReplacementPolicy=TerminatingOrFailed (K8s forbids PodFailurePolicy).
+	termPolicy := batchv1.TerminatingOrFailed
+	termJS := &jobsetv1alpha2.JobSet{
+		Spec: jobsetv1alpha2.JobSetSpec{
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name: testInjectWorkerRole,
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						PodReplacementPolicy: &termPolicy,
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever},
+						},
+					},
+				},
+			}},
+		},
+	}
+	if m, s := InjectJobSetFailurePolicy(termJS, []int32{2}, true); m || !s {
+		t.Fatalf("TerminatingOrFailed JobSet must be skipped safely, got (%v, %v)", m, s)
+	}
+
+	// 3. InjectJobSetFailurePolicy respects the 20-rule K8s PodFailurePolicy cap without overflow.
+	existingRules := make([]batchv1.PodFailurePolicyRule, 19)
+	for i := range existingRules {
+		existingRules[i] = batchv1.PodFailurePolicyRule{
+			Action: batchv1.PodFailurePolicyActionCount,
+			OnExitCodes: &batchv1.PodFailurePolicyOnExitCodesRequirement{
+				Operator: batchv1.PodFailurePolicyOnExitCodesOpIn,
+				Values:   []int32{int32(50 + i)},
+			},
+		}
+	}
+	js := &jobsetv1alpha2.JobSet{
+		Spec: jobsetv1alpha2.JobSetSpec{
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name: testInjectWorkerRole,
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						PodFailurePolicy: &batchv1.PodFailurePolicy{Rules: existingRules},
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever},
+						},
+					},
+				},
+			}},
+		},
+	}
+	mutated, skipped := InjectJobSetFailurePolicy(js, []int32{2}, true)
+	if !mutated || skipped {
+		t.Fatalf("InjectJobSetFailurePolicy = (%v, %v), want (true, false)", mutated, skipped)
+	}
+	rjSpec := js.Spec.ReplicatedJobs[0].Template.Spec
+	if len(rjSpec.PodFailurePolicy.Rules) != 19 {
+		t.Fatalf("expected 19+2 PodFailurePolicy rules not to overflow 20-rule cap (stay 19), got %d",
+			len(rjSpec.PodFailurePolicy.Rules))
+	}
+	js.Spec.ReplicatedJobs[0].Template.Spec.PodFailurePolicy.Rules = existingRules[:18]
+	js.Spec.FailurePolicy = nil
+	if m, s := InjectJobSetFailurePolicy(js, []int32{2}, true); !m || s {
+		t.Fatalf("InjectJobSetFailurePolicy(18+2) = (%v, %v), want (true, false)", m, s)
+	}
+	if got := len(js.Spec.ReplicatedJobs[0].Template.Spec.PodFailurePolicy.Rules); got != 20 {
+		t.Fatalf("expected 18+2 PodFailurePolicy rules to reach 20, got %d", got)
+	}
+
+	// 3. DiscoveryEnvVars includes OpenMPI 5 / PRTE flags.
+	envs := DiscoveryEnvVars(true, true, "OpenMPI", true, true, true)
+	envMap := make(map[string]string, len(envs))
+	for _, e := range envs {
+		envMap[e.Name] = e.Value
+	}
+	if envMap["PRTE_MCA_plm_ssh_args"] == "" || envMap["PRTE_MCA_prte_keep_fqdn_hostnames"] != "1" {
+		t.Fatalf("missing PRTE OpenMPI 5 SSH env vars: %+v", envMap)
+	}
+
+	// 4. DebugRetainScriptCommand fails fast if marker file cannot be written.
+	cmd := DebugRetainScriptCommand("echo hi", 300)
+	if !strings.Contains(cmd[2], "skipping debug hold") {
+		t.Fatalf("DebugRetainScriptCommand must fail fast on unwritable marker, got: %s", cmd[2])
 	}
 }

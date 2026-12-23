@@ -245,9 +245,10 @@ func TestManagerCacheDualTrackAndEnhancerModes(t *testing.T) {
 			p := &corev1.Pod{
 				Name: "p1",
 				Labels: map[string]string{
-					render.ManagedByLabel: enhancer.ManagedByValue,
-					"volcano.sh/job-name": "vc-1",
-					"drop-label":          "x",
+					render.ManagedByLabel:      enhancer.ManagedByValue,
+					"volcano.sh/job-name":      "vc-1",
+					jobsetv1alpha2.JobIndexKey: "0",
+					"drop-label":               "x",
 				},
 				Annotations: map[string]string{
 					enhancer.TargetContainerAnnotation:  "trainer",
@@ -260,7 +261,8 @@ func TestManagerCacheDualTrackAndEnhancerModes(t *testing.T) {
 				t.Fatalf("transformPodWithEnhancer: %v", err)
 			}
 			gotP := out.(*corev1.Pod)
-			if gotP.Labels["volcano.sh/job-name"] != "vc-1" || gotP.Labels["drop-label"] != "" ||
+			if gotP.Labels["volcano.sh/job-name"] != "vc-1" || gotP.Labels[jobsetv1alpha2.JobIndexKey] != "0" ||
+				gotP.Labels["drop-label"] != "" ||
 				gotP.Annotations[enhancer.TargetContainerAnnotation] != "trainer" || gotP.Annotations["drop-ann"] != "" {
 				t.Fatalf("transformPodWithEnhancer unexpected metadata: labels=%v anns=%v", gotP.Labels, gotP.Annotations)
 			}
@@ -274,6 +276,9 @@ func TestManagerCacheDualTrackAndEnhancerModes(t *testing.T) {
 					enhancer.AnnExposePorts:          "node:8080",
 					"drop-ann":                       "z",
 				},
+				Spec: jobsetv1alpha2.JobSetSpec{
+					Network: &jobsetv1alpha2.Network{Subdomain: "custom-sub"},
+				},
 			}
 			out, err := v.Transform(js)
 			if err != nil {
@@ -283,8 +288,10 @@ func TestManagerCacheDualTrackAndEnhancerModes(t *testing.T) {
 			if gotJS.Labels[render.ManagedByLabel] != enhancer.ManagedByValue ||
 				gotJS.Annotations[enhancer.AutoSSHSecretAnnotation] != "kf-1-ssh-1234" ||
 				gotJS.Annotations[enhancer.AnnExposePorts] != "node:8080" ||
-				gotJS.Annotations["drop-ann"] != "" {
-				t.Fatalf("makeTransformJobSet(enhancer) unexpected metadata: labels=%v anns=%v", gotJS.Labels, gotJS.Annotations)
+				gotJS.Annotations["drop-ann"] != "" ||
+				gotJS.Spec.Network == nil || gotJS.Spec.Network.Subdomain != "custom-sub" {
+				t.Fatalf("makeTransformJobSet(enhancer) unexpected metadata/network: labels=%v anns=%v net=%+v",
+					gotJS.Labels, gotJS.Annotations, gotJS.Spec.Network)
 			}
 		}
 	}

@@ -218,6 +218,7 @@ type Reconciler struct {
 	trackerOnce sync.Once
 	nodeTracker diagnosis.NodeHealthTracker
 	dedup       boundedDedup
+	faultDedup  boundedDedup
 }
 
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
@@ -286,10 +287,11 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	podRec := &PodGroupReconciler{parent: r}
+	podRec.tracker().EnableSnapshot()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Pod{}, builder.WithPredicates(enhancedStandalonePodPredicate())).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(podRec.mapNodeToPods),
-			builder.WithPredicates(r.tracker().WatchOnlyTransitionPredicate(r.now))).
+			builder.WithPredicates(podRec.tracker().TransitionPredicate(r.now))).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: workers}).
 		Named("enhancer-pod").
 		Complete(podRec)
@@ -345,16 +347,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	// 2. Reconcile exposed port ClusterIP Services (auto-cleanup when terminal or annotation removed).
+	// Record any Service error so step 3 (Pod preflight/grey-fault/node-health diagnosis) is never
+	// blocked by an invalid port name or transient Service API error.
+	var svcErr error
 	rawPorts := js.Annotations[AnnExposePorts]
 	if done || rawPorts == "" {
-		if err := r.cleanupJobSetServices(ctx, js.Namespace, js.Name); err != nil {
-			return ctrl.Result{}, err
-		}
+		svcErr = r.cleanupJobSetServices(ctx, &js)
 	} else if portSpecs, err := ParseExposePorts(rawPorts); err != nil {
 		logger.Info("Ignored invalid enhancer expose-ports annotation",
 			"jobSet", js.Name, "error", err.Error())
-	} else if err := r.ensureJobSetServices(ctx, &js, portSpecs); err != nil {
-		return ctrl.Result{}, err
+	} else {
+		svcErr = r.ensureJobSetServices(ctx, &js, portSpecs)
 	}
 
 	// 3. Observe Pods for preflight outcomes, grey faults, and Node health transitions.
@@ -362,12 +365,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if len(pods) == 0 {
-		return ctrl.Result{}, nil
+	var requeue time.Duration
+	if len(pods) > 0 {
+		requeue = r.diagnoseJobSetPods(ctx, &js, pods, done, r.now())
 	}
-
-	now := r.now()
-	requeue := r.diagnoseJobSetPods(ctx, &js, pods, done, now)
+	if svcErr != nil {
+		return ctrl.Result{}, svcErr
+	}
 	if requeue > 0 {
 		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
@@ -425,10 +429,16 @@ func (r *Reconciler) diagnoseJobSetPods(
 					nodeName, "enhancer-preflight", pfRes.EventReason, pfRes.Summary)
 			}
 		}
-	} else {
-		// Record preflight passed once all preflight-enabled pods reach Ready.
-		r.maybeRecordJobSetPreflightPassed(js, pods, replicasByRole)
+		// Never fall through to grey-fault diagnosis after a preflight failure: healthy peers
+		// that timed out waiting on preflight-failed pods must not be blamed for NCCL timeouts.
+		if !done {
+			return r.checkActivePodNodes(ctx, r.tracker(), js, "JobSet", string(js.UID),
+				fmt.Sprintf("jobset=%s/%s", js.Namespace, js.Name), pods, now)
+		}
+		return 0
 	}
+	// Record preflight passed once all preflight-enabled pods reach Ready.
+	r.maybeRecordJobSetPreflightPassed(js, pods, replicasByRole)
 
 	// Grey hardware/collective fault detection on earliest failed non-preflight container.
 	firstFail := diagnosis.ExtractFirstFailure(pods, func(p *corev1.Pod) bool {
@@ -443,7 +453,7 @@ func (r *Reconciler) diagnoseJobSetPods(
 
 	// Proactive Node health monitoring on active running/pending pods.
 	if !done {
-		return r.checkActivePodNodes(ctx, js, "JobSet", string(js.UID),
+		return r.checkActivePodNodes(ctx, r.tracker(), js, "JobSet", string(js.UID),
 			fmt.Sprintf("jobset=%s/%s", js.Namespace, js.Name), pods, now)
 	}
 	return 0
@@ -480,12 +490,15 @@ func (r *Reconciler) maybeRecordJobSetPreflightPassed(
 
 func (r *Reconciler) checkActivePodNodes(
 	ctx context.Context,
+	trk *diagnosis.NodeHealthTracker,
 	regarding runtime.Object,
 	kind, uid, workloadTag string,
 	pods []*corev1.Pod,
 	now time.Time,
 ) time.Duration {
-	trk := r.tracker()
+	if trk == nil {
+		trk = r.tracker()
+	}
 	var minWait time.Duration
 	checked := make(map[string]struct{}, len(pods))
 	for _, p := range pods {
@@ -526,7 +539,7 @@ func (r *Reconciler) emitSuspectedFault(
 		return
 	}
 	dedupKey := fmt.Sprintf("fault/%s/%s/%s/%s", kind, uid, nodeName, reason)
-	if !r.dedup.MarkOnce(dedupKey) {
+	if !r.faultDedup.MarkOnce(dedupKey) {
 		return
 	}
 	related, anns, msg := diagnosis.BuildSuspectedNodeFaultEvent(
@@ -559,7 +572,8 @@ func (r *Reconciler) ensureJobSetServices(
 		case err != nil:
 			return fmt.Errorf("get enhancer service %s: %w", svc.Name, err)
 		case existing.Labels[render.ManagedByLabel] == ManagedByValue &&
-			existing.Labels[EnhancedJobSetLabel] == js.Name:
+			existing.Labels[EnhancedJobSetLabel] == js.Name &&
+			svcOwnedByJobSet(&existing, js.UID):
 			if !apiequality.Semantic.DeepEqual(existing.Spec.Selector, svc.Spec.Selector) ||
 				!apiequality.Semantic.DeepEqual(existing.Spec.Ports, svc.Spec.Ports) {
 				orig := existing.DeepCopy()
@@ -571,7 +585,7 @@ func (r *Reconciler) ensureJobSetServices(
 			}
 		}
 	}
-	// Garbage-collect stale enhancer Services when expose-ports entries are removed.
+	// Garbage-collect stale enhancer Services owned by this JobSet when expose-ports entries are removed.
 	var list corev1.ServiceList
 	if err := r.List(ctx, &list,
 		client.InNamespace(js.Namespace),
@@ -581,7 +595,7 @@ func (r *Reconciler) ensureJobSetServices(
 	}
 	for i := range list.Items {
 		svc := &list.Items[i]
-		if svc.Labels[render.ManagedByLabel] != ManagedByValue {
+		if svc.Labels[render.ManagedByLabel] != ManagedByValue || !svcOwnedByJobSet(svc, js.UID) {
 			continue
 		}
 		if _, keep := desiredNames[svc.Name]; !keep {
@@ -593,17 +607,17 @@ func (r *Reconciler) ensureJobSetServices(
 	return nil
 }
 
-func (r *Reconciler) cleanupJobSetServices(ctx context.Context, namespace, jsName string) error {
+func (r *Reconciler) cleanupJobSetServices(ctx context.Context, js *jobsetv1alpha2.JobSet) error {
 	var list corev1.ServiceList
 	if err := r.List(ctx, &list,
-		client.InNamespace(namespace),
-		client.MatchingFields{ServiceEnhancedJobSetIndexField: namespace + "/" + jsName},
+		client.InNamespace(js.Namespace),
+		client.MatchingFields{ServiceEnhancedJobSetIndexField: js.Namespace + "/" + js.Name},
 	); err != nil {
 		return err
 	}
 	for i := range list.Items {
 		svc := &list.Items[i]
-		if svc.Labels[render.ManagedByLabel] != ManagedByValue {
+		if svc.Labels[render.ManagedByLabel] != ManagedByValue || !svcOwnedByJobSet(svc, js.UID) {
 			continue
 		}
 		if err := client.IgnoreNotFound(r.Delete(ctx, svc)); err != nil {
@@ -611,6 +625,18 @@ func (r *Reconciler) cleanupJobSetServices(ctx context.Context, namespace, jsNam
 		}
 	}
 	return nil
+}
+
+func svcOwnedByJobSet(svc *corev1.Service, jsUID types.UID) bool {
+	if jsUID == "" {
+		return true
+	}
+	for _, ref := range svc.OwnerReferences {
+		if ref.UID == jsUID {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Reconciler) listJobSetPods(ctx context.Context, namespace, jsName string) ([]*corev1.Pod, error) {
@@ -676,7 +702,17 @@ func jobSetIsTerminal(js *jobsetv1alpha2.JobSet) bool {
 // detection, and node health monitoring for non-JobSet enhanced Pods (KubeRay, Volcano,
 // legacy PyTorchJob/MPIJob, and standalone training Pods).
 type PodGroupReconciler struct {
-	parent *Reconciler
+	parent      *Reconciler
+	trackerOnce sync.Once
+	nodeTracker diagnosis.NodeHealthTracker
+}
+
+func (p *PodGroupReconciler) tracker() *diagnosis.NodeHealthTracker {
+	p.trackerOnce.Do(func() {
+		p.nodeTracker.ConditionRules = p.parent.Options.UnhealthyNodeConditions
+		p.nodeTracker.TaintRules = p.parent.Options.UnhealthyNodeTaints
+	})
+	return &p.nodeTracker
 }
 
 // Reconcile diagnoses a standalone enhanced Pod together with its inferred workload peer group.
@@ -745,7 +781,16 @@ func (p *PodGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 					nodeName, "enhancer-preflight", pfRes.EventReason, pfRes.Summary)
 			}
 		}
-	} else if pod.Annotations[PreflightEnabledAnnotation] == valTrue &&
+		// Never fall through to grey-fault diagnosis after preflight failure so healthy victim
+		// peers hitting NCCL timeout are not falsely reported as bad nodes.
+		if wait := r.checkActivePodNodes(ctx, p.tracker(), &pod, "Pod", groupUID,
+			fmt.Sprintf("pod=%s/%s group=%s", pod.Namespace, pod.Name, groupKey),
+			[]*corev1.Pod{&pod}, now); wait > 0 {
+			return ctrl.Result{RequeueAfter: wait}, nil
+		}
+		return ctrl.Result{}, nil
+	}
+	if pod.Annotations[PreflightEnabledAnnotation] == valTrue &&
 		(pod.Status.Phase == corev1.PodSucceeded || (pod.Status.Phase == corev1.PodRunning && diagnosis.PodReady(&pod))) {
 		if r.dedup.MarkOnce(fmt.Sprintf("pod-pf-pass/%s", pod.UID)) {
 			metrics.RecordEnhancerPreflightResult("Pod", "passed", "all")
@@ -764,7 +809,7 @@ func (p *PodGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			firstFail.NodeName, "enhancer", "SuspectedHardwareOrCommFault", firstFail.Summary)
 	}
 
-	if wait := r.checkActivePodNodes(ctx, &pod, "Pod", string(pod.UID),
+	if wait := r.checkActivePodNodes(ctx, p.tracker(), &pod, "Pod", groupUID,
 		fmt.Sprintf("pod=%s/%s group=%s", pod.Namespace, pod.Name, groupKey),
 		[]*corev1.Pod{&pod}, now); wait > 0 {
 		return ctrl.Result{RequeueAfter: wait}, nil
@@ -849,7 +894,8 @@ func enhancedPodPredicate(requireJobSet bool) predicate.Predicate {
 			return oldP.Status.Phase != newP.Status.Phase ||
 				oldP.Spec.NodeName != newP.Spec.NodeName ||
 				diagnosis.PodReady(oldP) != diagnosis.PodReady(newP) ||
-				!slices.EqualFunc(oldP.Status.ContainerStatuses, newP.Status.ContainerStatuses, containerTermEqual)
+				!slices.EqualFunc(oldP.Status.ContainerStatuses, newP.Status.ContainerStatuses, containerTermEqual) ||
+				!slices.EqualFunc(oldP.Status.InitContainerStatuses, newP.Status.InitContainerStatuses, containerTermEqual)
 		},
 		DeleteFunc:  func(_ event.DeleteEvent) bool { return false },
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
@@ -899,6 +945,14 @@ func podHasStructuredPreflightFailure(p *corev1.Pod, containerName string) bool 
 }
 
 func podGroupDedupUID(pod *corev1.Pod, groupKey string) string {
+	// Explicit workload-group and framework-grouped pods share one logical dedup key across peers
+	// so reconciling N sibling pods emits one SuspectedNodeFault per faulty node instead of N.
+	if strings.HasPrefix(groupKey, "custom:") ||
+		strings.HasPrefix(groupKey, "ray:") ||
+		strings.HasPrefix(groupKey, "vcjob:") ||
+		strings.HasPrefix(groupKey, "kfjob:") {
+		return pod.Namespace + "/" + groupKey
+	}
 	if ref := metav1.GetControllerOf(pod); ref != nil && ref.UID != "" {
 		return fmt.Sprintf("%s/%s/%s", pod.Namespace, groupKey, ref.UID)
 	}

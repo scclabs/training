@@ -104,6 +104,8 @@ func preflightFakeBuilder(t *testing.T, objs ...any) *fake.ClientBuilder {
 			cb = cb.WithStatusSubresource(v).WithObjects(v)
 		case *jobsetv1alpha2.JobSet:
 			cb = cb.WithStatusSubresource(v).WithObjects(v)
+		case *corev1.Node:
+			cb = cb.WithStatusSubresource(v).WithObjects(v)
 		}
 	}
 	return cb
@@ -201,14 +203,15 @@ func TestPreflightStartingStepSettleWindowAndMinorityIsolation(t *testing.T) {
 
 	startedFalse := false
 	pods := make([]*corev1.Pod, 0, 8)
-	objs := make([]any, 0, 10)
+	objs := make([]any, 0, 18)
 	objs = append(objs, task, js)
 	for i := range 8 {
+		nodeName := fmt.Sprintf("gpu-node-%d", i)
 		p := makePreflightRoundPod(
-			task, js, testRoleWorker, i, fmt.Sprintf("gpu-node-%d", i), corev1.PodRunning, &startedFalse, nil,
+			task, js, testRoleWorker, i, nodeName, corev1.PodRunning, &startedFalse, nil,
 		)
 		pods = append(pods, p)
-		objs = append(objs, p)
+		objs = append(objs, p, gpuNode(nodeName, 8))
 	}
 
 	sch := preflightTestScheme(t)

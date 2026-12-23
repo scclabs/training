@@ -159,7 +159,8 @@ func (r *TrainTaskReconciler) detectWorkerFailure(
 	}
 
 	for _, p := range pods {
-		if p.DeletionTimestamp != nil && !isPodRestartRole(task, p) {
+		if p.DeletionTimestamp != nil && !isPodRestartRole(task, p) &&
+			p.Status.Phase != corev1.PodSucceeded && !mainContainerSucceeded(p) {
 			return trainingv1alpha1.ReasonPreempted, 0
 		}
 	}

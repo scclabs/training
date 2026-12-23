@@ -19,6 +19,8 @@ package runtimehelper
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net"
@@ -29,6 +31,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 const (
@@ -370,6 +374,112 @@ func TestPreflightAuditRegressions(t *testing.T) {
 		}
 		if cls := classifyCustomPreflightFailure(1, "NCCL error: unhandled system error"); cls != PreflightClassComm {
 			t.Fatalf("expected NCCL error -> comm, got %q", cls)
+		}
+	})
+
+	t.Run("context cancel during preflight does not write preflight failure to termination log", func(t *testing.T) {
+		tmp := t.TempDir()
+		termLog := filepath.Join(tmp, "term.log")
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+		}()
+		var out, errBuf bytes.Buffer
+		rc := RunWithPreflight(cancelCtx, PreflightBootstrap{
+			TimeoutSeconds: 30,
+			CustomScript:   "sleep 10",
+			PassedFilePath: filepath.Join(tmp, "passed"),
+			ResultFilePath: filepath.Join(tmp, "result.json"),
+		}, nil, []string{"true"}, nil, &out, &errBuf, PreflightEnv{
+			ShmDir:             tmp,
+			TerminationLogPath: termLog,
+		})
+		if rc == 0 {
+			t.Fatal("expected non-zero exit code on cancellation")
+		}
+		if data, err := os.ReadFile(termLog); err == nil && strings.Contains(string(data), PreflightFailPrefix) {
+			t.Fatalf("canceled preflight must not emit TRAINING_PREFLIGHT_FAIL, got: %s", string(data))
+		}
+	})
+
+	t.Run("unreadable or zero RDMA rate fails when MinRDMARateGbps > 0", func(t *testing.T) {
+		tmp := t.TempDir()
+		portDir := filepath.Join(tmp, "mlx5_0", "ports", "1")
+		if err := os.MkdirAll(portDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(portDir, "state"), []byte("4: ACTIVE\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(portDir, "rate"), []byte("0 Gb/sec\n"), 0o644)
+		var out, errBuf bytes.Buffer
+		fail := ExecutePreflight(context.Background(), PreflightBootstrap{
+			CheckRDMA:       true,
+			MinRDMAPorts:    1,
+			MinRDMARateGbps: 100,
+		}, &out, &errBuf, PreflightEnv{InfinibandDir: tmp, ShmDir: tmp})
+		if fail == nil || fail.Class != PreflightClassHardware {
+			t.Fatalf("expected hardware failure for 0 Gb/sec RDMA rate, got: %+v", fail)
+		}
+	})
+
+	t.Run("oversized preflight result file is ignored safely", func(t *testing.T) {
+		tmp := t.TempDir()
+		resPath := filepath.Join(tmp, "big.json")
+		_ = os.WriteFile(resPath, bytes.Repeat([]byte("a"), 20000), 0o644)
+		if got, ok := readPreflightResultFile(resPath); ok {
+			t.Fatalf("expected oversized result file to be rejected, got: %+v", got)
+		}
+	})
+
+	t.Run("HTTP probe does not follow redirects", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+		}))
+		defer srv.Close()
+		var errBuf bytes.Buffer
+		if rc := RunProbe(context.Background(), ProbeConfig{
+			HTTPURL: srv.URL,
+			Timeout: 2 * time.Second,
+		}, &errBuf); rc != 0 {
+			t.Fatalf("expected 302 redirect probe response to complete without following redirect, got rc=%d err=%s",
+				rc, errBuf.String())
+		}
+	})
+
+	t.Run("loadAuthorizedKeys handles inline trailing comments", func(t *testing.T) {
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sshPub, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))) + " user#comment\n"
+		tmp := filepath.Join(t.TempDir(), "authorized_keys")
+		_ = os.WriteFile(tmp, []byte(line), 0o600)
+		keys, err := loadAuthorizedKeys(tmp)
+		if err != nil || len(keys) != 1 {
+			t.Fatalf("expected 1 parsed key with inline # comment, got len=%d err=%v", len(keys), err)
+		}
+	})
+
+	t.Run("ssh client first-wins -o, user@host precedence, and missing -F error", func(t *testing.T) {
+		parsed, err := parseSSHClientArgs([]string{
+			"-o", "Port=2222", "-o", "Port=3333", "-o", "User=cfguser", "alice@worker-0", "echo", "hi",
+		})
+		if err != nil {
+			t.Fatalf("parseSSHClientArgs: %v", err)
+		}
+		if parsed.port != 2222 || parsed.user != "alice" {
+			t.Fatalf("expected port=2222 user=alice, got port=%d user=%q", parsed.port, parsed.user)
+		}
+		var out, errBuf bytes.Buffer
+		rc := RunSSHClient(context.Background(), []string{
+			"-F", filepath.Join(t.TempDir(), "nonexistent.cfg"), "worker-0", "echo", "hi",
+		}, nil, &out, &errBuf)
+		if rc != 255 || !strings.Contains(errBuf.String(), "nonexistent.cfg") {
+			t.Fatalf("expected explicit missing -F error, got rc=%d stderr=%q", rc, errBuf.String())
 		}
 	})
 }

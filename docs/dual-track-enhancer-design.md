@@ -71,16 +71,16 @@ Kubernetes 分布式 AI 训练生态已呈现分层收敛态势：
 
 | 包 | 职责 | 复用关系 |
 | --- | --- | --- |
-| `internal/diagnosis` | 从 `internal/controller/{diagnosis,preflight,node_health}.go` 抽离纯函数与结构体：`NodeConditionRule`、`NodeTaintRule`、`NodeHealthSnapshot`、`FaultPatternMatcher`、`ExtractFirstFailure`、`PreflightEvaluator`（支持按角色/分组副本数计算 `maxIsolate = min(max(1, replicas/4), 4)`、结算窗口与反投毒校验）、`SuspectedNodeFaultEventSpec` | `TrainTaskReconciler` 与 `EnhancerReconciler` 共同消费，保证故障判定与反投毒逻辑完全单源 |
-| `internal/inject` | 从 `internal/render/{preflight,discovery,debug}.go` 抽离与 `TrainTask` 解耦的 `PodSpec`/`JobSet` 注入原语：`InjectPreflight`、`InjectBuiltinSSH`、`InjectHostfile`、`InjectDebugHold`、`InjectJobSetFailurePolicy`、`BuildAutoSSHSecret`、`BuildStartupProbe` | `internal/render`（`TrainTask` 渲染）与 `internal/enhancer`（外部 `JobSet`/`Pod` Webhook 注入）共同调用 |
+| `internal/diagnosis` | 从 `internal/controller/{diagnosis,preflight,node_health}.go` 抽离纯函数与结构体：`NodeConditionRule`、`NodeTaintRule`、`NodeHealthTracker`、`IsSuspectedHardwareOrCommFault`、`ExtractFirstFailure`、`EvaluatePreflightFailures`（支持按角色/分组副本数计算 `maxIsolate = min(max(1, replicas/4), 4)`、结算窗口与反投毒校验）、`BuildSuspectedNodeFaultEvent` | `TrainTaskReconciler` 与 `EnhancerReconciler` 共同消费，保证故障判定与反投毒逻辑完全单源 |
+| `internal/inject` | 从 `internal/render/{preflight,discovery,debug}.go` 抽离与 `TrainTask` 解耦的 `PodSpec`/`JobSet` 注入原语：`WrapCommandWithPreflight`、`BuildPreflightStartupProbeForContainer`、`WrapCommandWithBuiltinSSHD`、`BuiltinBootstrapInitContainer`、`BuiltinSSHDSidecar`、`WrapContainerWithDebugHold`、`InjectJobSetFailurePolicy`、`EnsureAutoSSHSecret` | `internal/render`（`TrainTask` 渲染）与 `internal/enhancer`（外部 `JobSet`/`Pod` Webhook 注入）共同调用 |
 | `pkg/policy` | 从 `pkg/validation` 抽离与 `TrainTask` 无关的 `PodSpec` 集群安全护栏校验器：`ValidatePodSpec(spec, path, opts)` | `TrainTask` Webhook/Controller 与 `Enhancer` Validating Webhook 共用 |
 | `internal/enhancer` | 新增轻量外置增强模块：注解/Namespace 策略解析（`config.go`）、`JobSet` 准入 Webhook（`jobset_webhook.go`）、`Pod` 准入 Webhook（`pod_webhook.go`）、旁路只读观测与治理 Controller（`controller.go`）、端口 Service 渲染（`service.go`）、Webhook 注册（`webhook_setup.go`） | 仅在 `--enable-enhancer=true` 时注册到 Manager |
 
 ---
 
-## 3. 开源增强协议规范（三级触发 + 注解表）
+## 3. 开源增强协议规范（多级触发 + 注解表）
 
-为兼顾**“用户一行 YAML/SDK 不改”**与**“单任务精细定制”**，采用三级策略合并（优先级：**单对象 Annotation > Namespace Label > 控制器默认配置**）：
+为兼顾**“用户一行 YAML/SDK 不改”**与**“单任务精细定制”**，采用四级策略合并（优先级：**对象 Annotation > 对象 Label > Namespace Label > 控制器默认配置**）：
 
 ### 3.1 触发与范围标识
 
@@ -90,6 +90,7 @@ Kubernetes 分布式 AI 训练生态已呈现分层收敛态势：
 | `enhance.training.scclabs.dev/pod-enabled` | Namespace Label | `"true"` | 允许该命名空间内所有非 `TrainTask`/非 `JobSet` Pod 自动进入 Pod 层增强 Webhook |
 | `training.scclabs.dev/managed-by` | Webhook 自动写入（`JobSet`/`Pod`/`Service`） | `"training-enhancer"` | 与 `TrainTask`（`training-controller`）隔离，同时作为 Informer 精简标签选择器，保持 O(1) 内存占用 |
 | `training.scclabs.dev/enhancer-applied` | Webhook 自动写入 Annotation | `"true"` | 标记已完成首次增强；用于 `JobSet` `UPDATE` 时保护注入字段免被 Kubeflow Trainer SSA Reconcile 回滚 |
+| `training.scclabs.dev/pod-group` | Pod Mutating Webhook 自动写入 Label | `<group-key>` | 独立增强 Pod 的稳定分组归因标签（供 `PodGroupReconciler` 按组聚合预检与灰故障诊断） |
 
 ### 3.2 `JobSet` 与 `Pod` 增强配置键
 
@@ -141,14 +142,14 @@ Kubeflow Trainer v2 使用 Server-Side Apply 持续调谐其拥有的 `JobSet`�
 
 ### 4.3 零死锁 Webhook 隔离与低内存 Informer 缓存
 - **Webhook 安全边界**：
-  - `JobSet` Webhook：`namespaceSelector` 排除 `kube-system`、`kube-public`、`kube-node-lease` 及 `{{ .Release.Namespace }}`；`objectSelector` 要求 `training.scclabs.dev/task` **不存在**（`TrainTask` 子 JobSet 零额外网络开销）。
-  - `Pod` Webhook：拆为两条精确规则（仅拦截显式打 `enhance.training.scclabs.dev/enabled=true` 标签的 Pod，或位于 `enhance.training.scclabs.dev/pod-enabled=true` 命名空间的非 `TrainTask`/非 `JobSet` Pod），且 `enhancer.webhookFailurePolicy` 默认 `Ignore`（可按需配为 `Fail`），杜绝集群级 Pod 死锁风险。
-- **Informer 内存边界（[cmd/cache.go](file:///Users/wutz/.t3/worktrees/training/t3-fdcd85bf-1693d238ba3171af/cmd/cache.go)）**：
+  - `JobSet` Webhook：`namespaceSelector` 排除 `kube-system`、`kube-public`、`kube-node-lease` 及 `{{ .Release.Namespace }}`；`objectSelector` 不排除 `training.scclabs.dev/task`（防止租户伪造标签绕过安全护栏），改为在 Handler 内结合真实 `TrainTask` Controller `OwnerReference` 与 APIReader 核验实现防双处理与防绕过。
+  - `Pod` Webhook：拆为两条精确规则（仅拦截显式打 `enhance.training.scclabs.dev/enabled=true` 标签的 Pod，或位于 `enhance.training.scclabs.dev/pod-enabled=true` 命名空间的 Pod）；Validating Webhook 同时覆盖 `CREATE` 与 `UPDATE` 且不在 `objectSelector` 中豁免 `jobset.sigs.k8s.io/jobset-name`（在 Handler 中查验真实 `JobSet` / `TrainTask` 所有权，防止租户伪造标签绕过校验），且 `enhancer.webhookFailurePolicy` 默认 `Ignore`（严格护栏场景可设为 `Fail`），杜绝集群级 Pod 死锁风险。
+- **Informer 内存边界（[`cmd/cache.go`](../cmd/cache.go)）**：
   - 当 `--enable-enhancer=false` 时：缓存选择器与 Transform **100% 保持现状**，零额外内存。
   - 当 `--enable-enhancer=true` 时：
     - `Pod` / `Service` / `JobSet` 标签选择器调整为 `training.scclabs.dev/managed-by in (training-controller, training-enhancer)`（或纯 Enhancer 模式下仅 `training-enhancer`），绝不缓存集群无关业务 Pod；
-    - `Pod` Transform 额外保留通用分组标签（`jobset.sigs.k8s.io/jobset-name`、`jobset.sigs.k8s.io/replicatedjob-name`、`ray.io/cluster`、`volcano.sh/job-name`、`training.kubeflow.org/job-name`、`enhance.training.scclabs.dev/workload-group`、`training.scclabs.dev/managed-by`）及精简 `OwnerReferences`；
-    - `JobSet` Transform 保留 Enhancer 所需的 `training.scclabs.dev/*`、`enhance.training.scclabs.dev/*` 注解与标签；
+    - `Pod` Transform 额外保留通用分组标签（`jobset.sigs.k8s.io/jobset-name`、`jobset.sigs.k8s.io/replicatedjob-name`、`jobset.sigs.k8s.io/job-index`、`ray.io/cluster`、`volcano.sh/job-name`、`training.kubeflow.org/job-name`、`enhance.training.scclabs.dev/workload-group`、`training.scclabs.dev/pod-group`、`training.scclabs.dev/managed-by`）及精简 `OwnerReferences`；
+    - `JobSet` Transform 保留 `Spec.Network` 及 Enhancer 所需的 `training.scclabs.dev/*`、`enhance.training.scclabs.dev/*` 注解与标签；
     - `Namespace` 缓存仅保留 `Name` 与 `enhance.training.scclabs.dev/*` 标签。
 
 ### 4.4 灰故障诊断与预检反投毒去重（防事件风暴）
@@ -168,7 +169,7 @@ Kubeflow Trainer v2 使用 Server-Side Apply 持续调谐其拥有的 `JobSet`�
 
 ## 5. 可观测指标扩展（遵循 O(1) 有界基数规范）
 
-在 [internal/metrics/metrics.go](file:///Users/wutz/.t3/worktrees/training/t3-fdcd85bf-1693d238ba3171af/internal/metrics/metrics.go) 保留现有全部 `TrainTask` 指标不变，并新增 3 个固定低基数 Enhancer 指标：
+在 [`internal/metrics/metrics.go`](../internal/metrics/metrics.go) 保留现有全部 `TrainTask` 指标不变，并新增 3 个固定低基数 Enhancer 指标：
 - `training_enhancer_mutations_total{kind,feature}`：`kind` ∈ `{JobSet,Pod}`，`feature` ∈ `{preflight,ssh,hostfile,debug_hold,failure_policy,guardrails_denied}`。
 - `training_enhancer_suspected_faults_total{kind,reason}`：`kind` ∈ `{JobSet,Pod}`，`reason` ∈ `{PreflightHardwareFault,PreflightCommFault,PreflightStorageFault,SuspectedHardwareOrCommFault,NodeUnhealthy}`。
 - `training_enhancer_preflight_results_total{kind,result,class}`：统计外部增强作业的预检通过/失败分类。

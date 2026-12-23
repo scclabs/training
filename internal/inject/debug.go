@@ -50,11 +50,12 @@ func debugRetainScriptBody(retainSec int64, scriptVar string) string {
 			`if [ -n "$sig" ] && kill -0 "$pid" 2>/dev/null; then continue; fi; `+
 			`break; done; `+
 			`if [ "$rc" -ne 0 ] && [ -z "$sig" ]; then `+
-			`printf '%%d\n' "$rc" > %s; `+
+			`if printf '%%d\n' "$rc" > %s 2>/dev/null; then `+
 			`echo "[training-debug] command exited with code $rc; retaining container for %ds (touch %s to release early)" >&2; `+
 			`trap 'exit "$rc"' TERM INT; `+
 			`rem=%d; `+
 			`while [ "$rem" -gt 0 ] && [ ! -f %s ]; do sleep 2; rem=$((rem - 2)); done; `+
+			`else echo "[training-debug] cannot write %s (read-only /tmp); skipping debug hold" >&2; fi; `+
 			`fi; `+
 			`exit "$rc"`,
 		DebugHoldFlagPath, DebugReleaseFlagPath,
@@ -62,6 +63,7 @@ func debugRetainScriptBody(retainSec int64, scriptVar string) string {
 		DebugHoldFlagPath,
 		retainSec, DebugReleaseFlagPath,
 		retainSec, DebugReleaseFlagPath,
+		DebugHoldFlagPath,
 	)
 }
 
@@ -82,17 +84,19 @@ func DebugRetainArgvCommand(cmd, args []string, retainSec int64) ([]string, []st
 			`if [ -n "$sig" ] && kill -0 "$pid" 2>/dev/null; then continue; fi; `+
 			`break; done; `+
 			`if [ "$rc" -ne 0 ] && [ -z "$sig" ]; then `+
-			`printf '%%d\n' "$rc" > %s; `+
+			`if printf '%%d\n' "$rc" > %s 2>/dev/null; then `+
 			`echo "[training-debug] command exited with code $rc; retaining container for %ds (touch %s to release early)" >&2; `+
 			`trap 'exit "$rc"' TERM INT; `+
 			`rem=%d; `+
 			`while [ "$rem" -gt 0 ] && [ ! -f %s ]; do sleep 2; rem=$((rem - 2)); done; `+
+			`else echo "[training-debug] cannot write %s (read-only /tmp); skipping debug hold" >&2; fi; `+
 			`fi; `+
 			`exit "$rc"`,
 		DebugHoldFlagPath, DebugReleaseFlagPath,
 		DebugHoldFlagPath,
 		retainSec, DebugReleaseFlagPath,
 		retainSec, DebugReleaseFlagPath,
+		DebugHoldFlagPath,
 	)
 	wrappedArgs := make([]string, 0, 1+len(cmd)+len(args))
 	wrappedArgs = append(wrappedArgs, "_")

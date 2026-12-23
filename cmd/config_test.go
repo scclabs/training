@@ -18,6 +18,7 @@ package main
 
 import (
 	"flag"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -166,6 +167,11 @@ func TestBuildRenderOptionsFailFastValidation(t *testing.T) {
 		{"bad-recovery-priority-class", func(f *managerFlags) { f.RecoveryPriorityClass = "INVALID_UPPER" }},
 		{"both-tracks-disabled", func(f *managerFlags) { f.EnableTrainTask = false; f.EnableEnhancer = false }},
 		{"bad-enhancer-concurrency", func(f *managerFlags) { f.ConcurrentEnhancerReconciles = 0 }},
+		{"bad-shm-ratio-nan", func(f *managerFlags) { f.SharedMemoryRatio = math.NaN() }},
+		{"bad-qps-inf", func(f *managerFlags) { f.KubeAPIQPS = math.Inf(1) }},
+		{"bad-webhook-port-low", func(f *managerFlags) { f.WebhookPort = -2 }},
+		{"bad-webhook-port-high", func(f *managerFlags) { f.WebhookPort = 70000 }},
+		{"bad-rdma-overflow", func(f *managerFlags) { f.RDMAPerWorker = math.MaxInt32 + 1 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -318,9 +324,13 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 			t.Fatalf("enhancer rendered chart missing %q", want)
 		}
 	}
-	// Standalone default install (enhancer.enabled=false) must NOT request cluster-wide namespaces RBAC.
+	// Standalone default install (enhancer.enabled=false) must NOT request cluster-wide namespaces RBAC,
+	// yet MUST retain core nodes & pods RBAC required by TrainTaskReconciler.
 	if strings.Contains(standaloneText, "- namespaces\n") {
 		t.Fatal("standalone TrainTask-only install must not grant namespaces RBAC")
+	}
+	if !strings.Contains(standaloneText, "- nodes\n    - pods\n") {
+		t.Fatal("standalone TrainTask-only install must retain core nodes and pods RBAC")
 	}
 
 	const setFlag = "--set"

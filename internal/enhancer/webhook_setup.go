@@ -32,18 +32,19 @@ func SetupWebhooksWithManager(mgr ctrl.Manager, opts Options) {
 func SetupWebhooksWithOptions(mgr ctrl.Manager, opts Options, enablePodWebhooks bool) {
 	srv := mgr.GetWebhookServer()
 	reader := mgr.GetClient()
+	apiReader := mgr.GetAPIReader()
 	srv.Register(PathMutateJobSet, &admission.Webhook{
-		Handler: &JobSetMutator{Client: reader, Options: opts},
+		Handler: &JobSetMutator{Client: reader, APIReader: apiReader, Options: opts},
 	})
 	srv.Register(PathValidateJobSet, &admission.Webhook{
-		Handler: &JobSetValidator{Client: reader, Options: opts},
+		Handler: &JobSetValidator{Client: reader, APIReader: apiReader, Options: opts},
 	})
 	if enablePodWebhooks {
 		srv.Register(PathMutatePod, &admission.Webhook{
-			Handler: &PodMutator{Client: reader, Options: opts},
+			Handler: &PodMutator{Client: reader, APIReader: apiReader, Options: opts},
 		})
 		srv.Register(PathValidatePod, &admission.Webhook{
-			Handler: &PodValidator{Client: reader, Options: opts},
+			Handler: &PodValidator{Client: reader, APIReader: apiReader, Options: opts},
 		})
 	}
 }

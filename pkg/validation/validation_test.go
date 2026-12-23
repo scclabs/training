@@ -23,6 +23,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 )
@@ -494,5 +495,73 @@ func TestHardeningValidationRegressions(t *testing.T) {
 	tasPreferred.Spec.SpreadPolicy = trainingv1alpha1.SpreadPolicyPreferred
 	if w := CollectWarnings(tasPreferred); hasTASWarning(w) {
 		t.Fatalf("expected no TAS warning for spreadPolicy=Preferred, got %v", w)
+	}
+}
+
+func TestDeepReviewValidationRegressions(t *testing.T) {
+	// 1. metadata.name > 63 chars rejected; 63 chars allowed.
+	longName := baseTask()
+	longName.Name = "a" + strings.Repeat("b", 63)
+	if errs := ValidateTrainTaskCreate(longName, Options{}); len(errs) == 0 {
+		t.Fatal("expected 64-char metadata.name to be rejected")
+	}
+	longName.Name = "a" + strings.Repeat("b", 62)
+	if errs := ValidateTrainTaskCreate(longName, Options{}); len(errs) != 0 {
+		t.Fatalf("expected 63-char metadata.name to be allowed, got: %v", errs)
+	}
+
+	// 2. Fractional and int32-overflowing GPU quantities rejected.
+	for _, badGPU := range []string{"0.9999", "1.5", "3000000000"} {
+		tk := baseTask()
+		tk.Spec.Roles[0].Resources = resList("nvidia.com/gpu", badGPU)
+		if errs := ValidateTrainTaskCreate(tk, Options{}); len(errs) == 0 {
+			t.Fatalf("expected GPU quantity %q to be rejected", badGPU)
+		}
+	}
+
+	// 3. HTTPGet readyCheck path > 256 rejected.
+	badProbe := baseTask()
+	badProbe.Spec.Roles[0].ReadyCheck = &trainingv1alpha1.ReadyCheckSpec{
+		HTTPGet: &trainingv1alpha1.HTTPGetProbeSpec{Path: "/" + strings.Repeat("a", 256), Port: 8080},
+	}
+	if errs := ValidateTrainTaskCreate(badProbe, Options{}); len(errs) == 0 {
+		t.Fatal("expected HTTPGet probe path > 256 chars to be rejected")
+	}
+
+	// 4. Preflight bounds validated even when disabled=true.
+	badPF := baseTask()
+	badPF.Spec.Preflight = &trainingv1alpha1.PreflightSpec{Disabled: true, TimeoutSeconds: 5}
+	if errs := ValidateTrainTaskCreate(badPF, Options{}); len(errs) == 0 {
+		t.Fatal("expected out-of-range preflight.timeoutSeconds rejected even when disabled=true")
+	}
+
+	// 5. Update allows DeletionTimestamp != nil and pure suspend=true under tightened guardrails.
+	strictOpts := Options{RequireNonRoot: true}
+	oldTk := baseTask()
+	delTk := oldTk.DeepCopy()
+	now := metav1.Now()
+	delTk.DeletionTimestamp = &now
+	if errs := ValidateTrainTaskUpdate(oldTk, delTk, strictOpts); len(errs) != 0 {
+		t.Fatalf("terminating task update must be allowed under tightened policy, got: %v", errs)
+	}
+	suspTk := oldTk.DeepCopy()
+	suspTk.Spec.Suspend = true
+	if errs := ValidateTrainTaskUpdate(oldTk, suspTk, strictOpts); len(errs) != 0 {
+		t.Fatalf("pure suspend=true update must be allowed under tightened policy, got: %v", errs)
+	}
+	mutatedSuspTk := suspTk.DeepCopy()
+	mutatedSuspTk.Spec.Image = "other:latest"
+	if errs := ValidateTrainTaskUpdate(oldTk, mutatedSuspTk, strictOpts); len(errs) == 0 {
+		t.Fatal("suspend=true with frozen field mutation must still be rejected")
+	}
+
+	// 6. DefaultQueueName="none" must NOT emit Kueue TAS warning.
+	noQ := baseTask()
+	noQ.Spec.Roles[0].Replicas = 2
+	noQ.Spec.SpreadPolicy = trainingv1alpha1.SpreadPolicyRequired
+	for _, w := range CollectWarnings(noQ, Options{DefaultQueueName: NoQueue}) {
+		if strings.Contains(w, "TAS") {
+			t.Fatalf("DefaultQueueName=none must not trigger TAS warning, got: %q", w)
+		}
 	}
 }

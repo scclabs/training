@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/pkg/validation"
@@ -29,6 +30,7 @@ import (
 const (
 	testPFRoleWorker   = "worker"
 	testPFRoleLauncher = "launcher"
+	testTrainArg       = "--train"
 )
 
 func basePreflightTask() *trainingv1alpha1.TrainTask {
@@ -132,7 +134,7 @@ func TestValidatePreflight(t *testing.T) {
 	t.Run("rejects args-only role when targeted by preflight", func(t *testing.T) {
 		tk := basePreflightTask()
 		tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
-			{Name: testPFRoleWorker, Replicas: 2, Args: []string{"--train"}},
+			{Name: testPFRoleWorker, Replicas: 2, Args: []string{testTrainArg}},
 		}
 		tk.Spec.Preflight = &trainingv1alpha1.PreflightSpec{TimeoutSeconds: 60}
 		errs := validation.ValidateTrainTaskCreate(tk, validation.Options{})
@@ -163,14 +165,35 @@ func TestValidatePreflight(t *testing.T) {
 		}
 	})
 
-	t.Run("warns when cluster default preflight skips args-only role", func(t *testing.T) {
+	t.Run("warns when cluster default preflight skips GPU args-only role", func(t *testing.T) {
 		tk := basePreflightTask()
 		tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
-			{Name: testPFRoleWorker, Replicas: 4, Args: []string{"--train"}},
+			{
+				Name:      testPFRoleWorker,
+				Replicas:  4,
+				Args:      []string{testTrainArg},
+				Resources: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")},
+			},
 		}
 		warns := validation.CollectWarnings(tk, validation.Options{DefaultPreflightMinReplicas: 2})
 		if !strings.Contains(strings.Join(warns, "\n"), "default preflight") {
 			t.Fatalf("expected default preflight skip warning, got: %v", warns)
+		}
+	})
+
+	t.Run("does not warn default preflight skip for CPU-only args-only role", func(t *testing.T) {
+		tk := basePreflightTask()
+		tk.Spec.Roles = []trainingv1alpha1.RoleSpec{
+			{
+				Name:      testPFRoleWorker,
+				Replicas:  4,
+				Args:      []string{testTrainArg},
+				Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+			},
+		}
+		warns := validation.CollectWarnings(tk, validation.Options{DefaultPreflightMinReplicas: 2})
+		if strings.Contains(strings.Join(warns, "\n"), "default preflight") {
+			t.Fatalf("CPU-only role should not emit default preflight skip warning, got: %v", warns)
 		}
 	})
 }

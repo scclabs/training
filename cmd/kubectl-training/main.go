@@ -20,6 +20,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -59,6 +60,13 @@ func main() {
 
 const (
 	subcmdList         = "list"
+	subcmdStatus       = "status"
+	subcmdStop         = "stop"
+	subcmdContinue     = "continue"
+	subcmdRerun        = "rerun"
+	subcmdReleaseDebug = "release-debug"
+	subcmdExcludeNode  = "exclude-node"
+	subcmdReportNode   = "report-node"
 	subcmdLogs         = "logs"
 	subcmdReportWorker = "report-worker"
 )
@@ -86,10 +94,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	opts, pos, err := parseSubcmdFlags(subcmd, args[1:], stderr)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
-	if subcmd == subcmdLogs && opts.rank < 0 {
-		return fmt.Errorf("invalid --rank %d: must be >= 0", opts.rank)
+	if err := validateSubcmdArgs(subcmd, opts, pos); err != nil {
+		return err
 	}
 
 	c, kubeClient, defaultNS, err := buildClients(opts.kubeconfig)
@@ -100,6 +111,48 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		opts.namespace = defaultNS
 	}
 	return dispatchSubcmd(ctx, subcmd, opts, pos, c, kubeClient, stdout)
+}
+
+func validateSubcmdArgs(subcmd string, opts cliOptions, pos []string) error {
+	switch subcmd {
+	case subcmdList, "ls":
+		if len(pos) != 0 {
+			return fmt.Errorf("usage: kubectl training list [-n namespace | -A]")
+		}
+	case subcmdStatus, subcmdStop, subcmdContinue, subcmdRerun, subcmdReleaseDebug:
+		if len(pos) != 1 {
+			return fmt.Errorf("usage: kubectl training %s <name> [-n namespace]", subcmd)
+		}
+	case subcmdExcludeNode, subcmdReportNode:
+		if len(pos) != 2 {
+			return fmt.Errorf("usage: kubectl training exclude-node <name> <node-name> [-n namespace]")
+		}
+	case subcmdReportWorker:
+		if len(pos) != 2 {
+			return fmt.Errorf(
+				"usage: kubectl training report-worker <name> <worker-index> [--role name] [-n namespace]",
+			)
+		}
+		idx, err := strconv.Atoi(pos[1])
+		if err != nil || idx < 0 {
+			return fmt.Errorf("invalid worker index %q", pos[1])
+		}
+	case subcmdLogs:
+		if opts.rank < 0 {
+			return fmt.Errorf("invalid --rank %d: must be >= 0", opts.rank)
+		}
+		if opts.tailLines < 0 {
+			return fmt.Errorf("invalid --tail %d: must be >= 0", opts.tailLines)
+		}
+		if len(pos) != 1 {
+			return fmt.Errorf(
+				"usage: kubectl training logs <name> [--role name] [--rank 0] [-c container] [-f] [-n namespace]",
+			)
+		}
+	default:
+		return fmt.Errorf("unknown subcommand %q (run with --help for usage)", subcmd)
+	}
+	return nil
 }
 
 func parseSubcmdFlags(subcmd string, args []string, stderr io.Writer) (cliOptions, []string, error) {
@@ -119,6 +172,7 @@ func parseSubcmdFlags(subcmd string, args []string, stderr io.Writer) (cliOption
 		fs.StringVar(&opts.container, "c", render.NodeContainerName, "Container name to read logs from")
 		fs.StringVar(&opts.container, "container", render.NodeContainerName, "Container name to read logs from")
 		fs.BoolVar(&opts.follow, "f", false, "Follow log stream")
+		fs.BoolVar(&opts.follow, "follow", false, "Follow log stream")
 		fs.Int64Var(&opts.tailLines, "tail", 200, "Number of lines from the end of logs")
 	}
 	if subcmd == subcmdReportWorker {
@@ -146,53 +200,22 @@ func dispatchSubcmd(
 			ns = ""
 		}
 		return cmdList(ctx, c, ns, stdout, time.Now())
-	case "status":
-		if len(pos) < 1 {
-			return fmt.Errorf("usage: kubectl training status <name> [-n namespace]")
-		}
+	case subcmdStatus:
 		return cmdStatus(ctx, c, ns, pos[0], stdout, time.Now())
-	case "stop":
-		if len(pos) < 1 {
-			return fmt.Errorf("usage: kubectl training stop <name> [-n namespace]")
-		}
+	case subcmdStop:
 		return cmdStop(ctx, c, ns, pos[0], stdout)
-	case "continue":
-		if len(pos) < 1 {
-			return fmt.Errorf("usage: kubectl training continue <name> [-n namespace]")
-		}
+	case subcmdContinue:
 		return cmdContinue(ctx, c, ns, pos[0], strconv.FormatInt(time.Now().UnixNano(), 10), stdout)
-	case "rerun":
-		if len(pos) < 1 {
-			return fmt.Errorf("usage: kubectl training rerun <name> [-n namespace]")
-		}
+	case subcmdRerun:
 		return cmdRerun(ctx, c, ns, pos[0], stdout)
-	case "release-debug":
-		if len(pos) < 1 {
-			return fmt.Errorf("usage: kubectl training release-debug <name> [-n namespace]")
-		}
+	case subcmdReleaseDebug:
 		return cmdReleaseDebug(ctx, c, ns, pos[0], strconv.FormatInt(time.Now().UnixNano(), 10), stdout)
-	case "exclude-node", "report-node":
-		if len(pos) < 2 {
-			return fmt.Errorf("usage: kubectl training exclude-node <name> <node-name> [-n namespace]")
-		}
+	case subcmdExcludeNode, subcmdReportNode:
 		return cmdExcludeNode(ctx, c, ns, pos[0], pos[1], stdout)
 	case subcmdReportWorker:
-		if len(pos) < 2 {
-			return fmt.Errorf(
-				"usage: kubectl training report-worker <name> <worker-index> [--role name] [-n namespace]",
-			)
-		}
-		idx, err := strconv.Atoi(pos[1])
-		if err != nil || idx < 0 {
-			return fmt.Errorf("invalid worker index %q", pos[1])
-		}
+		idx, _ := strconv.Atoi(pos[1])
 		return cmdReportWorker(ctx, c, ns, pos[0], opts.role, idx, stdout)
 	case subcmdLogs:
-		if len(pos) < 1 {
-			return fmt.Errorf(
-				"usage: kubectl training logs <name> [--role name] [--rank 0] [-c container] [-f] [-n namespace]",
-			)
-		}
 		return cmdLogs(
 			ctx, c, kubeClient, ns, pos[0], opts.role, opts.rank, opts.container, opts.follow, opts.tailLines, stdout,
 		)
@@ -373,7 +396,6 @@ func patchTaskWithRetry(
 	ctx context.Context,
 	c client.Client,
 	namespace, name string,
-	optimisticLock bool,
 	mutate func(*trainingv1alpha1.TrainTask) bool,
 ) (*trainingv1alpha1.TrainTask, error) {
 	var latest trainingv1alpha1.TrainTask
@@ -387,12 +409,7 @@ func patchTaskWithRetry(
 			latest = task
 			return nil
 		}
-		var patch client.Patch
-		if optimisticLock {
-			patch = client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})
-		} else {
-			patch = client.MergeFrom(orig)
-		}
+		patch := client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})
 		if err := c.Patch(ctx, &task, patch); err != nil {
 			return err
 		}
@@ -403,7 +420,7 @@ func patchTaskWithRetry(
 }
 
 func cmdStop(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
-	if _, err := patchTaskWithRetry(ctx, c, namespace, name, false, func(task *trainingv1alpha1.TrainTask) bool {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
 		task.Spec.Suspend = true
 		return true
 	}); err != nil {
@@ -414,7 +431,7 @@ func cmdStop(ctx context.Context, c client.Client, namespace, name string, out i
 }
 
 func cmdContinue(ctx context.Context, c client.Client, namespace, name, token string, out io.Writer) error {
-	if _, err := patchTaskWithRetry(ctx, c, namespace, name, true, func(task *trainingv1alpha1.TrainTask) bool {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
 		task.Spec.Suspend = false
 		if task.Status.Phase.IsTerminal() && task.Status.Phase != trainingv1alpha1.PhaseStopped {
 			task.Spec.ResumeToken = token
@@ -428,7 +445,7 @@ func cmdContinue(ctx context.Context, c client.Client, namespace, name, token st
 }
 
 func cmdRerun(ctx context.Context, c client.Client, namespace, name string, out io.Writer) error {
-	updated, err := patchTaskWithRetry(ctx, c, namespace, name, true, func(task *trainingv1alpha1.TrainTask) bool {
+	updated, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
 		task.Spec.Suspend = false
 		task.Spec.RunID = max(task.Spec.RunID, task.Status.RunID) + 1
 		return true
@@ -441,7 +458,7 @@ func cmdRerun(ctx context.Context, c client.Client, namespace, name string, out 
 }
 
 func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name, token string, out io.Writer) error {
-	if _, err := patchTaskWithRetry(ctx, c, namespace, name, false, func(task *trainingv1alpha1.TrainTask) bool {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
 		if task.Spec.Debug == nil {
 			task.Spec.Debug = &trainingv1alpha1.DebugSpec{}
 		}
@@ -455,7 +472,7 @@ func cmdReleaseDebug(ctx context.Context, c client.Client, namespace, name, toke
 }
 
 func cmdExcludeNode(ctx context.Context, c client.Client, namespace, name, nodeName string, out io.Writer) error {
-	if _, err := patchTaskWithRetry(ctx, c, namespace, name, true, func(task *trainingv1alpha1.TrainTask) bool {
+	if _, err := patchTaskWithRetry(ctx, c, namespace, name, func(task *trainingv1alpha1.TrainTask) bool {
 		if slices.Contains(task.Spec.ExcludedNodes, nodeName) {
 			return false
 		}
@@ -563,6 +580,9 @@ func cmdReportWorker(
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
+	if role == "" {
+		role = render.EffectiveLeaderRole(&task)
+	}
 	pod, err := findWorkerPod(ctx, c, &task, role, workerIndex, false)
 	if err != nil {
 		return err
@@ -584,6 +604,9 @@ func cmdLogs(
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &task); err != nil {
 		return err
 	}
+	if role == "" {
+		role = render.EffectiveLeaderRole(&task)
+	}
 	pod, err := findWorkerPod(ctx, c, &task, role, rank, true)
 	if err != nil {
 		return err
@@ -598,7 +621,7 @@ func cmdLogs(
 		Container: container,
 		Follow:    follow,
 	}
-	if tailLines > 0 {
+	if tailLines >= 0 {
 		opts.TailLines = &tailLines
 	}
 	stream, err := kc.CoreV1().Pods(namespace).GetLogs(pod.Name, opts).Stream(ctx)
@@ -662,8 +685,8 @@ func reorderFlags(args []string, fs *flag.FlagSet) []string {
 
 func isKnownSubcmd(subcmd string) bool {
 	switch subcmd {
-	case subcmdList, "ls", "status", "stop", "continue", "rerun",
-		"release-debug", "exclude-node", "report-node", subcmdReportWorker, subcmdLogs:
+	case subcmdList, "ls", subcmdStatus, subcmdStop, subcmdContinue, subcmdRerun,
+		subcmdReleaseDebug, subcmdExcludeNode, subcmdReportNode, subcmdReportWorker, subcmdLogs:
 		return true
 	default:
 		return false

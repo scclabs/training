@@ -550,9 +550,13 @@ func validateMainResources(
 		}
 		if IsAcceleratorResourceName(k, opts.GPUResourceNames) {
 			accelCount++
-			if qty.MilliValue()%1000 != 0 {
+			val, ok := qty.AsInt64()
+			if !ok || qty.Cmp(*resource.NewQuantity(val, resource.DecimalSI)) != 0 {
 				errs = append(errs, field.Invalid(p.Key(ks), qty.String(),
 					"accelerator quantity must be a whole integer"))
+			} else if val > 100000 {
+				errs = append(errs, field.Invalid(p.Key(ks), qty.String(),
+					"accelerator quantity must be <= 100000"))
 			}
 		}
 		if IsRDMAResourceName(k, opts.RDMAResourceName) && explicitRDMA != nil && !*explicitRDMA {
@@ -658,10 +662,14 @@ func validateHTTPGetProbe(hp *field.Path, h *trainingv1alpha1.HTTPGetProbeSpec) 
 	if h.Port < 1 || h.Port > 65535 {
 		errs = append(errs, field.Invalid(hp.Child("port"), h.Port, "must be between 1 and 65535"))
 	}
-	if h.Path != "" && (!strings.HasPrefix(h.Path, "/") ||
-		strings.ContainsAny(h.Path, " \t\n\r") || naming.HasControlOrNUL(h.Path)) {
-		errs = append(errs, field.Invalid(hp.Child("path"), h.Path,
-			"must start with '/' and contain no whitespace or control characters"))
+	if h.Path != "" {
+		if len(h.Path) > 256 {
+			errs = append(errs, field.TooLong(hp.Child("path"), h.Path, 256))
+		} else if !strings.HasPrefix(h.Path, "/") ||
+			strings.ContainsAny(h.Path, " \t\n\r") || naming.HasControlOrNUL(h.Path) {
+			errs = append(errs, field.Invalid(hp.Child("path"), h.Path,
+				"must start with '/' and contain no whitespace or control characters"))
+		}
 	}
 	if h.Scheme != "" && h.Scheme != corev1.URISchemeHTTP && h.Scheme != corev1.URISchemeHTTPS {
 		errs = append(errs, field.Invalid(hp.Child("scheme"), h.Scheme, "must be HTTP or HTTPS"))
@@ -809,6 +817,16 @@ func validatePreflight(
 		return nil
 	}
 	var errs field.ErrorList
+	if pf.TimeoutSeconds != 0 && (pf.TimeoutSeconds < 10 || pf.TimeoutSeconds > 1800) {
+		errs = append(errs, field.Invalid(p.Child("timeoutSeconds"), pf.TimeoutSeconds,
+			"must be between 10 and 1800"))
+	}
+	switch pf.FailurePolicy {
+	case "", trainingv1alpha1.PreflightFailurePolicyIsolateAndRetry, trainingv1alpha1.PreflightFailurePolicyFailFast:
+	default:
+		errs = append(errs, field.Invalid(p.Child("failurePolicy"), pf.FailurePolicy,
+			"must be IsolateAndRetry or FailFast"))
+	}
 	if pf.Disabled {
 		if pf.Checks != nil || len(pf.Command) > 0 || len(pf.Args) > 0 || pf.Script != "" ||
 			len(pf.Roles) > 0 || len(pf.CommandRoles) > 0 {
@@ -820,16 +838,6 @@ func validatePreflight(
 	if opts.RuntimeImageDisabled {
 		errs = append(errs, field.Forbidden(p,
 			"spec.preflight requires built-in runtime injection (--runtime-image cannot be disabled)"))
-	}
-	if pf.TimeoutSeconds != 0 && (pf.TimeoutSeconds < 10 || pf.TimeoutSeconds > 1800) {
-		errs = append(errs, field.Invalid(p.Child("timeoutSeconds"), pf.TimeoutSeconds,
-			"must be between 10 and 1800"))
-	}
-	switch pf.FailurePolicy {
-	case "", trainingv1alpha1.PreflightFailurePolicyIsolateAndRetry, trainingv1alpha1.PreflightFailurePolicyFailFast:
-	default:
-		errs = append(errs, field.Invalid(p.Child("failurePolicy"), pf.FailurePolicy,
-			"must be IsolateAndRetry or FailFast"))
 	}
 	if pf.Checks != nil {
 		cp := p.Child("checks")

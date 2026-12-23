@@ -41,6 +41,7 @@ var keptPodLabels = []string{
 	render.RoundLabel,
 	render.RoleLabel,
 	jobsetv1alpha2.JobSetUIDKey,
+	jobsetv1alpha2.JobIndexKey,
 	batchv1.JobCompletionIndexAnnotation,
 }
 
@@ -48,6 +49,7 @@ var keptEnhancerPodLabels = []string{
 	render.ManagedByLabel,
 	jobsetv1alpha2.JobSetNameKey,
 	jobsetv1alpha2.ReplicatedJobNameKey,
+	jobsetv1alpha2.JobIndexKey,
 	"ray.io/cluster",
 	"volcano.sh/job-name",
 	"training.kubeflow.org/job-name",
@@ -444,8 +446,15 @@ func makeTransformJobSet(gpuLabels []string, keepEnhancer bool) func(any) (any, 
 				}
 			}
 		}
+		var keptNetwork *jobsetv1alpha2.Network
+		if keepEnhancer && js.Spec.Network != nil {
+			keptNetwork = &jobsetv1alpha2.Network{
+				Subdomain: js.Spec.Network.Subdomain,
+			}
+		}
 		js.Spec = jobsetv1alpha2.JobSetSpec{
 			Suspend:        js.Spec.Suspend,
+			Network:        keptNetwork,
 			ReplicatedJobs: trimmedJobs,
 		}
 		js.Status = jobsetv1alpha2.JobSetStatus{

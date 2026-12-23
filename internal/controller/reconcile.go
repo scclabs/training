@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -157,6 +158,19 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	} else {
 		task.Status.ObservedGeneration = task.Generation
+		// Even when a rerun spec fails defense-in-depth validation, keep enforcing MaxRuntimeSeconds
+		// on the active run so GPU workloads cannot run past their runtime ceiling.
+		if !task.Status.Phase.IsTerminal() && task.Status.SegmentStartedAt != nil {
+			if limit := task.Spec.EffectiveMaxRuntimeSeconds(); limit > 0 {
+				liveSec := task.Status.LiveMeteredSeconds(now)
+				if liveSec >= limit {
+					r.endRun(&task, now, trainingv1alpha1.ReasonMaxRuntimeExceeded, delta)
+					result = r.maybeCleanupTTL(ctx, &task, now, delta)
+				} else {
+					result = ctrl.Result{RequeueAfter: time.Duration(max(limit-liveSec, 1)) * time.Second}
+				}
+			}
+		}
 	}
 
 	if !equalStatus(&origStatus, &task.Status) {
@@ -318,9 +332,16 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 	now time.Time,
 	delta *roundMetricDelta,
 ) (bool, ctrl.Result) {
+	if task.Status.Phase.IsTerminal() {
+		return false, ctrl.Result{}
+	}
 	if len(task.Spec.ExcludedNodes) == 0 && len(task.Status.ExcludedNodes) == 0 {
 		return false, ctrl.Result{}
 	}
+	// Prune excess auto-excluded entries beyond maxAutoExcludedNodes so status.excludedNodes
+	// stays strictly O(1) bounded even across repeated in-place spec.excludedNodes edits.
+	r.pruneExcludedNodes(task)
+
 	var newlyAdded bool
 	var affectedRunning bool
 	for _, rawNode := range task.Spec.ExcludedNodes {
@@ -331,24 +352,34 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 		r.excludeNode(task, nodeName, delta)
 		newlyAdded = true
 	}
-	if !task.Status.Phase.IsTerminal() {
-		for _, nodeName := range task.Status.ExcludedNodes {
-			if nodeName == "" {
-				continue
-			}
-			if r.taskHasPodOnNode(ctx, task, round, nodeName) {
+
+	// Look up the current round JobSet (if present) so we avoid deleting an already-admitted or
+	// completed JobSet, and filter pods strictly by its UID.
+	h, hasJS, jsErr := r.getRoundJobSet(ctx, task, round)
+	var currentUID types.UID
+	if jsErr == nil && hasJS && h.controlledByTask {
+		currentUID = h.uid
+	}
+
+	for _, nodeName := range task.Status.ExcludedNodes {
+		if nodeName == "" {
+			continue
+		}
+		if r.taskHasPodOnNode(ctx, task, currentUID, round, nodeName) {
+			if slices.Contains(task.Spec.ExcludedNodes, nodeName) {
 				r.reportSuspectedNode(task, round, nodeName, "user", "UserExcludedNode",
 					fmt.Sprintf("user excluded node %s via spec.excludedNodes", nodeName), delta)
-				affectedRunning = true
 			}
+			affectedRunning = true
 		}
 	}
-	if affectedRunning && !task.Status.Phase.IsTerminal() {
+	if affectedRunning {
 		return true, r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonNodeFailure, "", delta)
 	}
 	// If new excluded nodes arrived while the round JobSet is still queued (suspended),
 	// recreate it so its NodeAffinity immediately reflects the updated exclusion list.
-	if newlyAdded && task.Status.Phase == trainingv1alpha1.PhaseQueued && task.Status.StartedRound == round.Round {
+	if newlyAdded && task.Status.Phase == trainingv1alpha1.PhaseQueued && task.Status.StartedRound == round.Round &&
+		jsErr == nil && hasJS && h.controlledByTask && h.suspended && !h.done {
 		task.Status.StartedRound = 0
 		delta.deferDelete(round)
 		delta.deferEvent(corev1.EventTypeNormal, "ExcludedNodesUpdated",
@@ -374,7 +405,11 @@ func (r *TrainTaskReconciler) ensureTaskServices(
 		err := r.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
 		switch {
 		case apierrors.IsNotFound(err):
-			if err := r.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
+			if err := r.Create(ctx, desired); err != nil {
+				if apierrors.IsAlreadyExists(err) {
+					return fmt.Errorf("endpoint service %s already exists and is not owned by TrainTask %s",
+						desired.Name, task.Name)
+				}
 				return fmt.Errorf("create endpoint service %s: %w", desired.Name, err)
 			}
 		case err != nil:
@@ -389,6 +424,8 @@ func (r *TrainTaskReconciler) ensureTaskServices(
 					return fmt.Errorf("patch endpoint service %s: %w", desired.Name, err)
 				}
 			}
+		default:
+			return fmt.Errorf("endpoint service %s is owned by another object", desired.Name)
 		}
 	}
 	existingSvcs, err := r.listTaskServices(ctx, task)

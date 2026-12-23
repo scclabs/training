@@ -67,11 +67,19 @@ func BuildJobSetServices(js *jobsetv1alpha2.JobSet, specs []ExposedPortSpec) []*
 		BlockOwnerDeletion: new(false),
 	}
 
+	nonIndexedRoles := make(map[string]bool, len(js.Spec.ReplicatedJobs))
+	for i := range js.Spec.ReplicatedJobs {
+		rj := &js.Spec.ReplicatedJobs[i]
+		if rj.Template.Spec.CompletionMode != nil && *rj.Template.Spec.CompletionMode == batchv1.NonIndexedCompletion {
+			nonIndexedRoles[rj.Name] = true
+		}
+	}
+
 	svcs := make([]*corev1.Service, 0, len(order))
 	for _, k := range order {
 		suffix := k.role + "-svc"
 		if k.target == "All" {
-			suffix = k.role + "-all-svc"
+			suffix = k.role + "-svc-all"
 		}
 		svcName := naming.QualifiedName(js.Name, suffix)
 		selector := map[string]string{
@@ -80,7 +88,9 @@ func BuildJobSetServices(js *jobsetv1alpha2.JobSet, specs []ExposedPortSpec) []*
 		}
 		if k.target == targetLeader {
 			selector[jobsetv1alpha2.JobIndexKey] = "0"
-			selector[batchv1.JobCompletionIndexAnnotation] = "0"
+			if !nonIndexedRoles[k.role] {
+				selector[batchv1.JobCompletionIndexAnnotation] = "0"
+			}
 		}
 		svcs = append(svcs, &corev1.Service{
 			Name:            svcName,

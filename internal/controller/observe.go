@@ -53,17 +53,27 @@ func (r *TrainTaskReconciler) observeDebugHoldingRound(
 	if task.Status.DebugHoldUntil != nil && !now.Before(task.Status.DebugHoldUntil.Time) {
 		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
 	}
-	// Self-heal back to PhaseRunning if a pod transiently triggered DebugHolding right after
-	// StartupProbe completion before its first ReadinessProbe tick and has since become Ready.
+	// Self-heal if a pod transiently triggered DebugHolding right after StartupProbe completion
+	// before its first ReadinessProbe tick and has since become Ready. Promote to PhaseRunning
+	// only when all startup roles are ready; otherwise return to PhaseStarting so remaining
+	// startup failures (ImagePullBackOff, startupTimeout) remain monitored.
 	if holdPod, holdWait := detectDebugHoldPod(task, pods, now); holdPod == nil && holdWait == 0 &&
 		hasAnyReadyRunningPod(task, pods) {
-		task.Status.Phase = trainingv1alpha1.PhaseRunning
 		task.Status.Reason = ""
 		task.Status.DebugHoldUntil = nil
-		task.Status.Message = "Running"
 		meta.RemoveStatusCondition(&task.Status.Conditions, trainingv1alpha1.ConditionDebugHolding)
-		r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionTrue, "WorkersReady", "workers are ready")
-		return r.observeRunningRound(ctx, task, h, round, pods, now, delta)
+		if rootRolesReadyOrSucceeded(task, pods) {
+			task.Status.Phase = trainingv1alpha1.PhaseRunning
+			task.Status.Message = "Running"
+			r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionTrue, "WorkersReady", "workers are ready")
+			return r.observeRunningRound(ctx, task, h, round, pods, now, delta)
+		}
+		task.Status.Phase = trainingv1alpha1.PhaseStarting
+		task.Status.Message = "Starting: waiting for remaining workers"
+		if task.Status.StartingSince == nil {
+			task.Status.StartingSince = timePtr(now)
+		}
+		return r.observeStartingRound(ctx, task, h, round, pods, now, delta)
 	}
 	failed, unknownWait := r.detectWorkerFailure(ctx, task, round, pods, now, delta)
 	if failed != "" {
@@ -90,8 +100,13 @@ func (r *TrainTaskReconciler) observeRunningRound(
 ) ctrl.Result {
 	if h.done {
 		if h.outcomeReason != trainingv1alpha1.ReasonSucceeded {
-			if pfReason, _, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight && pfReason != "" {
-				return r.concludeRound(ctx, task, round, now, pfReason, delta)
+			if pfReason, pfSettle, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight {
+				if pfReason != "" {
+					return r.concludeRound(ctx, task, round, now, pfReason, delta)
+				}
+				if pfSettle > 0 {
+					return ctrl.Result{RequeueAfter: pfSettle}
+				}
 			}
 		}
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
@@ -395,7 +410,11 @@ func (r *TrainTaskReconciler) endRun(
 ) {
 	r.closeSegment(task, now, reason)
 	delta.roundTermination(reason)
-	round := render.Round{RunID: task.Spec.RunID, Round: max(task.Status.Round, 1)}
+	runID := task.Status.RunID
+	if runID == 0 {
+		runID = task.Spec.RunID
+	}
+	round := render.Round{RunID: runID, Round: max(task.Status.Round, 1)}
 	task.Status.StartedRound = 0
 	delta.deferDelete(round)
 	delta.deferNetworkCleanup()
@@ -545,6 +564,13 @@ func podKeyFor(p *corev1.Pod) podIndexKey {
 func podIsNewer(candidate, existing *corev1.Pod) bool {
 	if !candidate.CreationTimestamp.Equal(&existing.CreationTimestamp) {
 		return candidate.CreationTimestamp.After(existing.CreationTimestamp.Time)
+	}
+	// Kubernetes CreationTimestamp has 1s granularity; under restartPolicy: Pod, prefer a live
+	// or succeeded replacement pod over a failed attempt created in the same wall-clock second.
+	candFailed := candidate.Status.Phase == corev1.PodFailed
+	existFailed := existing.Status.Phase == corev1.PodFailed
+	if candFailed != existFailed {
+		return !candFailed
 	}
 	if candidate.UID != existing.UID {
 		return candidate.UID > existing.UID

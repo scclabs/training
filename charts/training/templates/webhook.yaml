@@ -146,8 +146,6 @@ webhooks:
           operator: DoesNotExist
         - key: training.scclabs.dev/task
           operator: DoesNotExist
-        - key: training.scclabs.dev/managed-by
-          operator: DoesNotExist
     clientConfig:
       {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
       caBundle: {{ .Values.webhook.caBundle }}
@@ -181,8 +179,6 @@ webhooks:
         - key: jobset.sigs.k8s.io/jobset-name
           operator: DoesNotExist
         - key: training.scclabs.dev/task
-          operator: DoesNotExist
-        - key: training.scclabs.dev/managed-by
           operator: DoesNotExist
     clientConfig:
       {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
@@ -261,9 +257,6 @@ webhooks:
     objectSelector:
       matchLabels:
         enhance.training.scclabs.dev/enabled: "true"
-      matchExpressions:
-        - key: jobset.sigs.k8s.io/jobset-name
-          operator: DoesNotExist
     clientConfig:
       {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
       caBundle: {{ .Values.webhook.caBundle }}
@@ -276,7 +269,7 @@ webhooks:
     rules:
       - apiGroups: [""]
         apiVersions: ["v1"]
-        operations: ["CREATE"]
+        operations: ["CREATE", "UPDATE"]
         resources: ["pods"]
         scope: Namespaced
   - name: vpod-ns.enhancer.training.scclabs.dev
@@ -292,10 +285,6 @@ webhooks:
         - key: kubernetes.io/metadata.name
           operator: NotIn
           values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
-    objectSelector:
-      matchExpressions:
-        - key: jobset.sigs.k8s.io/jobset-name
-          operator: DoesNotExist
     clientConfig:
       {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.caBundle }}
       caBundle: {{ .Values.webhook.caBundle }}
@@ -308,7 +297,7 @@ webhooks:
     rules:
       - apiGroups: [""]
         apiVersions: ["v1"]
-        operations: ["CREATE"]
+        operations: ["CREATE", "UPDATE"]
         resources: ["pods"]
         scope: Namespaced
   {{- end }}

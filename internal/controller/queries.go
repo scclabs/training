@@ -100,6 +100,7 @@ func (r *TrainTaskReconciler) roundPods(
 func (r *TrainTaskReconciler) taskHasPodOnNode(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
+	currentJobSet types.UID,
 	round render.Round,
 	nodeName string,
 ) bool {
@@ -125,6 +126,11 @@ func (r *TrainTaskReconciler) taskHasPodOnNode(
 		}
 		if v, ok := p.Labels[render.RunIDLabel]; ok && v != wantRun {
 			continue
+		}
+		if currentJobSet != "" {
+			if v, ok := p.Labels[jobsetv1alpha2.JobSetUIDKey]; ok && v != "" && v != string(currentJobSet) {
+				continue
+			}
 		}
 		return true
 	}

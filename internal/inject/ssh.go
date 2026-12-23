@@ -162,10 +162,14 @@ func SSHKeyVolumeMount() corev1.VolumeMount {
 
 // HardenedSystemSecurityContext builds the non-privileged, non-root SecurityContext used for
 // distroless training-bootstrap and built-in training-sshd system containers (UID 65532).
+// Explicitly pinning RunAsUser/RunAsGroup to 65532 prevents inheriting pod-level runAsUser=0,
+// which would otherwise fail with CreateContainerConfigError under runAsNonRoot=true.
 func HardenedSystemSecurityContext(relaxed bool) *corev1.SecurityContext {
 	sc := &corev1.SecurityContext{
 		Privileged:   new(false),
 		RunAsNonRoot: new(true),
+		RunAsUser:    new(int64(65532)),
+		RunAsGroup:   new(int64(65532)),
 	}
 	if !relaxed {
 		sc.AllowPrivilegeEscalation = new(false)
@@ -225,50 +229,74 @@ func SSHDStartupProbe(port int32) *corev1.Probe {
 
 // AppendSSHDPort appends the TCP SSH port to ports unless that port number is already present.
 func AppendSSHDPort(ports []corev1.ContainerPort, port int32) []corev1.ContainerPort {
+	return AppendSSHDPortForPod(nil, ports, port)
+}
+
+// AppendSSHDPortForPod appends the TCP SSH port to ports using a name unique across all
+// containers and initContainers in podSpec (and ports itself).
+func AppendSSHDPortForPod(podSpec *corev1.PodSpec, ports []corev1.ContainerPort, port int32) []corev1.ContainerPort {
 	if port < 1024 {
 		port = runtimehelper.DefaultSSHPort
 	}
-	sshNameTaken := false
+	used := make(map[string]struct{}, len(ports)+4)
 	for _, p := range ports {
 		if p.ContainerPort == port {
 			return ports
 		}
-		if p.Name == sshPortName {
-			sshNameTaken = true
+		if p.Name != "" {
+			used[p.Name] = struct{}{}
 		}
 	}
-	name := sshPortName
-	if sshNameTaken {
-		name = sshPortFallback
-	}
+	collectPodPortNames(podSpec, used)
 	return append(ports, corev1.ContainerPort{
-		Name:          name,
+		Name:          pickUniqueSSHPortName(used),
 		ContainerPort: port,
 		Protocol:      corev1.ProtocolTCP,
 	})
 }
 
 // PickSSHPortName returns "ssh" unless any container in podSpec already declares a port named "ssh",
-// in which case it falls back to "training-ssh" so Pod validation never rejects duplicate port names.
+// in which case it selects an unused fallback name ("training-ssh", "training-ssh-2", ...) so Pod
+// validation never rejects duplicate port names.
 func PickSSHPortName(podSpec *corev1.PodSpec) string {
+	used := make(map[string]struct{}, 4)
+	collectPodPortNames(podSpec, used)
+	return pickUniqueSSHPortName(used)
+}
+
+func collectPodPortNames(podSpec *corev1.PodSpec, used map[string]struct{}) {
 	if podSpec == nil {
-		return sshPortName
+		return
 	}
 	for i := range podSpec.Containers {
 		for _, p := range podSpec.Containers[i].Ports {
-			if p.Name == sshPortName {
-				return sshPortFallback
+			if p.Name != "" {
+				used[p.Name] = struct{}{}
 			}
 		}
 	}
 	for i := range podSpec.InitContainers {
 		for _, p := range podSpec.InitContainers[i].Ports {
-			if p.Name == sshPortName {
-				return sshPortFallback
+			if p.Name != "" {
+				used[p.Name] = struct{}{}
 			}
 		}
 	}
-	return sshPortName
+}
+
+func pickUniqueSSHPortName(used map[string]struct{}) string {
+	if _, taken := used[sshPortName]; !taken {
+		return sshPortName
+	}
+	if _, taken := used[sshPortFallback]; !taken {
+		return sshPortFallback
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("tr-ssh-%d", n)
+		if _, taken := used[cand]; !taken {
+			return cand
+		}
+	}
 }
 
 // BuiltinSSHDSidecar builds a zero-privilege native Kubernetes sidecar (restartPolicy=Always
@@ -373,6 +401,8 @@ func DiscoveryEnvVars(
 			corev1.EnvVar{Name: "TRAINING_SSH_CONFIG", Value: RuntimeSSHConfigPath},
 			corev1.EnvVar{Name: "OMPI_MCA_plm_rsh_args", Value: "-F " + RuntimeSSHConfigPath},
 			corev1.EnvVar{Name: "OMPI_MCA_orte_keep_fqdn_hostnames", Value: "1"},
+			corev1.EnvVar{Name: "PRTE_MCA_plm_ssh_args", Value: "-F " + RuntimeSSHConfigPath},
+			corev1.EnvVar{Name: "PRTE_MCA_prte_keep_fqdn_hostnames", Value: "1"},
 			corev1.EnvVar{Name: "PDSH_SSH_ARGS_APPEND", Value: "-F " + RuntimeSSHConfigPath},
 		)
 		if builtinSSH {

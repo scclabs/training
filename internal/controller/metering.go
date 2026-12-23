@@ -53,11 +53,13 @@ func (r *TrainTaskReconciler) markRunning(
 
 // openSegmentFromPods anchors a short round that started and finished between reconciles
 // to the earliest main container start time so image pulls and init containers are not
-// counted against maxRuntimeSeconds.
+// counted against maxRuntimeSeconds. When allowPodStartFallback is false and no main container
+// ever started (e.g. initContainer/ImagePull failure), no active runtime segment is opened.
 func (r *TrainTaskReconciler) openSegmentFromPods(
 	task *trainingv1alpha1.TrainTask,
 	pods []*corev1.Pod,
 	now time.Time,
+	allowPodStartFallback bool,
 ) {
 	if task.Status.SegmentStartedAt != nil {
 		return
@@ -83,6 +85,9 @@ func (r *TrainTaskReconciler) openSegmentFromPods(
 		}
 	}
 	if !foundContainerStart {
+		if !allowPodStartFallback {
+			return
+		}
 		start = now
 		for _, p := range pods {
 			if t := p.Status.StartTime; t != nil && t.Time.Before(start) {
