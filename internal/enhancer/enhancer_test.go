@@ -280,6 +280,25 @@ func TestJobSetMutatorCreateAndSSAReconcilePreservation(t *testing.T) {
 		len(restored.Spec.FailurePolicy.Rules) != 2 {
 		t.Fatalf("restoreJobSetEnhancements failed to restore injected fields: %+v", restored)
 	}
+
+	// Explicit tampering with internal markers must NOT be masked by mutator; validator must deny.
+	tampered := mutated.DeepCopy()
+	tampered.Labels[render.ManagedByLabel] = "attacker"
+	tampered.Annotations[AutoSSHSecretAnnotation] = "stolen-secret"
+	if restoreJobSetEnhancements(mutated, tampered) {
+		t.Fatal("restoreJobSetEnhancements must not silently overwrite explicit non-empty tampering")
+	}
+	jsVal := &JobSetValidator{Client: c, APIReader: c, Options: mutator.Options}
+	tamperBytes, _ := json.Marshal(tampered)
+	valResp := jsVal.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Update,
+		Namespace: testNS,
+		OldObject: runtime.RawExtension{Raw: oldBytes},
+		Object:    runtime.RawExtension{Raw: tamperBytes},
+	})
+	if valResp.Allowed {
+		t.Fatal("expected JobSetValidator to deny explicit managed-by/auto-ssh-secret tampering on UPDATE")
+	}
 }
 
 func TestJobSetAndPodValidatorsEnforceGuardrailsAndSkipTrainTask(t *testing.T) {

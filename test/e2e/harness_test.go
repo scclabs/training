@@ -106,6 +106,7 @@ var (
 	e2eKubeconfig string
 	e2eManagerBin string
 	e2eCLIBin     string
+	e2eRuntimeBin string
 	e2eNSSeq      atomic.Int64
 )
 
@@ -158,11 +159,15 @@ func runE2EMain(m *testing.M) (int, error) {
 
 	e2eManagerBin = filepath.Join(tmpDir, "manager")
 	e2eCLIBin = filepath.Join(tmpDir, "kubectl-training")
+	e2eRuntimeBin = filepath.Join(tmpDir, "training-runtime")
 	if err := buildBinary("../../cmd", e2eManagerBin); err != nil {
 		return 1, fmt.Errorf("build manager binary: %w", err)
 	}
 	if err := buildBinary("../../cmd/kubectl-training", e2eCLIBin); err != nil {
 		return 1, fmt.Errorf("build kubectl-training binary: %w", err)
+	}
+	if err := buildBinary("../../cmd/training-runtime", e2eRuntimeBin); err != nil {
+		return 1, fmt.Errorf("build training-runtime binary: %w", err)
 	}
 
 	crdPaths, err := collectCRDPaths()
@@ -578,7 +583,9 @@ func startManager(t *testing.T, opts managerOpts) *managerProcess {
 	waitForHTTP200(t, "http://"+probeAddr+"/readyz", 20*time.Second, proc)
 	if opts.enableWebhook {
 		waitForTLSReady(t, fmt.Sprintf("127.0.0.1:%d", webhookPort), 10*time.Second)
-		proc.webhookName = registerValidatingWebhook(t, opts.webhookNamespace, webhookPort, caPEM)
+		if opts.webhookNamespace != "" {
+			proc.webhookName = registerValidatingWebhook(t, opts.webhookNamespace, webhookPort, caPEM)
+		}
 	}
 	return proc
 }
@@ -751,6 +758,16 @@ func runCLI(t *testing.T, args ...string) (string, error) {
 	fullArgs = append(fullArgs, args[0], "--kubeconfig="+e2eKubeconfig)
 	fullArgs = append(fullArgs, args[1:]...)
 	cmd := exec.Command(e2eCLIBin, fullArgs...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func runCLIRaw(t *testing.T, env []string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(e2eCLIBin, args...)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
