@@ -4,6 +4,20 @@ All notable changes to `training` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Dual-track shared kernel & external open-source workload Enhancer**:
+  - Extracted framework-agnostic core packages shared by both `TrainTask` and `Enhancer` with zero external framework CRD/Go dependencies:
+    - `pkg/policy`: reusable PodSpec security guardrails (`requireNonRoot`, `deniedPriorityClasses`, `allowedRuntimeClasses`, `allowedSchedulers`, `allowHostNetwork`, `allowCustomServiceAccount`, sensitive host-path checks allowing `/dev/shm` and `/var/run/training`).
+    - `internal/diagnosis`: shared grey hardware/comm fault pattern matching, lock-free `NodeHealthTracker` (`NodeReady=Unknown` 1-minute grace, pre-existing condition filtering), minority preflight anti-poisoning evaluation (`<=25% && <=4`), and sanitized `SuspectedNodeFault` Warning Event builders.
+    - `internal/inject`: shared runtime injection primitives for in-place preflight, built-in pure-Go `ssh`/`sshd` + zero-ConfigMap `hostfile`, blind write-only auto immutable Ed25519 SSH Secret creation, `debug` hold-on-failure wrapping, and JobSet `FailurePolicy` (`TrainingFastFail` / `TrainingIgnorePreemption`) injection.
+  - Added `internal/enhancer` for zero-modification enhancement of **Kubeflow Trainer v2** (`TrainJob` → `JobSet`), native `JobSet`, and **KubeRay / Volcano / `PyTorchJob` / `MPIJob` / standalone GPU Pods** via `enhance.training.scclabs.dev/*` labels and annotations:
+    - `JobSetMutator` & `JobSetValidator`: handles both `CREATE` injection and `UPDATE` preservation for Kubeflow Trainer v2 Server-Side Apply (preserving Kueue `spec.suspend` and immutable `spec.failurePolicy` ordering) while strictly skipping `TrainTask`-owned objects.
+    - `PodMutator` & `PodValidator`: tightly scoped opt-in webhooks for non-JobSet/non-TrainTask Pods.
+    - Side-channel `Reconciler` & `PodGroupReconciler`: creates immutable auto SSH Secrets once external `JobSet` UID exists, manages `Leader`/`All` ClusterIP endpoint Services with terminal auto-GC, and emits standard `SuspectedNodeFault` Warning Events for minority preflight hardware faults, grey faults, and unhealthy nodes.
+  - Added dual-track CLI flags (`--enable-traintask`, `--enable-enhancer`, `--enhancer-default-preflight`, `--enhancer-enforce-guardrails`, `--concurrent-enhancer-reconciles`), O(1) mode-aware informer cache scoping (`cmd/cache.go`), Prometheus enhancer metrics (`training_enhancer_mutations_total`, `training_enhancer_suspected_faults_total`, `training_enhancer_preflight_results_total`), Helm `values-enhancer.yaml` zero-CRD overlay, runnable examples under `examples/enhancer/`, design doc `docs/dual-track-enhancer-design.md`, and full-stack envtest E2E coexistence coverage (`TestE2E_DualTrackEnhancerAndTrainTaskCoexistence`).
+
 ## [v0.11.1] - 2026-12-18
 
 ### Added

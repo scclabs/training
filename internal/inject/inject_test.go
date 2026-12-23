@@ -1,0 +1,123 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package inject
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
+
+	"github.com/scclabs/training/internal/runtimehelper"
+)
+
+func TestWrapContainerWithDebugHold(t *testing.T) {
+	implicit := &corev1.Container{Name: "node", Args: []string{"train.py"}}
+	if WrapContainerWithDebugHold(implicit, 300) {
+		t.Fatal("must not wrap implicit ENTRYPOINT container")
+	}
+
+	explicit := &corev1.Container{Name: "node", Command: []string{"python3"}, Args: []string{"train.py"}}
+	if !WrapContainerWithDebugHold(explicit, 300) {
+		t.Fatal("expected explicit command container to be wrapped")
+	}
+	if explicit.ReadinessProbe == nil || explicit.Command[0] != "/bin/sh" {
+		t.Fatalf("unexpected wrapped container: %+v", explicit)
+	}
+}
+
+func TestBuildPreflightStartupProbePreservesExisting(t *testing.T) {
+	existing := &corev1.Probe{
+		TCPSocket:        &corev1.TCPSocketAction{Port: intstr.FromInt32(6379)},
+		PeriodSeconds:    5,
+		TimeoutSeconds:   4,
+		FailureThreshold: 10,
+	}
+	probe := BuildPreflightStartupProbeFromExisting(&runtimehelper.PreflightBootstrap{
+		TimeoutSeconds: 180,
+	}, existing, 2222)
+	joined := strings.Join(probe.Exec.Command, " ")
+	if !strings.Contains(joined, "--require-file "+runtimehelper.PreflightPassedPath) ||
+		!strings.Contains(joined, "--tcp-ports 2222,6379") {
+		t.Fatalf("unexpected preflight startup probe command: %s", joined)
+	}
+	if probe.FailureThreshold < 50 {
+		t.Fatalf("expected startup probe FailureThreshold to cover preflight + ready window, got %d", probe.FailureThreshold)
+	}
+}
+
+func TestInjectJobSetFailurePolicy(t *testing.T) {
+	js := &jobsetv1alpha2.JobSet{
+		Spec: jobsetv1alpha2.JobSetSpec{
+			FailurePolicy: &jobsetv1alpha2.FailurePolicy{MaxRestarts: 4},
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name: "worker",
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever},
+						},
+					},
+				},
+			}},
+		},
+	}
+
+	mutated, skipped := InjectJobSetFailurePolicy(js, []int32{2, 127}, true)
+	if !mutated || skipped {
+		t.Fatalf("InjectJobSetFailurePolicy = (%v, %v), want (true, false)", mutated, skipped)
+	}
+	if len(js.Spec.FailurePolicy.Rules) != 2 {
+		t.Fatalf("expected 2 FailurePolicy rules, got %+v", js.Spec.FailurePolicy.Rules)
+	}
+	if js.Spec.FailurePolicy.Rules[0].Action != jobsetv1alpha2.FailJobSet ||
+		js.Spec.FailurePolicy.Rules[1].Action != jobsetv1alpha2.RestartJobSetAndIgnoreMaxRestarts {
+		t.Fatalf("unexpected rule actions: %+v", js.Spec.FailurePolicy.Rules)
+	}
+	pfp := js.Spec.ReplicatedJobs[0].Template.Spec.PodFailurePolicy
+	if pfp == nil || len(pfp.Rules) != 2 || !slices.Equal(pfp.Rules[0].OnExitCodes.Values, []int32{2, 127}) {
+		t.Fatalf("unexpected PodFailurePolicy: %+v", pfp)
+	}
+
+	// Idempotent second call must be a no-op.
+	if mutated2, skipped2 := InjectJobSetFailurePolicy(js, []int32{2, 127}, true); mutated2 || skipped2 {
+		t.Fatalf("expected second InjectJobSetFailurePolicy call to be idempotent, got (%v, %v)", mutated2, skipped2)
+	}
+
+	// RestartPolicy=OnFailure must be skipped safely without mutation.
+	onFailJS := &jobsetv1alpha2.JobSet{
+		Spec: jobsetv1alpha2.JobSetSpec{
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name: "worker",
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyOnFailure},
+						},
+					},
+				},
+			}},
+		},
+	}
+	if m2, s2 := InjectJobSetFailurePolicy(onFailJS, []int32{2}, true); m2 || !s2 {
+		t.Fatalf("expected OnFailure JobSet to be skipped safely, got (%v, %v)", m2, s2)
+	}
+}

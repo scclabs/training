@@ -43,6 +43,7 @@ import (
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/diagnosis"
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/pkg/validation"
 )
@@ -98,8 +99,7 @@ type TrainTaskReconciler struct {
 
 	// Lock-free node health snapshot populated synchronously by the Node watch predicate
 	// (with cache fallback when SetupWithManager has not enabled the watch snapshot).
-	nodeHealthSnap        sync.Map
-	nodeHealthSnapEnabled bool
+	nodeTracker diagnosis.NodeHealthTracker
 
 	// Bounded per-JobSet throttle map for direct Event API lookups during startup diagnosis.
 	eventChecksMu sync.Mutex
@@ -394,7 +394,7 @@ func (r *TrainTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := RegisterTrainTaskFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
 		return err
 	}
-	r.nodeHealthSnapEnabled = true
+	r.tracker().EnableSnapshot()
 
 	workers := r.MaxConcurrentReconciles
 	if workers <= 0 {

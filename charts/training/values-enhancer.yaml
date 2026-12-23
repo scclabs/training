@@ -1,0 +1,28 @@
+# Open-source Trainer / JobSet / KubeRay / Volcano Addon overlay:
+# Runs Training strictly as a zero-CRD external enhancer without installing TrainTask CRD.
+# Combine with values-production.yaml (or cert-manager) to serve the JobSet/Pod webhooks.
+replicaCount: 2
+leaderElection: true
+
+crds:
+  install: false
+
+traintask:
+  enabled: false
+
+enhancer:
+  enabled: true
+  defaultPreflight: true
+  enforceGuardrails: true
+  webhookFailurePolicy: Ignore
+  podWebhook:
+    enabled: true
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+webhook:
+  enabled: true
+  certManager:
+    enabled: true

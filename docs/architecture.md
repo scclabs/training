@@ -1,22 +1,33 @@
 # 架构与状态机
 
-## 整体架构
+## 整体架构（双轨共享内核）
 
 ```text
-TrainTask (training.scclabs.dev/v1alpha1)
-   │  统一 roles[] 拓扑 / 可组合机制 / 预算与运行计时 / 声明式生命周期 / 节点隔离 / 保留现场 / 端点 Service
-   │  直接渲染原生 JobSet（有队列时打 Kueue 标签并以 suspend: true 创建）
-   ▼
-JobSet (jobset.x-k8s.io/v1alpha2, failurePolicy.maxRestarts=0)
-   │  每个 role 映射 1 个 Indexed ReplicatedJob（支持 dependsOn / SuccessPolicy / BackoffLimit）
-   │  按需注入纯 Go training-bootstrap (hostfile/topology/ssh/sshd) 与最小权限运行环境
-   │  外部 Mutating Webhook（如 Workspace）可在准入阶段透明改写 PodTemplate，控制器从落盘 JobSet 回读有效规格
-   │  Kueue：配额足够时整任务准入并 unsuspend；不装 Kueue 则直接调度（支持 schedulerName / priorityClassName）
-   ▼
-batch/v1 Indexed Job → Pod(role × N) + Native Sidecars
+                       ┌─────────────────────────────────────────────┐
+                       │           共享内核（零外部框架耦合）            │
+                       │  pkg/policy · internal/diagnosis · internal/inject │
+                       └───────────────┬─────────────────┬───────────┘
+                                       │                 │
+         轨道 A: TrainTask（1:N 全量编排）               轨道 B: Enhancer（外置增强）
+         ──────────────────────────────                 ──────────────────────────
+TrainTask (training.scclabs.dev/v1alpha1)        Kubeflow Trainer v2 / Native JobSet
+  │ roles[] / 三本预算 / 跨轮节点隔离 / 计费计时     KubeRay / Volcano / PyTorchJob / MPIJob
+  ▼                                                │ 按 Namespace/Label 显式 opt-in
+JobSet (managed-by=training-controller)            ▼
+  │ 控制器独占，Enhancer 自动跳过                  JobSet/Pod Mutating + Validating Webhook
+  ▼                                                │ 注入 preflight/ssh/hostfile/debug/
+batch/v1 Indexed Job → Pod + Sidecars              │ failurePolicy + 保护 Trainer SSA UPDATE
+                                                   ▼
+                                                 Enhancer 旁路 Controller（自动 SSH Secret、
+                                                 端点 Service、少数派预检/灰故障 SuspectedNodeFault）
 ```
 
-Operator 为每一轮运行直接渲染独立的原生 `JobSet`（零外部平台或框架耦合），JobSet 的 `failurePolicy.maxRestarts` 固定为 `0`——跨轮重启、带抖动退避与节点排除账本由 Operator 统一管理；单个角色的局部容错可通过 `role.restartPolicy: Pod` 下放至该子 Job 的 `backoffLimit`。
+Operator 通过两个可独立开关的运行轨道复用同一套安全护栏、故障诊断与运行时注入内核（详见 [`docs/dual-track-enhancer-design.md`](dual-track-enhancer-design.md)）：
+- **轨道 A（`TrainTask`，`--enable-traintask`）**：为每一轮运行直接渲染独立的原生 `JobSet`（零外部平台或框架耦合），JobSet 的 `failurePolicy.maxRestarts` 固定为 `0`——跨轮重启、带抖动退避与节点排除账本由 Operator 统一管理；单个角色的局部容错可通过 `role.restartPolicy: Pod` 下放至该子 Job 的 `backoffLimit`。
+- **轨道 B（`Enhancer`，`--enable-enhancer`）**：不引入任何外部训练框架 Go/CRD 依赖，仅拦截显式 opt-in（`enhance.training.scclabs.dev/enabled: "true"` 注解/标签或 Namespace 标签）且非 `TrainTask` 拥有的外部 `JobSet` 与 `Pod`：
+  - **所有权严格隔离**：带 `training.scclabs.dev/task` 标签或 `OwnerReference` 指向 `TrainTask` 的对象自动跳过，双轨同命名空间共存零串扰。
+  - **Kubeflow Trainer v2 SSA 更新保护**：`JobSetMutator` 在 `UPDATE` 阶段保留外部控制器（如 Trainer v2 Server-Side Apply）或 Kueue 修改的 `spec.suspend`，同时还原增强字段与不可变 `spec.failurePolicy` 规则顺序，避免 CEL 不可变冲突。
+  - **旁路自愈与标准事件**：`Enhancer` 旁路控制器为已落盘外部 `JobSet` 盲写创建不可变 Ed25519 SSH Secret、管理 `Leader`/`All` 端点 Service（终态自动 GC），并对 `JobSet` 及按框架标签（`ray.io/cluster`、`volcano.sh/job-name`、`training.kubeflow.org/job-name` 或 `OwnerReference`）聚合的 Pod 组执行预检静默期少数派反投毒判定、灰故障检测与 `SuspectedNodeFault` Warning Event 上报。
 
 ## 核心能力与实现机制
 
@@ -69,6 +80,7 @@ Queued → Starting → Running ────────────────
   - `training_queue_wait_seconds{queue}`
   - `training_startup_seconds{gpu_type}`
   - `training_preflight_duration_seconds{gpu_type}`、`training_preflight_results_total{result,class}`
+  - `training_enhancer_mutations_total{kind,feature}`、`training_enhancer_suspected_faults_total{kind,reason}`、`training_enhancer_preflight_results_total{kind,result,class}`（外置增强轨道指标）
   - `training_tasks{phase}`
   - `training_active_gpus`、`training_active_gpus_by_namespace{namespace,gpu_type}`（统计 `Running` 与 `DebugHolding` 占卡量）
   - `training_excluded_nodes`（跨任务按唯一节点去重计数）

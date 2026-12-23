@@ -32,6 +32,7 @@ import (
 
 const (
 	labelReason         = "reason"
+	labelKind           = "kind"
 	labelNamespace      = "namespace"
 	labelGPUType        = "gpu_type"
 	unknownLabel        = "unknown"
@@ -143,6 +144,24 @@ var (
 		Help: "Total number of TrainTask in-place preflight outcomes partitioned by result and failure class.",
 	}, []string{"result", "class"})
 
+	// EnhancerMutationsTotal counts external open-source workload mutations by kind (JobSet/Pod) and feature.
+	EnhancerMutationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "training_enhancer_mutations_total",
+		Help: "Total number of external workload enhancements applied by kind and feature.",
+	}, []string{labelKind, "feature"})
+
+	// EnhancerSuspectedFaultsTotal counts SuspectedNodeFault events emitted for external workloads.
+	EnhancerSuspectedFaultsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "training_enhancer_suspected_faults_total",
+		Help: "Total number of SuspectedNodeFault events emitted for enhanced external workloads.",
+	}, []string{labelKind, labelReason})
+
+	// EnhancerPreflightResultsTotal counts preflight outcomes observed on enhanced external workloads.
+	EnhancerPreflightResultsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "training_enhancer_preflight_results_total",
+		Help: "Total number of in-place preflight outcomes observed on enhanced external workloads.",
+	}, []string{labelKind, "result", "class"})
+
 	queueLabelSet   = newBoundedLabelSet(maxLabelCardinality, noneLabel, otherLabel)
 	gpuTypeLabelSet = newBoundedLabelSet(maxLabelCardinality, "cpu", "mixed", unknownLabel, otherLabel)
 
@@ -184,6 +203,42 @@ func RecordPreflightResult(result, class string) {
 	PreflightResultsTotal.WithLabelValues(result, class).Inc()
 }
 
+// RecordEnhancerMutation increments EnhancerMutationsTotal with fixed-vocabulary labels.
+func RecordEnhancerMutation(kind, feature string) {
+	if kind == "" {
+		kind = unknownLabel
+	}
+	if feature == "" {
+		feature = unknownLabel
+	}
+	EnhancerMutationsTotal.WithLabelValues(kind, feature).Inc()
+}
+
+// RecordEnhancerSuspectedFault increments EnhancerSuspectedFaultsTotal with fixed-vocabulary labels.
+func RecordEnhancerSuspectedFault(kind, reason string) {
+	if kind == "" {
+		kind = unknownLabel
+	}
+	if reason == "" {
+		reason = unknownLabel
+	}
+	EnhancerSuspectedFaultsTotal.WithLabelValues(kind, reason).Inc()
+}
+
+// RecordEnhancerPreflightResult increments EnhancerPreflightResultsTotal with fixed-vocabulary labels.
+func RecordEnhancerPreflightResult(kind, result, class string) {
+	if kind == "" {
+		kind = unknownLabel
+	}
+	if result == "" {
+		result = unknownLabel
+	}
+	if class == "" {
+		class = noneLabel
+	}
+	EnhancerPreflightResultsTotal.WithLabelValues(kind, result, class).Inc()
+}
+
 // RegisterWithCollector registers counters, histograms, and the O(1) incremental
 // metrics Store on the controller-runtime Prometheus registry.
 func RegisterWithCollector(collector prometheus.Collector) {
@@ -196,6 +251,9 @@ func RegisterWithCollector(collector prometheus.Collector) {
 			AdmissionRejectionsTotal,
 			PreflightDurationSeconds,
 			PreflightResultsTotal,
+			EnhancerMutationsTotal,
+			EnhancerSuspectedFaultsTotal,
+			EnhancerPreflightResultsTotal,
 		)
 		if collector != nil {
 			ctrlmetrics.Registry.MustRegister(collector)

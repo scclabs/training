@@ -48,7 +48,7 @@ func makeHeavyNode(i int) *corev1.Node {
 	}
 	n.Annotations = map[string]string{
 		"kubectl.kubernetes.io/last-applied-configuration":       strings.Repeat(`{"apiVersion":"v1"}`, 200),
-		"volumes.kubernetes.io/controller-managed-attach-detach": "true",
+		"volumes.kubernetes.io/controller-managed-attach-detach": testValTrue,
 	}
 	n.ManagedFields = []metav1.ManagedFieldsEntry{{
 		Manager:    "kubelet",

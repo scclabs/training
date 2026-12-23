@@ -1,0 +1,71 @@
+# Example 2: Native JobSet enhanced with built-in zero-OpenSSH pure-Go SSH/hostfile,
+# in-place preflight, fast-fail exit codes, preemption restart exemption, and exposed Service.
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: mpi-enhanced-demo
+  annotations:
+    enhance.training.scclabs.dev/enabled: "true"
+    enhance.training.scclabs.dev/preflight: "auto"
+    enhance.training.scclabs.dev/preflight-script: |
+      echo "Verifying runtime artifacts on $(hostname)"
+      test -f "${TRAINING_HOSTFILE}"
+    enhance.training.scclabs.dev/hostfile: "OpenMPI"
+    enhance.training.scclabs.dev/hostfile-roles: "worker"
+    enhance.training.scclabs.dev/ssh: "builtin"
+    enhance.training.scclabs.dev/ssh-server-roles: "worker"
+    enhance.training.scclabs.dev/ssh-client-roles: "launcher,worker"
+    enhance.training.scclabs.dev/fast-fail-exit-codes: "2,126,127"
+    enhance.training.scclabs.dev/ignore-preemption-restarts: "true"
+    enhance.training.scclabs.dev/expose-ports: "launcher:8080:Leader:status:http"
+spec:
+  successPolicy:
+    operator: All
+    targetReplicatedJobs: ["launcher"]
+  failurePolicy:
+    maxRestarts: 3
+  replicatedJobs:
+    - name: worker
+      replicas: 1
+      template:
+        spec:
+          parallelism: 2
+          completions: 2
+          completionMode: Indexed
+          template:
+            spec:
+              restartPolicy: Never
+              containers:
+                - name: node
+                  image: busybox:1.36
+                  command: ["/bin/sh", "-c", "sleep 300"]
+                  resources:
+                    requests: {cpu: "100m", memory: 128Mi}
+                    limits: {cpu: "100m", memory: 128Mi}
+    - name: launcher
+      replicas: 1
+      dependsOn:
+        - name: worker
+          status: Ready
+      template:
+        spec:
+          parallelism: 1
+          completions: 1
+          completionMode: Indexed
+          template:
+            spec:
+              restartPolicy: Never
+              containers:
+                - name: node
+                  image: busybox:1.36
+                  command:
+                    - /bin/sh
+                    - -c
+                    - |
+                      cat "${TRAINING_HOSTFILE}"
+                      for h in $(awk '{print $1}' "${TRAINING_HOSTFILE}"); do
+                        /var/run/training/bin/ssh -F "${TRAINING_SSH_CONFIG}" "$h" hostname
+                      done
+                  resources:
+                    requests: {cpu: "100m", memory: 128Mi}
+                    limits: {cpu: "100m", memory: 128Mi}

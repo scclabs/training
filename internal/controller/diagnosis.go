@@ -18,20 +18,17 @@ package controller
 
 import (
 	"context"
-	"fmt"
-	"regexp"
 	"slices"
-	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/diagnosis"
 	"github.com/scclabs/training/internal/render"
-	"github.com/scclabs/training/pkg/naming"
 )
 
-const maxFailureSummaryLen = 1024
+const maxFailureSummaryLen = diagnosis.MaxFailureSummaryLen
 
 func classifyPodFailureReason(
 	p *corev1.Pod,
@@ -211,97 +208,12 @@ func extractFirstFailure(
 	pods []*corev1.Pod,
 	include func(*corev1.Pod) bool,
 ) (string, string, int32, bool) {
-	var (
-		best       string
-		bestReason string
-		bestNode   string
-		bestPod    string
-		bestCode   int32
-		bestTime   time.Time
-		found      bool
-		hasCode    bool
-	)
-	for _, p := range pods {
-		if include != nil && !include(p) {
-			continue
-		}
-		for _, cs := range p.Status.ContainerStatuses {
-			term := cs.State.Terminated
-			if term == nil {
-				continue
-			}
-			if term.ExitCode == 0 && p.Status.Phase != corev1.PodFailed {
-				continue
-			}
-			msg := strings.TrimSpace(term.Message)
-			if msg == "" {
-				if term.Reason != "" {
-					msg = fmt.Sprintf("container %s terminated (%s, exit code %d)", cs.Name, term.Reason, term.ExitCode)
-				} else {
-					msg = fmt.Sprintf("container %s exited with code %d", cs.Name, term.ExitCode)
-				}
-			}
-			finished := term.FinishedAt.Time
-			if found {
-				switch {
-				case finished.IsZero() && bestTime.IsZero():
-					if p.Name >= bestPod {
-						continue
-					}
-				case finished.IsZero():
-					continue
-				case !bestTime.IsZero() && finished.After(bestTime):
-					continue
-				case !bestTime.IsZero() && finished.Equal(bestTime) && p.Name >= bestPod:
-					continue
-				}
-			}
-			best, bestReason, bestNode, bestPod, bestCode, bestTime, found =
-				msg, term.Reason, p.Spec.NodeName, p.Name, term.ExitCode, finished, true
-			hasCode = term.ExitCode != 0
-		}
-	}
-	summary := naming.RedactAndTruncateTail(best, maxFailureSummaryLen)
-	if bestReason == "OOMKilled" && summary != "" && !strings.Contains(strings.ToLower(summary), "oomkilled") {
-		prefix := fmt.Sprintf("OOMKilled (exit code %d): ", bestCode)
-		if len(prefix)+len(summary) > maxFailureSummaryLen {
-			summary = naming.TruncateTailUTF8(summary, max(maxFailureSummaryLen-len(prefix)-3, 1))
-		}
-		summary = prefix + summary
-	}
-	return summary, bestNode, bestCode, hasCode
-}
-
-// greyFaultPatterns require hardware/collective error context to avoid false
-// positives on ordinary user Python stack traces (e.g. "maxid" or "nccl_utils.py").
-var greyFaultPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\bxid(?:\s*\([^)]{1,32}\))?[\s:=#]*\d+\b`),
-	regexp.MustCompile(`(?i)\bnccl\b.*(?:error|unhandled|timeout|watchdog|remote|system error|internal error|failure|fault)`),
-	regexp.MustCompile(`(?i)\b(?:watchdog|flight recorder)\b.*(?:timeout|nccl|rccl|hccl|collective)`),
-	regexp.MustCompile(`(?i)\b(?:ecc error|uncorrectable.*ecc|ecc.*uncorrectable|uncorrectable.*error|hbm ecc)\b`),
-	regexp.MustCompile(`(?i)\bcuda error:\s*(?:hardware|ecc|illegal|uncorrectable|unknown|launch failure|devices-busy)`),
-	regexp.MustCompile(`(?i)\b(?:ibv_[a-z0-9_]+|mlx5_[a-z0-9_]*)\b.*(?:fail|err|timeout|fatal|local protection|retry exceeded)`),
-	regexp.MustCompile(`(?i)\brdma\b.*(?:error|fail|timeout|disconnect|broken|fatal|retry exceeded)`),
-	regexp.MustCompile(`(?i)\brccl\b.*(?:error|timeout|watchdog|fail)`),
-	regexp.MustCompile(`(?i)\b(?:hip error|gpu reset|aicore error)\b`),
-	regexp.MustCompile(`(?i)\bhccl\b.*(?:error|timeout|fail|abort)`),
+	f := diagnosis.ExtractFirstFailure(pods, include)
+	return f.Summary, f.NodeName, f.ExitCode, f.HasExitCode
 }
 
 // isSuspectedHardwareOrCommFault reports whether summary contains contextual
 // hardware or collective transport failure evidence warranting node isolation.
 func (r *TrainTaskReconciler) isSuspectedHardwareOrCommFault(summary string) bool {
-	if summary == "" {
-		return false
-	}
-	for _, re := range greyFaultPatterns {
-		if re.MatchString(summary) {
-			return true
-		}
-	}
-	for _, re := range r.ExtraNodeFaultPatterns {
-		if re != nil && re.MatchString(summary) {
-			return true
-		}
-	}
-	return false
+	return diagnosis.IsSuspectedHardwareOrCommFault(summary, r.ExtraNodeFaultPatterns)
 }

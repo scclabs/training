@@ -1,3 +1,19 @@
+{{- $traintaskEnabled := true }}
+{{- if and .Values.traintask (hasKey .Values.traintask "enabled") }}
+{{- $traintaskEnabled = .Values.traintask.enabled }}
+{{- end }}
+{{- $enhancerEnabled := false }}
+{{- if and .Values.enhancer (hasKey .Values.enhancer "enabled") }}
+{{- $enhancerEnabled = .Values.enhancer.enabled }}
+{{- end }}
+{{- $enhancerPodWebhook := true }}
+{{- if and .Values.enhancer .Values.enhancer.podWebhook (hasKey .Values.enhancer.podWebhook "enabled") }}
+{{- $enhancerPodWebhook = .Values.enhancer.podWebhook.enabled }}
+{{- end }}
+{{- $enhancerFailurePolicy := "Ignore" }}
+{{- if and .Values.enhancer .Values.enhancer.webhookFailurePolicy }}
+{{- $enhancerFailurePolicy = .Values.enhancer.webhookFailurePolicy }}
+{{- end }}
 {{- if and .Values.webhook.enabled .Values.webhook.certManager.enabled }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -23,7 +39,7 @@ spec:
   issuerRef:
     {{- toYaml .Values.webhook.certManager.issuerRef | nindent 4 }}
 {{- end }}
-{{- if .Values.webhook.enabled }}
+{{- if and .Values.webhook.enabled $traintaskEnabled }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
@@ -54,4 +70,209 @@ webhooks:
         operations: ["CREATE", "UPDATE"]
         resources: ["traintasks"]
         scope: Namespaced
+{{- end }}
+{{- if and .Values.webhook.enabled $enhancerEnabled }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ printf "%s-enhancer" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "training.labels" . | nindent 4 }}
+  {{- if .Values.webhook.certManager.enabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "training.webhookCertName" . }}
+  {{- end }}
+webhooks:
+  - name: mjobset.enhancer.training.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: {{ $enhancerFailurePolicy }}
+    matchPolicy: Equivalent
+    reinvocationPolicy: IfNeeded
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
+    objectSelector:
+      matchExpressions:
+        - key: training.scclabs.dev/task
+          operator: DoesNotExist
+    clientConfig:
+      service:
+        name: {{ include "training.webhookServiceName" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-enhancer-training-scclabs-dev-jobset
+        port: 443
+    rules:
+      - apiGroups: ["jobset.x-k8s.io"]
+        apiVersions: ["v1alpha2"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobsets"]
+        scope: Namespaced
+  {{- if $enhancerPodWebhook }}
+  - name: mpod-labeled.enhancer.training.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: {{ $enhancerFailurePolicy }}
+    matchPolicy: Equivalent
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
+    objectSelector:
+      matchLabels:
+        enhance.training.scclabs.dev/enabled: "true"
+      matchExpressions:
+        - key: training.scclabs.dev/task
+          operator: DoesNotExist
+        - key: training.scclabs.dev/managed-by
+          operator: DoesNotExist
+    clientConfig:
+      service:
+        name: {{ include "training.webhookServiceName" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-enhancer-training-scclabs-dev-pod
+        port: 443
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: Namespaced
+  - name: mpod-ns.enhancer.training.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: {{ $enhancerFailurePolicy }}
+    matchPolicy: Equivalent
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    namespaceSelector:
+      matchLabels:
+        enhance.training.scclabs.dev/pod-enabled: "true"
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
+    objectSelector:
+      matchExpressions:
+        - key: training.scclabs.dev/task
+          operator: DoesNotExist
+        - key: training.scclabs.dev/managed-by
+          operator: DoesNotExist
+    clientConfig:
+      service:
+        name: {{ include "training.webhookServiceName" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-enhancer-training-scclabs-dev-pod
+        port: 443
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: Namespaced
+  {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ printf "%s-enhancer" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "training.labels" . | nindent 4 }}
+  {{- if .Values.webhook.certManager.enabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "training.webhookCertName" . }}
+  {{- end }}
+webhooks:
+  - name: vjobset.enhancer.training.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: {{ $enhancerFailurePolicy }}
+    matchPolicy: Equivalent
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
+    objectSelector:
+      matchExpressions:
+        - key: training.scclabs.dev/task
+          operator: DoesNotExist
+    clientConfig:
+      service:
+        name: {{ include "training.webhookServiceName" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /validate-enhancer-training-scclabs-dev-jobset
+        port: 443
+    rules:
+      - apiGroups: ["jobset.x-k8s.io"]
+        apiVersions: ["v1alpha2"]
+        operations: ["CREATE"]
+        resources: ["jobsets"]
+        scope: Namespaced
+  {{- if $enhancerPodWebhook }}
+  - name: vpod-labeled.enhancer.training.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: {{ $enhancerFailurePolicy }}
+    matchPolicy: Equivalent
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
+    objectSelector:
+      matchLabels:
+        enhance.training.scclabs.dev/enabled: "true"
+      matchExpressions:
+        - key: training.scclabs.dev/task
+          operator: DoesNotExist
+    clientConfig:
+      service:
+        name: {{ include "training.webhookServiceName" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /validate-enhancer-training-scclabs-dev-pod
+        port: 443
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: Namespaced
+  - name: vpod-ns.enhancer.training.scclabs.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: {{ $enhancerFailurePolicy }}
+    matchPolicy: Equivalent
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    namespaceSelector:
+      matchLabels:
+        enhance.training.scclabs.dev/pod-enabled: "true"
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "kube-public", "kube-node-lease", {{ .Release.Namespace | quote }}]
+    objectSelector:
+      matchExpressions:
+        - key: training.scclabs.dev/task
+          operator: DoesNotExist
+    clientConfig:
+      service:
+        name: {{ include "training.webhookServiceName" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /validate-enhancer-training-scclabs-dev-pod
+        port: 443
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: Namespaced
+  {{- end }}
 {{- end }}

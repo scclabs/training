@@ -151,6 +151,8 @@ func TestBuildRenderOptionsFailFastValidation(t *testing.T) {
 		{"bad-preflight-timeout-low", func(f *managerFlags) { f.DefaultPreflightTimeoutSeconds = 5 }},
 		{"bad-preflight-settle-high", func(f *managerFlags) { f.PreflightSettleSeconds = 60 }},
 		{"bad-recovery-priority-class", func(f *managerFlags) { f.RecoveryPriorityClass = "INVALID_UPPER" }},
+		{"both-tracks-disabled", func(f *managerFlags) { f.EnableTrainTask = false; f.EnableEnhancer = false }},
+		{"bad-enhancer-concurrency", func(f *managerFlags) { f.ConcurrentEnhancerReconciles = 0 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -263,6 +265,39 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 	} {
 		if !strings.Contains(prodText, want) {
 			t.Fatalf("production+workspace rendered chart missing %q", want)
+		}
+	}
+
+	// Enhancer pure-addon overlay: omits TrainTask CRD and TrainTask webhook, renders Enhancer webhooks.
+	enhancerOut, err := exec.Command(helmBin, "template", "tj", chartDir,
+		"-f", filepath.Join(chartDir, "values-enhancer.yaml"),
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template enhancer failed: %v\n%s", err, enhancerOut)
+	}
+	enhancerText := string(enhancerOut)
+	for _, absent := range []string{
+		"kind: CustomResourceDefinition",
+		"vtraintask.training.scclabs.dev",
+	} {
+		if strings.Contains(enhancerText, absent) {
+			t.Fatalf("values-enhancer.yaml must omit %q", absent)
+		}
+	}
+	for _, want := range []string{
+		"--enable-traintask=false",
+		"--enable-enhancer=true",
+		"--enhancer-default-preflight=true",
+		"--enhancer-enforce-guardrails=true",
+		"kind: MutatingWebhookConfiguration",
+		"mjobset.enhancer.training.scclabs.dev",
+		"mpod-labeled.enhancer.training.scclabs.dev",
+		"mpod-ns.enhancer.training.scclabs.dev",
+		"vjobset.enhancer.training.scclabs.dev",
+		"operator: DoesNotExist",
+	} {
+		if !strings.Contains(enhancerText, want) {
+			t.Fatalf("enhancer rendered chart missing %q", want)
 		}
 	}
 }

@@ -18,15 +18,18 @@ package main
 
 import (
 	"slices"
+	"strings"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
+	"github.com/scclabs/training/internal/enhancer"
 	"github.com/scclabs/training/internal/render"
 )
 
@@ -41,35 +44,90 @@ var keptPodLabels = []string{
 	batchv1.JobCompletionIndexAnnotation,
 }
 
+var keptEnhancerPodLabels = []string{
+	render.ManagedByLabel,
+	jobsetv1alpha2.JobSetNameKey,
+	jobsetv1alpha2.ReplicatedJobNameKey,
+	"ray.io/cluster",
+	"volcano.sh/job-name",
+	"training.kubeflow.org/job-name",
+	"job-name",
+	enhancer.AnnWorkloadGroup,
+}
+
+var keptEnhancerPodAnnotations = []string{
+	enhancer.TargetContainerAnnotation,
+	enhancer.PreflightEnabledAnnotation,
+	enhancer.AnnWorkloadGroup,
+}
+
 func buildManagerCacheOptions(watchNamespaces, gpuLabels []string) cache.Options {
-	managedSel := labels.SelectorFromSet(labels.Set{render.ManagedByLabel: render.ManagedByValue})
+	return buildManagerCacheOptionsWithModes(watchNamespaces, gpuLabels, true, false)
+}
+
+func buildManagerCacheOptionsWithModes(
+	watchNamespaces, gpuLabels []string,
+	enableTrainTask, enableEnhancer bool,
+) cache.Options {
+	controllerSel := labels.SelectorFromSet(labels.Set{render.ManagedByLabel: render.ManagedByValue})
+	sharedSel := controllerSel
+	switch {
+	case enableTrainTask && enableEnhancer:
+		req, err := labels.NewRequirement(
+			render.ManagedByLabel,
+			selection.In,
+			[]string{render.ManagedByValue, enhancer.ManagedByValue},
+		)
+		if err == nil {
+			sharedSel = labels.NewSelector().Add(*req)
+		}
+	case !enableTrainTask && enableEnhancer:
+		sharedSel = labels.SelectorFromSet(labels.Set{render.ManagedByLabel: enhancer.ManagedByValue})
+	}
+
 	if len(gpuLabels) == 0 {
 		gpuLabels = []string{render.GPULabel}
 	}
+
+	podTransform := transformPod
+	jobSetTransform := makeTransformJobSet(gpuLabels, false)
+	if enableEnhancer {
+		podTransform = transformPodWithEnhancer
+		jobSetTransform = makeTransformJobSet(gpuLabels, true)
+	}
+
 	byObj := map[client.Object]cache.ByObject{
 		&corev1.Pod{}: {
-			Label:                 managedSel,
-			Transform:             transformPod,
+			Label:                 sharedSel,
+			Transform:             podTransform,
 			UnsafeDisableDeepCopy: new(true),
 		},
 		&corev1.Service{}: {
-			Label:     managedSel,
+			Label:     sharedSel,
 			Transform: transformService,
 		},
 		&corev1.Node{}: {
 			Transform:             transformNode,
 			UnsafeDisableDeepCopy: new(true),
 		},
-		&batchv1.Job{}: {
-			Label:                 managedSel,
+		&jobsetv1alpha2.JobSet{}: {
+			Label:                 sharedSel,
+			Transform:             jobSetTransform,
+			UnsafeDisableDeepCopy: new(true),
+		},
+	}
+	if enableTrainTask {
+		byObj[&batchv1.Job{}] = cache.ByObject{
+			Label:                 controllerSel,
 			Transform:             transformJob,
 			UnsafeDisableDeepCopy: new(true),
-		},
-		&jobsetv1alpha2.JobSet{}: {
-			Label:                 managedSel,
-			Transform:             makeTransformJobSet(gpuLabels),
+		}
+	}
+	if enableEnhancer {
+		byObj[&corev1.Namespace{}] = cache.ByObject{
+			Transform:             transformNamespace,
 			UnsafeDisableDeepCopy: new(true),
-		},
+		}
 	}
 
 	opts := cache.Options{
@@ -101,6 +159,30 @@ func stripReadOnlyMetadata(obj any) (any, error) {
 	return obj, nil
 }
 
+func transformNamespace(obj any) (any, error) {
+	ns, ok := obj.(*corev1.Namespace)
+	if !ok {
+		return stripReadOnlyMetadata(obj)
+	}
+	ns.ManagedFields = nil
+	ns.Annotations = nil
+	if len(ns.Labels) > 0 {
+		var kept map[string]string
+		for k, v := range ns.Labels {
+			if strings.HasPrefix(k, enhancer.Prefix) {
+				if kept == nil {
+					kept = make(map[string]string, 4)
+				}
+				kept[k] = v
+			}
+		}
+		ns.Labels = kept
+	}
+	ns.Spec = corev1.NamespaceSpec{}
+	ns.Status = corev1.NamespaceStatus{}
+	return ns, nil
+}
+
 func transformNode(obj any) (any, error) {
 	n, ok := obj.(*corev1.Node)
 	if !ok {
@@ -119,6 +201,14 @@ func transformNode(obj any) (any, error) {
 }
 
 func transformPod(obj any) (any, error) {
+	return transformPodCore(obj, false)
+}
+
+func transformPodWithEnhancer(obj any) (any, error) {
+	return transformPodCore(obj, true)
+}
+
+func transformPodCore(obj any, keepEnhancer bool) (any, error) {
 	p, ok := obj.(*corev1.Pod)
 	if !ok {
 		return stripReadOnlyMetadata(obj)
@@ -127,26 +217,39 @@ func transformPod(obj any) (any, error) {
 
 	if len(p.Labels) > 0 {
 		var keepLabels map[string]string
-		for _, k := range keptPodLabels {
+		keepKey := func(k string) {
 			if v, exists := p.Labels[k]; exists {
 				if keepLabels == nil {
-					keepLabels = make(map[string]string, len(keptPodLabels))
+					keepLabels = make(map[string]string, len(keptPodLabels)+len(keptEnhancerPodLabels))
 				}
 				keepLabels[k] = v
+			}
+		}
+		for _, k := range keptPodLabels {
+			keepKey(k)
+		}
+		if keepEnhancer {
+			for _, k := range keptEnhancerPodLabels {
+				keepKey(k)
 			}
 		}
 		p.Labels = keepLabels
 	}
 
 	var keepAnns map[string]string
-	if idx, exists := p.Annotations[batchv1.JobCompletionIndexAnnotation]; exists {
-		keepAnns = map[string]string{batchv1.JobCompletionIndexAnnotation: idx}
+	keepAnn := func(k string) {
+		if v, exists := p.Annotations[k]; exists {
+			if keepAnns == nil {
+				keepAnns = make(map[string]string, 4)
+			}
+			keepAnns[k] = v
+		}
 	}
-	if dh, exists := p.Annotations[render.DebugHoldAnnotation]; exists {
-		if keepAnns == nil {
-			keepAnns = map[string]string{render.DebugHoldAnnotation: dh}
-		} else {
-			keepAnns[render.DebugHoldAnnotation] = dh
+	keepAnn(batchv1.JobCompletionIndexAnnotation)
+	keepAnn(render.DebugHoldAnnotation)
+	if keepEnhancer {
+		for _, k := range keptEnhancerPodAnnotations {
+			keepAnn(k)
 		}
 	}
 	p.Annotations = keepAnns
@@ -227,7 +330,7 @@ func transformJob(obj any) (any, error) {
 	return j, nil
 }
 
-func makeTransformJobSet(gpuLabels []string) func(any) (any, error) {
+func makeTransformJobSet(gpuLabels []string, keepEnhancer bool) func(any) (any, error) {
 	keepGPULabels := slices.Clone(gpuLabels)
 	return func(obj any) (any, error) {
 		js, ok := obj.(*jobsetv1alpha2.JobSet)
@@ -235,14 +338,42 @@ func makeTransformJobSet(gpuLabels []string) func(any) (any, error) {
 			return stripReadOnlyMetadata(obj)
 		}
 		js.ManagedFields = nil
-		js.Annotations = nil
-		if len(js.Labels) > 0 {
-			if taskName, ok := js.Labels[render.TaskLabel]; ok {
-				js.Labels = map[string]string{render.TaskLabel: taskName}
-			} else {
-				js.Labels = nil
+
+		if keepEnhancer && len(js.Annotations) > 0 {
+			var keptAnns map[string]string
+			for _, k := range []string{
+				enhancer.EnhancerAppliedAnnotation,
+				enhancer.AutoSSHSecretAnnotation,
+				enhancer.AnnExposePorts,
+			} {
+				if v, ok := js.Annotations[k]; ok {
+					if keptAnns == nil {
+						keptAnns = make(map[string]string, 3)
+					}
+					keptAnns[k] = v
+				}
 			}
+			js.Annotations = keptAnns
+		} else {
+			js.Annotations = nil
 		}
+
+		if len(js.Labels) > 0 {
+			var keptLabels map[string]string
+			if taskName, ok := js.Labels[render.TaskLabel]; ok {
+				keptLabels = map[string]string{render.TaskLabel: taskName}
+			}
+			if keepEnhancer {
+				if mb, ok := js.Labels[render.ManagedByLabel]; ok {
+					if keptLabels == nil {
+						keptLabels = make(map[string]string, 2)
+					}
+					keptLabels[render.ManagedByLabel] = mb
+				}
+			}
+			js.Labels = keptLabels
+		}
+
 		var trimmedJobs []jobsetv1alpha2.ReplicatedJob
 		if len(js.Spec.ReplicatedJobs) > 0 {
 			trimmedJobs = make([]jobsetv1alpha2.ReplicatedJob, 0, len(js.Spec.ReplicatedJobs))
@@ -285,12 +416,22 @@ func makeTransformJobSet(gpuLabels []string) func(any) (any, error) {
 					}
 				}
 
+				var keptPodAnns map[string]string
+				if keepEnhancer {
+					if pf := src.Template.Spec.Template.Annotations[enhancer.PreflightEnabledAnnotation]; pf != "" {
+						keptPodAnns = map[string]string{enhancer.PreflightEnabledAnnotation: pf}
+					}
+				}
+
 				trimmedJobs = append(trimmedJobs, jobsetv1alpha2.ReplicatedJob{
-					Name: src.Name,
+					Name:     src.Name,
+					Replicas: src.Replicas,
 					Template: batchv1.JobTemplateSpec{
 						Spec: batchv1.JobSpec{
 							Completions: src.Template.Spec.Completions,
+							Parallelism: src.Template.Spec.Parallelism,
 							Template: corev1.PodTemplateSpec{
+								ObjectMeta: corev1.PodTemplateSpec{}.ObjectMeta,
 								Spec: corev1.PodSpec{
 									NodeSelector: keptNS,
 									Containers:   mainContainers,
@@ -299,6 +440,9 @@ func makeTransformJobSet(gpuLabels []string) func(any) (any, error) {
 						},
 					},
 				})
+				if keptPodAnns != nil {
+					trimmedJobs[len(trimmedJobs)-1].Template.Spec.Template.Annotations = keptPodAnns
+				}
 			}
 		}
 		js.Spec = jobsetv1alpha2.JobSetSpec{

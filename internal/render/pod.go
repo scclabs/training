@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/inject"
 	"github.com/scclabs/training/internal/runtimehelper"
 	"github.com/scclabs/training/pkg/naming"
 	"github.com/scclabs/training/pkg/validation"
@@ -331,14 +332,7 @@ func buildMainContainerExec(
 }
 
 func debugHoldReadinessProbe() *corev1.Probe {
-	return &corev1.Probe{
-		Exec: &corev1.ExecAction{
-			Command: []string{posixShell, "-c", "test ! -f " + DebugHoldFlagPath},
-		},
-		InitialDelaySeconds: 1,
-		PeriodSeconds:       2,
-		FailureThreshold:    1,
-	}
+	return inject.DebugHoldReadinessProbe()
 }
 
 func nonLoginShellCommand(script string) []string {

@@ -137,6 +137,13 @@ spec:
             - --kube-api-qps={{ .Values.controller.kubeAPIQPS | default 50 }}
             - --kube-api-burst={{ .Values.controller.kubeAPIBurst | default 100 }}
             - --concurrent-traintask-reconciles={{ .Values.controller.concurrentTrainTaskReconciles | default 16 }}
+            - --enable-traintask={{ if and .Values.traintask (hasKey .Values.traintask "enabled") }}{{ .Values.traintask.enabled }}{{ else }}true{{ end }}
+            - --enable-enhancer={{ if and .Values.enhancer (hasKey .Values.enhancer "enabled") }}{{ .Values.enhancer.enabled }}{{ else }}false{{ end }}
+            {{- if and .Values.enhancer .Values.enhancer.enabled }}
+            - --enhancer-default-preflight={{ .Values.enhancer.defaultPreflight | default false }}
+            - --enhancer-enforce-guardrails={{ .Values.enhancer.enforceGuardrails | default false }}
+            - --concurrent-enhancer-reconciles={{ .Values.enhancer.concurrentReconciles | default 8 }}
+            {{- end }}
             {{- if .Values.metrics.enabled }}
             - --metrics-bind-address=:{{ .Values.metrics.port }}
             - --metrics-secure={{ .Values.metrics.secure }}

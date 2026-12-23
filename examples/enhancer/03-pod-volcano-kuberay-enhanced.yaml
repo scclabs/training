@@ -1,0 +1,25 @@
+# Example 3: Generic Pod-level enhancement for KubeRay (RayJob), Volcano (vcjob),
+# legacy Kubeflow Training Operator v1 (PyTorchJob/MPIJob), or standalone GPU Pods.
+#
+# Opt in either via label enhance.training.scclabs.dev/enabled=true on the PodTemplate,
+# or at the namespace level with enhance.training.scclabs.dev/pod-enabled=true.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-enhanced-demo
+  labels:
+    enhance.training.scclabs.dev/enabled: "true"
+  annotations:
+    enhance.training.scclabs.dev/preflight: "auto"
+    enhance.training.scclabs.dev/preflight-script: |
+      echo "Running in-place pod preflight on $(hostname)"
+    enhance.training.scclabs.dev/debug-hold-seconds: "120"
+spec:
+  restartPolicy: Never
+  containers:
+    - name: trainer
+      image: busybox:1.36
+      command: ["/bin/sh", "-c", "echo Training started after preflight passed"]
+      resources:
+        requests: {cpu: "100m", memory: 128Mi}
+        limits: {cpu: "100m", memory: 128Mi}

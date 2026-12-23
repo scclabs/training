@@ -3,15 +3,19 @@
 ## 目录结构
 
 ```text
-cmd/{main,config,cache}.go            training 控制器入口、YAML/CLI 配置加载与缓存裁剪（TrainTask + Webhook + Metrics）
+cmd/{main,config,cache}.go            training 控制器入口、YAML/CLI 配置加载与双轨缓存裁剪（TrainTask + Enhancer + Webhook + Metrics）
 cmd/kubectl-training/                 零外部耦合声明式 CLI 插件（list / status / stop / continue / rerun / exclude-node / report-worker / release-debug / logs）
 api/v1alpha1/                         TrainTask（traintask_spec.go / traintask_status.go / traintask_types.go）Schema 与 CEL 校验
-internal/controller/                  模块化调谐器（reconcile / backend / lifecycle / observe / node_health / startup / diagnosis / cleanup / metering / indexes / delta / queries）
-internal/render/                      模块化原生 JobSet 渲染引擎（types / runtime / pod / discovery / debug / mounts / scheduling / network）
+internal/controller/                  TrainTask 模块化调谐器（reconcile / backend / lifecycle / observe / node_health / startup / diagnosis / cleanup / metering / indexes / delta / queries）
+internal/render/                      TrainTask 原生 JobSet 渲染引擎（types / runtime / pod / discovery / debug / mounts / scheduling / network / preflight）
+internal/diagnosis/                   共享故障诊断内核（灰故障正则、无锁 NodeHealthTracker、预检静默期少数派反投毒判定、SuspectedNodeFault 事件构造）
+internal/inject/                      共享运行时注入内核（就地预检、内置纯 Go ssh/sshd + hostfile、自动不可变 SSH Secret、失败保留现场、JobSet FailurePolicy 规则）
+internal/enhancer/                    外置开源工作负载增强轨道（JobSet/Pod Mutating+Validating Webhook、Trainer v2 SSA 更新保护、旁路诊断与端点控制器）
 internal/webhook/v1alpha1/            TrainTask 准入校验（复用 pkg/validation）
 internal/metrics/                     精确 int64 O(1) 无锁 RCU 快照、HA Leader 门控与有界基数 Prometheus MetricsStore
-pkg/{naming,validation}/              共享命名截断、凭据脱敏与模块化单源校验引擎
-charts/training/                      Helm Chart（独立开箱默认 values.yaml + values-production.yaml / values-workspace.yaml overlay）
+pkg/{naming,policy,validation}/       共享命名截断、凭据脱敏、框架无关 PodSpec 安全护栏与单源校验引擎
+charts/training/                      Helm Chart（独立开箱默认 values.yaml + values-production.yaml / values-workspace.yaml / values-enhancer.yaml overlay）
+examples/enhancer/                    Kubeflow Trainer v2 / 原生 JobSet / KubeRay / Volcano 外置增强示例
 ```
 
 研发红线与自动生成文件规范见 [`AGENTS.md`](../AGENTS.md)。

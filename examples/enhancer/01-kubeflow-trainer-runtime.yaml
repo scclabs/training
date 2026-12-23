@@ -1,0 +1,66 @@
+# Example 1: Enhance open-source Kubeflow Trainer v2 without changing user TrainJob YAML or Python SDK.
+#
+# Option A (Zero user changes): label the target namespace:
+#   kubectl label namespace <ns> \
+#     enhance.training.scclabs.dev/enabled=true \
+#     enhance.training.scclabs.dev/preflight=auto \
+#     enhance.training.scclabs.dev/ignore-preemption-restarts=true
+#
+# Option B (ClusterTrainingRuntime blueprint): apply the enhanced runtime below once so any
+# TrainJob selecting runtimeRef.name=torch-distributed-enhanced automatically gets in-place
+# hardware/RDMA/storage preflight, fast-fail exit codes, preemption restart exemption, and
+# SuspectedNodeFault event reporting with anti-poisoning attribution.
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: ClusterTrainingRuntime
+metadata:
+  name: torch-distributed-enhanced
+  labels:
+    trainer.kubeflow.org/framework: torch
+spec:
+  mlPolicy:
+    numNodes: 1
+    torch: {}
+  template:
+    metadata:
+      annotations:
+        enhance.training.scclabs.dev/enabled: "true"
+        enhance.training.scclabs.dev/preflight: "auto"
+        enhance.training.scclabs.dev/fast-fail-exit-codes: "2,126,127"
+        enhance.training.scclabs.dev/ignore-preemption-restarts: "true"
+    spec:
+      failurePolicy:
+        maxRestarts: 5
+      replicatedJobs:
+        - name: node
+          replicas: 1
+          template:
+            metadata:
+              labels:
+                trainer.kubeflow.org/trainjob-ancestor-step: trainer
+            spec:
+              template:
+                spec:
+                  restartPolicy: Never
+                  containers:
+                    - name: node
+                      image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime
+---
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: TrainJob
+metadata:
+  name: pytorch-enhanced-demo
+spec:
+  runtimeRef:
+    name: torch-distributed-enhanced
+  trainer:
+    numNodes: 2
+    command:
+      - /bin/sh
+      - -c
+      - |
+        echo "Preflight passed on $(hostname); starting distributed step"
+        python3 -c "import torch; print('cuda:', torch.cuda.is_available())"
+    resourcesPerNode:
+      limits:
+        cpu: "2"
+        memory: 4Gi
