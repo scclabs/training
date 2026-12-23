@@ -79,6 +79,7 @@ func BuildJobSetServices(js *jobsetv1alpha2.JobSet, specs []ExposedPortSpec) []*
 			jobsetv1alpha2.ReplicatedJobNameKey: k.role,
 		}
 		if k.target == targetLeader {
+			selector[jobsetv1alpha2.JobIndexKey] = "0"
 			selector[batchv1.JobCompletionIndexAnnotation] = "0"
 		}
 		svcs = append(svcs, &corev1.Service{

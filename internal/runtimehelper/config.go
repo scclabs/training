@@ -112,16 +112,18 @@ type PreflightBootstrap struct {
 
 // HostfileBootstrap defines the deterministic hostfile and topology.json payload.
 type HostfileBootstrap struct {
-	JobSet string         `json:"jobSet"`
-	Format string         `json:"format"`
-	Roles  []HostfileRole `json:"roles"`
+	JobSet    string         `json:"jobSet"`
+	Subdomain string         `json:"subdomain,omitempty"`
+	Format    string         `json:"format"`
+	Roles     []HostfileRole `json:"roles"`
 }
 
 // HostfileRole captures one role's hostfile rendering inputs.
 type HostfileRole struct {
-	Name     string `json:"name"`
-	Replicas int32  `json:"replicas"`
-	Slots    int32  `json:"slots"`
+	Name        string `json:"name"`
+	Replicas    int32  `json:"replicas"`
+	JobReplicas int32  `json:"jobReplicas,omitempty"`
+	Slots       int32  `json:"slots"`
 }
 
 // SSHClientBootstrap describes client ssh_config rendering inputs.

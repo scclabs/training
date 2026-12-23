@@ -50,20 +50,14 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 	sideEffects := admissionregistrationv1.SideEffectClassNone
 	matchPolicy := admissionregistrationv1.Equivalent
 	nsScope := admissionregistrationv1.NamespacedScope
-	reinvoke := admissionregistrationv1.IfNeededReinvocationPolicy
 
 	nsSel := &metav1.LabelSelector{
 		MatchLabels: map[string]string{"kubernetes.io/metadata.name": ns},
 	}
-	nonTrainTaskSel := &metav1.LabelSelector{
-		MatchExpressions: []metav1.LabelSelectorRequirement{{
-			Key:      render.TaskLabel,
-			Operator: metav1.LabelSelectorOpDoesNotExist,
-		}},
-	}
 	labeledPodMutSel := &metav1.LabelSelector{
 		MatchLabels: map[string]string{enhancer.AnnEnabled: "true"},
 		MatchExpressions: []metav1.LabelSelectorRequirement{
+			{Key: jobsetv1alpha2.JobSetNameKey, Operator: metav1.LabelSelectorOpDoesNotExist},
 			{Key: render.TaskLabel, Operator: metav1.LabelSelectorOpDoesNotExist},
 			{Key: render.ManagedByLabel, Operator: metav1.LabelSelectorOpDoesNotExist},
 		},
@@ -71,7 +65,7 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 	labeledPodValSel := &metav1.LabelSelector{
 		MatchLabels: map[string]string{enhancer.AnnEnabled: "true"},
 		MatchExpressions: []metav1.LabelSelectorRequirement{
-			{Key: render.TaskLabel, Operator: metav1.LabelSelectorOpDoesNotExist},
+			{Key: jobsetv1alpha2.JobSetNameKey, Operator: metav1.LabelSelectorOpDoesNotExist},
 		},
 	}
 
@@ -89,9 +83,7 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 				SideEffects:             &sideEffects,
 				FailurePolicy:           &failPolicy,
 				MatchPolicy:             &matchPolicy,
-				ReinvocationPolicy:      &reinvoke,
 				NamespaceSelector:       nsSel,
-				ObjectSelector:          nonTrainTaskSel,
 				ClientConfig: admissionregistrationv1.WebhookClientConfig{
 					URL:      &mJobSetURL,
 					CABundle: caPEM,
@@ -144,13 +136,15 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 				FailurePolicy:           &failPolicy,
 				MatchPolicy:             &matchPolicy,
 				NamespaceSelector:       nsSel,
-				ObjectSelector:          nonTrainTaskSel,
 				ClientConfig: admissionregistrationv1.WebhookClientConfig{
 					URL:      &vJobSetURL,
 					CABundle: caPEM,
 				},
 				Rules: []admissionregistrationv1.RuleWithOperations{{
-					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Operations: []admissionregistrationv1.OperationType{
+						admissionregistrationv1.Create,
+						admissionregistrationv1.Update,
+					},
 					Rule: admissionregistrationv1.Rule{
 						APIGroups:   []string{"jobset.x-k8s.io"},
 						APIVersions: []string{"v1alpha2"},
@@ -449,8 +443,24 @@ func TestE2E_DualTrackEnhancerAndTrainTaskCoexistence(t *testing.T) {
 	privPod.ResourceVersion = ""
 	privPod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: new(true)}
 	err := e2eClient.Create(ctx, privPod)
-	if err == nil || !apierrors.IsForbidden(err) && !strings.Contains(err.Error(), "privileged") {
+	if err == nil || (!apierrors.IsForbidden(err) && !strings.Contains(err.Error(), "privileged")) {
 		t.Fatalf("expected guardrail webhook to deny privileged Pod, got err=%v", err)
+	}
+
+	// Attempt to bypass namespace guardrails via guardrails=off annotation must be DENIED.
+	bypassPod := privPod.DeepCopy()
+	bypassPod.Name = "evil-guardrail-off-pod"
+	bypassPod.Annotations[enhancer.AnnGuardrails] = "off"
+	if err := e2eClient.Create(ctx, bypassPod); err == nil {
+		t.Fatal("expected guardrails=off bypass attempt to be denied")
+	}
+
+	// Attempt to bypass guardrails by spoofing training.scclabs.dev/task without Job OwnerReference must be DENIED.
+	spoofPod := privPod.DeepCopy()
+	spoofPod.Name = "evil-spoof-task-pod"
+	spoofPod.Labels[render.TaskLabel] = "spoofed-task"
+	if err := e2eClient.Create(ctx, spoofPod); err == nil {
+		t.Fatal("expected task-label spoofed bare Pod to be denied")
 	}
 
 	// 6. Create a real TrainTask in the exact same enhanced namespace -> zero cross-talk / double-processing.
@@ -517,4 +527,23 @@ func TestE2E_DualTrackEnhancerAndTrainTaskCoexistence(t *testing.T) {
 		}
 		return false, err
 	})
+}
+
+func TestE2E_PureEnhancerModeMetricsEndpointHealthy(t *testing.T) {
+	ns := newTestNamespace(t, "pure-enhancer")
+	proc := startManager(t, managerOpts{
+		watchNamespaces:  []string{ns},
+		enableWebhook:    true,
+		webhookNamespace: ns,
+		runtimeImage:     "registry.local/training:test",
+		extraArgs: []string{
+			"--enable-traintask=false",
+			"--enable-enhancer=true",
+		},
+	})
+	// Regression for C1: typed-nil *metrics.Store previously caused HTTP 500 on every /metrics scrape.
+	body := proc.scrapeMetrics(t)
+	if !strings.Contains(body, "go_goroutines") {
+		t.Fatalf("expected valid Prometheus metrics in pure-enhancer mode, got len=%d", len(body))
+	}
 }

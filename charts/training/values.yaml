@@ -99,6 +99,9 @@ controller:
   deleteFinishedTasksAfterSeconds: -1
   # Optional path to a structured YAML configuration file mounted via extraVolumes/extraVolumeMounts.
   configFile: ""
+  # When true and configFile is set, omit default controller.* CLI flags so the YAML file is authoritative
+  # (only explicit controller.extraArgs override values from configFile).
+  configFileOnly: false
   # Comma-separated NodeConditions marking a node unhealthy, beyond NodeReady.
   unhealthyNodeConditions: ""
   # Comma-separated Node taint keys or key=value pairs marking a node unhealthy.
@@ -127,6 +130,8 @@ metrics:
     # Restrict metrics ingress to namespaces labeled 'metrics: enabled' (mirrors the kustomize overlay).
     enabled: true
   certDir: /tmp/k8s-metrics-server/serving-certs
+  # Set true when mounting custom TLS certs into metrics.certDir via extraVolumes while metrics.certManager.enabled=false.
+  customCert: false
   certManager:
     # Disabled by default for standalone zero-dependency installs; enabled in values-production.yaml.
     enabled: false
@@ -174,6 +179,9 @@ webhook:
   timeoutSeconds: 10
   port: 9443
   certDir: /tmp/k8s-webhook-server/serving-certs
+  # Optional base64-encoded CA bundle and annotations used when webhook.certManager.enabled=false.
+  caBundle: ""
+  annotations: {}
   certManager:
     enabled: true
     issuerRef:

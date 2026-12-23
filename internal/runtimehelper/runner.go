@@ -47,7 +47,11 @@ func RunWithSSHD(
 		_ = os.Setenv("PATH", PrependPath(os.Getenv("PATH"), cfg.BinDir))
 	}
 
-	srv, err := StartSSHD(ctx, cfg)
+	// Keep sshd alive independently of the initial SIGTERM so SSH-launched workers
+	// can flush checkpoints within terminationGracePeriodSeconds until main exits.
+	sshdCtx, cancelSSHD := context.WithCancel(context.Background())
+	defer cancelSSHD()
+	srv, err := StartSSHD(sshdCtx, cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "training-runtime: failed to start sshd: %v\n", err)
 		return 1
@@ -79,17 +83,21 @@ func execWithSignalForwarding(
 	done := make(chan struct{})
 	go func() {
 		defer signal.Stop(sigCh)
+		forwarded := false
+		ctxDone := ctx.Done()
 		for {
 			select {
 			case sig := <-sigCh:
+				forwarded = true
 				if cmd.Process != nil {
 					_ = cmd.Process.Signal(sig)
 				}
-			case <-ctx.Done():
-				if cmd.Process != nil {
+			case <-ctxDone:
+				ctxDone = nil
+				if !forwarded && cmd.Process != nil {
+					forwarded = true
 					_ = cmd.Process.Signal(syscall.SIGTERM)
 				}
-				return
 			case <-done:
 				return
 			}

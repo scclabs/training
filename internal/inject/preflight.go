@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/scclabs/training/internal/runtimehelper"
 )
@@ -68,6 +69,17 @@ func BuildPreflightStartupProbeFromExisting(
 	existing *corev1.Probe,
 	sshdPort int32,
 ) *corev1.Probe {
+	return BuildPreflightStartupProbeForContainer(pf, existing, sshdPort, nil)
+}
+
+// BuildPreflightStartupProbeForContainer constructs a preflight-gated StartupProbe while
+// resolving named TCP/HTTP ports against containerPorts and normalizing relative HTTPGet paths.
+func BuildPreflightStartupProbeForContainer(
+	pf *runtimehelper.PreflightBootstrap,
+	existing *corev1.Probe,
+	sshdPort int32,
+	containerPorts []corev1.ContainerPort,
+) *corev1.Probe {
 	cmd := []string{
 		runtimehelper.RuntimeBinaryPath,
 		"probe",
@@ -78,26 +90,32 @@ func BuildPreflightStartupProbeFromExisting(
 	if sshdPort > 0 {
 		tcpPorts = append(tcpPorts, strconv.Itoa(int(sshdPort)))
 	}
-	if existing != nil && existing.TCPSocket != nil && existing.TCPSocket.Port.IntVal > 0 {
-		p := strconv.Itoa(int(existing.TCPSocket.Port.IntVal))
-		if !slices.Contains(tcpPorts, p) {
-			tcpPorts = append(tcpPorts, p)
+	if existing != nil && existing.TCPSocket != nil {
+		if resolved := resolveProbePort(existing.TCPSocket.Port, containerPorts); resolved > 0 {
+			p := strconv.Itoa(int(resolved))
+			if !slices.Contains(tcpPorts, p) {
+				tcpPorts = append(tcpPorts, p)
+			}
 		}
 	}
 	if len(tcpPorts) > 0 {
 		cmd = append(cmd, "--tcp-ports", strings.Join(tcpPorts, ","))
 	}
 
-	if existing != nil && existing.HTTPGet != nil && existing.HTTPGet.Port.IntVal > 0 {
-		scheme := "http"
-		if existing.HTTPGet.Scheme == corev1.URISchemeHTTPS {
-			scheme = "https"
+	if existing != nil && existing.HTTPGet != nil {
+		if resolved := resolveProbePort(existing.HTTPGet.Port, containerPorts); resolved > 0 {
+			scheme := "http"
+			if existing.HTTPGet.Scheme == corev1.URISchemeHTTPS {
+				scheme = "https"
+			}
+			p := existing.HTTPGet.Path
+			if p == "" {
+				p = "/"
+			} else if !strings.HasPrefix(p, "/") {
+				p = "/" + p
+			}
+			cmd = append(cmd, "--http-url", fmt.Sprintf("%s://127.0.0.1:%d%s", scheme, resolved, p))
 		}
-		p := existing.HTTPGet.Path
-		if p == "" {
-			p = "/"
-		}
-		cmd = append(cmd, "--http-url", fmt.Sprintf("%s://127.0.0.1:%d%s", scheme, existing.HTTPGet.Port.IntVal, p))
 	}
 
 	period := int32(2)
@@ -142,6 +160,21 @@ func BuildPreflightStartupProbeFromExisting(
 		TimeoutSeconds:      timeout,
 		FailureThreshold:    failureThreshold,
 	}
+}
+
+func resolveProbePort(port intstr.IntOrString, containerPorts []corev1.ContainerPort) int32 {
+	if port.Type == intstr.Int {
+		return port.IntVal
+	}
+	if port.StrVal == "" {
+		return 0
+	}
+	for _, cp := range containerPorts {
+		if cp.Name == port.StrVal && cp.ContainerPort > 0 {
+			return cp.ContainerPort
+		}
+	}
+	return 0
 }
 
 // CollectPVCStorageTargets discovers PVC-backed mount paths on container from podSpec.Volumes

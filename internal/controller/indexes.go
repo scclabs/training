@@ -20,6 +20,7 @@ import (
 	"context"
 	"maps"
 	"strconv"
+	"strings"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -148,12 +149,12 @@ func trainTaskEventPredicate() predicate.Predicate {
 
 func kueueAnnotationsChanged(oldAnn, newAnn map[string]string) bool {
 	for k, v := range oldAnn {
-		if validation.IsAllowedKueueAnnotation(k) && newAnn[k] != v {
+		if strings.HasPrefix(k, validation.KueuePrefix) && newAnn[k] != v {
 			return true
 		}
 	}
 	for k, v := range newAnn {
-		if validation.IsAllowedKueueAnnotation(k) && oldAnn[k] != v {
+		if strings.HasPrefix(k, validation.KueuePrefix) && oldAnn[k] != v {
 			return true
 		}
 	}

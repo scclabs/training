@@ -160,13 +160,17 @@ func SSHKeyVolumeMount() corev1.VolumeMount {
 	}
 }
 
-// HardenedSystemSecurityContext builds the non-privileged SecurityContext used for
-// training-bootstrap and built-in training-sshd system containers.
+// HardenedSystemSecurityContext builds the non-privileged, non-root SecurityContext used for
+// distroless training-bootstrap and built-in training-sshd system containers (UID 65532).
 func HardenedSystemSecurityContext(relaxed bool) *corev1.SecurityContext {
-	sc := &corev1.SecurityContext{Privileged: new(false)}
+	sc := &corev1.SecurityContext{
+		Privileged:   new(false),
+		RunAsNonRoot: new(true),
+	}
 	if !relaxed {
 		sc.AllowPrivilegeEscalation = new(false)
 		sc.Capabilities = &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}
+		sc.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
 	}
 	return sc
 }
@@ -242,6 +246,29 @@ func AppendSSHDPort(ports []corev1.ContainerPort, port int32) []corev1.Container
 		ContainerPort: port,
 		Protocol:      corev1.ProtocolTCP,
 	})
+}
+
+// PickSSHPortName returns "ssh" unless any container in podSpec already declares a port named "ssh",
+// in which case it falls back to "training-ssh" so Pod validation never rejects duplicate port names.
+func PickSSHPortName(podSpec *corev1.PodSpec) string {
+	if podSpec == nil {
+		return sshPortName
+	}
+	for i := range podSpec.Containers {
+		for _, p := range podSpec.Containers[i].Ports {
+			if p.Name == sshPortName {
+				return sshPortFallback
+			}
+		}
+	}
+	for i := range podSpec.InitContainers {
+		for _, p := range podSpec.InitContainers[i].Ports {
+			if p.Name == sshPortName {
+				return sshPortFallback
+			}
+		}
+	}
+	return sshPortName
 }
 
 // BuiltinSSHDSidecar builds a zero-privilege native Kubernetes sidecar (restartPolicy=Always

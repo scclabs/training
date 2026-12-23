@@ -90,6 +90,35 @@ func TestRedactSecretsJSONNewPrefixesAndSignalPreservation(t *testing.T) {
 	}
 }
 
+func TestRedactSecretsTruncatedPEMEmptyUserURLAndEscapedJSON(t *testing.T) {
+	in := "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\nTruncatedSecretBodyBase64Line1234\n" +
+		"redis://:redispass99@redis.internal:6379/0 " +
+		"connect(password=parenpass77) [token=brackettok88] " +
+		`nested={\"api_key\":\"escapedkey55\"}`
+	out := RedactSecrets(in)
+	for _, leaked := range []string{
+		"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+		"TruncatedSecretBodyBase64Line1234",
+		"redispass99",
+		"parenpass77",
+		"brackettok88",
+		"escapedkey55",
+	} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("RedactSecrets leaked %q in %q", leaked, out)
+		}
+	}
+}
+
+func TestQualifiedNameSanitizeDisambiguation(t *testing.T) {
+	a := QualifiedName("foo-bar", "r1-1")
+	b := QualifiedName("foo.bar", "r1-1")
+	c := QualifiedName("foo--bar", "r1-1")
+	if a == b || a == c || b == c {
+		t.Fatalf("QualifiedName collision across normalized names: a=%q b=%q c=%q", a, b, c)
+	}
+}
+
 func TestUTF8TruncationAndSafeFilename(t *testing.T) {
 	zh := strings.Repeat("显存溢出测试", 40)
 	head := TruncateHeadUTF8(zh, 64)

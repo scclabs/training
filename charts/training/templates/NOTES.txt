@@ -1,5 +1,15 @@
+{{- $traintaskEnabled := true }}
+{{- if and .Values.traintask (hasKey .Values.traintask "enabled") }}
+{{- $traintaskEnabled = .Values.traintask.enabled }}
+{{- end }}
+{{- $enhancerEnabled := false }}
+{{- if and .Values.enhancer (hasKey .Values.enhancer "enabled") }}
+{{- $enhancerEnabled = .Values.enhancer.enabled }}
+{{- end }}
 Training {{ .Chart.AppVersion }} deployed to namespace {{ .Release.Namespace }}.
+{{- if $traintaskEnabled }}
 
+[TrainTask Track]
 Create a task:
 
   kubectl apply -f config/samples/training_v1alpha1_traintask.yaml
@@ -22,3 +32,17 @@ Declarative lifecycle control (or use kubectl-training CLI):
 
   # Release debug hold early (edge-triggered token)
   kubectl -n <ns> patch traintask <name> --type=merge -p '{"spec":{"debug":{"releaseToken":"rel-1"}}}'
+{{- end }}
+{{- if $enhancerEnabled }}
+
+[Enhancer Track — External Open-Source Training Workloads]
+Opt a tenant namespace into Kubeflow Trainer v2 / native JobSet enhancement:
+
+  kubectl label namespace <ns> \
+    enhance.training.scclabs.dev/enabled=true \
+    enhance.training.scclabs.dev/preflight=auto
+
+Opt a namespace (or labeled Pod) into KubeRay / Volcano / PyTorchJob / MPIJob Pod enhancement:
+
+  kubectl label namespace <ns> enhance.training.scclabs.dev/pod-enabled=true
+{{- end }}

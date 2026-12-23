@@ -377,7 +377,7 @@ func (s *Store) Describe(ch chan<- *prometheus.Desc) {
 // Collect implements prometheus.Collector via lock-free RCU snapshots when unchanged,
 // and emits nothing on non-leader HA replicas.
 func (s *Store) Collect(ch chan<- prometheus.Metric) {
-	if !s.isLeader.Load() {
+	if s == nil || !s.isLeader.Load() {
 		return
 	}
 	curVer := s.version.Load()

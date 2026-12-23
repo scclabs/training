@@ -53,6 +53,18 @@ func (r *TrainTaskReconciler) observeDebugHoldingRound(
 	if task.Status.DebugHoldUntil != nil && !now.Before(task.Status.DebugHoldUntil.Time) {
 		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonExitCode, "", delta)
 	}
+	// Self-heal back to PhaseRunning if a pod transiently triggered DebugHolding right after
+	// StartupProbe completion before its first ReadinessProbe tick and has since become Ready.
+	if holdPod, holdWait := detectDebugHoldPod(task, pods, now); holdPod == nil && holdWait == 0 &&
+		hasAnyReadyRunningPod(task, pods) {
+		task.Status.Phase = trainingv1alpha1.PhaseRunning
+		task.Status.Reason = ""
+		task.Status.DebugHoldUntil = nil
+		task.Status.Message = "Running"
+		meta.RemoveStatusCondition(&task.Status.Conditions, trainingv1alpha1.ConditionDebugHolding)
+		r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionTrue, "WorkersReady", "workers are ready")
+		return r.observeRunningRound(ctx, task, h, round, pods, now, delta)
+	}
 	failed, unknownWait := r.detectWorkerFailure(ctx, task, round, pods, now, delta)
 	if failed != "" {
 		return r.finishRound(ctx, task, round, now, failed, "", delta)
@@ -77,8 +89,10 @@ func (r *TrainTaskReconciler) observeRunningRound(
 	delta *roundMetricDelta,
 ) ctrl.Result {
 	if h.done {
-		if pfReason, _, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight && pfReason != "" {
-			return r.concludeRound(ctx, task, round, now, pfReason, delta)
+		if h.outcomeReason != trainingv1alpha1.ReasonSucceeded {
+			if pfReason, _, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight && pfReason != "" {
+				return r.concludeRound(ctx, task, round, now, pfReason, delta)
+			}
 		}
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
 		return r.concludeRound(ctx, task, round, now, reason, delta)
@@ -91,7 +105,8 @@ func (r *TrainTaskReconciler) observeRunningRound(
 			return ctrl.Result{RequeueAfter: pfSettle}
 		}
 	}
-	if holdPod, _ := detectDebugHoldPod(task, pods, now); holdPod != nil {
+	holdPod, holdWait := detectDebugHoldPod(task, pods, now)
+	if holdPod != nil {
 		return r.enterDebugHolding(task, holdPod, now, delta)
 	}
 	failed, unknownWait := r.detectWorkerFailure(ctx, task, round, pods, now, delta)
@@ -106,7 +121,40 @@ func (r *TrainTaskReconciler) observeRunningRound(
 			return r.finishRound(ctx, task, round, now, dsFailed, "", delta)
 		}
 	}
-	return r.runningRequeueResult(ctx, task, h, pods, now, dsEventDelay, unknownWait)
+	res := r.runningRequeueResult(ctx, task, h, pods, now, dsEventDelay, unknownWait)
+	if holdWait > 0 && (res.RequeueAfter == 0 || holdWait < res.RequeueAfter) {
+		res.RequeueAfter = holdWait
+	}
+	return res
+}
+
+func hasAnyReadyRunningPod(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod) bool {
+	for _, p := range pods {
+		if isPodRestartRole(task, p) {
+			continue
+		}
+		if p.Status.Phase == corev1.PodRunning && podReady(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func podReadyFalseSince(p *corev1.Pod) time.Time {
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionFalse && !cond.LastTransitionTime.IsZero() {
+			return cond.LastTransitionTime.Time
+		}
+	}
+	return time.Time{}
+}
+
+func debugHoldAnchor(cs corev1.ContainerStatus, readyFalseSince time.Time) time.Time {
+	anchor := cs.State.Running.StartedAt.Time
+	if !readyFalseSince.IsZero() && (anchor.IsZero() || readyFalseSince.After(anchor)) {
+		return readyFalseSince
+	}
+	return anchor
 }
 
 func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod, now time.Time) (*corev1.Pod, time.Duration) {
@@ -122,32 +170,28 @@ func detectDebugHoldPod(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod, no
 		if v, has := p.Annotations[render.DebugHoldAnnotation]; has && v != "true" {
 			continue
 		}
+		readyFalseSince := podReadyFalseSince(p)
 		for _, cs := range p.Status.ContainerStatuses {
 			if cs.Name != render.NodeContainerName || cs.State.Running == nil || cs.Ready {
 				continue
 			}
-			// Never mistake an in-progress startupProbe (readyCheck) for a debug-held failure.
+			// Never mistake an in-progress startupProbe (readyCheck/preflight) for a debug-held failure.
 			if cs.Started != nil && !*cs.Started {
 				continue
 			}
-			if task.Status.Phase == trainingv1alpha1.PhaseRunning {
-				if bestPod == nil || p.Name < bestPod.Name {
-					bestPod = p
-				}
-				continue
-			}
-			if !cs.State.Running.StartedAt.IsZero() {
-				age := now.Sub(cs.State.Running.StartedAt.Time)
-				if age >= 5*time.Second {
-					if bestPod == nil || p.Name < bestPod.Name {
-						bestPod = p
+			if anchor := debugHoldAnchor(cs, readyFalseSince); !anchor.IsZero() {
+				if age := now.Sub(anchor); age < 5*time.Second {
+					wait := 5*time.Second - age
+					if minWait == 0 || wait < minWait {
+						minWait = wait
 					}
 					continue
 				}
-				wait := 5*time.Second - age
-				if minWait == 0 || wait < minWait {
-					minWait = wait
-				}
+			} else if task.Status.Phase != trainingv1alpha1.PhaseRunning {
+				continue
+			}
+			if bestPod == nil || p.Name < bestPod.Name {
+				bestPod = p
 			}
 		}
 	}
@@ -284,6 +328,7 @@ func (r *TrainTaskReconciler) finishRound(
 		task.Status.NextRoundAfter = timePtr(now.Add(backoff))
 		task.Status.StartingStep = ""
 		task.Status.StartingSince = nil
+		task.Status.Endpoints = nil
 		r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionFalse, reason, "round ended; preparing next attempt")
 		res = ctrl.Result{RequeueAfter: backoff}
 	}
@@ -558,16 +603,13 @@ func latestPodsPerIndex(pods []*corev1.Pod) []*corev1.Pod {
 	return out
 }
 
-func allRunning(pods []*corev1.Pod, want int) bool {
-	if len(pods) < want {
-		return false
-	}
+func anyPodSucceeded(pods []*corev1.Pod) bool {
 	for _, p := range pods {
-		if p.Status.Phase != corev1.PodRunning || !podReady(p) {
-			return false
+		if p.Status.Phase == corev1.PodSucceeded {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func podReady(p *corev1.Pod) bool {

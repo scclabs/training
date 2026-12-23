@@ -18,6 +18,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
     - Side-channel `Reconciler` & `PodGroupReconciler`: creates immutable auto SSH Secrets once external `JobSet` UID exists, manages `Leader`/`All` ClusterIP endpoint Services with terminal auto-GC, and emits standard `SuspectedNodeFault` Warning Events for minority preflight hardware faults, grey faults, and unhealthy nodes.
   - Added dual-track CLI flags (`--enable-traintask`, `--enable-enhancer`, `--enhancer-default-preflight`, `--enhancer-enforce-guardrails`, `--concurrent-enhancer-reconciles`), O(1) mode-aware informer cache scoping (`cmd/cache.go`), Prometheus enhancer metrics (`training_enhancer_mutations_total`, `training_enhancer_suspected_faults_total`, `training_enhancer_preflight_results_total`), Helm `values-enhancer.yaml` zero-CRD overlay, runnable examples under `examples/enhancer/`, design doc `docs/dual-track-enhancer-design.md`, and full-stack envtest E2E coexistence coverage (`TestE2E_DualTrackEnhancerAndTrainTaskCoexistence`).
 
+### Security
+- **Admission & guardrails hardening (`pkg/policy`, `internal/enhancer`, `charts/training`)**:
+  - Enforced monotonic guardrails (rejecting `enhance.training.scclabs.dev/guardrails=off` when operator/namespace enforcement is active, and ensuring `enabled=false` only opts out of mutation, never guardrails).
+  - Replaced label-only ownership trust with authoritative `OwnerReferences` checks for `TrainTask` JobSets and Pods, rejecting spoofed `training.scclabs.dev/task` / `training.scclabs.dev/managed-by` labels and excluding `JobSet`-owned Pods from `PodMutator`/`PodValidator` webhooks.
+  - Hardened `pkg/policy/guardrails.go`: removed reserved-container non-root bypass (distroless helper containers run as non-root with `RuntimeDefault` seccomp), fixed symmetric sensitive path overlap (`/dev` vs `/dev/shm` now enforces volume type checks), and blocked `hostPath` volumes (`AllowHostPath`), `DeprecatedServiceAccount`, dangerous Linux capabilities (preserving `IPC_LOCK` for RDMA), and `ProcMount: Unmasked`.
+  - Removed `reinvocationPolicy: IfNeeded` from `mjobset`, added `UPDATE` validation to `vjobset` to enforce internal marker immutability, stripped untrusted internal markers on `CREATE`, validated auto-SSH Secret naming format in the enhancer reconciler, and enforced fail-closed namespace label lookups.
+  - Prevented foreign `JobSet` deletion in `TrainTaskReconciler` (`canDeleteForeignJobSet` + `WorkloadNameCollision` event) and added SHA-256 disambiguation in `naming.QualifiedNameWithLimit` when sanitization alters names.
+  - Hardened secret/credential redaction (`pkg/naming/redact.go`) for truncated PEM bodies, empty-username URLs, and escaped JSON/delimited key-values, and restricted `charts/training` RBAC strictly by enabled track (`traintask` vs `enhancer`).
+
+### Fixed
+- **Controller, Enhancer & Runtime reliability**:
+  - Fixed typed-nil `*metrics.Store` panic on `/metrics` scrape in pure-enhancer mode (`--enable-traintask=false --enable-enhancer=true`) and cleared leader metrics on HA shutdown.
+  - Fixed `nodeTracker` lazy-init data race (`sync.Once`), separated `PodGroupReconciler` watch-only predicates, preserved `RestartCount` + `LastTerminationState` in cache trimming for `RestartPolicy: OnFailure`/`Always` fault diagnosis, and fixed multi-replica `rj.Replicas > 1` / custom subdomain hostfile, suspect indexing, and Leader Service selectors.
+  - Fixed `TrainTask` `successPolicy` vs `PodFailed` precedence, `PhaseStarting` progression when a fast peer exits 0, readiness grace window anchoring & `PhaseDebugHolding` self-healing, `spec.excludedNodes` active-round enforcement and queued JobSet recreation, `PhaseRecovering` recovery and endpoint clearing, and `restartPolicy: Pod` eviction/preflight isolation.
+  - Fixed `training-runtime` double-`SIGTERM` forwarding, SSHD shutdown grace decoupling, process-group timeout cleanup for custom preflight scripts, pure-Go SSH/SSHD handshake deadlines and idle connection shutdown, and storage preflight handling for non-existent checkpoint subdirectories / `subPath` mounts.
+  - Fixed `fast-fail-exit-codes` sorting for Kubernetes `batch/v1` Job validation, unknown `enhance.training.scclabs.dev/*` annotation rejection, `pod-enabled=false` opt-in handling, SSA UPDATE mutable-field preservation, stale enhancer Service auto-GC, `kubectl-training` rank-0 pod selection, and Helm webhook/metrics/config/monitoring parity (plus Enhancer Prometheus alerts and Grafana dashboard panels).
+
 ## [v0.11.1] - 2026-12-18
 
 ### Added

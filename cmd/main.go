@@ -27,6 +27,7 @@ import (
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -211,7 +212,7 @@ func setupControllersAndWebhooks(
 	extraFaultPatterns []*regexp.Regexp,
 	deniedPriorityClasses, allowedRuntimeClasses, allowedSchedulers []string,
 ) error {
-	var metricsCollector *metrics.Store
+	var metricsCollector prometheus.Collector
 	if f.EnableTrainTask {
 		metricsStore := metrics.NewStore(renderOpts.EffectiveGPUResourceNames()...)
 		if f.EnableLeaderElection {
@@ -220,6 +221,8 @@ func setupControllersAndWebhooks(
 				select {
 				case <-mgr.Elected():
 					metricsStore.SetLeader(true)
+					<-signalCtx.Done()
+					metricsStore.SetLeader(false)
 				case <-signalCtx.Done():
 				}
 			}()
@@ -306,6 +309,7 @@ func setupControllersAndWebhooks(
 			Scheme:                  mgr.GetScheme(),
 			Options:                 enhancerOpts,
 			MaxConcurrentReconciles: f.ConcurrentEnhancerReconciles,
+			DisablePodController:    !f.EnhancerPodWebhook,
 		}).SetupWithManager(mgr); err != nil {
 			return err
 		}
@@ -332,7 +336,7 @@ func setupControllersAndWebhooks(
 			}
 		}
 		if f.EnableEnhancer {
-			enhancer.SetupWebhooksWithManager(mgr, enhancerOpts)
+			enhancer.SetupWebhooksWithOptions(mgr, enhancerOpts, f.EnhancerPodWebhook)
 		}
 	}
 	return nil

@@ -129,9 +129,8 @@ func RunSSHClient(
 		}
 		return 255
 	}
-	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, clientCfg)
+	sshConn, chans, reqs, err := handshakeSSHClientConn(ctx, rawConn, addr, clientCfg, timeout)
 	if err != nil {
-		_ = rawConn.Close()
 		if !parsed.quiet {
 			_, _ = fmt.Fprintf(stderr, "ssh: handshake with %s failed: %v\n", addr, err)
 		}
@@ -201,6 +200,32 @@ func RunSSHClient(
 		_, _ = fmt.Fprintf(stderr, "ssh: %v\n", runErr)
 	}
 	return 255
+}
+
+func handshakeSSHClientConn(
+	ctx context.Context,
+	rawConn net.Conn,
+	addr string,
+	clientCfg *ssh.ClientConfig,
+	timeout time.Duration,
+) (ssh.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+	_ = rawConn.SetDeadline(time.Now().Add(timeout))
+	hsDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = rawConn.Close()
+		case <-hsDone:
+		}
+	}()
+	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, clientCfg)
+	close(hsDone)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, nil, nil, err
+	}
+	_ = rawConn.SetDeadline(time.Time{})
+	return sshConn, chans, reqs, nil
 }
 
 func parseSSHClientArgs(args []string) (sshClientArgs, error) {

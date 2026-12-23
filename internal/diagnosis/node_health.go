@@ -336,6 +336,17 @@ func NodeReadyStatus(n *corev1.Node) corev1.ConditionStatus {
 // TransitionPredicate updates the lock-free snapshot and triggers reconciliation only on
 // unhealthy or Ready=Unknown transitions.
 func (t *NodeHealthTracker) TransitionPredicate(nowFn func() time.Time) predicate.Predicate {
+	return t.transitionPredicate(nowFn, true)
+}
+
+// WatchOnlyTransitionPredicate triggers reconciliation on unhealthy or Ready=Unknown
+// transitions without mutating the shared snapshot, preventing cross-informer listener races
+// when multiple controllers share one NodeHealthTracker.
+func (t *NodeHealthTracker) WatchOnlyTransitionPredicate(nowFn func() time.Time) predicate.Predicate {
+	return t.transitionPredicate(nowFn, false)
+}
+
+func (t *NodeHealthTracker) transitionPredicate(nowFn func() time.Time, mutateSnap bool) predicate.Predicate {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
@@ -345,7 +356,7 @@ func (t *NodeHealthTracker) TransitionPredicate(nowFn func() time.Time) predicat
 			if !ok {
 				return false
 			}
-			if t.snapEnabled {
+			if mutateSnap && t.snapEnabled {
 				t.Upsert(n)
 			}
 			return t.IsNodeUnhealthy(n, nowFn()) || NodeReadyStatus(n) == corev1.ConditionUnknown
@@ -356,7 +367,7 @@ func (t *NodeHealthTracker) TransitionPredicate(nowFn func() time.Time) predicat
 			if !ok1 || !ok2 {
 				return false
 			}
-			if t.snapEnabled {
+			if mutateSnap && t.snapEnabled {
 				t.Upsert(newNode)
 			}
 			now := nowFn()
@@ -378,7 +389,7 @@ func (t *NodeHealthTracker) TransitionPredicate(nowFn func() time.Time) predicat
 			return NodeReadyStatus(oldNode) != corev1.ConditionUnknown && NodeReadyStatus(newNode) == corev1.ConditionUnknown
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
-			if t.snapEnabled {
+			if mutateSnap && t.snapEnabled {
 				if n, ok := e.Object.(*corev1.Node); ok {
 					t.Delete(n.Name)
 				}

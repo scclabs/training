@@ -57,6 +57,12 @@ func main() {
 	}
 }
 
+const (
+	subcmdList         = "list"
+	subcmdLogs         = "logs"
+	subcmdReportWorker = "report-worker"
+)
+
 type cliOptions struct {
 	kubeconfig string
 	namespace  string
@@ -75,9 +81,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 
 	subcmd := args[0]
+	if !isKnownSubcmd(subcmd) {
+		return fmt.Errorf("unknown subcommand %q (run with --help for usage)", subcmd)
+	}
 	opts, pos, err := parseSubcmdFlags(subcmd, args[1:], stderr)
 	if err != nil {
 		return err
+	}
+	if subcmd == subcmdLogs && opts.rank < 0 {
+		return fmt.Errorf("invalid --rank %d: must be >= 0", opts.rank)
 	}
 
 	c, kubeClient, defaultNS, err := buildClients(opts.kubeconfig)
@@ -97,11 +109,11 @@ func parseSubcmdFlags(subcmd string, args []string, stderr io.Writer) (cliOption
 	fs.StringVar(&opts.kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
 	fs.StringVar(&opts.namespace, "n", "", "Kubernetes namespace")
 	fs.StringVar(&opts.namespace, "namespace", "", "Kubernetes namespace")
-	if subcmd == "list" || subcmd == "ls" {
+	if subcmd == subcmdList || subcmd == "ls" {
 		fs.BoolVar(&opts.allNS, "A", false, "List across all namespaces")
 		fs.BoolVar(&opts.allNS, "all-namespaces", false, "List across all namespaces")
 	}
-	if subcmd == "logs" {
+	if subcmd == subcmdLogs {
 		fs.IntVar(&opts.rank, "rank", 0, "Worker rank index to read logs from")
 		fs.StringVar(&opts.role, "role", "", "Role name to read logs from (for multi-role tasks)")
 		fs.StringVar(&opts.container, "c", render.NodeContainerName, "Container name to read logs from")
@@ -109,7 +121,7 @@ func parseSubcmdFlags(subcmd string, args []string, stderr io.Writer) (cliOption
 		fs.BoolVar(&opts.follow, "f", false, "Follow log stream")
 		fs.Int64Var(&opts.tailLines, "tail", 200, "Number of lines from the end of logs")
 	}
-	if subcmd == "report-worker" {
+	if subcmd == subcmdReportWorker {
 		fs.StringVar(&opts.role, "role", "", "Role name of the worker (for multi-role tasks)")
 	}
 	if err := fs.Parse(reorderFlags(args, fs)); err != nil {
@@ -129,7 +141,7 @@ func dispatchSubcmd(
 ) error {
 	ns := opts.namespace
 	switch subcmd {
-	case "list", "ls":
+	case subcmdList, "ls":
 		if opts.allNS {
 			ns = ""
 		}
@@ -164,7 +176,7 @@ func dispatchSubcmd(
 			return fmt.Errorf("usage: kubectl training exclude-node <name> <node-name> [-n namespace]")
 		}
 		return cmdExcludeNode(ctx, c, ns, pos[0], pos[1], stdout)
-	case "report-worker":
+	case subcmdReportWorker:
 		if len(pos) < 2 {
 			return fmt.Errorf(
 				"usage: kubectl training report-worker <name> <worker-index> [--role name] [-n namespace]",
@@ -175,7 +187,7 @@ func dispatchSubcmd(
 			return fmt.Errorf("invalid worker index %q", pos[1])
 		}
 		return cmdReportWorker(ctx, c, ns, pos[0], opts.role, idx, stdout)
-	case "logs":
+	case subcmdLogs:
 		if len(pos) < 1 {
 			return fmt.Errorf(
 				"usage: kubectl training logs <name> [--role name] [--rank 0] [-c container] [-f] [-n namespace]",
@@ -512,11 +524,13 @@ func findWorkerPodForRound(
 	if len(pods.Items) > 0 && rank == 0 {
 		for i := range pods.Items {
 			p := &pods.Items[i]
-			if isNewerPod(p, best) {
+			if podRankIndex(p) == "" && isNewerPod(p, best) {
 				best = p
 			}
 		}
-		return best, nil
+		if best != nil {
+			return best, nil
+		}
 	}
 	return nil, nil
 }
@@ -639,5 +653,19 @@ func reorderFlags(args []string, fs *flag.FlagSet) []string {
 		}
 		pos = append(pos, a)
 	}
-	return append(flags, pos...)
+	if len(pos) > 0 {
+		flags = append(flags, "--")
+		flags = append(flags, pos...)
+	}
+	return flags
+}
+
+func isKnownSubcmd(subcmd string) bool {
+	switch subcmd {
+	case subcmdList, "ls", "status", "stop", "continue", "rerun",
+		"release-debug", "exclude-node", "report-node", subcmdReportWorker, subcmdLogs:
+		return true
+	default:
+		return false
+	}
 }

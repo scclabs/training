@@ -105,11 +105,14 @@ func IsRDMAResourceName(key corev1.ResourceName, configuredRDMA string) bool {
 }
 
 func validateImageRef(img string, required bool) error {
-	if strings.TrimSpace(img) == "" {
+	if img == "" {
 		if required {
 			return fmt.Errorf("image is required")
 		}
 		return nil
+	}
+	if strings.TrimSpace(img) == "" {
+		return fmt.Errorf("image must not be whitespace-only")
 	}
 	if naming.HasControlOrNUL(img) || strings.ContainsAny(img, " \t\n\r") {
 		return fmt.Errorf("image must not contain whitespace or control characters")
@@ -344,7 +347,7 @@ func validateRoleBody(
 		effRDMA = spec.RDMA
 	}
 	errs = append(errs, validateMainResources(rp.Child("resources"), role.Resources, 8, effRDMA, opts)...)
-	if len(role.Resources) > 0 && len(spec.Resources) > 0 {
+	if len(spec.Resources) > 0 && (len(role.Resources) > 0 || role.RDMA != nil) {
 		errs = append(errs, validateMainResources(rp.Child("resources"), mergedRes, 16, effRDMA, opts)...)
 	}
 
@@ -972,10 +975,14 @@ func validateCrossContainerExposedPorts(root *field.Path, spec *trainingv1alpha1
 	for i := range spec.Roles {
 		role := &spec.Roles[i]
 		isLeader := role.Name == leaderName
+		seenPodPortName := make(map[string]bool, len(role.Ports)+len(spec.Sidecars))
 		seenName := make(map[string]bool, len(role.Ports)+len(spec.Sidecars))
 		seenNum := make(map[string]bool, len(role.Ports)+len(spec.Sidecars))
 		var hasLeaderExpose, hasAllExpose bool
 		for _, cp := range role.Ports {
+			if cp.Name != "" {
+				seenPodPortName[cp.Name] = true
+			}
 			if !cp.Expose {
 				continue
 			}
@@ -993,10 +1000,16 @@ func validateCrossContainerExposedPorts(root *field.Path, spec *trainingv1alpha1
 				continue
 			}
 			for pi, cp := range sc.Ports {
+				pp := root.Child("sidecars").Index(si).Child("ports").Index(pi)
+				if cp.Name != "" {
+					if seenPodPortName[cp.Name] {
+						errs = append(errs, field.Duplicate(pp.Child("name"), cp.Name))
+					}
+					seenPodPortName[cp.Name] = true
+				}
 				if !cp.Expose {
 					continue
 				}
-				pp := root.Child("sidecars").Index(si).Child("ports").Index(pi)
 				target := cp.EffectiveExposeTarget()
 				if target == trainingv1alpha1.PortExposeTargetAll {
 					hasAllExpose = true
@@ -1004,7 +1017,7 @@ func validateCrossContainerExposedPorts(root *field.Path, spec *trainingv1alpha1
 					hasLeaderExpose = true
 				}
 				nameKey := string(target) + "/" + cp.Name
-				if seenName[nameKey] {
+				if !seenPodPortName[cp.Name] && seenName[nameKey] {
 					errs = append(errs, field.Duplicate(pp.Child("name"), cp.Name))
 				}
 				seenName[nameKey] = true

@@ -55,11 +55,14 @@ func InjectJobSetFailurePolicy(
 
 	var pfpRules []batchv1.PodFailurePolicyRule
 	if len(fastFailExitCodes) > 0 {
+		sortedCodes := slices.Clone(fastFailExitCodes)
+		slices.Sort(sortedCodes)
+		sortedCodes = slices.Compact(sortedCodes)
 		pfpRules = append(pfpRules, batchv1.PodFailurePolicyRule{
 			Action: batchv1.PodFailurePolicyActionFailJob,
 			OnExitCodes: &batchv1.PodFailurePolicyOnExitCodesRequirement{
 				Operator: batchv1.PodFailurePolicyOnExitCodesOpIn,
-				Values:   slices.Clone(fastFailExitCodes),
+				Values:   sortedCodes,
 			},
 		})
 	}

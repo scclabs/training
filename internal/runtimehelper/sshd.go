@@ -132,7 +132,9 @@ func StartSSHD(ctx context.Context, cfg SSHDConfig) (*SSHDServer, error) {
 				}
 				continue
 			}
-			go handleSSHConn(srvCtx, conn, serverCfg, cfg.BinDir, cfg.BaseEnv, errOut)
+			srv.wg.Go(func() {
+				handleSSHConn(srvCtx, conn, serverCfg, cfg.BinDir, cfg.BaseEnv, errOut)
+			})
 		}
 	})
 
@@ -188,16 +190,31 @@ func handleSSHConn(
 	baseEnv []string,
 	errOut io.Writer,
 ) {
+	_ = netConn.SetDeadline(time.Now().Add(15 * time.Second))
+	hsDone := make(chan struct{})
+	go func() {
+		select {
+		case <-parentCtx.Done():
+			_ = netConn.Close()
+		case <-hsDone:
+		}
+	}()
 	sshConn, chans, reqs, err := ssh.NewServerConn(netConn, serverCfg)
+	close(hsDone)
 	if err != nil {
 		_ = netConn.Close()
 		return
 	}
+	_ = netConn.SetDeadline(time.Time{})
 	defer func() { _ = sshConn.Close() }()
 
 	connCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
+	go func() {
+		<-connCtx.Done()
+		_ = sshConn.Close()
+	}()
 	go ssh.DiscardRequests(reqs)
 	go func() {
 		_ = sshConn.Wait()
@@ -284,7 +301,7 @@ func handleSSHSession(
 			runningCmd = cmd
 			cmdMu.Unlock()
 			replyIfWanted(req, true)
-			go waitSessionCommand(connCtx, ch, cmd, ioWg)
+			go waitSessionCommand(connCtx, ch, cmd, ioWg, &cmdMu, &runningCmd)
 
 		case "shell":
 			if started {
@@ -303,7 +320,7 @@ func handleSSHSession(
 			runningCmd = cmd
 			cmdMu.Unlock()
 			replyIfWanted(req, true)
-			go waitSessionCommand(connCtx, ch, cmd, ioWg)
+			go waitSessionCommand(connCtx, ch, cmd, ioWg, &cmdMu, &runningCmd)
 
 		case "signal":
 			var p signalRequestPayload
@@ -313,11 +330,10 @@ func handleSSHSession(
 			}
 			sig := parseSSHSignal(p.Signal)
 			cmdMu.Lock()
-			c := runningCmd
-			cmdMu.Unlock()
-			if c != nil && c.Process != nil && sig != 0 {
-				_ = syscall.Kill(-c.Process.Pid, sig)
+			if runningCmd != nil && runningCmd.Process != nil && sig != 0 {
+				_ = syscall.Kill(-runningCmd.Process.Pid, sig)
 			}
+			cmdMu.Unlock()
 			replyIfWanted(req, sig != 0)
 
 		default:
@@ -379,20 +395,35 @@ func startSessionCommand(
 	return cmd, &ioWg, nil
 }
 
-func waitSessionCommand(connCtx context.Context, ch ssh.Channel, cmd *exec.Cmd, ioWg *sync.WaitGroup) {
+func waitSessionCommand(
+	connCtx context.Context,
+	ch ssh.Channel,
+	cmd *exec.Cmd,
+	ioWg *sync.WaitGroup,
+	cmdMu *sync.Mutex,
+	runningCmd **exec.Cmd,
+) {
 	done := make(chan struct{})
 	go func() {
 		select {
 		case <-connCtx.Done():
-			if cmd.Process != nil {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-				timer := time.NewTimer(2 * time.Second)
-				defer timer.Stop()
-				select {
-				case <-done:
-				case <-timer.C:
-					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			cmdMu.Lock()
+			c := *runningCmd
+			if c != nil && c.Process != nil {
+				_ = syscall.Kill(-c.Process.Pid, syscall.SIGTERM)
+			}
+			cmdMu.Unlock()
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-done:
+			case <-timer.C:
+				cmdMu.Lock()
+				c = *runningCmd
+				if c != nil && c.Process != nil {
+					_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
 				}
+				cmdMu.Unlock()
 			}
 		case <-done:
 		}
@@ -401,6 +432,9 @@ func waitSessionCommand(connCtx context.Context, ch ssh.Channel, cmd *exec.Cmd, 
 	// Always drain stdout/stderr pipes before cmd.Wait() per os/exec contract.
 	ioWg.Wait()
 	waitErr := cmd.Wait()
+	cmdMu.Lock()
+	*runningCmd = nil
+	cmdMu.Unlock()
 	close(done)
 
 	status := exitCodeFromError(waitErr)

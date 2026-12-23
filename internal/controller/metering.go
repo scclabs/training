@@ -113,10 +113,14 @@ func (r *TrainTaskReconciler) closeSegment(task *trainingv1alpha1.TrainTask, now
 	if queue == "" {
 		queue = "none"
 	}
+	runID := task.Status.RunID
+	if runID == 0 {
+		runID = task.Spec.RunID
+	}
 	meteringLog.Info("Closed TrainTask active round",
 		"namespace", task.Namespace,
 		"trainTask", task.Name,
-		"runID", task.Spec.RunID,
+		"runID", runID,
 		"round", task.Status.Round,
 		"workers", task.Status.CurrentWorkers,
 		"totalGPUs", task.Status.ResolvedTotalGPUs,

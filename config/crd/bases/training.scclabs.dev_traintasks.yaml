@@ -797,8 +797,10 @@ spec:
                       && size(self.args) > 0) || (has(self.script) && size(self.script)
                       > 0)
                   - message: initContainer.resources entries must be > 0 and cannot
-                      request hugepages-*
+                      request hugepages-*, GPU, or RDMA resources
                     rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
+                      && !k.startsWith(''rdma/'') && !(k in [''nvidia.com/gpu'', ''nvidia.com/hostdev'',
+                      ''amd.com/gpu'']) && !k.startsWith(''nvidia.com/mig-'') && !k.startsWith(''huawei.com/'')
                       && (type(self.resources[k]) == int ? self.resources[k] > 0 :
                       quantity(self.resources[k]).compareTo(quantity(''0'')) > 0))'
                   - message: initContainer.env cannot override reserved platform variables
@@ -2140,8 +2142,10 @@ spec:
                       && size(self.args) > 0) || (has(self.script) && size(self.script)
                       > 0)
                   - message: sidecar.resources entries must be > 0 and cannot request
-                      hugepages-*
+                      hugepages-*, GPU, or RDMA resources
                     rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
+                      && !k.startsWith(''rdma/'') && !(k in [''nvidia.com/gpu'', ''nvidia.com/hostdev'',
+                      ''amd.com/gpu'']) && !k.startsWith(''nvidia.com/mig-'') && !k.startsWith(''huawei.com/'')
                       && (type(self.resources[k]) == int ? self.resources[k] > 0 :
                       quantity(self.resources[k]).compareTo(quantity(''0'')) > 0))'
                   - message: sidecar.env cannot override reserved platform variables
@@ -2631,6 +2635,12 @@ spec:
                       is Memory
                     rule: '!has(self.emptyDir) || !has(self.emptyDir.medium) || self.emptyDir.medium
                       != ''Memory'' || has(self.emptyDir.sizeLimit)'
+                  - message: volumes[].emptyDir.sizeLimit must be > 0
+                    rule: '!has(self.emptyDir) || !has(self.emptyDir.sizeLimit) ||
+                      (type(self.emptyDir.sizeLimit) == int ? self.emptyDir.sizeLimit
+                      > 0 : !self.emptyDir.sizeLimit.startsWith(''-'') && !(self.emptyDir.sizeLimit
+                      in [''0'', ''0m'', ''0Ki'', ''0Mi'', ''0Gi'', ''0Ti'', ''0k'',
+                      ''0M'', ''0G'', ''0T'']))'
                   - message: volumes[].subPath must be a clean relative path without
                       leading/trailing '/', '//', '.' or '..'
                     rule: '!has(self.subPath) || size(self.subPath) == 0 || (!self.subPath.startsWith(''/'')

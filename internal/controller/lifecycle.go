@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -128,6 +129,14 @@ func (r *TrainTaskReconciler) reconcile(
 	}
 
 	if !h.controlledByTask {
+		if !canDeleteForeignJobSet(h.obj, task) {
+			log.FromContext(ctx).Info("Refusing to delete foreign JobSet with colliding name",
+				"trainTask", task.Name, "jobSet", h.name)
+			delta.deferTransientEvent(corev1.EventTypeWarning, "WorkloadNameCollision",
+				fmt.Sprintf("existing JobSet %s is not owned by a predecessor of TrainTask %s; refusing to delete",
+					h.name, task.Name))
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		}
 		task.Status.StartedRound = 0
 		if h.deleting {
 			log.FromContext(ctx).V(1).Info("Waiting for foreign round workload to terminate",
@@ -152,6 +161,20 @@ func (r *TrainTaskReconciler) reconcile(
 	}
 
 	return r.observeRound(ctx, task, h, round, now, delta)
+}
+
+func canDeleteForeignJobSet(js *jobsetv1alpha2.JobSet, task *trainingv1alpha1.TrainTask) bool {
+	if js == nil {
+		return false
+	}
+	ref := metav1.GetControllerOf(js)
+	if ref != nil {
+		return strings.HasPrefix(ref.APIVersion, "training.scclabs.dev/") &&
+			ref.Kind == "TrainTask" &&
+			ref.Name == task.Name &&
+			ref.UID != task.UID
+	}
+	return js.Labels[render.ManagedByLabel] == render.ManagedByValue
 }
 
 func (r *TrainTaskReconciler) prepareAndStartRound(
@@ -518,7 +541,7 @@ func (r *TrainTaskReconciler) observeQueuedRound(
 	delta *roundMetricDelta,
 ) (ctrl.Result, bool) {
 	if task.Status.Phase != trainingv1alpha1.PhaseQueued && task.Status.Phase != "" &&
-		(task.Status.Phase != trainingv1alpha1.PhaseRecovering || !h.suspended) {
+		task.Status.Phase != trainingv1alpha1.PhaseRecovering {
 		return ctrl.Result{}, false
 	}
 	if h.suspended {
@@ -575,20 +598,17 @@ func (r *TrainTaskReconciler) observeStartingRound(
 	delta *roundMetricDelta,
 ) ctrl.Result {
 	if h.done {
-		if pfReason, _, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight && pfReason != "" {
-			return r.concludeRound(ctx, task, round, now, pfReason, delta)
+		if h.outcomeReason != trainingv1alpha1.ReasonSucceeded {
+			if pfReason, _, isPreflight := r.evaluatePreflightFailure(task, h, round, pods, now, delta); isPreflight && pfReason != "" {
+				return r.concludeRound(ctx, task, round, now, pfReason, delta)
+			}
 		}
 		reason := r.enrichTerminalFailure(ctx, task, round, pods, now, h.outcomeReason, delta)
 		r.openSegmentFromPods(task, pods, now)
 		return r.concludeRound(ctx, task, round, now, reason, delta)
 	}
 	wantStartupWorkers := expectedStartupWorkers(task)
-	var readyToRun bool
-	if hasRoleDependencies(task) {
-		readyToRun = rootRolesReadyOrSucceeded(task, pods)
-	} else {
-		readyToRun = allRunning(pods, wantStartupWorkers)
-	}
+	readyToRun := rootRolesReadyOrSucceeded(task, pods)
 	if readyToRun {
 		if task.Status.StartingSince != nil {
 			gpuType := metrics.StartupGPUTypeLabel(task, r.EffectiveGPUResourceNames()...)
@@ -598,6 +618,9 @@ func (r *TrainTaskReconciler) observeStartingRound(
 				delta.observePreflight(gpuType, elapsed)
 				delta.preflightResult("passed", "all")
 			}
+		}
+		if anyPodSucceeded(pods) {
+			r.openSegmentFromPods(task, pods, now)
 		}
 		r.markRunning(task, now)
 		eventMsg := "all workers are running"

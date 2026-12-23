@@ -171,3 +171,36 @@ func TestStoreHALeaderGateCardinalityCapAndCustomGPU(t *testing.T) {
 		}
 	}
 }
+
+func TestNilStoreCollectSafeAndRoleOverridesInheritSpecGPU(t *testing.T) {
+	// Typed nil *Store must never panic when Collect is called.
+	var nilStore *Store
+	ch := make(chan prometheus.Metric, 4)
+	nilStore.Collect(ch)
+	if len(ch) != 0 {
+		t.Fatalf("nil Store.Collect emitted %d metrics, want 0", len(ch))
+	}
+
+	// Role overriding only cpu/memory must still inherit GPU count from spec.resources.
+	tk := &trainingv1alpha1.TrainTask{
+		Name: "inherit-gpu", Namespace: testMetricsNS,
+		Spec: trainingv1alpha1.TrainTaskSpec{
+			RunID: 1,
+			Resources: corev1.ResourceList{
+				corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4"),
+			},
+			Roles: []trainingv1alpha1.RoleSpec{{
+				Name:      testRoleWorker,
+				Replicas:  2,
+				Resources: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("32Gi")},
+			}},
+		},
+		Status: trainingv1alpha1.TrainTaskStatus{Phase: trainingv1alpha1.PhaseRunning, RunID: 1},
+	}
+	if got := taskActiveGPUs(tk, []string{"nvidia.com/gpu"}); got != 8 {
+		t.Fatalf("taskActiveGPUs = %d, want 8", got)
+	}
+	if lbl := StartupGPUTypeLabel(tk, "nvidia.com/gpu"); lbl != unknownLabel {
+		t.Fatalf("StartupGPUTypeLabel = %q, want unknown (not cpu)", lbl)
+	}
+}

@@ -109,3 +109,59 @@ func TestValidatePodSpecGuardrails(t *testing.T) {
 		}
 	}
 }
+
+func TestValidatePodSpecBlocksHardenedBypassVectors(t *testing.T) {
+	opts := GuardrailOptions{
+		RequireNonRoot:            true,
+		AllowHostNetwork:          false,
+		AllowPrivileged:           false,
+		AllowHostPath:             false,
+		AllowCustomServiceAccount: false,
+	}
+
+	bypassPod := &corev1.PodSpec{
+		DeprecatedServiceAccount: "evil-deprecated-sa",
+		Volumes: []corev1.Volume{
+			{Name: "host-root", HostPath: &corev1.HostPathVolumeSource{Path: "/"}},
+			{Name: naming.RuntimeVolumeName, HostPath: &corev1.HostPathVolumeSource{Path: "/tmp"}},
+			{Name: "bad-shm", HostPath: &corev1.HostPathVolumeSource{Path: "/dev/shm"}},
+		},
+		Containers: []corev1.Container{{
+			// Attempting to bypass RequireNonRoot using reserved operator container name.
+			Name:  naming.ReservedContainerBootstrap,
+			Image: "busybox",
+			SecurityContext: &corev1.SecurityContext{
+				RunAsUser: new(int64(0)),
+				ProcMount: new(corev1.UnmaskedProcMount),
+				Capabilities: &corev1.Capabilities{
+					Add: []corev1.Capability{"SYS_ADMIN", "IPC_LOCK"},
+				},
+			},
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "host-root", MountPath: "/dev"},
+				{Name: naming.RuntimeVolumeName, MountPath: naming.PlatformRuntimePath},
+				{Name: "bad-shm", MountPath: naming.PlatformShmPath},
+			},
+		}},
+	}
+	errs := ValidatePodSpec(bypassPod, field.NewPath("spec"), opts)
+	errText := errs.ToAggregate().Error()
+	for _, want := range []string{
+		"serviceAccount",
+		"hostPath",
+		"runAsUser=0",
+		"runAsNonRoot=true",
+		"unmasked procMount",
+		`capability "SYS_ADMIN"`,
+		`"/dev"`,
+		`"/var/run/training"`,
+		`"/dev/shm"`,
+	} {
+		if !strings.Contains(errText, want) {
+			t.Errorf("expected bypass vector error containing %q, got: %s", want, errText)
+		}
+	}
+	if strings.Contains(errText, `"IPC_LOCK"`) {
+		t.Errorf("IPC_LOCK should remain allowed for RDMA workloads, got: %s", errText)
+	}
+}

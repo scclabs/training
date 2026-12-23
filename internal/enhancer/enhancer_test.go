@@ -95,18 +95,59 @@ func TestResolvePolicyPrecedenceAndValidation(t *testing.T) {
 		t.Fatalf("unexpected resolved policy: %+v", pol)
 	}
 
-	// Explicit enabled=false on object overrides namespace opt-in.
+	// Explicit enabled=false on object disables mutations while preserving namespace guardrails.
 	optOut := metav1.ObjectMeta{Name: "job-2", Annotations: map[string]string{AnnEnabled: "false"}}
 	pol2, err := ResolvePolicy(optOut, nsLabels, Options{}, false)
-	if err != nil || pol2.Enabled {
-		t.Fatalf("expected enabled=false opt-out to win, got pol=%+v err=%v", pol2, err)
+	if err != nil || pol2.Enabled || !pol2.EnforceGuardrails {
+		t.Fatalf("expected enabled=false to disable mutation while preserving guardrails, got pol=%+v err=%v", pol2, err)
 	}
 
-	// TrainTask-owned object is always skipped.
-	ttMeta := metav1.ObjectMeta{Name: "job-3", Labels: map[string]string{render.TaskLabel: "my-task"}}
+	// Object cannot downgrade namespace/operator guardrails to off.
+	downgrade := metav1.ObjectMeta{Name: "job-dg", Annotations: map[string]string{AnnGuardrails: "off"}}
+	if _, err := ResolvePolicy(downgrade, nsLabels, Options{}, false); err == nil {
+		t.Fatal("expected guardrails=off downgrade under enforced namespace to be rejected")
+	}
+
+	// Unknown enhancer keys must fail validation; pod-enabled=false must not opt in.
+	badKey := metav1.ObjectMeta{Name: "job-bad-key", Annotations: map[string]string{Prefix + "typo-key": "true"}}
+	if _, err := ResolvePolicy(badKey, nil, Options{}, false); err == nil {
+		t.Fatal("expected unknown enhancer key to fail validation")
+	}
+	podDisabledNS := map[string]string{LabelPodEnabled: "false"}
+	if polOff, err := ResolvePolicy(metav1.ObjectMeta{Name: "pod-off"}, podDisabledNS, Options{}, true); err != nil || polOff.Enabled {
+		t.Fatalf("expected pod-enabled=false not to opt in, got pol=%+v err=%v", polOff, err)
+	}
+
+	// TrainTask-owned JobSet (with authoritative TrainTask OwnerReference) is always skipped.
+	ttMeta := metav1.ObjectMeta{
+		Name:   "job-3",
+		Labels: map[string]string{render.TaskLabel: "my-task"},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "training.scclabs.dev/v1alpha1",
+			Kind:       "TrainTask",
+			Name:       "my-task",
+			UID:        types.UID("tt-uid-1"),
+		}},
+	}
 	pol3, err := ResolvePolicy(ttMeta, nsLabels, Options{}, false)
-	if err != nil || pol3.Enabled {
+	if err != nil || pol3.Enabled || pol3.EnforceGuardrails {
 		t.Fatalf("expected TrainTask-owned object to be skipped, got pol=%+v err=%v", pol3, err)
+	}
+
+	// Unsorted fast-fail-exit-codes are sorted ascending; duplicate exposed port names are rejected.
+	unsorted := metav1.ObjectMeta{Name: "job-unsorted", Annotations: map[string]string{
+		AnnEnabled:           valTrue,
+		AnnFastFailExitCodes: "127,2,126",
+	}}
+	polSort, err := ResolvePolicy(unsorted, nil, Options{}, false)
+	if err != nil || len(polSort.FastFailExitCodes) != 3 || polSort.FastFailExitCodes[0] != 2 || polSort.FastFailExitCodes[2] != 127 {
+		t.Fatalf("expected sorted fast-fail-exit-codes [2 126 127], got pol=%+v err=%v", polSort, err)
+	}
+	if _, err := ParseExposePorts("head:8265:Leader:http,head:8266:Leader:http"); err == nil {
+		t.Fatal("expected duplicate exposed port name within same Service to be rejected")
+	}
+	if _, err := ParseExposePorts("head:8265:Leader:dash:BAD PROTO"); err == nil {
+		t.Fatal("expected invalid appProtocol to be rejected")
 	}
 }
 
@@ -272,9 +313,15 @@ func TestJobSetAndPodValidatorsEnforceGuardrailsAndSkipTrainTask(t *testing.T) {
 		t.Fatalf("expected PodValidator to deny bad Pod, got allowed=%v res=%+v", resp.Allowed, resp.Result)
 	}
 
-	// TrainTask-owned Pod must be skipped untouched.
+	// Genuine TrainTask-owned Pod (backed by batch/v1 Job OwnerReference) must be skipped untouched.
 	ttPod := badPod.DeepCopy()
 	ttPod.Labels[render.TaskLabel] = "task-1"
+	ttPod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "batch/v1",
+		Kind:       "Job",
+		Name:       "task-1-r1-1-worker-0",
+		UID:        types.UID("job-uid-1"),
+	}}
 	rawTT, _ := json.Marshal(ttPod)
 	respTT := podVal.Handle(context.Background(), admission.Request{
 		Operation: admissionv1.Create,
@@ -283,6 +330,44 @@ func TestJobSetAndPodValidatorsEnforceGuardrailsAndSkipTrainTask(t *testing.T) {
 	})
 	if !respTT.Allowed {
 		t.Fatalf("expected TrainTask-owned Pod to be skipped by Enhancer PodValidator, got %+v", respTT.Result)
+	}
+
+	// Spoofed TrainTask label on a bare Pod without Job OwnerReference must be DENIED.
+	spoofPod := badPod.DeepCopy()
+	spoofPod.Labels[render.TaskLabel] = "fake-task"
+	rawSpoof, _ := json.Marshal(spoofPod)
+	respSpoof := podVal.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testDefaultNS,
+		Object:    runtime.RawExtension{Raw: rawSpoof},
+	})
+	if respSpoof.Allowed {
+		t.Fatal("expected bare Pod spoofing training.scclabs.dev/task without Job OwnerReference to be denied")
+	}
+
+	// JobSetValidator must deny UPDATE tampering with auto-ssh-secret or managed-by markers.
+	jsVal := &JobSetValidator{Client: c, Options: opts}
+	oldJS := &jobsetv1alpha2.JobSet{
+		Name:      "ext-js",
+		Namespace: testDefaultNS,
+		Labels:    map[string]string{render.ManagedByLabel: ManagedByValue},
+		Annotations: map[string]string{
+			EnhancerAppliedAnnotation: valTrue,
+			AutoSSHSecretAnnotation:   "ext-js-ssh-11112222",
+		},
+	}
+	tamperedJS := oldJS.DeepCopy()
+	tamperedJS.Annotations[AutoSSHSecretAnnotation] = "squatted-secret"
+	oldRaw, _ := json.Marshal(oldJS)
+	newRaw, _ := json.Marshal(tamperedJS)
+	respUpd := jsVal.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Update,
+		Namespace: testDefaultNS,
+		OldObject: runtime.RawExtension{Raw: oldRaw},
+		Object:    runtime.RawExtension{Raw: newRaw},
+	})
+	if respUpd.Allowed {
+		t.Fatal("expected JobSetValidator UPDATE to deny tampering with auto-ssh-secret annotation")
 	}
 }
 

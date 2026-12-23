@@ -73,7 +73,28 @@
       "type": "timeseries",
       "title": "Controller Reconcile Errors (rate/5m)",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
-      "targets": [{ "expr": "sum(rate(controller_runtime_reconcile_errors_total{controller=\"traintask\"}[5m]))", "legendFormat": "errors/s", "refId": "A" }]
+      "targets": [{ "expr": "sum by (controller) (rate(controller_runtime_reconcile_errors_total{controller=~\"traintask|enhancer-jobset|enhancer-pod\"}[5m]))", "legendFormat": "{{controller}}", "refId": "A" }]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Preflight Duration P95 & Outcomes",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le, gpu_type) (rate(training_preflight_duration_seconds_bucket[15m])))", "legendFormat": "p95 {{gpu_type}}", "refId": "A" },
+        { "expr": "sum by (result, class) (rate(training_preflight_results_total[5m]))", "legendFormat": "traintask {{result}}/{{class}}", "refId": "B" }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Enhancer Mutations, Preflight & Suspected Faults (rate/5m)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "targets": [
+        { "expr": "sum by (kind, feature) (rate(training_enhancer_mutations_total[5m]))", "legendFormat": "mut {{kind}}/{{feature}}", "refId": "A" },
+        { "expr": "sum by (kind, result, class) (rate(training_enhancer_preflight_results_total[5m]))", "legendFormat": "pf {{kind}}/{{result}}/{{class}}", "refId": "B" },
+        { "expr": "sum by (kind, reason) (rate(training_enhancer_suspected_faults_total[5m]))", "legendFormat": "fault {{kind}}/{{reason}}", "refId": "C" }
+      ]
     }
   ]
 }
