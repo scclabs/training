@@ -324,7 +324,8 @@ func TestFindWorkerPodRankZeroDoesNotFallbackToOtherIndexedRank(t *testing.T) {
 		!strings.Contains(err.Error(), "invalid --rank") {
 		t.Fatalf("expected invalid --rank error, got %v", err)
 	}
-	// Help flag exits cleanly (nil error), and trailing extra positional args are rejected.
+	// Help flag exits cleanly (nil error), and trailing extra positional args fail before kubeconfig load.
+	t.Setenv("KUBECONFIG", "/nonexistent/kubeconfig")
 	if err := run(context.Background(), []string{"status", "-h"}, &out, &errBuf); err != nil {
 		t.Fatalf("expected -h to exit cleanly with nil error, got: %v", err)
 	}

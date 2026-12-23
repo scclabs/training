@@ -60,6 +60,13 @@ func main() {
 
 const (
 	subcmdList         = "list"
+	subcmdStatus       = "status"
+	subcmdStop         = "stop"
+	subcmdContinue     = "continue"
+	subcmdRerun        = "rerun"
+	subcmdReleaseDebug = "release-debug"
+	subcmdExcludeNode  = "exclude-node"
+	subcmdReportNode   = "report-node"
 	subcmdLogs         = "logs"
 	subcmdReportWorker = "report-worker"
 )
@@ -92,13 +99,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		return err
 	}
-	if subcmd == subcmdLogs {
-		if opts.rank < 0 {
-			return fmt.Errorf("invalid --rank %d: must be >= 0", opts.rank)
-		}
-		if opts.tailLines < 0 {
-			return fmt.Errorf("invalid --tail %d: must be >= 0", opts.tailLines)
-		}
+	if err := validateSubcmdArgs(subcmd, opts, pos); err != nil {
+		return err
 	}
 
 	c, kubeClient, defaultNS, err := buildClients(opts.kubeconfig)
@@ -109,6 +111,48 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		opts.namespace = defaultNS
 	}
 	return dispatchSubcmd(ctx, subcmd, opts, pos, c, kubeClient, stdout)
+}
+
+func validateSubcmdArgs(subcmd string, opts cliOptions, pos []string) error {
+	switch subcmd {
+	case subcmdList, "ls":
+		if len(pos) != 0 {
+			return fmt.Errorf("usage: kubectl training list [-n namespace | -A]")
+		}
+	case subcmdStatus, subcmdStop, subcmdContinue, subcmdRerun, subcmdReleaseDebug:
+		if len(pos) != 1 {
+			return fmt.Errorf("usage: kubectl training %s <name> [-n namespace]", subcmd)
+		}
+	case subcmdExcludeNode, subcmdReportNode:
+		if len(pos) != 2 {
+			return fmt.Errorf("usage: kubectl training exclude-node <name> <node-name> [-n namespace]")
+		}
+	case subcmdReportWorker:
+		if len(pos) != 2 {
+			return fmt.Errorf(
+				"usage: kubectl training report-worker <name> <worker-index> [--role name] [-n namespace]",
+			)
+		}
+		idx, err := strconv.Atoi(pos[1])
+		if err != nil || idx < 0 {
+			return fmt.Errorf("invalid worker index %q", pos[1])
+		}
+	case subcmdLogs:
+		if opts.rank < 0 {
+			return fmt.Errorf("invalid --rank %d: must be >= 0", opts.rank)
+		}
+		if opts.tailLines < 0 {
+			return fmt.Errorf("invalid --tail %d: must be >= 0", opts.tailLines)
+		}
+		if len(pos) != 1 {
+			return fmt.Errorf(
+				"usage: kubectl training logs <name> [--role name] [--rank 0] [-c container] [-f] [-n namespace]",
+			)
+		}
+	default:
+		return fmt.Errorf("unknown subcommand %q (run with --help for usage)", subcmd)
+	}
+	return nil
 }
 
 func parseSubcmdFlags(subcmd string, args []string, stderr io.Writer) (cliOptions, []string, error) {
@@ -152,60 +196,26 @@ func dispatchSubcmd(
 	ns := opts.namespace
 	switch subcmd {
 	case subcmdList, "ls":
-		if len(pos) != 0 {
-			return fmt.Errorf("usage: kubectl training list [-n namespace | -A]")
-		}
 		if opts.allNS {
 			ns = ""
 		}
 		return cmdList(ctx, c, ns, stdout, time.Now())
-	case "status":
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: kubectl training status <name> [-n namespace]")
-		}
+	case subcmdStatus:
 		return cmdStatus(ctx, c, ns, pos[0], stdout, time.Now())
-	case "stop":
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: kubectl training stop <name> [-n namespace]")
-		}
+	case subcmdStop:
 		return cmdStop(ctx, c, ns, pos[0], stdout)
-	case "continue":
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: kubectl training continue <name> [-n namespace]")
-		}
+	case subcmdContinue:
 		return cmdContinue(ctx, c, ns, pos[0], strconv.FormatInt(time.Now().UnixNano(), 10), stdout)
-	case "rerun":
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: kubectl training rerun <name> [-n namespace]")
-		}
+	case subcmdRerun:
 		return cmdRerun(ctx, c, ns, pos[0], stdout)
-	case "release-debug":
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: kubectl training release-debug <name> [-n namespace]")
-		}
+	case subcmdReleaseDebug:
 		return cmdReleaseDebug(ctx, c, ns, pos[0], strconv.FormatInt(time.Now().UnixNano(), 10), stdout)
-	case "exclude-node", "report-node":
-		if len(pos) != 2 {
-			return fmt.Errorf("usage: kubectl training exclude-node <name> <node-name> [-n namespace]")
-		}
+	case subcmdExcludeNode, subcmdReportNode:
 		return cmdExcludeNode(ctx, c, ns, pos[0], pos[1], stdout)
 	case subcmdReportWorker:
-		if len(pos) != 2 {
-			return fmt.Errorf(
-				"usage: kubectl training report-worker <name> <worker-index> [--role name] [-n namespace]",
-			)
-		}
-		idx, err := strconv.Atoi(pos[1])
-		if err != nil || idx < 0 {
-			return fmt.Errorf("invalid worker index %q", pos[1])
-		}
+		idx, _ := strconv.Atoi(pos[1])
 		return cmdReportWorker(ctx, c, ns, pos[0], opts.role, idx, stdout)
 	case subcmdLogs:
-		if len(pos) != 1 {
-			return fmt.Errorf(
-				"usage: kubectl training logs <name> [--role name] [--rank 0] [-c container] [-f] [-n namespace]",
-			)
-		}
 		return cmdLogs(
 			ctx, c, kubeClient, ns, pos[0], opts.role, opts.rank, opts.container, opts.follow, opts.tailLines, stdout,
 		)
@@ -675,8 +685,8 @@ func reorderFlags(args []string, fs *flag.FlagSet) []string {
 
 func isKnownSubcmd(subcmd string) bool {
 	switch subcmd {
-	case subcmdList, "ls", "status", "stop", "continue", "rerun",
-		"release-debug", "exclude-node", "report-node", subcmdReportWorker, subcmdLogs:
+	case subcmdList, "ls", subcmdStatus, subcmdStop, subcmdContinue, subcmdRerun,
+		subcmdReleaseDebug, subcmdExcludeNode, subcmdReportNode, subcmdReportWorker, subcmdLogs:
 		return true
 	default:
 		return false
