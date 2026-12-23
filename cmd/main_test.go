@@ -215,6 +215,7 @@ func TestManagerCacheWatchNamespaces(t *testing.T) {
 }
 
 func TestManagerCacheDualTrackAndEnhancerModes(t *testing.T) {
+	const testRoleTrainer = "trainer"
 	dual := buildManagerCacheOptionsWithModes(nil, nil, true, true)
 	var foundNS, foundPod, foundJS bool
 	for k, v := range dual.ByObject {
@@ -251,7 +252,7 @@ func TestManagerCacheDualTrackAndEnhancerModes(t *testing.T) {
 					"drop-label":               "x",
 				},
 				Annotations: map[string]string{
-					enhancer.TargetContainerAnnotation:  "trainer",
+					enhancer.TargetContainerAnnotation:  testRoleTrainer,
 					enhancer.PreflightEnabledAnnotation: testValTrue,
 					"drop-ann":                          "y",
 				},
@@ -263,36 +264,12 @@ func TestManagerCacheDualTrackAndEnhancerModes(t *testing.T) {
 			gotP := out.(*corev1.Pod)
 			if gotP.Labels["volcano.sh/job-name"] != "vc-1" || gotP.Labels[jobsetv1alpha2.JobIndexKey] != "0" ||
 				gotP.Labels["drop-label"] != "" ||
-				gotP.Annotations[enhancer.TargetContainerAnnotation] != "trainer" || gotP.Annotations["drop-ann"] != "" {
+				gotP.Annotations[enhancer.TargetContainerAnnotation] != testRoleTrainer || gotP.Annotations["drop-ann"] != "" {
 				t.Fatalf("transformPodWithEnhancer unexpected metadata: labels=%v anns=%v", gotP.Labels, gotP.Annotations)
 			}
 		case *jobsetv1alpha2.JobSet:
 			foundJS = true
-			js := &jobsetv1alpha2.JobSet{
-				Name:   "kf-1",
-				Labels: map[string]string{render.ManagedByLabel: enhancer.ManagedByValue},
-				Annotations: map[string]string{
-					enhancer.AutoSSHSecretAnnotation: "kf-1-ssh-1234",
-					enhancer.AnnExposePorts:          "node:8080",
-					"drop-ann":                       "z",
-				},
-				Spec: jobsetv1alpha2.JobSetSpec{
-					Network: &jobsetv1alpha2.Network{Subdomain: "custom-sub"},
-				},
-			}
-			out, err := v.Transform(js)
-			if err != nil {
-				t.Fatalf("makeTransformJobSet(enhancer): %v", err)
-			}
-			gotJS := out.(*jobsetv1alpha2.JobSet)
-			if gotJS.Labels[render.ManagedByLabel] != enhancer.ManagedByValue ||
-				gotJS.Annotations[enhancer.AutoSSHSecretAnnotation] != "kf-1-ssh-1234" ||
-				gotJS.Annotations[enhancer.AnnExposePorts] != "node:8080" ||
-				gotJS.Annotations["drop-ann"] != "" ||
-				gotJS.Spec.Network == nil || gotJS.Spec.Network.Subdomain != "custom-sub" {
-				t.Fatalf("makeTransformJobSet(enhancer) unexpected metadata/network: labels=%v anns=%v net=%+v",
-					gotJS.Labels, gotJS.Annotations, gotJS.Spec.Network)
-			}
+			assertEnhancerJobSetCacheTransform(t, v.Transform, testRoleTrainer)
 		}
 	}
 	if !foundNS || !foundPod || !foundJS {
@@ -304,6 +281,47 @@ func TestManagerCacheDualTrackAndEnhancerModes(t *testing.T) {
 		if _, isJob := k.(*batchv1.Job); isJob {
 			t.Fatal("pure enhancer mode must not cache batchv1.Job")
 		}
+	}
+}
+
+func assertEnhancerJobSetCacheTransform(t *testing.T, transform func(any) (any, error), roleName string) {
+	t.Helper()
+	nonIdx := batchv1.NonIndexedCompletion
+	js := &jobsetv1alpha2.JobSet{
+		Name:   "kf-1",
+		Labels: map[string]string{render.ManagedByLabel: enhancer.ManagedByValue},
+		Annotations: map[string]string{
+			enhancer.AutoSSHSecretAnnotation: "kf-1-ssh-1234",
+			enhancer.AnnExposePorts:          "node:8080",
+			"drop-ann":                       "z",
+		},
+		Spec: jobsetv1alpha2.JobSetSpec{
+			Network: &jobsetv1alpha2.Network{Subdomain: "custom-sub"},
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name: roleName,
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{CompletionMode: &nonIdx},
+				},
+			}},
+		},
+	}
+	out, err := transform(js)
+	if err != nil {
+		t.Fatalf("makeTransformJobSet(enhancer): %v", err)
+	}
+	gotJS := out.(*jobsetv1alpha2.JobSet)
+	if gotJS.Labels[render.ManagedByLabel] != enhancer.ManagedByValue ||
+		gotJS.Annotations[enhancer.AutoSSHSecretAnnotation] != "kf-1-ssh-1234" ||
+		gotJS.Annotations[enhancer.AnnExposePorts] != "node:8080" ||
+		gotJS.Annotations["drop-ann"] != "" ||
+		gotJS.Spec.Network == nil || gotJS.Spec.Network.Subdomain != "custom-sub" {
+		t.Fatalf("makeTransformJobSet(enhancer) unexpected metadata/network: labels=%v anns=%v net=%+v",
+			gotJS.Labels, gotJS.Annotations, gotJS.Spec.Network)
+	}
+	if len(gotJS.Spec.ReplicatedJobs) != 1 ||
+		gotJS.Spec.ReplicatedJobs[0].Template.Spec.CompletionMode == nil ||
+		*gotJS.Spec.ReplicatedJobs[0].Template.Spec.CompletionMode != batchv1.NonIndexedCompletion {
+		t.Fatalf("makeTransformJobSet(enhancer) dropped CompletionMode: %+v", gotJS.Spec.ReplicatedJobs)
 	}
 }
 

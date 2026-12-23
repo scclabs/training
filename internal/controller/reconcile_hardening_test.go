@@ -675,6 +675,62 @@ func TestDownstreamJobCreationFailureFastFailAndTransientSurfacing(t *testing.T)
 	})
 }
 
+// TestRerunWaitsForTerminatingOldRunJobSetFinalizer verifies that bumping spec.runID never
+// creates the new run's JobSet while the previous run's JobSet is still terminating (held by a
+// finalizer such as Kueue's resource-in-use or foregroundDeletion), preventing GPU double-booking.
+func TestRerunWaitsForTerminatingOldRunJobSetFinalizer(t *testing.T) {
+	tk := task("rerun-finalizer-wait", 1, 0)
+	tk.Spec.RunID = 2
+	tk.Status.RunID = 1
+	tk.Status.Round = 1
+	tk.Status.StartedRound = 1
+	tk.Status.Phase = trainingv1alpha1.PhaseRunning
+
+	oldJS := render.JobSet(tk, render.Round{RunID: 1, Round: 1}, render.Options{})
+	oldJS.Finalizers = []string{"kueue.x-k8s.io/resource-in-use"}
+	ownRoundJobs([]client.Object{tk, oldJS})
+
+	r, c := newReconciler(t, tk, oldJS)
+
+	// Reconcile 1: commits RunID=2 status and issues Delete on oldJS (held by finalizer).
+	res1 := reconcileOnce(t, r, tk.Name)
+	if res1.RequeueAfter == 0 {
+		t.Fatal("expected RequeueAfter while old-run JobSet is still terminating (reconcile 1)")
+	}
+	newJSName := render.JobSetName(tk, render.Round{RunID: 2, Round: 1})
+	var newJS jobsetv1alpha2.JobSet
+	if err := c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: newJSName}, &newJS); err == nil {
+		t.Fatal("new-run JobSet must not be created while old-run JobSet is still terminating (reconcile 1)")
+	}
+
+	// Reconcile 2+: delta.deleteStaleJobSets is false, but oldJS still has DeletionTimestamp set;
+	// prepareAndStartRound must STILL wait instead of double-booking GPUs.
+	res2 := reconcileOnce(t, r, tk.Name)
+	if res2.RequeueAfter == 0 {
+		t.Fatal("expected RequeueAfter while old-run JobSet is still terminating (reconcile 2)")
+	}
+	if err := c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: newJSName}, &newJS); err == nil {
+		t.Fatal("new-run JobSet must not be created while old-run JobSet is still terminating (reconcile 2)")
+	}
+
+	// Remove finalizer -> oldJS disappears -> next reconcile creates new-run JobSet immediately.
+	var liveOld jobsetv1alpha2.JobSet
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(oldJS), &liveOld); err != nil {
+		t.Fatalf("get terminating oldJS: %v", err)
+	}
+	if liveOld.DeletionTimestamp.IsZero() {
+		t.Fatal("expected oldJS to have DeletionTimestamp set")
+	}
+	liveOld.Finalizers = nil
+	if err := c.Update(t.Context(), &liveOld); err != nil {
+		t.Fatalf("strip finalizer from oldJS: %v", err)
+	}
+	reconcileOnce(t, r, tk.Name)
+	if err := c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: newJSName}, &newJS); err != nil {
+		t.Fatalf("expected new-run JobSet created after oldJS disappeared: %v", err)
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !strings.Contains(s, sub) {

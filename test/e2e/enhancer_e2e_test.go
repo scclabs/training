@@ -44,8 +44,9 @@ import (
 	"github.com/scclabs/training/pkg/naming"
 )
 
-func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
+func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) func() {
 	t.Helper()
+	seq := e2eNSSeq.Add(1)
 	failPolicy := admissionregistrationv1.Fail
 	sideEffects := admissionregistrationv1.SideEffectClassNone
 	matchPolicy := admissionregistrationv1.Equivalent
@@ -54,8 +55,20 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 	nsSel := &metav1.LabelSelector{
 		MatchLabels: map[string]string{"kubernetes.io/metadata.name": ns},
 	}
+	podEnabledNSSel := &metav1.LabelSelector{
+		MatchLabels: map[string]string{
+			"kubernetes.io/metadata.name": ns,
+			enhancer.LabelPodEnabled:      "true",
+		},
+	}
 	labeledPodMutSel := &metav1.LabelSelector{
 		MatchLabels: map[string]string{enhancer.AnnEnabled: "true"},
+		MatchExpressions: []metav1.LabelSelectorRequirement{
+			{Key: jobsetv1alpha2.JobSetNameKey, Operator: metav1.LabelSelectorOpDoesNotExist},
+			{Key: render.TaskLabel, Operator: metav1.LabelSelectorOpDoesNotExist},
+		},
+	}
+	nsPodMutSel := &metav1.LabelSelector{
 		MatchExpressions: []metav1.LabelSelectorRequirement{
 			{Key: jobsetv1alpha2.JobSetNameKey, Operator: metav1.LabelSelectorOpDoesNotExist},
 			{Key: render.TaskLabel, Operator: metav1.LabelSelectorOpDoesNotExist},
@@ -71,7 +84,7 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 	vPodURL := fmt.Sprintf("https://127.0.0.1:%d%s", port, enhancer.PathValidatePod)
 
 	mutCfg := &admissionregistrationv1.MutatingWebhookConfiguration{
-		ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("e2e-enhancer-mut-%s", ns)},
+		ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("e2e-enhancer-mut-%s-%d", ns, seq)},
 		Webhooks: []admissionregistrationv1.MutatingWebhook{
 			{
 				Name:                    "mjobset.enhancer.training.scclabs.dev",
@@ -110,10 +123,29 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 					CABundle: caPEM,
 				},
 				Rules: []admissionregistrationv1.RuleWithOperations{{
-					Operations: []admissionregistrationv1.OperationType{
-						admissionregistrationv1.Create,
-						admissionregistrationv1.Update,
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"pods"},
+						Scope:       &nsScope,
 					},
+				}},
+			},
+			{
+				Name:                    "mpod-ns.enhancer.training.scclabs.dev",
+				AdmissionReviewVersions: []string{"v1"},
+				SideEffects:             &sideEffects,
+				FailurePolicy:           &failPolicy,
+				MatchPolicy:             &matchPolicy,
+				NamespaceSelector:       podEnabledNSSel,
+				ObjectSelector:          nsPodMutSel,
+				ClientConfig: admissionregistrationv1.WebhookClientConfig{
+					URL:      &mPodURL,
+					CABundle: caPEM,
+				},
+				Rules: []admissionregistrationv1.RuleWithOperations{{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
 					Rule: admissionregistrationv1.Rule{
 						APIGroups:   []string{""},
 						APIVersions: []string{"v1"},
@@ -126,7 +158,7 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 	}
 
 	valCfg := &admissionregistrationv1.ValidatingWebhookConfiguration{
-		ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("e2e-enhancer-val-%s", ns)},
+		ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("e2e-enhancer-val-%s-%d", ns, seq)},
 		Webhooks: []admissionregistrationv1.ValidatingWebhook{
 			{
 				Name:                    "vjobset.enhancer.training.scclabs.dev",
@@ -177,6 +209,30 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 					},
 				}},
 			},
+			{
+				Name:                    "vpod-ns.enhancer.training.scclabs.dev",
+				AdmissionReviewVersions: []string{"v1"},
+				SideEffects:             &sideEffects,
+				FailurePolicy:           &failPolicy,
+				MatchPolicy:             &matchPolicy,
+				NamespaceSelector:       podEnabledNSSel,
+				ClientConfig: admissionregistrationv1.WebhookClientConfig{
+					URL:      &vPodURL,
+					CABundle: caPEM,
+				},
+				Rules: []admissionregistrationv1.RuleWithOperations{{
+					Operations: []admissionregistrationv1.OperationType{
+						admissionregistrationv1.Create,
+						admissionregistrationv1.Update,
+					},
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   []string{""},
+						APIVersions: []string{"v1"},
+						Resources:   []string{"pods"},
+						Scope:       &nsScope,
+					},
+				}},
+			},
 		},
 	}
 
@@ -186,12 +242,14 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) {
 	if err := e2eClient.Create(testCtx(t), valCfg); err != nil {
 		t.Fatalf("create enhancer ValidatingWebhookConfiguration: %v", err)
 	}
-	t.Cleanup(func() {
+	cleanup := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = e2eClient.Delete(ctx, mutCfg)
 		_ = e2eClient.Delete(ctx, valCfg)
-	})
+	}
+	t.Cleanup(cleanup)
+	return cleanup
 }
 
 func TestE2E_DualTrackEnhancerAndTrainTaskCoexistence(t *testing.T) {

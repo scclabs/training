@@ -187,6 +187,9 @@ func (r *TrainTaskReconciler) deleteOwnedJobSetsExcept(
 		if ref := metav1.GetControllerOf(&jss[i]); ref == nil || ref.UID != task.UID {
 			continue
 		}
+		if !jss[i].DeletionTimestamp.IsZero() {
+			continue
+		}
 		if err := r.Delete(ctx, &jss[i]); client.IgnoreNotFound(err) != nil {
 			return err
 		}

@@ -225,9 +225,13 @@ func (r *TrainTaskReconciler) prepareAndStartRound(
 		}
 	} else {
 		// Self-heal any stale-round owned JobSets left behind if the controller crashed between
-		// status patch and deferred deletion.
+		// status patch and deferred deletion, and wait until terminating stale JobSets (e.g. held
+		// by Kueue or foreground-deletion finalizers) are gone so GPUs are never double-booked.
 		if err := r.deleteOwnedJobSetsExcept(ctx, task, keepName); err != nil {
 			return ctrl.Result{}, err
+		}
+		if r.hasStaleOwnedJobSet(ctx, task, keepName) {
+			return ctrl.Result{RequeueAfter: 500 * time.Millisecond}, nil
 		}
 	}
 

@@ -429,8 +429,9 @@ func makeTransformJobSet(gpuLabels []string, keepEnhancer bool) func(any) (any, 
 					Replicas: src.Replicas,
 					Template: batchv1.JobTemplateSpec{
 						Spec: batchv1.JobSpec{
-							Completions: src.Template.Spec.Completions,
-							Parallelism: src.Template.Spec.Parallelism,
+							CompletionMode: src.Template.Spec.CompletionMode,
+							Completions:    src.Template.Spec.Completions,
+							Parallelism:    src.Template.Spec.Parallelism,
 							Template: corev1.PodTemplateSpec{
 								ObjectMeta: corev1.PodTemplateSpec{}.ObjectMeta,
 								Spec: corev1.PodSpec{

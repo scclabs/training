@@ -626,25 +626,24 @@ func restoreJobSetEnhancements(oldJS, newJS *jobsetv1alpha2.JobSet) bool {
 	if newJS.Labels == nil {
 		newJS.Labels = make(map[string]string, 1)
 	}
-	if newJS.Labels[render.ManagedByLabel] != ManagedByValue {
+	// Only restore internal markers when omitted (upstream SSA drift). Explicit non-empty
+	// modifications are left untouched so JobSetValidator.handleUpdate denies active tampering.
+	if newJS.Labels[render.ManagedByLabel] == "" {
 		newJS.Labels[render.ManagedByLabel] = ManagedByValue
 		changed = true
 	}
 	if newJS.Annotations == nil {
 		newJS.Annotations = make(map[string]string, 2)
 	}
-	if newJS.Annotations[EnhancerAppliedAnnotation] != valTrue {
+	if newJS.Annotations[EnhancerAppliedAnnotation] == "" {
 		newJS.Annotations[EnhancerAppliedAnnotation] = valTrue
 		changed = true
 	}
 	if v := oldJS.Annotations[AutoSSHSecretAnnotation]; v != "" {
-		if newJS.Annotations[AutoSSHSecretAnnotation] != v {
+		if newJS.Annotations[AutoSSHSecretAnnotation] == "" {
 			newJS.Annotations[AutoSSHSecretAnnotation] = v
 			changed = true
 		}
-	} else if _, has := newJS.Annotations[AutoSSHSecretAnnotation]; has {
-		delete(newJS.Annotations, AutoSSHSecretAnnotation)
-		changed = true
 	}
 
 	// Restore immutable ReplicatedJobs spec from oldJS when an upstream SSA update dropped
