@@ -227,7 +227,7 @@ spec:
 | `image` | string | — | 顶层默认镜像（`roles[].image` 未设时必填） |
 | `command` / `args` / `script` | `[]string` / `[]string` / `string` | — | 顶层默认执行入口；`command`/`args` 为原生 exec argv，与 `script`（POSIX shell）互斥；角色级声明任一项即原子替换顶层入口 |
 | `resources` | `ResourceList` | — | 顶层默认 K8s `ResourceList`（最多 12 项，正值，禁止 `hugepages-*`），按 key 与 `roles[].resources` 合并后对称渲染 Requests == Limits |
-| `podLabels` / `podAnnotations` | `map[string]string` | — | 透传至全部角色 PodTemplate（最多 32 项，须命中 `--passthrough-label-prefixes` 白名单；`podLabels` 禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`app.kubernetes.io/`、`jobset.sigs.k8s.io/` 保留前缀，`podAnnotations` 禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`jobset.sigs.k8s.io/` 保留前缀） |
+| `podLabels` / `podAnnotations` | `map[string]string` | — | 透传至全部角色 PodTemplate（最多 32 项，须命中 `--passthrough-label-prefixes` 白名单，未命中键会在准入时输出 Warning 并触发控制器 `PassthroughFiltered` Warning Event；`podLabels` 禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`app.kubernetes.io/`、`jobset.sigs.k8s.io/` 保留前缀，`podAnnotations` 禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`jobset.sigs.k8s.io/` 保留前缀） |
 | `nodeSelector` / `tolerations` | map / list | — | 原生节点筛选（最多 32 项）与污点容忍（最多 32 项，按角色合并/追加） |
 | `schedulerName` / `priorityClassName` | string | — | 原生调度器名（Volcano/YuniKorn 等，受 `--allowed-schedulers` 护栏约束）与 Pod 优先级类（受 `--denied-priority-classes` 护栏约束，默认拒绝 `system-cluster-critical`/`system-node-critical`） |
 | `securityContext` | `*PodSecurityContextSpec` | — | 受控 Pod 级 UID/GID（`runAsUser`、`runAsGroup`、`fsGroup`、`runAsNonRoot`；受 `--require-non-root` 护栏约束） |

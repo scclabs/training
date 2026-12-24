@@ -204,7 +204,7 @@ func TestTenantNonReservedPodLabelKeyIsForwarded(t *testing.T) {
 		t.Fatalf("non-reserved label key should pass, got: %v", errs)
 	}
 
-	js := JobSet(task, Round{RunID: 1, Round: 1}, Options{PassthroughLabelPrefixes: []string{"workspace.scclabs.dev/"}})
+	js := JobSet(task, Round{RunID: 1, Round: 1}, Options{PassthroughLabelPrefixes: []string{testWorkspacePrefix}})
 	if got := rolePodTemplateLabels(js)[testWorkspaceInstanceTypeLabel]; got != testH100SXM8 {
 		t.Fatalf("tenant label value=%q, want h100-sxm-8 forwarded verbatim", got)
 	}

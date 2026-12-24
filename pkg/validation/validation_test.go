@@ -565,3 +565,74 @@ func TestDeepReviewValidationRegressions(t *testing.T) {
 		}
 	}
 }
+
+func TestFilteredPassthroughKeysAndWarnings(t *testing.T) {
+	const (
+		modelDockPrefix = "modeldock.scclabs.dev/"
+		dataDockPrefix  = "datadock.scclabs.dev/"
+		workspacePrefix = "workspace.scclabs.dev/"
+		modelMountsAnn  = "modeldock.scclabs.dev/mounts"
+		dataMountsAnn   = "datadock.scclabs.dev/mounts"
+		customLbl       = "team.example.com/tier"
+	)
+
+	if lbls, anns := FilteredPassthroughKeys(nil, nil); len(lbls) != 0 || len(anns) != 0 {
+		t.Fatalf("nil task should return no filtered keys, got labels=%v anns=%v", lbls, anns)
+	}
+
+	tk := baseTask()
+	tk.Spec.PodLabels = map[string]string{
+		customLbl:       "gold",
+		testInstTypeLbl: "gpu-h100-8x",
+		// Reserved prefix is validated as a hard error and excluded from passthrough warnings.
+		"training.scclabs.dev/role": "spoofed",
+	}
+	tk.Spec.PodAnnotations = map[string]string{
+		modelMountsAnn:             `[{"model":"qwen3","mountPath":"/models/qwen3"}]`,
+		"kueue.x-k8s.io/forbidden": "x",
+	}
+	tk.Spec.Roles[0].PodLabels = map[string]string{
+		customLbl: "gold-override", // duplicate across spec & role must be deduplicated
+	}
+	tk.Spec.Roles[0].PodAnnotations = map[string]string{
+		dataMountsAnn: `[{"dataset":"alpaca","mountPath":"/datasets/alpaca"}]`,
+	}
+
+	// Only workspace.scclabs.dev/ allowlisted: customLbl and modeldock/datadock annotations
+	// are reported, sorted, and deduplicated.
+	lbls, anns := FilteredPassthroughKeys(tk, []string{workspacePrefix})
+	if !slices.Equal(lbls, []string{customLbl}) {
+		t.Fatalf("droppedLabels = %v, want [%s]", lbls, customLbl)
+	}
+	if !slices.Equal(anns, []string{dataMountsAnn, modelMountsAnn}) {
+		t.Fatalf("droppedAnnotations = %v, want [%s, %s]", anns, dataMountsAnn, modelMountsAnn)
+	}
+
+	warns := CollectWarnings(tk, Options{PassthroughLabelPrefixes: []string{workspacePrefix}})
+	joined := strings.Join(warns, "\n")
+	for _, want := range []string{
+		"podLabels [" + customLbl + "]",
+		"podAnnotations [" + dataMountsAnn + ", " + modelMountsAnn + "]",
+		"--passthrough-label-prefixes",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("CollectWarnings missing %q; got %v", want, warns)
+		}
+	}
+	if strings.Contains(joined, testInstTypeLbl) || strings.Contains(joined, "training.scclabs.dev/role") {
+		t.Fatalf("CollectWarnings should not list allowlisted or reserved keys; got %v", warns)
+	}
+
+	// Full allowlist emits no passthrough warning.
+	fullOpts := Options{
+		PassthroughLabelPrefixes: []string{workspacePrefix, modelDockPrefix, dataDockPrefix, "team.example.com/"},
+	}
+	if msg := FormatFilteredPassthroughWarning(tk, fullOpts.PassthroughLabelPrefixes); msg != "" {
+		t.Fatalf("expected empty warning when all keys are allowlisted, got %q", msg)
+	}
+	for _, w := range CollectWarnings(tk, fullOpts) {
+		if strings.Contains(w, "--passthrough-label-prefixes") {
+			t.Fatalf("unexpected passthrough warning when all prefixes allowed: %q", w)
+		}
+	}
+}

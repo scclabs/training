@@ -220,6 +220,7 @@ func (r *TrainTaskReconciler) validationOptions() validation.Options {
 		DeniedPriorityClasses:       r.DeniedPriorityClasses,
 		AllowedRuntimeClasses:       r.AllowedRuntimeClasses,
 		AllowedSchedulers:           r.AllowedSchedulers,
+		PassthroughLabelPrefixes:    r.PassthroughLabelPrefixes,
 		GPUResourceNames:            r.EffectiveGPUResourceNames(),
 		RDMAResourceName:            r.RDMAResourceName,
 	}

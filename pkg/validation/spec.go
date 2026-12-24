@@ -1315,8 +1315,7 @@ func validatePodLabels(p *field.Path, labels map[string]string) field.ErrorList 
 		errs = append(errs, field.TooMany(p, len(labels), 32))
 	}
 	for k, v := range labels {
-		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, TrainingPrefix) ||
-			strings.HasPrefix(k, AppKubernetesPrefix) || strings.HasPrefix(k, JobSetPrefix) {
+		if IsReservedPodLabelKey(k) {
 			errs = append(errs, field.Forbidden(p.Key(k),
 				"reserved control label prefixes are forbidden in podLabels"))
 			continue
@@ -1340,8 +1339,7 @@ func validatePodAnnotations(p *field.Path, anns map[string]string) field.ErrorLi
 		errs = append(errs, field.TooMany(p, len(anns), 32))
 	}
 	for k, v := range anns {
-		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, TrainingPrefix) ||
-			strings.HasPrefix(k, JobSetPrefix) {
+		if IsReservedPodAnnotationKey(k) {
 			errs = append(errs, field.Forbidden(
 				p.Key(k),
 				"reserved kueue.x-k8s.io/, training.scclabs.dev/, and jobset.sigs.k8s.io/ "+

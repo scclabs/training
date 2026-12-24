@@ -164,6 +164,7 @@ func (r *TrainTaskReconciler) reconcile(
 	// Self-heal StartedRound if a conflict lost the status patch immediately after CreateRound.
 	if task.Status.StartedRound != round.Round {
 		task.Status.StartedRound = round.Round
+		r.recordFilteredPassthrough(ctx, task, round, delta)
 	}
 
 	return r.observeRound(ctx, task, h, round, now, delta)
@@ -448,6 +449,7 @@ func (r *TrainTaskReconciler) startOrQueue(
 	task.Status.StartedRound = round.Round
 	task.Status.CurrentWorkers = render.TotalWorkersForRound(task)
 	r.syncRoleSpecsFromJobSet(task, h.obj)
+	r.recordFilteredPassthrough(ctx, task, round, delta)
 
 	if !h.suspended {
 		task.Status.Phase = trainingv1alpha1.PhaseStarting
@@ -489,6 +491,7 @@ func (r *TrainTaskReconciler) recordAdmissionRejection(
 	if changed {
 		delta.admissionRejection(admissionErrorReason(err))
 		delta.deferEvent(corev1.EventTypeWarning, trainingv1alpha1.ConditionReasonAdmissionRejected, msg)
+		r.recordFilteredPassthrough(ctx, task, round, delta)
 	}
 	log.FromContext(ctx).Info("TrainTask round rejected by admission",
 		"trainTask", task.Name, "round", round.Round, "error", msg)
@@ -498,6 +501,22 @@ func (r *TrainTaskReconciler) recordAdmissionRejection(
 		requeue = qRes.RequeueAfter
 	}
 	return ctrl.Result{RequeueAfter: requeue}
+}
+
+const reasonPassthroughFiltered = "PassthroughFiltered"
+
+func (r *TrainTaskReconciler) recordFilteredPassthrough(
+	ctx context.Context,
+	task *trainingv1alpha1.TrainTask,
+	round render.Round,
+	delta *roundMetricDelta,
+) {
+	if msg := validation.FormatFilteredPassthroughWarning(task, r.PassthroughLabelPrefixes); msg != "" {
+		note := naming.TruncateHeadUTF8(msg, maxAdmissionMessageBytes)
+		log.FromContext(ctx).Info("Filtered non-allowlisted pod metadata on TrainTask",
+			"trainTask", task.Name, "round", round.Round, "detail", note)
+		delta.deferEvent(corev1.EventTypeWarning, reasonPassthroughFiltered, note)
+	}
 }
 
 func (r *TrainTaskReconciler) startRound(

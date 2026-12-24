@@ -218,6 +218,7 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 		"kind: ValidatingWebhookConfiguration", "kind: Certificate",
 		"tokenreviews", "subjectaccessreviews", "- configmaps",
 		"- networking.k8s.io",
+		"--passthrough-label-prefixes=",
 	} {
 		if strings.Contains(standaloneText, absent) {
 			t.Fatalf("standalone default chart should omit %q", absent)
@@ -272,6 +273,7 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 		"--default-worker-cpu=\n",
 		"--default-worker-memory=\n",
 		"--default-shared-memory-size=8Gi",
+		"--passthrough-label-prefixes=workspace.scclabs.dev/,modeldock.scclabs.dev/,datadock.scclabs.dev/",
 		"--allow-host-network=false",
 		"--allow-rdma-ipc-lock=false",
 		"--unhealthy-node-conditions=GPUXidError=True,RDMALinkDown=True,GPUHealthy=False",

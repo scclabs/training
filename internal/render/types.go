@@ -299,18 +299,7 @@ func (o Options) EffectiveGPULabels() []string {
 
 // IsAllowedPassthroughLabel reports whether label key k may be forwarded to child objects.
 func IsAllowedPassthroughLabel(k string, prefixes []string) bool {
-	if strings.HasPrefix(k, KueuePrefix) {
-		return validation.IsAllowedKueueLabel(k)
-	}
-	if strings.HasPrefix(k, validation.TrainingPrefix) {
-		return false
-	}
-	for _, p := range prefixes {
-		if p != "" && strings.HasPrefix(k, p) {
-			return true
-		}
-	}
-	return false
+	return validation.IsAllowedPassthroughLabel(k, prefixes)
 }
 
 // QueueName returns the Kueue LocalQueue a task is queued through, or "" when
