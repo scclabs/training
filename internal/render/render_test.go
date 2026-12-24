@@ -63,6 +63,7 @@ const (
 	testServeArg                   = "--serve"
 	testSleepInfinity              = "sleep infinity"
 	testRoleArgvWorker             = "argv-worker"
+	testWorkspacePrefix            = "workspace.scclabs.dev/"
 	testWorkspaceInstanceTypeLabel = "workspace.scclabs.dev/instance-type"
 	testWorkspaceRDMALabel         = "workspace.scclabs.dev/rdma"
 	testH100SXM8                   = "h100-sxm-8"

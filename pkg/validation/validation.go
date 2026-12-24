@@ -20,6 +20,7 @@ package validation
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -72,6 +73,95 @@ func IsAllowedKueueLabel(k string) bool { return allowedKueueLabels[k] }
 // IsAllowedKueueAnnotation reports whether annotation key k may be supplied by users.
 func IsAllowedKueueAnnotation(k string) bool { return allowedKueueAnnotations[k] }
 
+// IsReservedPodLabelKey reports whether key k uses a control-plane prefix forbidden in podLabels.
+func IsReservedPodLabelKey(k string) bool {
+	return strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, TrainingPrefix) ||
+		strings.HasPrefix(k, AppKubernetesPrefix) || strings.HasPrefix(k, JobSetPrefix)
+}
+
+// IsReservedPodAnnotationKey reports whether key k uses a control-plane prefix forbidden in podAnnotations.
+func IsReservedPodAnnotationKey(k string) bool {
+	return strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, TrainingPrefix) ||
+		strings.HasPrefix(k, JobSetPrefix)
+}
+
+// IsAllowedPassthroughLabel reports whether label or annotation key k may be forwarded to child objects.
+func IsAllowedPassthroughLabel(k string, prefixes []string) bool {
+	if strings.HasPrefix(k, KueuePrefix) {
+		return IsAllowedKueueLabel(k)
+	}
+	if strings.HasPrefix(k, TrainingPrefix) {
+		return false
+	}
+	for _, p := range prefixes {
+		if p != "" && strings.HasPrefix(k, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// FilteredPassthroughKeys returns sorted, deduplicated non-reserved podLabels and podAnnotations
+// keys (across spec and roles[]) that do not match prefixes and will be dropped when rendering pods.
+func FilteredPassthroughKeys(
+	task *trainingv1alpha1.TrainTask,
+	prefixes []string,
+) (droppedLabels, droppedAnnotations []string) {
+	if task == nil {
+		return nil, nil
+	}
+	var lblSet, annSet map[string]struct{}
+	collectDropped := func(
+		src map[string]string,
+		isReserved func(string) bool,
+		dst *map[string]struct{},
+	) {
+		for k := range src {
+			if isReserved(k) || IsAllowedPassthroughLabel(k, prefixes) {
+				continue
+			}
+			if *dst == nil {
+				*dst = make(map[string]struct{})
+			}
+			(*dst)[k] = struct{}{}
+		}
+	}
+	collectDropped(task.Spec.PodLabels, IsReservedPodLabelKey, &lblSet)
+	collectDropped(task.Spec.PodAnnotations, IsReservedPodAnnotationKey, &annSet)
+	for i := range task.Spec.Roles {
+		collectDropped(task.Spec.Roles[i].PodLabels, IsReservedPodLabelKey, &lblSet)
+		collectDropped(task.Spec.Roles[i].PodAnnotations, IsReservedPodAnnotationKey, &annSet)
+	}
+	if len(lblSet) > 0 {
+		droppedLabels = slices.Sorted(maps.Keys(lblSet))
+	}
+	if len(annSet) > 0 {
+		droppedAnnotations = slices.Sorted(maps.Keys(annSet))
+	}
+	return droppedLabels, droppedAnnotations
+}
+
+// FormatFilteredPassthroughWarning formats an actionable warning when user-supplied podLabels
+// or podAnnotations will be dropped because they do not match --passthrough-label-prefixes.
+// Returns an empty string when all non-reserved keys are allowlisted (or none are specified).
+func FormatFilteredPassthroughWarning(task *trainingv1alpha1.TrainTask, prefixes []string) string {
+	droppedLabels, droppedAnns := FilteredPassthroughKeys(task, prefixes)
+	if len(droppedLabels) == 0 && len(droppedAnns) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, 2)
+	if len(droppedLabels) > 0 {
+		parts = append(parts, fmt.Sprintf("podLabels [%s]", strings.Join(droppedLabels, ", ")))
+	}
+	if len(droppedAnns) > 0 {
+		parts = append(parts, fmt.Sprintf("podAnnotations [%s]", strings.Join(droppedAnns, ", ")))
+	}
+	return fmt.Sprintf(
+		"%s do not match --passthrough-label-prefixes and will be omitted from rendered pods",
+		strings.Join(parts, " and "),
+	)
+}
+
 // Options carries operator policy knobs enforced during validation.
 type Options struct {
 	DefaultQueueName            string
@@ -85,6 +175,7 @@ type Options struct {
 	DeniedPriorityClasses       []string
 	AllowedRuntimeClasses       []string
 	AllowedSchedulers           []string
+	PassthroughLabelPrefixes    []string
 	GPUResourceNames            []string
 	RDMAResourceName            string
 }
@@ -396,10 +487,16 @@ func ValidateTrainTaskSpec(
 
 // CollectWarnings returns non-fatal admission warnings highlighting local checkpoint paths
 // not backed by a writable PVC, external-webhook command roles without runtime accelerator probing,
-// or Kueue-queued multi-replica roles using spreadPolicy=Required (which can deadlock under Kueue TAS).
+// Kueue-queued multi-replica roles using spreadPolicy=Required (which can deadlock under Kueue TAS),
+// implicit-entrypoint roles skipped by cluster default preflight, or podLabels/podAnnotations that
+// do not match --passthrough-label-prefixes.
 func CollectWarnings(task *trainingv1alpha1.TrainTask, opts ...Options) []string {
 	if task == nil {
 		return nil
+	}
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
 	}
 	spec := &task.Spec
 	var warnings []string
@@ -413,74 +510,91 @@ func CollectWarnings(task *trainingv1alpha1.TrainTask, opts ...Options) []string
 		))
 	}
 
-	if len(spec.Resources) == 0 {
-		for i := range spec.Roles {
-			role := &spec.Roles[i]
-			if len(role.Resources) > 0 || role.EffectiveRendezvousScope() == trainingv1alpha1.RendezvousScopeNone {
-				continue
-			}
-			_, _, script := effectiveRoleExec(spec, role)
-			if script == "" {
-				warnings = append(warnings, fmt.Sprintf(
-					"role %q omits resources and uses native command/args with rendezvousScope=%s; "+
-						"PET_NPROC_PER_NODE and operator defaultEnvByResource will not be auto-injected "+
-						"(pass --nproc_per_node=gpu or inject via external webhook)",
-					role.Name, role.EffectiveRendezvousScope(),
-				))
-				break
-			}
-		}
+	if w := externalWebhookCommandWarning(spec); w != "" {
+		warnings = append(warnings, w)
+	}
+	warnings = append(warnings, collectTASSpreadWarnings(task, opt.DefaultQueueName)...)
+	warnings = append(warnings, collectDefaultPreflightWarnings(spec, opt)...)
+	if msg := FormatFilteredPassthroughWarning(task, opt.PassthroughLabelPrefixes); msg != "" {
+		warnings = append(warnings, msg)
 	}
 
-	var defaultQueue string
-	if len(opts) > 0 {
-		defaultQueue = strings.TrimSpace(opts[0].DefaultQueueName)
+	return warnings
+}
+
+func externalWebhookCommandWarning(spec *trainingv1alpha1.TrainTaskSpec) string {
+	if len(spec.Resources) > 0 {
+		return ""
 	}
+	for i := range spec.Roles {
+		role := &spec.Roles[i]
+		if len(role.Resources) > 0 || role.EffectiveRendezvousScope() == trainingv1alpha1.RendezvousScopeNone {
+			continue
+		}
+		_, _, script := effectiveRoleExec(spec, role)
+		if script == "" {
+			return fmt.Sprintf(
+				"role %q omits resources and uses native command/args with rendezvousScope=%s; "+
+					"PET_NPROC_PER_NODE and operator defaultEnvByResource will not be auto-injected "+
+					"(pass --nproc_per_node=gpu or inject via external webhook)",
+				role.Name, role.EffectiveRendezvousScope(),
+			)
+		}
+	}
+	return ""
+}
+
+func collectTASSpreadWarnings(task *trainingv1alpha1.TrainTask, defaultQueue string) []string {
+	defaultQueue = strings.TrimSpace(defaultQueue)
 	queueLabel := strings.TrimSpace(task.Labels[QueueNameLabel])
 	queueActive := (queueLabel != "" && queueLabel != NoQueue) ||
 		(queueLabel == "" && defaultQueue != "" && defaultQueue != NoQueue)
-	if queueActive {
-		for i := range spec.Roles {
-			role := &spec.Roles[i]
-			if role.Replicas <= 1 {
-				continue
-			}
-			spread := role.SpreadPolicy
-			if spread == "" {
-				spread = spec.SpreadPolicy
-			}
-			if spread == trainingv1alpha1.SpreadPolicyRequired {
-				warnings = append(warnings, fmt.Sprintf(
-					"role %q sets spreadPolicy=Required with replicas=%d on a Kueue-queued task; "+
-						"under Kueue Topology-Aware Scheduling (TAS), sub-node replicas bin-packed onto the same host "+
-						"will deadlock against hard PodAntiAffinity "+
-						"(prefer default spreadPolicy=Preferred unless each replica consumes a full node)",
-					role.Name, role.Replicas,
-				))
-			}
+	if !queueActive {
+		return nil
+	}
+	var warnings []string
+	spec := &task.Spec
+	for i := range spec.Roles {
+		role := &spec.Roles[i]
+		if role.Replicas <= 1 {
+			continue
+		}
+		spread := role.SpreadPolicy
+		if spread == "" {
+			spread = spec.SpreadPolicy
+		}
+		if spread == trainingv1alpha1.SpreadPolicyRequired {
+			warnings = append(warnings, fmt.Sprintf(
+				"role %q sets spreadPolicy=Required with replicas=%d on a Kueue-queued task; "+
+					"under Kueue Topology-Aware Scheduling (TAS), sub-node replicas bin-packed onto the same host "+
+					"will deadlock against hard PodAntiAffinity "+
+					"(prefer default spreadPolicy=Preferred unless each replica consumes a full node)",
+				role.Name, role.Replicas,
+			))
 		}
 	}
+	return warnings
+}
 
-	if spec.Preflight == nil && len(opts) > 0 && opts[0].DefaultPreflightMinReplicas > 0 && !opts[0].RuntimeImageDisabled {
-		for i := range spec.Roles {
-			role := &spec.Roles[i]
-			if role.Replicas < opts[0].DefaultPreflightMinReplicas {
-				continue
-			}
-			if !roleUsesAcceleratorOrRDMA(spec, role, opts[0]) {
-				continue
-			}
-			cmd, _, script := effectiveRoleExec(spec, role)
-			if script == "" && len(cmd) == 0 {
-				warnings = append(warnings, fmt.Sprintf(
-					"role %q uses implicit image ENTRYPOINT (args-only); cluster default preflight "+
-						"(minReplicas=%d) will be skipped for this role (specify explicit command or script to enable)",
-					role.Name, opts[0].DefaultPreflightMinReplicas,
-				))
-			}
+func collectDefaultPreflightWarnings(spec *trainingv1alpha1.TrainTaskSpec, opt Options) []string {
+	if spec.Preflight != nil || opt.DefaultPreflightMinReplicas <= 0 || opt.RuntimeImageDisabled {
+		return nil
+	}
+	var warnings []string
+	for i := range spec.Roles {
+		role := &spec.Roles[i]
+		if role.Replicas < opt.DefaultPreflightMinReplicas || !roleUsesAcceleratorOrRDMA(spec, role, opt) {
+			continue
+		}
+		cmd, _, script := effectiveRoleExec(spec, role)
+		if script == "" && len(cmd) == 0 {
+			warnings = append(warnings, fmt.Sprintf(
+				"role %q uses implicit image ENTRYPOINT (args-only); cluster default preflight "+
+					"(minReplicas=%d) will be skipped for this role (specify explicit command or script to enable)",
+				role.Name, opt.DefaultPreflightMinReplicas,
+			))
 		}
 	}
-
 	return warnings
 }
 

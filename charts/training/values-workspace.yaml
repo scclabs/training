@@ -1,12 +1,13 @@
-# External Mutating Webhook (Workspace) integration overlay:
-# Disables default CPU/memory injection so the external webhook expands role podLabels
-# without conflicts, while training reads back resolved resources & GPU models from JobSet.
+# External Mutating Webhook (Workspace / ModelDock / DataDock) integration overlay:
+# Disables default CPU/memory injection so external webhooks expand role podLabels
+# and podAnnotations without conflicts, while training reads back resolved resources &
+# GPU models from JobSet.
 controller:
   defaultWorkerCPU: ""
   defaultWorkerMemory: ""
   defaultSharedMemorySize: "8Gi"
   gpuResourceNames: "nvidia.com/gpu,amd.com/gpu,huawei.com/Ascend910"
   gpuNodeLabels: "workspace.scclabs.dev/gpu-model,nvidia.com/gpu.product"
-  passthroughLabelPrefixes: "workspace.scclabs.dev/"
+  passthroughLabelPrefixes: "workspace.scclabs.dev/,modeldock.scclabs.dev/,datadock.scclabs.dev/"
   allowHostNetwork: false
   allowRDMAIPCLock: false

@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -159,5 +160,65 @@ func TestWebhookWarningsAndPolicyGuardrails(t *testing.T) {
 	}
 	if len(updWarns) == 0 {
 		t.Fatal("expected TAS admission warning on update as well")
+	}
+}
+
+func TestWebhookPassthroughFilteredWarnings(t *testing.T) {
+	ctx := context.Background()
+	tk := validTask()
+	tk.Spec.Roles[0].PodLabels = map[string]string{
+		"workspace.scclabs.dev/instance-type": "gpu-h100-8x",
+	}
+	tk.Spec.PodAnnotations = map[string]string{
+		"modeldock.scclabs.dev/mounts": `[{"model":"qwen3","mountPath":"/models/qwen3"}]`,
+		"datadock.scclabs.dev/mounts":  `[{"dataset":"alpaca","mountPath":"/datasets/alpaca"}]`,
+	}
+
+	// Only workspace.scclabs.dev/ allowed -> webhook accepts the task but warns on dropped annotations.
+	wPartial := &TrainTaskWebhook{
+		PassthroughLabelPrefixes: []string{"workspace.scclabs.dev/"},
+	}
+	warns, err := wPartial.ValidateCreate(ctx, tk)
+	if err != nil {
+		t.Fatalf("ValidateCreate should succeed with warning, got error: %v", err)
+	}
+	joined := strings.Join(warns, "\n")
+	for _, want := range []string{
+		"datadock.scclabs.dev/mounts",
+		"modeldock.scclabs.dev/mounts",
+		"--passthrough-label-prefixes",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("ValidateCreate warnings missing %q; got %v", want, warns)
+		}
+	}
+	if strings.Contains(joined, "workspace.scclabs.dev/instance-type") {
+		t.Fatalf("ValidateCreate warnings should not report allowlisted key: %v", warns)
+	}
+
+	mut := tk.DeepCopy()
+	mut.Spec.Suspend = true
+	updWarns, err := wPartial.ValidateUpdate(ctx, tk, mut)
+	if err != nil {
+		t.Fatalf("ValidateUpdate unexpected error: %v", err)
+	}
+	if !strings.Contains(strings.Join(updWarns, "\n"), "modeldock.scclabs.dev/mounts") {
+		t.Fatalf("ValidateUpdate should also warn on dropped podAnnotations, got %v", updWarns)
+	}
+
+	// All three prefixes allowed -> zero passthrough warnings on create or update.
+	wFull := &TrainTaskWebhook{
+		PassthroughLabelPrefixes: []string{
+			"workspace.scclabs.dev/",
+			"modeldock.scclabs.dev/",
+			"datadock.scclabs.dev/",
+		},
+	}
+	fullWarns, err := wFull.ValidateCreate(ctx, tk)
+	if err != nil {
+		t.Fatalf("ValidateCreate with full allowlist failed: %v", err)
+	}
+	if strings.Contains(strings.Join(fullWarns, "\n"), "--passthrough-label-prefixes") {
+		t.Fatalf("expected no passthrough warning when all prefixes allowed, got %v", fullWarns)
 	}
 }

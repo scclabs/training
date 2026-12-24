@@ -330,6 +330,7 @@ func setupControllersAndWebhooks(
 				DeniedPriorityClasses:       deniedPriorityClasses,
 				AllowedRuntimeClasses:       allowedRuntimeClasses,
 				AllowedSchedulers:           allowedSchedulers,
+				PassthroughLabelPrefixes:    renderOpts.PassthroughLabelPrefixes,
 				GPUResourceNames:            renderOpts.EffectiveGPUResourceNames(),
 				RDMAResourceName:            renderOpts.RDMAResourceName,
 			}); err != nil {

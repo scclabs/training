@@ -171,7 +171,7 @@ func TestPodLabelsAndAnnotationsRequirePassthroughPrefix(t *testing.T) {
 	}
 
 	// Opt-in prefix forwards matching keys only.
-	js2 := JobSet(tk, Round{RunID: 1, Round: 1}, Options{PassthroughLabelPrefixes: []string{"workspace.scclabs.dev/"}})
+	js2 := JobSet(tk, Round{RunID: 1, Round: 1}, Options{PassthroughLabelPrefixes: []string{testWorkspacePrefix}})
 	l2 := js2.Spec.ReplicatedJobs[0].Template.Spec.Template.Labels
 	a2 := js2.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations
 	if l2[testWorkspaceInstanceTypeLabel] != testH100SXM8 {
@@ -185,6 +185,31 @@ func TestPodLabelsAndAnnotationsRequirePassthroughPrefix(t *testing.T) {
 	}
 	if _, ok := a2["tenant.example.com/trace"]; ok {
 		t.Fatalf("non-allowed podAnnotation forwarded: %v", a2)
+	}
+
+	// Multiple comma-separated prefixes (e.g. workspace + modeldock + datadock) forward all allowed keys.
+	const (
+		modelMountsKey = "modeldock.scclabs.dev/mounts"
+		dataMountsKey  = "datadock.scclabs.dev/mounts"
+	)
+	tkMulti := tk.DeepCopy()
+	tkMulti.Spec.PodAnnotations[modelMountsKey] = `[{"model":"qwen3","mountPath":"/models/qwen3"}]`
+	tkMulti.Spec.Roles[0].PodAnnotations = map[string]string{
+		dataMountsKey: `[{"dataset":"alpaca","mountPath":"/datasets/alpaca"}]`,
+	}
+	js3 := JobSet(tkMulti, Round{RunID: 1, Round: 1}, Options{
+		PassthroughLabelPrefixes: []string{
+			testWorkspacePrefix,
+			"modeldock.scclabs.dev/",
+			"datadock.scclabs.dev/",
+		},
+	})
+	a3 := js3.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations
+	if a3[modelMountsKey] == "" || a3[dataMountsKey] == "" {
+		t.Fatalf("expected modeldock and datadock podAnnotations forwarded, got %v", a3)
+	}
+	if _, ok := a3["tenant.example.com/trace"]; ok {
+		t.Fatalf("non-allowed podAnnotation forwarded with multi-prefix allowlist: %v", a3)
 	}
 }
 

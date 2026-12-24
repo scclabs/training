@@ -319,8 +319,7 @@ func rolePodLabels(
 	// (passthrough + operator control labels) so user podLabels can never overwrite
 	// platform identity.
 	for k, v := range rr.podLabels {
-		if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, validation.TrainingPrefix) ||
-			strings.HasPrefix(k, validation.AppKubernetesPrefix) || strings.HasPrefix(k, validation.JobSetPrefix) {
+		if validation.IsReservedPodLabelKey(k) {
 			continue
 		}
 		if !IsAllowedPassthroughLabel(k, opts.PassthroughLabelPrefixes) {
@@ -354,8 +353,7 @@ func rolePodAnnotations(
 	if len(rr.podAnnotations) > 0 {
 		ensureMap()
 		for k, v := range rr.podAnnotations {
-			if strings.HasPrefix(k, KueuePrefix) || strings.HasPrefix(k, validation.TrainingPrefix) ||
-				strings.HasPrefix(k, validation.JobSetPrefix) {
+			if validation.IsReservedPodAnnotationKey(k) {
 				continue
 			}
 			if !IsAllowedPassthroughLabel(k, opts.PassthroughLabelPrefixes) {

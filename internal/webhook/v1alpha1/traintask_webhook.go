@@ -43,6 +43,7 @@ type TrainTaskWebhook struct {
 	DeniedPriorityClasses       []string
 	AllowedRuntimeClasses       []string
 	AllowedSchedulers           []string
+	PassthroughLabelPrefixes    []string
 	GPUResourceNames            []string
 	RDMAResourceName            string
 }
@@ -74,6 +75,7 @@ func (w *TrainTaskWebhook) options() validation.Options {
 		DeniedPriorityClasses:       w.DeniedPriorityClasses,
 		AllowedRuntimeClasses:       w.AllowedRuntimeClasses,
 		AllowedSchedulers:           w.AllowedSchedulers,
+		PassthroughLabelPrefixes:    w.PassthroughLabelPrefixes,
 		GPUResourceNames:            w.GPUResourceNames,
 		RDMAResourceName:            w.RDMAResourceName,
 	}
