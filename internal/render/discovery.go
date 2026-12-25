@@ -179,11 +179,11 @@ func appendDiscoveryVolumes(
 	bootstrapMounts[0] = runtimeMount
 
 	if isSSHServerRole(spec, roleName) || isSSHClientRole(spec, roleName) {
-		// Built-in pure-Go SSH tolerates 0444 read-only Secret mounts so non-root
-		// containers can read root:root kubelet Secret files without fsGroup;
-		// legacy OpenSSH clients require strict 0400 permissions on private keys.
+		// Built-in pure-Go SSH, distroless preflight bootstrap (UID 65532), and non-root
+		// pods require 0444 read-only Secret mounts so root:root kubelet Secret files are
+		// readable without fsGroup (legacy OpenSSH stages a 0600 copy into /var/run/training/ssh).
 		mode := int32(0o400)
-		if usesBuiltinSSH(spec, opts) {
+		if usesBuiltinSSH(spec, opts) || hasPreflight || podRunsNonRoot(spec.SecurityContext) {
 			mode = 0o444
 		}
 		volumes = append(volumes, corev1.Volume{
@@ -241,12 +241,13 @@ func renderBootstrapInitContainer(
 	rr resolvedRole,
 	allRoles []resolvedRole,
 	pf *runtimehelper.PreflightBootstrap,
+	needsProbeHelper bool,
 	mounts []corev1.VolumeMount,
 	opts Options,
 	compiled *compiledOptions,
 ) *corev1.Container {
 	spec := &task.Spec
-	if !needsRuntimeDiscovery(spec, rr.name, pf != nil) {
+	if !needsRuntimeDiscovery(spec, rr.name, pf != nil || needsProbeHelper) {
 		return nil
 	}
 
@@ -255,8 +256,10 @@ func renderBootstrapInitContainer(
 		corev1.ResourceMemory: systemContainerMem.DeepCopy(),
 	}
 
-	if pf != nil || usesBuiltinBootstrap(spec, opts) {
-		return renderBuiltinBootstrapInitContainer(task, roundName, rr, allRoles, pf, mounts, res, opts, compiled)
+	if pf != nil || needsProbeHelper || usesBuiltinBootstrap(spec, opts) {
+		return renderBuiltinBootstrapInitContainer(
+			task, roundName, rr, allRoles, pf, needsProbeHelper, mounts, res, opts, compiled,
+		)
 	}
 
 	var b strings.Builder
@@ -299,6 +302,7 @@ func renderBuiltinBootstrapInitContainer(
 	rr resolvedRole,
 	allRoles []resolvedRole,
 	pf *runtimehelper.PreflightBootstrap,
+	needsProbeHelper bool,
 	mounts []corev1.VolumeMount,
 	res corev1.ResourceList,
 	opts Options,
@@ -308,7 +312,7 @@ func renderBuiltinBootstrapInitContainer(
 	cfg := runtimehelper.BootstrapConfig{
 		RuntimeDir:    naming.PlatformRuntimePath,
 		BinDir:        runtimehelper.RuntimeBinDir,
-		InstallBinary: usesBuiltinSSH(spec, opts) || pf != nil,
+		InstallBinary: usesBuiltinSSH(spec, opts) || pf != nil || needsProbeHelper,
 		Preflight:     pf,
 	}
 	if spec.Hostfile != nil {
@@ -334,11 +338,12 @@ func renderBuiltinBootstrapInitContainer(
 	}
 	if isSSHClientRole(spec, rr.name) {
 		cfg.SSHClient = &runtimehelper.SSHClientBootstrap{
-			Port:           effectiveSSHPort(spec.SSH),
-			PrivateKeyPath: runtimeSSHKeysDir + "/" + effectiveSSHPrivateKeyFile(spec.SSH),
-			ConfigPath:     runtimeSSHConfigPath,
-			HostKeyPath:    runtimeSSHKeysDir + "/" + effectiveSSHHostKeyFile(spec.SSH),
-			KnownHostsPath: runtimeSSHKnownHostsPath,
+			Port:            effectiveSSHPort(spec.SSH),
+			PrivateKeyPath:  runtimeSSHKeysDir + "/" + effectiveSSHPrivateKeyFile(spec.SSH),
+			StagePrivateKey: !usesBuiltinSSH(spec, opts) && spec.SecurityContext != nil && spec.SecurityContext.RunAsUser != nil,
+			ConfigPath:      runtimeSSHConfigPath,
+			HostKeyPath:     runtimeSSHKeysDir + "/" + effectiveSSHHostKeyFile(spec.SSH),
+			KnownHostsPath:  runtimeSSHKnownHostsPath,
 		}
 	}
 	if isSSHServerRole(spec, rr.name) {
@@ -430,7 +435,10 @@ func writeSSHClientBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) 
 	port := effectiveSSHPort(ssh)
 	privKey := effectiveSSHPrivateKeyFile(ssh)
 	hostKey := effectiveSSHHostKeyFile(ssh)
+	stagedKey := runtimeSSHDir + "/" + privKey
 	b.WriteString("mkdir -p " + runtimeSSHDir + "\n")
+	fmt.Fprintf(b, "if [ -f %s/%s ]; then cp %s/%s %s && chmod 0600 %s; fi\n",
+		runtimeSSHKeysDir, privKey, runtimeSSHKeysDir, privKey, stagedKey, stagedKey)
 	fmt.Fprintf(b, "if [ -f %s/%s ] && ssh-keygen -y -f %s/%s >/dev/null 2>&1; then\n",
 		runtimeSSHKeysDir, hostKey, runtimeSSHKeysDir, hostKey)
 	fmt.Fprintf(b, "  printf '[*]:%d %%s\\n' \"$(ssh-keygen -y -f %s/%s)\" > %s\n",
@@ -445,7 +453,7 @@ func writeSSHClientBootstrap(b *strings.Builder, ssh *trainingv1alpha1.SSHSpec) 
 	fmt.Fprintf(b, "cat > %s <<EOF\n", runtimeSSHConfigPath)
 	b.WriteString("Host *\n")
 	fmt.Fprintf(b, "  Port %d\n", port)
-	fmt.Fprintf(b, "  IdentityFile %s/%s\n", runtimeSSHKeysDir, privKey)
+	fmt.Fprintf(b, "  IdentityFile %s\n", stagedKey)
 	b.WriteString("  StrictHostKeyChecking $STRICT\n")
 	b.WriteString("  UserKnownHostsFile $UKH\n")
 	b.WriteString("  LogLevel ERROR\n")
@@ -587,10 +595,13 @@ func renderSSHDSidecar(
 	var cmd []string
 	var secCtx *corev1.SecurityContext
 	if usesBuiltinSSH(spec, opts) {
-		img = strings.TrimSpace(opts.RuntimeImage)
+		img = rr.image
+		if img == "" {
+			img = strings.TrimSpace(opts.RuntimeImage)
+		}
 		cmd = make([]string, 0, 10)
 		cmd = append(cmd,
-			runtimehelper.ContainerBinaryPath,
+			runtimehelper.RuntimeBinaryPath,
 			"sshd",
 			"--port", strconv.Itoa(int(port)),
 			"--authorized-keys", runtimeSSHKeysDir+"/"+effectiveSSHAuthorizedKeysFile(spec.SSH),

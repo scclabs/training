@@ -194,14 +194,16 @@ func ValidateRelativeKeyPath(p string) error {
 	if strings.TrimSpace(p) == "" {
 		return fmt.Errorf("item path is required")
 	}
-	if strings.HasPrefix(p, "/") {
-		return fmt.Errorf("item path %q must be relative", p)
+	if strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
+		return fmt.Errorf("item path %q must be a clean relative file path", p)
 	}
 	if HasControlOrNUL(p) || strings.ContainsAny(p, " \t\n\r\\") {
 		return fmt.Errorf("item path %q contains invalid characters", p)
 	}
-	if HasParentSegment(p) {
-		return fmt.Errorf("item path %q must not contain '..'", p)
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("item path %q must not contain empty, '.' or '..' segments", p)
+		}
 	}
 	return nil
 }

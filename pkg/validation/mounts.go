@@ -173,21 +173,18 @@ func validateVolumeSource(vp *field.Path, v *trainingv1alpha1.TrainTaskVolume) f
 	}
 	switch {
 	case v.PersistentVolumeClaim != nil:
-		if err := naming.ValidateResourceName(v.PersistentVolumeClaim.ClaimName); err != nil {
-			errs = append(errs, field.Invalid(vp.Child("persistentVolumeClaim", "claimName"),
-				v.PersistentVolumeClaim.ClaimName, err.Error()))
-		}
+		errs = append(errs, validateDNS1123SubdomainRef(
+			vp.Child("persistentVolumeClaim", "claimName"), v.PersistentVolumeClaim.ClaimName,
+		)...)
 	case v.Secret != nil:
-		if err := naming.ValidateResourceName(v.Secret.SecretName); err != nil {
-			errs = append(errs, field.Invalid(vp.Child("secret", "secretName"),
-				v.Secret.SecretName, err.Error()))
-		}
+		errs = append(errs, validateDNS1123SubdomainRef(
+			vp.Child("secret", "secretName"), v.Secret.SecretName,
+		)...)
 		errs = append(errs, validateModeAndItems(vp.Child("secret"), v.Secret.DefaultMode, v.Secret.Items)...)
 	case v.ConfigMap != nil:
-		if err := naming.ValidateResourceName(v.ConfigMap.Name); err != nil {
-			errs = append(errs, field.Invalid(vp.Child("configMap", "name"),
-				v.ConfigMap.Name, err.Error()))
-		}
+		errs = append(errs, validateDNS1123SubdomainRef(
+			vp.Child("configMap", "name"), v.ConfigMap.Name,
+		)...)
 		errs = append(errs, validateModeAndItems(vp.Child("configMap"), v.ConfigMap.DefaultMode, v.ConfigMap.Items)...)
 	case v.EmptyDir != nil:
 		ed := v.EmptyDir
@@ -238,6 +235,7 @@ func validateModeAndItems(
 		errs = append(errs, field.Invalid(p.Child("defaultMode"), *defaultMode,
 			"defaultMode must be between 0 and 0777"))
 	}
+	seenPath := make(map[string]bool, len(items))
 	for ji, item := range items {
 		ip := p.Child("items").Index(ji)
 		if strings.TrimSpace(item.Key) == "" {
@@ -245,6 +243,10 @@ func validateModeAndItems(
 		}
 		if err := naming.ValidateRelativeKeyPath(item.Path); err != nil {
 			errs = append(errs, field.Invalid(ip.Child("path"), item.Path, err.Error()))
+		} else if seenPath[item.Path] {
+			errs = append(errs, field.Duplicate(ip.Child("path"), item.Path))
+		} else {
+			seenPath[item.Path] = true
 		}
 		if item.Mode != nil && (*item.Mode < 0 || *item.Mode > 0o777) {
 			errs = append(errs, field.Invalid(ip.Child("mode"), *item.Mode,

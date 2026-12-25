@@ -31,6 +31,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
+	"sigs.k8s.io/yaml"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/enhancer"
@@ -437,6 +438,58 @@ func TestRBACLeastPrivilegeAndZeroExternalCoupling(t *testing.T) {
 	if strings.Contains(disabledSSHText, "--runtime-image=") ||
 		!strings.Contains(disabledSSHText, "--auto-ssh-secret=false") {
 		t.Fatalf("Helm deployment.yaml failed to disable runtimeImage/autoSSHSecret:\n%s", disabledSSHText)
+	}
+
+	// Verify rbac.autoSSHSecret=false automatically sets --auto-ssh-secret=false on Deployment,
+	// configFileOnly=true still passes track flags, and all Helm overlays parse without duplicate YAML keys.
+	rbacDisabledSSHOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/deployment.yaml",
+		"--set", "rbac.autoSSHSecret=false",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template rbac.autoSSHSecret=false deployment failed: %v\n%s", err, rbacDisabledSSHOut)
+	}
+	if !strings.Contains(string(rbacDisabledSSHOut), "--auto-ssh-secret=false") {
+		t.Fatalf("rbac.autoSSHSecret=false must disable --auto-ssh-secret on Deployment:\n%s", rbacDisabledSSHOut)
+	}
+
+	cfgOnlyOut, err := exec.Command(helmBin, "template", "tj", chartDir, "-s", "templates/deployment.yaml",
+		"-f", filepath.Join(chartDir, "values-enhancer.yaml"),
+		"--set", "controller.configFile=/etc/training/config.yaml",
+		"--set", "controller.configFileOnly=true",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template configFileOnly failed: %v\n%s", err, cfgOnlyOut)
+	}
+	cfgOnlyText := string(cfgOnlyOut)
+	for _, wantFlag := range []string{
+		"--enable-traintask=false", "--enable-enhancer=true", "--enhancer-pod-webhook=true",
+	} {
+		if !strings.Contains(cfgOnlyText, wantFlag) {
+			t.Fatalf("configFileOnly=true dropped track flag %s:\n%s", wantFlag, cfgOnlyText)
+		}
+	}
+
+	// Strict YAML unmarshaling across standalone, production+workspace, and enhancer overlays rejects duplicate keys.
+	for _, overlay := range [][]string{
+		nil,
+		{"-f", filepath.Join(chartDir, "values-production.yaml"), "-f", filepath.Join(chartDir, "values-workspace.yaml")},
+		{"-f", filepath.Join(chartDir, "values-enhancer.yaml")},
+	} {
+		args := append([]string{"template", "tj", chartDir}, overlay...)
+		rendered, err := exec.Command(helmBin, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm %v failed: %v\n%s", args, err, rendered)
+		}
+		for doc := range strings.SplitSeq(string(rendered), "\n---\n") {
+			trimmed := strings.TrimSpace(doc)
+			if trimmed == "" {
+				continue
+			}
+			var obj map[string]any
+			if err := yaml.UnmarshalStrict([]byte(trimmed), &obj); err != nil {
+				t.Fatalf("strict YAML unmarshal failed for helm %v: %v\n%s", args, err, trimmed)
+			}
+		}
 	}
 }
 

@@ -33,7 +33,7 @@ import (
 )
 
 var (
-	appProtocolPattern    = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$`)
+	appProtocolPattern    = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
 	maxAuxCPU             = resource.MustParse("16")
 	maxAuxMemory          = resource.MustParse("64Gi")
 	maxAuxEphemeral       = resource.MustParse("200Gi")
@@ -52,6 +52,7 @@ func IsAcceleratorResourceName(key corev1.ResourceName, configured []string) boo
 	lower := strings.ToLower(ks)
 	return strings.HasSuffix(lower, "/gpu") ||
 		strings.HasPrefix(lower, "nvidia.com/mig-") ||
+		strings.HasPrefix(lower, "huawei.com/") ||
 		strings.Contains(lower, "ascend") ||
 		strings.HasPrefix(lower, "habana.ai/") ||
 		strings.HasPrefix(lower, "google.com/tpu")
@@ -298,7 +299,7 @@ func validateRoleIdentity(rp *field.Path, role *trainingv1alpha1.RoleSpec, seen 
 	var errs field.ErrorList
 	if len(role.Name) > 24 {
 		errs = append(errs, field.TooLong(rp.Child("name"), role.Name, 24))
-	} else if nameErrs := k8svalidation.IsDNS1123Label(role.Name); len(nameErrs) > 0 {
+	} else if nameErrs := k8svalidation.IsDNS1035Label(role.Name); len(nameErrs) > 0 {
 		errs = append(errs, field.Invalid(rp.Child("name"), role.Name, strings.Join(nameErrs, "; ")))
 	} else if naming.IsReservedRoleName(role.Name) {
 		errs = append(errs, field.Forbidden(rp.Child("name"),
@@ -358,9 +359,7 @@ func validateRoleBody(
 	errs = append(errs, validatePodLabels(rp.Child("podLabels"), role.PodLabels)...)
 	errs = append(errs, validatePodAnnotations(rp.Child("podAnnotations"), role.PodAnnotations)...)
 	errs = append(errs, validateNodeSelector(rp.Child("nodeSelector"), role.NodeSelector)...)
-	if len(role.Tolerations) > 32 {
-		errs = append(errs, field.TooMany(rp.Child("tolerations"), len(role.Tolerations), 32))
-	}
+	errs = append(errs, validateTolerations(rp.Child("tolerations"), role.Tolerations)...)
 	errs = append(errs, validatePorts(rp.Child("ports"), role.Ports, 16)...)
 	errs = append(errs, validateTopology(rp.Child("topology"), role.Topology)...)
 	errs = append(errs, validatePreStop(rp.Child("preStopCommand"), role.PreStopCommand)...)
@@ -720,6 +719,7 @@ func validateHostfile(
 func validateSSH(
 	p *field.Path,
 	ssh *trainingv1alpha1.SSHSpec,
+	spec *trainingv1alpha1.TrainTaskSpec,
 	definedRoles map[string]bool,
 	opts Options,
 ) field.ErrorList {
@@ -745,13 +745,7 @@ func validateSSH(
 				"auto-generated SSH secret only provides ssh_host_ed25519_key"))
 		}
 	} else {
-		if err := naming.ValidateResourceName(ssh.SecretName); err != nil {
-			errs = append(errs, field.Invalid(p.Child("secretName"), ssh.SecretName, err.Error()))
-		} else if len(ssh.SecretName) > 253 {
-			errs = append(errs, field.TooLong(p.Child("secretName"), ssh.SecretName, 253))
-		} else if nameErrs := k8svalidation.IsDNS1123Subdomain(ssh.SecretName); len(nameErrs) > 0 {
-			errs = append(errs, field.Invalid(p.Child("secretName"), ssh.SecretName, strings.Join(nameErrs, "; ")))
-		}
+		errs = append(errs, validateDNS1123SubdomainRef(p.Child("secretName"), ssh.SecretName)...)
 	}
 	if ssh.Port != 0 && (ssh.Port < 1024 || ssh.Port > 65535) {
 		errs = append(errs, field.Invalid(p.Child("port"), ssh.Port, "must be between 1024 and 65535"))
@@ -760,6 +754,25 @@ func validateSSH(
 		errs = append(errs, field.Required(p.Child("serverRoles"), "at least one serverRole is required"))
 	} else {
 		errs = append(errs, validateRoleRefList(p.Child("serverRoles"), ssh.ServerRoles, definedRoles)...)
+	}
+	sshPort := ssh.Port
+	if sshPort == 0 {
+		sshPort = 2222
+	}
+	masterPort := int32(29500)
+	if spec != nil && spec.MasterPort != nil && *spec.MasterPort > 0 {
+		masterPort = *spec.MasterPort
+	}
+	if spec != nil && sshPort == masterPort {
+		for i := range spec.Roles {
+			role := &spec.Roles[i]
+			if slices.Contains(ssh.ServerRoles, role.Name) &&
+				role.EffectiveRendezvousScope() != trainingv1alpha1.RendezvousScopeNone {
+				errs = append(errs, field.Invalid(p.Child("port"), sshPort,
+					fmt.Sprintf("ssh.port %d collides with rendezvous masterPort on serverRole %q", sshPort, role.Name)))
+				break
+			}
+		}
 	}
 	errs = append(errs, validateRoleRefList(p.Child("clientRoles"), ssh.ClientRoles, definedRoles)...)
 	if ssh.Image != "" {
@@ -909,7 +922,7 @@ func validatePorts(p *field.Path, ports []trainingv1alpha1.ContainerPortSpec, ma
 		ip := p.Index(i)
 		if len(cp.Name) > 15 {
 			errs = append(errs, field.TooLong(ip.Child("name"), cp.Name, 15))
-		} else if nameErrs := k8svalidation.IsDNS1123Label(cp.Name); len(nameErrs) > 0 {
+		} else if nameErrs := k8svalidation.IsValidPortName(cp.Name); len(nameErrs) > 0 {
 			errs = append(errs, field.Invalid(ip.Child("name"), cp.Name, strings.Join(nameErrs, "; ")))
 		} else if seenName[cp.Name] {
 			errs = append(errs, field.Duplicate(ip.Child("name"), cp.Name))
@@ -1118,8 +1131,10 @@ func validateAuxContainerCommon(
 	kind string,
 ) field.ErrorList {
 	var errs field.ErrorList
-	if err := naming.ValidateResourceName(name); err != nil {
-		errs = append(errs, field.Invalid(cp.Child("name"), name, err.Error()))
+	if len(name) > 63 {
+		errs = append(errs, field.TooLong(cp.Child("name"), name, 63))
+	} else if nameErrs := k8svalidation.IsDNS1123Label(name); len(nameErrs) > 0 {
+		errs = append(errs, field.Invalid(cp.Child("name"), name, strings.Join(nameErrs, "; ")))
 	} else if naming.IsReservedContainerName(name) {
 		errs = append(errs, field.Forbidden(cp.Child("name"),
 			kind+" name collides with reserved container name"))
@@ -1190,15 +1205,92 @@ func effectiveRoleExec(
 	return spec.Command, spec.Args, spec.Script
 }
 
+func validateDNS1123SubdomainRef(p *field.Path, name string) field.ErrorList {
+	if err := naming.ValidateResourceName(name); err != nil {
+		return field.ErrorList{field.Invalid(p, name, err.Error())}
+	}
+	if len(name) > 253 {
+		return field.ErrorList{field.TooLong(p, name, 253)}
+	}
+	if nameErrs := k8svalidation.IsDNS1123Subdomain(name); len(nameErrs) > 0 {
+		return field.ErrorList{field.Invalid(p, name, strings.Join(nameErrs, "; "))}
+	}
+	return nil
+}
+
+func validateTolerations(p *field.Path, tols []corev1.Toleration) field.ErrorList {
+	if len(tols) == 0 {
+		return nil
+	}
+	var errs field.ErrorList
+	if len(tols) > 32 {
+		errs = append(errs, field.TooMany(p, len(tols), 32))
+	}
+	for i := range tols {
+		t := &tols[i]
+		tp := p.Index(i)
+		switch t.Operator {
+		case "", corev1.TolerationOpEqual, corev1.TolerationOpExists:
+		default:
+			errs = append(errs, field.Invalid(tp.Child("operator"), t.Operator, "must be Equal or Exists"))
+		}
+		if t.Key != "" {
+			if keyErrs := k8svalidation.IsQualifiedName(t.Key); len(keyErrs) > 0 {
+				errs = append(errs, field.Invalid(tp.Child("key"), t.Key, strings.Join(keyErrs, "; ")))
+			}
+		} else if t.Operator != corev1.TolerationOpExists {
+			errs = append(errs, field.Invalid(tp.Child("operator"), t.Operator,
+				"operator must be Exists when key is empty"))
+		}
+		if t.Operator == corev1.TolerationOpExists {
+			if t.Value != "" {
+				errs = append(errs, field.Invalid(tp.Child("value"), t.Value,
+					"value must be empty when operator is Exists"))
+			}
+		} else if t.Value != "" {
+			if valErrs := k8svalidation.IsValidLabelValue(t.Value); len(valErrs) > 0 {
+				errs = append(errs, field.Invalid(tp.Child("value"), t.Value, strings.Join(valErrs, "; ")))
+			}
+		}
+		switch t.Effect {
+		case "", corev1.TaintEffectNoSchedule, corev1.TaintEffectPreferNoSchedule, corev1.TaintEffectNoExecute:
+		default:
+			errs = append(errs, field.Invalid(tp.Child("effect"), t.Effect,
+				"must be NoSchedule, PreferNoSchedule, or NoExecute"))
+		}
+		if t.TolerationSeconds != nil && t.Effect != corev1.TaintEffectNoExecute {
+			errs = append(errs, field.Invalid(tp.Child("tolerationSeconds"), *t.TolerationSeconds,
+				"effect must be NoExecute when tolerationSeconds is specified"))
+		}
+	}
+	return errs
+}
+
 func validateExcludedNodes(p *field.Path, nodes []string) field.ErrorList {
 	var errs field.ErrorList
 	if len(nodes) > 32 {
 		errs = append(errs, field.TooMany(p, len(nodes), 32))
 	}
+	seen := make(map[string]bool, len(nodes))
 	for i, n := range nodes {
+		ip := p.Index(i)
 		if err := naming.ValidateResourceName(n); err != nil {
-			errs = append(errs, field.Invalid(p.Index(i), n, err.Error()))
+			errs = append(errs, field.Invalid(ip, n, err.Error()))
+			continue
 		}
+		if len(n) > 63 {
+			errs = append(errs, field.TooLong(ip, n, 63))
+			continue
+		}
+		if valErrs := k8svalidation.IsValidLabelValue(n); len(valErrs) > 0 {
+			errs = append(errs, field.Invalid(ip, n, strings.Join(valErrs, "; ")))
+			continue
+		}
+		if seen[n] {
+			errs = append(errs, field.Duplicate(ip, n))
+			continue
+		}
+		seen[n] = true
 	}
 	return errs
 }
@@ -1210,7 +1302,8 @@ func validateEnv(envPath *field.Path, env []corev1.EnvVar, allowRendezvous bool,
 	}
 	seen := make(map[string]bool, len(env))
 	for i, e := range env {
-		idx := envPath.Index(i).Child("name")
+		ep := envPath.Index(i)
+		idx := ep.Child("name")
 		if err := naming.ValidateEnvNameWithScope(e.Name, allowRendezvous); err != nil {
 			switch {
 			case len(e.Name) > 128:
@@ -1227,25 +1320,52 @@ func validateEnv(envPath *field.Path, env []corev1.EnvVar, allowRendezvous bool,
 			errs = append(errs, field.Duplicate(idx, e.Name))
 		}
 		seen[e.Name] = true
-		if e.ValueFrom != nil {
-			vfPath := envPath.Index(i).Child("valueFrom")
-			if ref := e.ValueFrom.SecretKeyRef; ref != nil {
-				if err := naming.ValidateResourceName(ref.Name); err != nil {
-					errs = append(errs, field.Invalid(vfPath.Child("secretKeyRef", "name"), ref.Name, err.Error()))
-				}
-				if strings.TrimSpace(ref.Key) == "" {
-					errs = append(errs, field.Required(vfPath.Child("secretKeyRef", "key"), "key is required"))
-				}
-			}
-			if ref := e.ValueFrom.ConfigMapKeyRef; ref != nil {
-				if err := naming.ValidateResourceName(ref.Name); err != nil {
-					errs = append(errs, field.Invalid(vfPath.Child("configMapKeyRef", "name"), ref.Name, err.Error()))
-				}
-				if strings.TrimSpace(ref.Key) == "" {
-					errs = append(errs, field.Required(vfPath.Child("configMapKeyRef", "key"), "key is required"))
-				}
-			}
+		if strings.ContainsRune(e.Value, '\x00') {
+			errs = append(errs, field.Invalid(ep.Child("value"), "", "value must not contain NUL bytes"))
 		}
+		if e.ValueFrom != nil {
+			if e.Value != "" {
+				errs = append(errs, field.Invalid(ep.Child("valueFrom"), "",
+					"may not specify both value and valueFrom"))
+			}
+			errs = append(errs, validateEnvVarSource(ep.Child("valueFrom"), e.ValueFrom)...)
+		}
+	}
+	return errs
+}
+
+func validateEnvVarSource(vfPath *field.Path, vf *corev1.EnvVarSource) field.ErrorList {
+	var errs field.ErrorList
+	sources := 0
+	if vf.FieldRef != nil {
+		sources++
+		if strings.TrimSpace(vf.FieldRef.FieldPath) == "" {
+			errs = append(errs, field.Required(vfPath.Child("fieldRef", "fieldPath"), "fieldPath is required"))
+		}
+	}
+	if vf.ResourceFieldRef != nil {
+		sources++
+		if strings.TrimSpace(vf.ResourceFieldRef.Resource) == "" {
+			errs = append(errs, field.Required(vfPath.Child("resourceFieldRef", "resource"), "resource is required"))
+		}
+	}
+	if ref := vf.SecretKeyRef; ref != nil {
+		sources++
+		errs = append(errs, validateDNS1123SubdomainRef(vfPath.Child("secretKeyRef", "name"), ref.Name)...)
+		if strings.TrimSpace(ref.Key) == "" {
+			errs = append(errs, field.Required(vfPath.Child("secretKeyRef", "key"), "key is required"))
+		}
+	}
+	if ref := vf.ConfigMapKeyRef; ref != nil {
+		sources++
+		errs = append(errs, validateDNS1123SubdomainRef(vfPath.Child("configMapKeyRef", "name"), ref.Name)...)
+		if strings.TrimSpace(ref.Key) == "" {
+			errs = append(errs, field.Required(vfPath.Child("configMapKeyRef", "key"), "key is required"))
+		}
+	}
+	if sources != 1 {
+		errs = append(errs, field.Invalid(vfPath, "",
+			"must specify exactly one of fieldRef, resourceFieldRef, configMapKeyRef, or secretKeyRef"))
 	}
 	return errs
 }
@@ -1266,19 +1386,19 @@ func validateEnvFrom(efPath *field.Path, envFrom []corev1.EnvFromSource, maxItem
 			errs = append(errs, field.Invalid(efPath.Index(i), "",
 				"cannot set both configMapRef and secretRef"))
 		case hasCM:
-			if err := naming.ValidateResourceName(src.ConfigMapRef.Name); err != nil {
-				errs = append(errs, field.Invalid(efPath.Index(i).Child("configMapRef", "name"),
-					src.ConfigMapRef.Name, err.Error()))
-			}
+			errs = append(errs, validateDNS1123SubdomainRef(
+				efPath.Index(i).Child("configMapRef", "name"), src.ConfigMapRef.Name,
+			)...)
 		case hasSec:
-			if err := naming.ValidateResourceName(src.SecretRef.Name); err != nil {
-				errs = append(errs, field.Invalid(efPath.Index(i).Child("secretRef", "name"),
-					src.SecretRef.Name, err.Error()))
-			}
+			errs = append(errs, validateDNS1123SubdomainRef(
+				efPath.Index(i).Child("secretRef", "name"), src.SecretRef.Name,
+			)...)
 		}
-		if src.Prefix != "" && strings.ContainsAny(src.Prefix, "= \t\n\r") {
-			errs = append(errs, field.Invalid(efPath.Index(i).Child("prefix"), src.Prefix,
-				"prefix must not contain '=' or whitespace"))
+		if src.Prefix != "" {
+			if pErrs := k8svalidation.IsEnvVarName(src.Prefix); len(pErrs) > 0 {
+				errs = append(errs, field.Invalid(efPath.Index(i).Child("prefix"), src.Prefix,
+					strings.Join(pErrs, "; ")))
+			}
 		}
 	}
 	return errs
@@ -1290,9 +1410,7 @@ func validateImagePullSecrets(p *field.Path, secrets []corev1.LocalObjectReferen
 		errs = append(errs, field.TooMany(p, len(secrets), 16))
 	}
 	for i, s := range secrets {
-		if err := naming.ValidateResourceName(s.Name); err != nil {
-			errs = append(errs, field.Invalid(p.Index(i).Child("name"), s.Name, err.Error()))
-		}
+		errs = append(errs, validateDNS1123SubdomainRef(p.Index(i).Child("name"), s.Name)...)
 	}
 	return errs
 }
@@ -1487,18 +1605,15 @@ func validateServiceAccount(p *field.Path, sa string, opts Options) field.ErrorL
 		return field.ErrorList{field.Forbidden(p,
 			"custom serviceAccountName is disabled by operator policy")}
 	}
-	if err := naming.ValidateResourceName(sa); err != nil {
-		return field.ErrorList{field.Invalid(p, sa, err.Error())}
-	}
-	return nil
+	return validateDNS1123SubdomainRef(p, sa)
 }
 
 func validateRuntimeClass(p *field.Path, rc string, opts Options) field.ErrorList {
 	if rc == "" {
 		return nil
 	}
-	if err := naming.ValidateResourceName(rc); err != nil {
-		return field.ErrorList{field.Invalid(p, rc, err.Error())}
+	if errs := validateDNS1123SubdomainRef(p, rc); len(errs) > 0 {
+		return errs
 	}
 	if len(opts.AllowedRuntimeClasses) > 0 && !slices.Contains(opts.AllowedRuntimeClasses, rc) {
 		return field.ErrorList{field.Forbidden(p,

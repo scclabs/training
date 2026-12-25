@@ -176,9 +176,11 @@ func runPreflightCmd(ctx context.Context, args []string) int {
 func runProbeCmd(ctx context.Context, args []string) int {
 	flagArgs, execArgs := splitDoubleDash(args)
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
-	var requireFile, tcpPortsStr, httpURL string
+	var requireFile, passIfFile, tcpPortsStr, httpURL string
 	var timeoutSec int
 	fs.StringVar(&requireFile, "require-file", "", "File path that must exist")
+	fs.StringVar(&passIfFile, "pass-if-file", "",
+		"Optional marker file that immediately satisfies remaining readiness checks")
 	fs.StringVar(&tcpPortsStr, "tcp-ports", "", "Comma-separated localhost TCP ports to check")
 	fs.StringVar(&httpURL, "http-url", "", "Optional localhost HTTP(S) URL to GET")
 	fs.IntVar(&timeoutSec, "timeout-seconds", 4, "Probe timeout in seconds")
@@ -201,6 +203,7 @@ func runProbeCmd(ctx context.Context, args []string) int {
 	}
 	return runtimehelper.RunProbe(ctx, runtimehelper.ProbeConfig{
 		RequireFile: requireFile,
+		PassIfFile:  passIfFile,
 		TCPPorts:    ports,
 		HTTPURL:     httpURL,
 		ExecArgs:    execArgs,

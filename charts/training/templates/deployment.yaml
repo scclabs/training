@@ -82,7 +82,11 @@ spec:
             {{- if and (ne $runtimeImage "none") (ne $runtimeImage "disabled") }}
             - {{ printf "--runtime-image=%s" $runtimeImage | quote }}
             {{- end }}
-            - --auto-ssh-secret={{ if hasKey .Values.controller "autoSSHSecret" }}{{ .Values.controller.autoSSHSecret }}{{ else }}true{{ end }}
+            {{- $controllerAutoSSH := true }}
+            {{- if hasKey .Values.controller "autoSSHSecret" }}
+            {{- $controllerAutoSSH = .Values.controller.autoSSHSecret }}
+            {{- end }}
+            - --auto-ssh-secret={{ and $controllerAutoSSH (or (not .Values.rbac.create) .Values.rbac.autoSSHSecret) }}
             {{- if .Values.controller.bootstrapImage }}
             - {{ printf "--bootstrap-image=%s" .Values.controller.bootstrapImage | quote }}
             {{- end }}
@@ -156,14 +160,16 @@ spec:
             - --kube-api-qps={{ .Values.controller.kubeAPIQPS | default 50 }}
             - --kube-api-burst={{ .Values.controller.kubeAPIBurst | default 100 }}
             - --concurrent-traintask-reconciles={{ .Values.controller.concurrentTrainTaskReconciles | default 16 }}
-            - --enable-traintask={{ $traintaskEnabled }}
-            - --enable-enhancer={{ $enhancerEnabled }}
             {{- if $enhancerEnabled }}
             - --enhancer-default-preflight={{ .Values.enhancer.defaultPreflight | default false }}
             - --enhancer-enforce-guardrails={{ .Values.enhancer.enforceGuardrails | default false }}
-            - --enhancer-pod-webhook={{ $enhancerPodWebhook }}
             - --concurrent-enhancer-reconciles={{ .Values.enhancer.concurrentReconciles | default 8 }}
             {{- end }}
+            {{- end }}
+            - --enable-traintask={{ $traintaskEnabled }}
+            - --enable-enhancer={{ $enhancerEnabled }}
+            {{- if $enhancerEnabled }}
+            - --enhancer-pod-webhook={{ $enhancerPodWebhook }}
             {{- end }}
             {{- if .Values.metrics.enabled }}
             - --metrics-bind-address=:{{ .Values.metrics.port }}

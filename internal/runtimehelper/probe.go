@@ -19,6 +19,7 @@ package runtimehelper
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,7 @@ import (
 // `training-runtime probe` (preflight pass marker + optional TCP / HTTP / Exec checks).
 type ProbeConfig struct {
 	RequireFile string
+	PassIfFile  string
 	TCPPorts    []int
 	HTTPURL     string
 	ExecArgs    []string
@@ -55,6 +57,12 @@ func RunProbe(ctx context.Context, cfg ProbeConfig, stderr io.Writer) int {
 		if _, err := os.Stat(cfg.RequireFile); err != nil {
 			_, _ = fmt.Fprintf(stderr, "probe: required file %s not ready: %v\n", cfg.RequireFile, err)
 			return 1
+		}
+	}
+
+	if cfg.PassIfFile != "" {
+		if _, err := os.Stat(cfg.PassIfFile); err == nil {
+			return 0
 		}
 	}
 
@@ -112,7 +120,7 @@ func RunProbe(ctx context.Context, cfg ProbeConfig, stderr io.Writer) int {
 			return nil
 		}
 		cmd.WaitDelay = time.Second
-		if err := cmd.Run(); err != nil {
+		if err := cmd.Run(); err != nil && (!errors.Is(err, exec.ErrWaitDelay) || probeCtx.Err() != nil) {
 			rc := int(exitCodeFromError(err))
 			if rc == 0 {
 				return 1

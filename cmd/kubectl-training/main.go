@@ -125,7 +125,7 @@ func validateSubcmdArgs(subcmd string, opts cliOptions, pos []string) error {
 		}
 	case subcmdExcludeNode, subcmdReportNode:
 		if len(pos) != 2 {
-			return fmt.Errorf("usage: kubectl training exclude-node <name> <node-name> [-n namespace]")
+			return fmt.Errorf("usage: kubectl training %s <name> <node-name> [-n namespace]", subcmd)
 		}
 	case subcmdReportWorker:
 		if len(pos) != 2 {
@@ -141,8 +141,8 @@ func validateSubcmdArgs(subcmd string, opts cliOptions, pos []string) error {
 		if opts.rank < 0 {
 			return fmt.Errorf("invalid --rank %d: must be >= 0", opts.rank)
 		}
-		if opts.tailLines < 0 {
-			return fmt.Errorf("invalid --tail %d: must be >= 0", opts.tailLines)
+		if opts.tailLines < -1 {
+			return fmt.Errorf("invalid --tail %d: must be >= -1 (-1 streams all lines)", opts.tailLines)
 		}
 		if len(pos) != 1 {
 			return fmt.Errorf(

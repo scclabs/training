@@ -52,23 +52,38 @@ type eventCheckEntry struct {
 func (r *TrainTaskReconciler) updateStartingStep(task *trainingv1alpha1.TrainTask, pods []*corev1.Pod) {
 	step := trainingv1alpha1.StepAllocatingResources
 	hasUnschedulable := false
+	classifyWaitingReason := func(reason string) string {
+		switch {
+		case reason == "PodInitializing":
+			return ""
+		case reason == "ContainerCreating",
+			reason == "CreateContainerConfigError",
+			reason == "CreateContainerError":
+			return trainingv1alpha1.StepMountingStorage
+		case strings.Contains(reason, "ImagePull") || reason == "ErrImagePull":
+			return trainingv1alpha1.StepPullingImage
+		default:
+			return trainingv1alpha1.StepStartingContainers
+		}
+	}
 	for _, p := range pods {
 		switch p.Status.Phase {
 		case corev1.PodPending:
+			for _, ics := range p.Status.InitContainerStatuses {
+				if ics.State.Waiting != nil {
+					if s := classifyWaitingReason(ics.State.Waiting.Reason); s != "" {
+						step = laterStep(step, s)
+					}
+				} else if ics.State.Running != nil && !isNativeSidecar(task, ics.Name) {
+					step = laterStep(step, trainingv1alpha1.StepStartingContainers)
+				}
+			}
 			for _, cs := range p.Status.ContainerStatuses {
 				if cs.State.Waiting == nil {
 					continue
 				}
-				reason := cs.State.Waiting.Reason
-				switch {
-				case reason == "ContainerCreating",
-					reason == "CreateContainerConfigError",
-					reason == "CreateContainerError":
-					step = laterStep(step, trainingv1alpha1.StepMountingStorage)
-				case strings.Contains(reason, "ImagePull") || reason == "ErrImagePull":
-					step = laterStep(step, trainingv1alpha1.StepPullingImage)
-				default:
-					step = laterStep(step, trainingv1alpha1.StepStartingContainers)
+				if s := classifyWaitingReason(cs.State.Waiting.Reason); s != "" {
+					step = laterStep(step, s)
 				}
 			}
 			for _, cond := range p.Status.Conditions {

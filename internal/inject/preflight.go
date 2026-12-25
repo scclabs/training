@@ -80,10 +80,27 @@ func BuildPreflightStartupProbeForContainer(
 	sshdPort int32,
 	containerPorts []corev1.ContainerPort,
 ) *corev1.Probe {
+	return BuildStartupProbeForContainerWithOptions(pf, existing, sshdPort, containerPorts, false)
+}
+
+// BuildStartupProbeForContainerWithOptions constructs a composite zero-shell StartupProbe
+// (optional preflight pass marker + optional debug-hold short-circuit + TCP/HTTP/Exec readiness).
+func BuildStartupProbeForContainerWithOptions(
+	pf *runtimehelper.PreflightBootstrap,
+	existing *corev1.Probe,
+	sshdPort int32,
+	containerPorts []corev1.ContainerPort,
+	debugHold bool,
+) *corev1.Probe {
 	cmd := []string{
 		runtimehelper.RuntimeBinaryPath,
 		"probe",
-		"--require-file", runtimehelper.PreflightPassedPath,
+	}
+	if pf != nil {
+		cmd = append(cmd, "--require-file", runtimehelper.PreflightPassedPath)
+	}
+	if debugHold {
+		cmd = append(cmd, "--pass-if-file", DebugHoldFlagPath)
 	}
 
 	var tcpPorts []string
@@ -141,15 +158,21 @@ func BuildPreflightStartupProbeForContainer(
 		cmd = append(cmd, existing.Exec.Command...)
 	}
 
-	pfBudget := DefaultPreflightTimeoutSeconds
-	if pf != nil && pf.TimeoutSeconds > 0 {
-		pfBudget = pf.TimeoutSeconds
+	pfBudget := int32(0)
+	if pf != nil {
+		pfBudget = DefaultPreflightTimeoutSeconds
+		if pf.TimeoutSeconds > 0 {
+			pfBudget = pf.TimeoutSeconds
+		}
 	}
 	readyWindow := int32(0)
 	if existing != nil {
 		readyWindow = initialDelay + period*baseThreshold
 	}
-	totalWindow := pfBudget + readyWindow + 30
+	totalWindow := pfBudget + readyWindow
+	if pf != nil {
+		totalWindow += 30
+	}
 	requiredThreshold := (totalWindow + period - 1) / period
 	failureThreshold := max(baseThreshold, requiredThreshold)
 

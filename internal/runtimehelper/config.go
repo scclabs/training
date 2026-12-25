@@ -128,11 +128,12 @@ type HostfileRole struct {
 
 // SSHClientBootstrap describes client ssh_config rendering inputs.
 type SSHClientBootstrap struct {
-	Port           int32  `json:"port"`
-	PrivateKeyPath string `json:"privateKeyPath"`
-	ConfigPath     string `json:"configPath"`
-	HostKeyPath    string `json:"hostKeyPath,omitempty"`
-	KnownHostsPath string `json:"knownHostsPath,omitempty"`
+	Port            int32  `json:"port"`
+	PrivateKeyPath  string `json:"privateKeyPath"`
+	StagePrivateKey bool   `json:"stagePrivateKey,omitempty"`
+	ConfigPath      string `json:"configPath"`
+	HostKeyPath     string `json:"hostKeyPath,omitempty"`
+	KnownHostsPath  string `json:"knownHostsPath,omitempty"`
 }
 
 // SSHServerBootstrap describes sshd_config rendering inputs.

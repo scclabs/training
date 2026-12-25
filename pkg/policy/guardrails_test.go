@@ -248,4 +248,58 @@ func TestDeepReviewGuardrailRegressions(t *testing.T) {
 			t.Errorf("expected mount rejection for %q, got: %s", want, mountErrs)
 		}
 	}
+
+	// 5. EphemeralContainers, NFS/HugePages volumes, Unconfined Seccomp/AppArmor, Sysctls,
+	// Bidirectional MountPropagation, and SETFCAP/NET_RAW capabilities are blocked.
+	bidir := corev1.MountPropagationBidirectional
+	hardenedPod := &corev1.PodSpec{
+		SecurityContext: &corev1.PodSecurityContext{
+			SeccompProfile:  &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined},
+			AppArmorProfile: &corev1.AppArmorProfile{Type: corev1.AppArmorProfileTypeUnconfined},
+			Sysctls:         []corev1.Sysctl{{Name: "net.ipv4.ip_forward", Value: "1"}},
+		},
+		Volumes: []corev1.Volume{
+			{Name: "nfs-vol", NFS: &corev1.NFSVolumeSource{Server: "10.0.0.1", Path: "/"}},
+			{Name: "hp-vol", EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumHugePages}},
+		},
+		Containers: []corev1.Container{{
+			Name:  containerName,
+			Image: containerImg,
+			SecurityContext: &corev1.SecurityContext{
+				RunAsNonRoot: new(true),
+				Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SETFCAP", "NET_RAW"}},
+			},
+			VolumeMounts: []corev1.VolumeMount{{
+				Name: "nfs-vol", MountPath: "/mnt/nfs", MountPropagation: &bidir,
+			}},
+		}},
+		EphemeralContainers: []corev1.EphemeralContainer{{
+			Name:  "debugger",
+			Image: "busybox",
+			SecurityContext: &corev1.SecurityContext{
+				Privileged:   new(true),
+				RunAsUser:    new(int64(0)),
+				Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SYS_PTRACE"}},
+			},
+		}},
+	}
+	hardErrs := ValidatePodSpec(hardenedPod, p, GuardrailOptions{RequireNonRoot: true}).ToAggregate().Error()
+	for _, want := range []string{
+		"Unconfined seccompProfile",
+		"Unconfined appArmorProfile",
+		"pod sysctls",
+		"nfs volumes",
+		"HugePages emptyDir",
+		"Bidirectional mountPropagation",
+		`capability "SETFCAP"`,
+		`capability "NET_RAW"`,
+		"ephemeralContainers[0].securityContext.privileged",
+		"ephemeralContainers[0].securityContext.runAsUser",
+		"ephemeralContainers[0].securityContext.runAsNonRoot",
+		`capability "SYS_PTRACE"`,
+	} {
+		if !strings.Contains(hardErrs, want) {
+			t.Errorf("expected hardened guardrail error %q, got: %s", want, hardErrs)
+		}
+	}
 }

@@ -57,11 +57,21 @@ var forbiddenCapabilities = map[string]struct{}{
 	"SYS_BOOT":           {},
 	"SYS_RESOURCE":       {},
 	"SYS_TIME":           {},
+	"SYS_NICE":           {},
+	"SYS_PACCT":          {},
+	"SYS_TTY_CONFIG":     {},
 	"NET_ADMIN":          {},
+	"NET_RAW":            {},
 	"DAC_OVERRIDE":       {},
 	"DAC_READ_SEARCH":    {},
+	"FOWNER":             {},
+	"FSETID":             {},
 	"SETUID":             {},
 	"SETGID":             {},
+	"SETFCAP":            {},
+	"SETPCAP":            {},
+	"IPC_OWNER":          {},
+	"LINUX_IMMUTABLE":    {},
 	"MKNOD":              {},
 	"MAC_ADMIN":          {},
 	"MAC_OVERRIDE":       {},
@@ -122,17 +132,13 @@ func ValidatePodSpec(spec *corev1.PodSpec, p *field.Path, opts GuardrailOptions)
 	for i := range spec.Volumes {
 		v := &spec.Volumes[i]
 		volByName[v.Name] = v
-		if !opts.AllowHostPath && v.HostPath != nil {
-			errs = append(errs, field.Forbidden(p.Child("volumes").Index(i).Child("hostPath"),
-				"hostPath volumes are forbidden by operator policy"))
+		if !opts.AllowHostPath {
+			errs = append(errs, validateVolumeGuardrail(v, p.Child("volumes").Index(i))...)
 		}
 	}
 
 	if !opts.AllowPrivileged && spec.SecurityContext != nil {
-		if spec.SecurityContext.SELinuxOptions != nil && spec.SecurityContext.SELinuxOptions.Type == "spc_t" {
-			errs = append(errs, field.Forbidden(p.Child("securityContext", "seLinuxOptions", "type"),
-				"SELinux type spc_t is forbidden by operator policy"))
-		}
+		errs = append(errs, validatePodSecurityContextGuardrails(spec.SecurityContext, p.Child("securityContext"))...)
 	}
 
 	if opts.RequireNonRoot {
@@ -141,6 +147,68 @@ func ValidatePodSpec(spec *corev1.PodSpec, p *field.Path, opts GuardrailOptions)
 
 	errs = append(errs, validateContainers(spec.InitContainers, p.Child("initContainers"), volByName, opts)...)
 	errs = append(errs, validateContainers(spec.Containers, p.Child("containers"), volByName, opts)...)
+	errs = append(errs, validateEphemeralContainers(
+		spec.EphemeralContainers, p.Child("ephemeralContainers"), volByName, opts,
+	)...)
+	return errs
+}
+
+func validatePodSecurityContextGuardrails(psc *corev1.PodSecurityContext, sp *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	if psc.SELinuxOptions != nil && psc.SELinuxOptions.Type == "spc_t" {
+		errs = append(errs, field.Forbidden(sp.Child("seLinuxOptions", "type"),
+			"SELinux type spc_t is forbidden by operator policy"))
+	}
+	if psc.SeccompProfile != nil && psc.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
+		errs = append(errs, field.Forbidden(sp.Child("seccompProfile", "type"),
+			"Unconfined seccompProfile is forbidden by operator policy"))
+	}
+	if psc.AppArmorProfile != nil && psc.AppArmorProfile.Type == corev1.AppArmorProfileTypeUnconfined {
+		errs = append(errs, field.Forbidden(sp.Child("appArmorProfile", "type"),
+			"Unconfined appArmorProfile is forbidden by operator policy"))
+	}
+	if len(psc.Sysctls) > 0 {
+		errs = append(errs, field.Forbidden(sp.Child("sysctls"),
+			"pod sysctls are forbidden by operator policy"))
+	}
+	return errs
+}
+
+func validateVolumeGuardrail(v *corev1.Volume, vp *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	switch {
+	case v.HostPath != nil:
+		errs = append(errs, field.Forbidden(vp.Child("hostPath"),
+			"hostPath volumes are forbidden by operator policy"))
+	case v.NFS != nil:
+		errs = append(errs, field.Forbidden(vp.Child("nfs"),
+			"nfs volumes are forbidden by operator policy"))
+	case v.FlexVolume != nil:
+		errs = append(errs, field.Forbidden(vp.Child("flexVolume"),
+			"flexVolume volumes are forbidden by operator policy"))
+	case v.ISCSI != nil:
+		errs = append(errs, field.Forbidden(vp.Child("iscsi"),
+			"iscsi volumes are forbidden by operator policy"))
+	case v.FC != nil:
+		errs = append(errs, field.Forbidden(vp.Child("fc"),
+			"fc volumes are forbidden by operator policy"))
+	case v.GitRepo != nil:
+		errs = append(errs, field.Forbidden(vp.Child("gitRepo"),
+			"gitRepo volumes are forbidden by operator policy"))
+	case v.CephFS != nil:
+		errs = append(errs, field.Forbidden(vp.Child("cephfs"),
+			"cephfs volumes are forbidden by operator policy"))
+	case v.RBD != nil:
+		errs = append(errs, field.Forbidden(vp.Child("rbd"),
+			"rbd volumes are forbidden by operator policy"))
+	case v.Glusterfs != nil:
+		errs = append(errs, field.Forbidden(vp.Child("glusterfs"),
+			"glusterfs volumes are forbidden by operator policy"))
+	}
+	if v.EmptyDir != nil && strings.HasPrefix(string(v.EmptyDir.Medium), "HugePages") {
+		errs = append(errs, field.Forbidden(vp.Child("emptyDir", "medium"),
+			"HugePages emptyDir medium is forbidden by operator policy"))
+	}
 	return errs
 }
 
@@ -157,26 +225,29 @@ func validatePodNonRoot(spec *corev1.PodSpec, p *field.Path) field.ErrorList {
 			"runAsUser=0 is forbidden when non-root policy is enforced"))
 	}
 
-	checkList := func(containers []corev1.Container, cp *field.Path) {
-		for i := range containers {
-			c := &containers[i]
-			sc := c.SecurityContext
-			if sc != nil && sc.RunAsUser != nil && *sc.RunAsUser == 0 {
-				errs = append(errs, field.Forbidden(cp.Index(i).Child("securityContext", "runAsUser"),
-					"runAsUser=0 is forbidden when non-root policy is enforced"))
-			}
-			cNonRoot := podNonRoot
-			if sc != nil && sc.RunAsNonRoot != nil {
-				cNonRoot = *sc.RunAsNonRoot
-			}
-			if !cNonRoot {
-				errs = append(errs, field.Forbidden(cp.Index(i).Child("securityContext", "runAsNonRoot"),
-					"runAsNonRoot=true is required by operator policy"))
-			}
+	checkSC := func(sc *corev1.SecurityContext, cp *field.Path) {
+		if sc != nil && sc.RunAsUser != nil && *sc.RunAsUser == 0 {
+			errs = append(errs, field.Forbidden(cp.Child("securityContext", "runAsUser"),
+				"runAsUser=0 is forbidden when non-root policy is enforced"))
+		}
+		cNonRoot := podNonRoot
+		if sc != nil && sc.RunAsNonRoot != nil {
+			cNonRoot = *sc.RunAsNonRoot
+		}
+		if !cNonRoot {
+			errs = append(errs, field.Forbidden(cp.Child("securityContext", "runAsNonRoot"),
+				"runAsNonRoot=true is required by operator policy"))
 		}
 	}
-	checkList(spec.InitContainers, p.Child("initContainers"))
-	checkList(spec.Containers, p.Child("containers"))
+	for i := range spec.InitContainers {
+		checkSC(spec.InitContainers[i].SecurityContext, p.Child("initContainers").Index(i))
+	}
+	for i := range spec.Containers {
+		checkSC(spec.Containers[i].SecurityContext, p.Child("containers").Index(i))
+	}
+	for i := range spec.EphemeralContainers {
+		checkSC(spec.EphemeralContainers[i].SecurityContext, p.Child("ephemeralContainers").Index(i))
+	}
 	return errs
 }
 
@@ -186,52 +257,94 @@ func validateContainers(
 	volByName map[string]*corev1.Volume,
 	opts GuardrailOptions,
 ) field.ErrorList {
-	var errs field.ErrorList
+	errs := make(field.ErrorList, 0, len(containers))
 	for i := range containers {
 		c := &containers[i]
-		cp := p.Index(i)
-		if !opts.AllowHostNetwork {
-			for pi, port := range c.Ports {
-				if port.HostPort != 0 {
-					errs = append(errs, field.Forbidden(cp.Child("ports").Index(pi).Child("hostPort"),
-						"hostPort is forbidden when hostNetwork is disabled by operator policy"))
+		errs = append(errs, validateContainerCommon(
+			c.Ports, c.SecurityContext, c.VolumeMounts, p.Index(i), volByName, opts,
+		)...)
+	}
+	return errs
+}
+
+func validateEphemeralContainers(
+	containers []corev1.EphemeralContainer,
+	p *field.Path,
+	volByName map[string]*corev1.Volume,
+	opts GuardrailOptions,
+) field.ErrorList {
+	errs := make(field.ErrorList, 0, len(containers))
+	for i := range containers {
+		c := &containers[i]
+		errs = append(errs, validateContainerCommon(
+			c.Ports, c.SecurityContext, c.VolumeMounts, p.Index(i), volByName, opts,
+		)...)
+	}
+	return errs
+}
+
+func validateContainerCommon(
+	ports []corev1.ContainerPort,
+	sc *corev1.SecurityContext,
+	mounts []corev1.VolumeMount,
+	cp *field.Path,
+	volByName map[string]*corev1.Volume,
+	opts GuardrailOptions,
+) field.ErrorList {
+	var errs field.ErrorList
+	if !opts.AllowHostNetwork {
+		for pi, port := range ports {
+			if port.HostPort != 0 {
+				errs = append(errs, field.Forbidden(cp.Child("ports").Index(pi).Child("hostPort"),
+					"hostPort is forbidden when hostNetwork is disabled by operator policy"))
+			}
+		}
+	}
+	if !opts.AllowPrivileged && sc != nil {
+		if sc.Privileged != nil && *sc.Privileged {
+			errs = append(errs, field.Forbidden(cp.Child("securityContext", "privileged"),
+				"privileged containers are forbidden by operator policy"))
+		}
+		if sc.AllowPrivilegeEscalation != nil && *sc.AllowPrivilegeEscalation {
+			errs = append(errs, field.Forbidden(cp.Child("securityContext", "allowPrivilegeEscalation"),
+				"allowPrivilegeEscalation=true is forbidden by operator policy"))
+		}
+		if sc.ProcMount != nil && *sc.ProcMount == corev1.UnmaskedProcMount {
+			errs = append(errs, field.Forbidden(cp.Child("securityContext", "procMount"),
+				"unmasked procMount is forbidden by operator policy"))
+		}
+		if sc.SELinuxOptions != nil && sc.SELinuxOptions.Type == "spc_t" {
+			errs = append(errs, field.Forbidden(cp.Child("securityContext", "seLinuxOptions", "type"),
+				"SELinux type spc_t is forbidden by operator policy"))
+		}
+		if sc.SeccompProfile != nil && sc.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
+			errs = append(errs, field.Forbidden(cp.Child("securityContext", "seccompProfile", "type"),
+				"Unconfined seccompProfile is forbidden by operator policy"))
+		}
+		if sc.AppArmorProfile != nil && sc.AppArmorProfile.Type == corev1.AppArmorProfileTypeUnconfined {
+			errs = append(errs, field.Forbidden(cp.Child("securityContext", "appArmorProfile", "type"),
+				"Unconfined appArmorProfile is forbidden by operator policy"))
+		}
+		if sc.Capabilities != nil {
+			for ci, capName := range sc.Capabilities.Add {
+				norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(string(capName))), "CAP_")
+				if _, bad := forbiddenCapabilities[norm]; bad {
+					errs = append(errs, field.Forbidden(
+						cp.Child("securityContext", "capabilities", "add").Index(ci),
+						fmt.Sprintf("capability %q is forbidden by operator policy", capName)))
 				}
 			}
 		}
-		if !opts.AllowPrivileged && c.SecurityContext != nil {
-			sc := c.SecurityContext
-			if sc.Privileged != nil && *sc.Privileged {
-				errs = append(errs, field.Forbidden(cp.Child("securityContext", "privileged"),
-					"privileged containers are forbidden by operator policy"))
-			}
-			if sc.AllowPrivilegeEscalation != nil && *sc.AllowPrivilegeEscalation {
-				errs = append(errs, field.Forbidden(cp.Child("securityContext", "allowPrivilegeEscalation"),
-					"allowPrivilegeEscalation=true is forbidden by operator policy"))
-			}
-			if sc.ProcMount != nil && *sc.ProcMount == corev1.UnmaskedProcMount {
-				errs = append(errs, field.Forbidden(cp.Child("securityContext", "procMount"),
-					"unmasked procMount is forbidden by operator policy"))
-			}
-			if sc.SELinuxOptions != nil && sc.SELinuxOptions.Type == "spc_t" {
-				errs = append(errs, field.Forbidden(cp.Child("securityContext", "seLinuxOptions", "type"),
-					"SELinux type spc_t is forbidden by operator policy"))
-			}
-			if sc.Capabilities != nil {
-				for ci, capName := range sc.Capabilities.Add {
-					norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(string(capName))), "CAP_")
-					if _, bad := forbiddenCapabilities[norm]; bad {
-						errs = append(errs, field.Forbidden(
-							cp.Child("securityContext", "capabilities", "add").Index(ci),
-							fmt.Sprintf("capability %q is forbidden by operator policy", capName)))
-					}
-				}
-			}
+	}
+	for mi, vm := range mounts {
+		if !opts.AllowPrivileged && vm.MountPropagation != nil &&
+			*vm.MountPropagation == corev1.MountPropagationBidirectional {
+			errs = append(errs, field.Forbidden(cp.Child("volumeMounts").Index(mi).Child("mountPropagation"),
+				"Bidirectional mountPropagation is forbidden by operator policy"))
 		}
-		for mi, vm := range c.VolumeMounts {
-			if isForbiddenExternalMountPath(vm, volByName) {
-				errs = append(errs, field.Forbidden(cp.Child("volumeMounts").Index(mi).Child("mountPath"),
-					fmt.Sprintf("cannot mount over kernel pseudo-filesystem or reserved path %q", vm.MountPath)))
-			}
+		if isForbiddenExternalMountPath(vm, volByName) {
+			errs = append(errs, field.Forbidden(cp.Child("volumeMounts").Index(mi).Child("mountPath"),
+				fmt.Sprintf("cannot mount over kernel pseudo-filesystem or reserved path %q", vm.MountPath)))
 		}
 	}
 	return errs

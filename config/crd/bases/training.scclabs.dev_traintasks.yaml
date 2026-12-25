@@ -355,6 +355,9 @@ spec:
                   ExcludedNodes declares user-excluded node hostnames (mutable within a runID).
                   Newly added nodes hosting active pods trigger a NodeFailure reschedule and fault event.
                 items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
                   type: string
                 maxItems: 32
                 type: array
@@ -1039,7 +1042,7 @@ spec:
                             description: Role names the upstream role in spec.roles[].
                             maxLength: 24
                             minLength: 1
-                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            pattern: ^[a-z]([-a-z0-9]*[a-z0-9])?$
                             type: string
                           status:
                             description: Status selects Ready or Complete as the startup
@@ -1284,11 +1287,12 @@ spec:
                       minimum: 1
                       type: integer
                     name:
-                      description: Name uniquely identifies the role (DNS-1123 label,
-                        <=24 chars to fit JobSet's 63-char DNS-1035 pod name budget).
+                      description: Name uniquely identifies the role (DNS-1035 label
+                        starting with [a-z], <=24 chars to fit JobSet's 63-char DNS-1035
+                        pod name budget).
                       maxLength: 24
                       minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      pattern: ^[a-z]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     nodeSelector:
                       additionalProperties:
@@ -1325,7 +1329,7 @@ spec:
                               AppProtocol optionally names the application protocol (e.g. "http", "https", "grpc", "tcp", "ssh"),
                               propagated to ServicePort.appProtocol and used as the URL scheme in status.endpoints[].
                             maxLength: 63
-                            pattern: ^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$
+                            pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
                             type: string
                           containerPort:
                             description: ContainerPort is the TCP/UDP port number
@@ -1348,11 +1352,16 @@ spec:
                             type: string
                           name:
                             description: Name uniquely identifies the port within
-                              the task (RFC-1123 label, <=15 chars).
+                              the task (IANA RFC 6335 service name, <=15 chars).
                             maxLength: 15
                             minLength: 1
                             pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                             type: string
+                            x-kubernetes-validations:
+                            - message: port name must contain at least one lowercase
+                                letter [a-z] and must not contain consecutive hyphens
+                                '--'
+                              rule: '!self.contains(''--'') && self.matches(''.*[a-z].*'')'
                           protocol:
                             description: Protocol defaults to TCP.
                             enum:
@@ -1565,14 +1574,14 @@ spec:
                           description: Preferred expresses a soft preference for co-location
                             within a topology domain.
                           maxLength: 253
-                          pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
+                          pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
                           type: string
                         required:
                           description: |-
                             Required enforces strict placement within a single topology domain label,
                             e.g. "topology.kubernetes.io/zone" or "cloud.provider.com/topology-block".
                           maxLength: 253
-                          pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
+                          pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
                           type: string
                         unconstrained:
                           description: Unconstrained explicitly opts a role out of
@@ -1969,7 +1978,7 @@ spec:
                               AppProtocol optionally names the application protocol (e.g. "http", "https", "grpc", "tcp", "ssh"),
                               propagated to ServicePort.appProtocol and used as the URL scheme in status.endpoints[].
                             maxLength: 63
-                            pattern: ^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$
+                            pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
                             type: string
                           containerPort:
                             description: ContainerPort is the TCP/UDP port number
@@ -1992,11 +2001,16 @@ spec:
                             type: string
                           name:
                             description: Name uniquely identifies the port within
-                              the task (RFC-1123 label, <=15 chars).
+                              the task (IANA RFC 6335 service name, <=15 chars).
                             maxLength: 15
                             minLength: 1
                             pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                             type: string
+                            x-kubernetes-validations:
+                            - message: port name must contain at least one lowercase
+                                letter [a-z] and must not contain consecutive hyphens
+                                '--'
+                              rule: '!self.contains(''--'') && self.matches(''.*[a-z].*'')'
                           protocol:
                             description: Protocol defaults to TCP.
                             enum:
@@ -2171,8 +2185,9 @@ spec:
                 - None
                 type: string
               ssh:
-                description: SSH enables zero-Secret-RBAC SSH connectivity across
-                  roles via non-privileged sshd sidecars.
+                description: |-
+                  SSH enables inter-pod SSH connectivity across roles using built-in non-privileged pure-Go ssh/sshd
+                  (with optional write-only auto-generated immutable Ed25519 Secret when secretName is omitted).
                 properties:
                   authorizedKeysFile:
                     default: authorized_keys
@@ -2329,14 +2344,14 @@ spec:
                     description: Preferred expresses a soft preference for co-location
                       within a topology domain.
                     maxLength: 253
-                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
                     type: string
                   required:
                     description: |-
                       Required enforces strict placement within a single topology domain label,
                       e.g. "topology.kubernetes.io/zone" or "cloud.provider.com/topology-block".
                     maxLength: 253
-                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
                     type: string
                   unconstrained:
                     description: Unconstrained explicitly opts a role out of topology
@@ -2646,10 +2661,11 @@ spec:
                     rule: '!has(self.emptyDir) || !has(self.emptyDir.sizeLimit) ||
                       (type(self.emptyDir.sizeLimit) == int ? self.emptyDir.sizeLimit
                       > 0 : (size(self.emptyDir.sizeLimit) > 0 && !self.emptyDir.sizeLimit.startsWith(''-'')
-                      && !(self.emptyDir.sizeLimit in [''0'', ''0.0'', ''00'', ''0n'',
-                      ''0u'', ''0m'', ''0k'', ''0M'', ''0G'', ''0T'', ''0P'', ''0E'',
-                      ''0Ki'', ''0Mi'', ''0Gi'', ''0Ti'', ''0Pi'', ''0Ei'', ''0.0Ki'',
-                      ''0.0Mi'', ''0.0Gi'', ''0.0Ti''])))'
+                      && !(self.emptyDir.sizeLimit in [''0'', ''+0'', ''0.0'', ''0.00'',
+                      ''00'', ''000'', ''0e0'', ''0E0'', ''0n'', ''0u'', ''0m'', ''0k'',
+                      ''0M'', ''0G'', ''0T'', ''0P'', ''0E'', ''0Ki'', ''0Mi'', ''0Gi'',
+                      ''0Ti'', ''0Pi'', ''0Ei'', ''0.0Ki'', ''0.0Mi'', ''0.0Gi'',
+                      ''0.0Ti''])))'
                   - message: volumes[].subPath must be a clean relative path without
                       leading/trailing '/', '//', '.' or '..'
                     rule: '!has(self.subPath) || size(self.subPath) == 0 || (!self.subPath.startsWith(''/'')
@@ -2830,13 +2846,18 @@ spec:
                 self.imagePullPolicy == oldSelf.imagePullPolicy))
             - message: nodeSelector, tolerations, podLabels, and podAnnotations can
                 only change with a re-run (increment spec.runID)
-              rule: self.runID != oldSelf.runID || (has(self.nodeSelector) == has(oldSelf.nodeSelector)
-                && (!has(self.nodeSelector) || self.nodeSelector == oldSelf.nodeSelector)
-                && has(self.tolerations) == has(oldSelf.tolerations) && (!has(self.tolerations)
-                || self.tolerations == oldSelf.tolerations) && has(self.podLabels)
-                == has(oldSelf.podLabels) && (!has(self.podLabels) || self.podLabels
-                == oldSelf.podLabels) && has(self.podAnnotations) == has(oldSelf.podAnnotations)
-                && (!has(self.podAnnotations) || self.podAnnotations == oldSelf.podAnnotations))
+              rule: self.runID != oldSelf.runID || (((!has(self.nodeSelector) || size(self.nodeSelector)
+                == 0) == (!has(oldSelf.nodeSelector) || size(oldSelf.nodeSelector)
+                == 0)) && (!has(self.nodeSelector) || size(self.nodeSelector) == 0
+                || self.nodeSelector == oldSelf.nodeSelector) && has(self.tolerations)
+                == has(oldSelf.tolerations) && (!has(self.tolerations) || self.tolerations
+                == oldSelf.tolerations) && ((!has(self.podLabels) || size(self.podLabels)
+                == 0) == (!has(oldSelf.podLabels) || size(oldSelf.podLabels) == 0))
+                && (!has(self.podLabels) || size(self.podLabels) == 0 || self.podLabels
+                == oldSelf.podLabels) && ((!has(self.podAnnotations) || size(self.podAnnotations)
+                == 0) == (!has(oldSelf.podAnnotations) || size(oldSelf.podAnnotations)
+                == 0)) && (!has(self.podAnnotations) || size(self.podAnnotations)
+                == 0 || self.podAnnotations == oldSelf.podAnnotations))
             - message: env and envFrom can only change with a re-run (increment spec.runID)
               rule: self.runID != oldSelf.runID || (has(self.env) == has(oldSelf.env)
                 && (!has(self.env) || self.env == oldSelf.env) && has(self.envFrom)
@@ -2908,14 +2929,19 @@ spec:
                 == has(oldSelf.roles[i].env) && (!has(self.roles[i].env) || self.roles[i].env
                 == oldSelf.roles[i].env) && has(self.roles[i].envFrom) == has(oldSelf.roles[i].envFrom)
                 && (!has(self.roles[i].envFrom) || self.roles[i].envFrom == oldSelf.roles[i].envFrom)
-                && has(self.roles[i].podLabels) == has(oldSelf.roles[i].podLabels)
-                && (!has(self.roles[i].podLabels) || self.roles[i].podLabels == oldSelf.roles[i].podLabels)
-                && has(self.roles[i].podAnnotations) == has(oldSelf.roles[i].podAnnotations)
-                && (!has(self.roles[i].podAnnotations) || self.roles[i].podAnnotations
-                == oldSelf.roles[i].podAnnotations) && has(self.roles[i].nodeSelector)
-                == has(oldSelf.roles[i].nodeSelector) && (!has(self.roles[i].nodeSelector)
-                || self.roles[i].nodeSelector == oldSelf.roles[i].nodeSelector) &&
-                has(self.roles[i].tolerations) == has(oldSelf.roles[i].tolerations)
+                && ((!has(self.roles[i].podLabels) || size(self.roles[i].podLabels)
+                == 0) == (!has(oldSelf.roles[i].podLabels) || size(oldSelf.roles[i].podLabels)
+                == 0)) && (!has(self.roles[i].podLabels) || size(self.roles[i].podLabels)
+                == 0 || self.roles[i].podLabels == oldSelf.roles[i].podLabels) &&
+                ((!has(self.roles[i].podAnnotations) || size(self.roles[i].podAnnotations)
+                == 0) == (!has(oldSelf.roles[i].podAnnotations) || size(oldSelf.roles[i].podAnnotations)
+                == 0)) && (!has(self.roles[i].podAnnotations) || size(self.roles[i].podAnnotations)
+                == 0 || self.roles[i].podAnnotations == oldSelf.roles[i].podAnnotations)
+                && ((!has(self.roles[i].nodeSelector) || size(self.roles[i].nodeSelector)
+                == 0) == (!has(oldSelf.roles[i].nodeSelector) || size(oldSelf.roles[i].nodeSelector)
+                == 0)) && (!has(self.roles[i].nodeSelector) || size(self.roles[i].nodeSelector)
+                == 0 || self.roles[i].nodeSelector == oldSelf.roles[i].nodeSelector)
+                && has(self.roles[i].tolerations) == has(oldSelf.roles[i].tolerations)
                 && (!has(self.roles[i].tolerations) || self.roles[i].tolerations ==
                 oldSelf.roles[i].tolerations))))
             - message: roles topology and mechanism fields can only change with a

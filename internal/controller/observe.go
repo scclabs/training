@@ -29,6 +29,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
+	"github.com/scclabs/training/internal/metrics"
 	"github.com/scclabs/training/internal/render"
 )
 
@@ -63,10 +64,21 @@ func (r *TrainTaskReconciler) observeDebugHoldingRound(
 		task.Status.DebugHoldUntil = nil
 		meta.RemoveStatusCondition(&task.Status.Conditions, trainingv1alpha1.ConditionDebugHolding)
 		if rootRolesReadyOrSucceeded(task, pods) {
-			task.Status.Phase = trainingv1alpha1.PhaseRunning
-			task.Status.Message = "Running"
-			r.setCondition(task, trainingv1alpha1.ConditionWorkersReady, metav1.ConditionTrue, "WorkersReady", "workers are ready")
+			if task.Status.StartingSince != nil {
+				gpuType := metrics.StartupGPUTypeLabel(task, r.EffectiveGPUResourceNames()...)
+				elapsed := max(now.Sub(task.Status.StartingSince.Time).Seconds(), 0)
+				delta.observeStartup(gpuType, elapsed)
+				if r.rootRolesHavePreflight(task) {
+					delta.observePreflight(gpuType, elapsed)
+					delta.preflightResult("passed", "all")
+				}
+			}
+			r.markRunning(task, now)
 			return r.observeRunningRound(ctx, task, h, round, pods, now, delta)
+		}
+		task.Status.SegmentStartedAt = nil
+		if task.Status.MeteredSeconds == 0 {
+			task.Status.StartedAt = nil
 		}
 		task.Status.Phase = trainingv1alpha1.PhaseStarting
 		task.Status.Message = "Starting: waiting for remaining workers"
@@ -120,13 +132,17 @@ func (r *TrainTaskReconciler) observeRunningRound(
 			return ctrl.Result{RequeueAfter: pfSettle}
 		}
 	}
-	holdPod, holdWait := detectDebugHoldPod(task, pods, now)
-	if holdPod != nil {
-		return r.enterDebugHolding(task, holdPod, now, delta)
-	}
 	failed, unknownWait := r.detectWorkerFailure(ctx, task, round, pods, now, delta)
 	if failed != "" {
 		return r.finishRound(ctx, task, round, now, failed, "", delta)
+	}
+	holdPod, holdWait := detectDebugHoldPod(task, pods, now)
+	if holdPod != nil {
+		res := r.enterDebugHolding(task, holdPod, now, delta)
+		if unknownWait > 0 && (res.RequeueAfter == 0 || unknownWait < res.RequeueAfter) {
+			res.RequeueAfter = unknownWait
+		}
+		return res
 	}
 	var dsEventDelay time.Duration
 	if hasRoleDependencies(task) {

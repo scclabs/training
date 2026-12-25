@@ -516,7 +516,16 @@ func (r *Reconciler) checkActivePodNodes(
 		unhealthy, wait := diagnosis.EntryHealthForPod(entry, now, p, true)
 		if unhealthy {
 			checked[p.Spec.NodeName] = struct{}{}
-			r.emitSuspectedFault(regarding, kind, uid, workloadTag,
+			regardingObj := regarding
+			tag := workloadTag
+			if regarding == nil {
+				regardingObj = p
+				tag = fmt.Sprintf("pod=%s/%s", p.Namespace, p.Name)
+				if workloadTag != "" {
+					tag += " " + workloadTag
+				}
+			}
+			r.emitSuspectedFault(regardingObj, kind, uid, tag,
 				p.Spec.NodeName, "enhancer-node-health", "NodeUnhealthy",
 				fmt.Sprintf("node %s became unhealthy while hosting active pod %s", p.Spec.NodeName, p.Name))
 			continue
@@ -776,16 +785,17 @@ func (p *PodGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		if pfRes.ShouldIsolate {
 			for _, nodeName := range pfRes.SuspectNodes {
-				r.emitSuspectedFault(&pod, "Pod", groupUID,
-					fmt.Sprintf("pod=%s/%s group=%s", pod.Namespace, pod.Name, groupKey),
+				targetPod := findGroupPodForFault(pods, pfRes.Primary.Pod, nodeName, &pod)
+				r.emitSuspectedFault(targetPod, "Pod", groupUID,
+					fmt.Sprintf("pod=%s/%s group=%s", targetPod.Namespace, targetPod.Name, groupKey),
 					nodeName, "enhancer-preflight", pfRes.EventReason, pfRes.Summary)
 			}
 		}
 		// Never fall through to grey-fault diagnosis after preflight failure so healthy victim
 		// peers hitting NCCL timeout are not falsely reported as bad nodes.
-		if wait := r.checkActivePodNodes(ctx, p.tracker(), &pod, "Pod", groupUID,
-			fmt.Sprintf("pod=%s/%s group=%s", pod.Namespace, pod.Name, groupKey),
-			[]*corev1.Pod{&pod}, now); wait > 0 {
+		if wait := r.checkActivePodNodes(ctx, p.tracker(), nil, "Pod", groupUID,
+			fmt.Sprintf("group=%s", groupKey),
+			pods, now); wait > 0 {
 			return ctrl.Result{RequeueAfter: wait}, nil
 		}
 		return ctrl.Result{}, nil
@@ -804,17 +814,46 @@ func (p *PodGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	})
 	if firstFail.NodeName != "" &&
 		diagnosis.IsSuspectedHardwareOrCommFault(firstFail.Summary, r.Options.ExtraNodeFaultPatterns) {
-		r.emitSuspectedFault(&pod, "Pod", groupUID,
-			fmt.Sprintf("pod=%s/%s group=%s", pod.Namespace, firstFail.PodName, groupKey),
+		targetPod := findGroupPodByNameOrNode(pods, firstFail.PodName, firstFail.NodeName, &pod)
+		r.emitSuspectedFault(targetPod, "Pod", groupUID,
+			fmt.Sprintf("pod=%s/%s group=%s", targetPod.Namespace, targetPod.Name, groupKey),
 			firstFail.NodeName, "enhancer", "SuspectedHardwareOrCommFault", firstFail.Summary)
 	}
 
-	if wait := r.checkActivePodNodes(ctx, p.tracker(), &pod, "Pod", groupUID,
-		fmt.Sprintf("pod=%s/%s group=%s", pod.Namespace, pod.Name, groupKey),
-		[]*corev1.Pod{&pod}, now); wait > 0 {
+	if wait := r.checkActivePodNodes(ctx, p.tracker(), nil, "Pod", groupUID,
+		fmt.Sprintf("group=%s", groupKey),
+		pods, now); wait > 0 {
 		return ctrl.Result{RequeueAfter: wait}, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+func findGroupPodForFault(pods []*corev1.Pod, primary *corev1.Pod, nodeName string, fallback *corev1.Pod) *corev1.Pod {
+	if primary != nil && primary.Spec.NodeName == nodeName {
+		return primary
+	}
+	return findGroupPodByNameOrNode(pods, "", nodeName, fallback)
+}
+
+func findGroupPodByNameOrNode(pods []*corev1.Pod, podName, nodeName string, fallback *corev1.Pod) *corev1.Pod {
+	if podName != "" {
+		for _, item := range pods {
+			if item.Name == podName {
+				return item
+			}
+		}
+	}
+	for _, item := range pods {
+		if item.Spec.NodeName == nodeName && item.Status.Phase == corev1.PodFailed {
+			return item
+		}
+	}
+	for _, item := range pods {
+		if item.Spec.NodeName == nodeName {
+			return item
+		}
+	}
+	return fallback
 }
 
 func (p *PodGroupReconciler) mapNodeToPods(ctx context.Context, obj client.Object) []reconcile.Request {

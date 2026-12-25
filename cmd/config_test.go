@@ -361,12 +361,13 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 		t.Fatalf("configFileOnly=true should pass --config and omit default controller.* flags:\n%s", cfgOnlyText)
 	}
 
+	const helmTemplateSubcmd = "template"
 	// Invalid dual-track Helm combinations must fail fast at template time.
 	for _, badArgs := range [][]string{
 		{setFlag, "traintask.enabled=false", setFlag, "enhancer.enabled=false"},
 		{setFlag, "enhancer.enabled=true", setFlag, "webhook.enabled=false"},
 	} {
-		args := append([]string{"template", "tj", chartDir}, badArgs...)
+		args := append([]string{helmTemplateSubcmd, "tj", chartDir}, badArgs...)
 		if out, err := exec.Command(helmBin, args...).CombinedOutput(); err == nil {
 			t.Fatalf("expected helm template %v to fail, got:\n%s", badArgs, out)
 		}

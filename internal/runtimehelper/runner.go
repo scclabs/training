@@ -79,42 +79,48 @@ func execWithSignalForwarding(
 		return 127
 	}
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh,
+		syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP,
+		syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2,
+	)
 	done := make(chan struct{})
 	go func() {
 		defer signal.Stop(sigCh)
-		forwarded := false
+		osSigSeen := false
+		skipNextTerm := false
 		ctxDone := ctx.Done()
 		for {
 			select {
 			case sig := <-sigCh:
-				// If ctx cancellation already forwarded a synthetic SIGTERM from this same
-				// signal delivery, skip sending a duplicate signal.
-				if forwarded && ctxDone == nil {
+				osSigSeen = true
+				// If ctx.Done() just emitted a synthetic SIGTERM before this same OS signal
+				// reached sigCh, suppress only that single duplicate delivery.
+				if skipNextTerm && (sig == syscall.SIGTERM || sig == syscall.SIGINT) {
+					skipNextTerm = false
 					continue
 				}
-				forwarded = true
+				skipNextTerm = false
 				if cmd.Process != nil {
 					_ = cmd.Process.Signal(sig)
 				}
 			case <-ctxDone:
 				ctxDone = nil
-				if forwarded {
+				if osSigSeen {
 					continue
 				}
 				// Wait briefly for sigCh when ctx was canceled via signal.NotifyContext so
-				// the exact OS signal (e.g. SIGINT vs SIGTERM) is forwarded exactly once.
+				// the exact OS signal (e.g. SIGINT vs SIGTERM) is forwarded once.
 				timer := time.NewTimer(10 * time.Millisecond)
 				select {
 				case sig := <-sigCh:
 					timer.Stop()
-					forwarded = true
+					osSigSeen = true
 					if cmd.Process != nil {
 						_ = cmd.Process.Signal(sig)
 					}
 				case <-timer.C:
-					forwarded = true
+					skipNextTerm = true
 					if cmd.Process != nil {
 						_ = cmd.Process.Signal(syscall.SIGTERM)
 					}

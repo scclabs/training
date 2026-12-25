@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
+	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/diagnosis"
 	"github.com/scclabs/training/internal/inject"
 	"github.com/scclabs/training/internal/render"
@@ -537,8 +538,9 @@ func TestEnhancerReconcilerSecretServicesPreflightAndGreyFault(t *testing.T) {
 
 func TestEnhancerDeepReviewRegressions(t *testing.T) {
 	const (
-		roleTrainer = "trainer"
-		imgAlpine   = "alpine:3.20"
+		roleTrainer  = "trainer"
+		imgAlpine    = "alpine:3.20"
+		containerApp = "app"
 	)
 
 	// 1. ParseExposePorts rejects numeric-only and "--" port names (RFC 6335 / IANA).
@@ -625,6 +627,7 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 
 	// 6. PodValidator rejects UPDATE tampering with managed-by marker and CREATE spoofing jobset-name.
 	s := newTestScheme(t)
+	_ = trainingv1alpha1.AddToScheme(s)
 	nsObj := &corev1.Namespace{
 		Name:   testNS,
 		Labels: map[string]string{LabelPodEnabled: valTrue, AnnGuardrails: "enforce"},
@@ -642,7 +645,7 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 			AnnEnabled:                   valTrue,
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{
-			Name: "app", Image: imgAlpine,
+			Name: containerApp, Image: imgAlpine,
 			SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
 		}}},
 	}
@@ -658,7 +661,7 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 
 	oldPod := &corev1.Pod{
 		Name: "p-upd", Namespace: testNS,
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: imgAlpine}}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: containerApp, Image: imgAlpine}}},
 	}
 	newPod := oldPod.DeepCopy()
 	newPod.Labels = map[string]string{render.ManagedByLabel: ManagedByValue}
@@ -672,6 +675,148 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 	})
 	if updResp.Allowed {
 		t.Fatal("expected Pod UPDATE injecting managed-by=training-enhancer to be DENIED")
+	}
+
+	// 7. Hardening regressions:
+	// - Forged non-controller Job OwnerReference + jobset-name or TrainTask label is DENIED;
+	// - JobSet UPDATE and Pod UPDATE (including ephemeralContainers) enforce PodSpec guardrails;
+	// - PodGroupReconciler attaches SuspectedNodeFault to the actual failing Pod, not a healthy sibling.
+	realTT := &trainingv1alpha1.TrainTask{
+		Name: "real-tt", Namespace: testNS, UID: "tt-uid-real",
+	}
+	realJS := &jobsetv1alpha2.JobSet{
+		Name: "real-js", Namespace: testNS, UID: "js-uid-real",
+		Annotations: map[string]string{AnnEnabled: valTrue},
+		Spec: jobsetv1alpha2.JobSetSpec{
+			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+				Name: roleTrainer,
+				Template: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: containerApp, Image: imgAlpine}}},
+						},
+					},
+				},
+			}},
+		},
+	}
+	clHard := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(nsObj, realTT, realJS).
+		WithIndex(&corev1.Pod{}, PodWorkloadGroupIndexField, extractStandalonePodGroup).
+		WithIndex(&corev1.Pod{}, EnhancerPodNodeNameIndexField, extractEnhancedPodNodeName).
+		Build()
+	pvHard := &PodValidator{
+		Client:    clHard,
+		APIReader: clHard,
+		Options:   Options{EnforceGuardrails: true},
+	}
+
+	// Forged TrainTask pod without owned JobSet / controller Job ref is DENIED.
+	forgedTTPod := &corev1.Pod{
+		Name: "forged-tt-pod", Namespace: testNS,
+		Labels: map[string]string{render.TaskLabel: "real-tt"},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "batch/v1", Kind: "Job", Name: "arbitrary-job", UID: "fake-uid",
+		}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: containerApp, Image: imgAlpine,
+			SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
+		}}},
+	}
+	rawForgedTT, _ := json.Marshal(forgedTTPod)
+	if r := pvHard.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create, Namespace: testNS, Object: runtime.RawExtension{Raw: rawForgedTT},
+	}); r.Allowed {
+		t.Fatal("expected forged TrainTask Pod without verified owned JobSet to be DENIED")
+	}
+
+	// EphemeralContainer with privileged=true on Pod UPDATE is DENIED.
+	basePod := &corev1.Pod{
+		Name: "dbg-pod", Namespace: testNS,
+		Labels: map[string]string{AnnEnabled: valTrue},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: containerApp, Image: imgAlpine}}},
+	}
+	ephemPod := basePod.DeepCopy()
+	ephemPod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+		Name: "evil-dbg", Image: imgAlpine,
+		SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
+	}}
+	rawBasePod, _ := json.Marshal(basePod)
+	rawEphemPod, _ := json.Marshal(ephemPod)
+	if r := pvHard.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Update, Namespace: testNS,
+		OldObject: runtime.RawExtension{Raw: rawBasePod},
+		Object:    runtime.RawExtension{Raw: rawEphemPod},
+	}); r.Allowed {
+		t.Fatal("expected privileged ephemeralContainer on Pod UPDATE to be DENIED")
+	}
+
+	// JobSet UPDATE adding privileged container is DENIED by JobSetValidator.
+	jvHard := &JobSetValidator{
+		Client:    clHard,
+		APIReader: clHard,
+		Options:   Options{EnforceGuardrails: true},
+	}
+	mutatedJS := realJS.DeepCopy()
+	mutatedJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
+		Privileged: new(true),
+	}
+	rawOldJS, _ := json.Marshal(realJS)
+	rawNewJS, _ := json.Marshal(mutatedJS)
+	if r := jvHard.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Update, Namespace: testNS,
+		OldObject: runtime.RawExtension{Raw: rawOldJS},
+		Object:    runtime.RawExtension{Raw: rawNewJS},
+	}); r.Allowed {
+		t.Fatal("expected JobSet UPDATE introducing privileged container to be DENIED")
+	}
+
+	// PodGroupReconciler attaches SuspectedNodeFault to badPod even when reconciling healthyPod.
+	healthyPod := &corev1.Pod{
+		Name: "ray-worker-0", Namespace: testNS, UID: "p-good",
+		Labels:      map[string]string{render.ManagedByLabel: ManagedByValue, "ray.io/cluster": "rc1"},
+		Annotations: map[string]string{TargetContainerAnnotation: containerApp},
+		Spec:        corev1.PodSpec{NodeName: "node-good", Containers: []corev1.Container{{Name: containerApp, Image: imgAlpine}}},
+		Status:      corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	badGroupPod := &corev1.Pod{
+		Name: "ray-worker-1", Namespace: testNS, UID: "p-bad",
+		Labels:      map[string]string{render.ManagedByLabel: ManagedByValue, "ray.io/cluster": "rc1"},
+		Annotations: map[string]string{TargetContainerAnnotation: containerApp},
+		Spec:        corev1.PodSpec{NodeName: "node-xid79", Containers: []corev1.Container{{Name: containerApp, Image: imgAlpine}}},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: containerApp,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode:   1,
+					Message:    "NVRM: Xid (PCI:0000:3b:00): 79, pid=123, GPU has fallen off the bus",
+					FinishedAt: metav1.NewTime(time.Now()),
+				}},
+			}},
+		},
+	}
+	_ = clHard.Create(context.Background(), healthyPod)
+	_ = clHard.Create(context.Background(), badGroupPod)
+	rec := events.NewFakeRecorder(8)
+	pgr := &PodGroupReconciler{parent: &Reconciler{
+		Client:   clHard,
+		Scheme:   s,
+		Recorder: rec,
+		Options:  Options{PreflightSettleDuration: -1},
+	}}
+	if _, err := pgr.Reconcile(context.Background(), ctrl.Request{
+		Namespace: testNS, Name: healthyPod.Name,
+	}); err != nil {
+		t.Fatalf("PodGroupReconciler.Reconcile: %v", err)
+	}
+	select {
+	case ev := <-rec.Events:
+		if !strings.Contains(ev, "pod="+testNS+"/ray-worker-1") || !strings.Contains(ev, "node=node-xid79") {
+			t.Fatalf("expected SuspectedNodeFault attributed to ray-worker-1 on node-xid79, got: %s", ev)
+		}
+	default:
+		t.Fatal("expected SuspectedNodeFault event from PodGroupReconciler")
 	}
 }
 

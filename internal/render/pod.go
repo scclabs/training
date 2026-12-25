@@ -113,6 +113,9 @@ func rolePodSpec(
 	spec := &task.Spec
 	resReqs, finalRes, memPtr, rdmaOn := resolveMainContainerResources(rr, opts, compiled)
 	preflightCfg := resolveRolePreflight(spec, rr, finalRes, rdmaOn, opts)
+	debugHoldActive := spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 &&
+		rr.restartPolicy != trainingv1alpha1.RoleRestartPolicyPod
+	needsProbeHelper := debugHoldActive && rr.readyCheck != nil && usesBuiltinRuntime(opts)
 
 	volumes := make([]corev1.Volume, 1, 1+len(spec.Volumes)+2)
 	volumes[0] = sharedMemoryVolume(memPtr, opts.SharedMemoryRatio, compiled.defaultSharedMemorySize)
@@ -123,15 +126,15 @@ func rolePodSpec(
 	}
 	volumes, mounts = appendRoleVolumes(volumes, mounts, spec.Volumes, rr.name, spec.SecurityContext)
 	var discoveryMounts []corev1.VolumeMount
-	volumes, mounts, discoveryMounts = appendDiscoveryVolumes(task, rr.name, preflightCfg != nil, volumes, mounts, opts)
+	volumes, mounts, discoveryMounts = appendDiscoveryVolumes(
+		task, rr.name, preflightCfg != nil || needsProbeHelper, volumes, mounts, opts,
+	)
 
 	hasCompute := hasComputeResources(finalRes, opts)
 	baseEnv := rolePlatformEnv(task, r, roundName, rr, allRoles, totalWorkers, finalRes, hasCompute, preflightCfg != nil, opts, compiled)
 	allowRendezvous := rr.rendezvousScope == trainingv1alpha1.RendezvousScopeNone
 	env := mergeEnv(baseEnv, rr.env, allowRendezvous)
 
-	debugHoldActive := spec.Debug != nil && spec.Debug.RetainOnFailureSeconds > 0 &&
-		rr.restartPolicy != trainingv1alpha1.RoleRestartPolicyPod
 	needsDynamicNproc := rr.rendezvousScope != trainingv1alpha1.RendezvousScopeNone && !hasCompute
 	builtinInContainerSSHD := usesBuiltinInContainerSSHD(spec, rr, opts)
 	legacyInContainerSSHD := usesLegacyInContainerSSHD(spec, rr, opts)
@@ -142,25 +145,12 @@ func rolePodSpec(
 		builtinInContainerSSHD, legacyInContainerSSHD, needsBuiltinSSHPath, preflightCfg,
 	)
 
-	grace := int64(30)
-	if spec.Checkpoint != nil || rr.preStopCommand != "" {
-		if opts.DefaultCheckpointGraceSeconds > 0 {
-			grace = opts.DefaultCheckpointGraceSeconds
-		} else {
-			grace = DefaultCheckpointGraceSeconds
-		}
-	}
-	if spec.TerminationGracePeriodSeconds != nil {
-		grace = *spec.TerminationGracePeriodSeconds
-	}
+	grace := resolveTerminationGraceSeconds(spec, rr, opts)
 
 	ports := renderContainerPorts(rr.ports)
-	var startupProbe *corev1.Probe
-	if preflightCfg != nil {
-		startupProbe = buildPreflightStartupProbe(preflightCfg, rr.readyCheck, inContainerSSHD, spec.SSH)
-	} else {
-		startupProbe = buildStartupProbe(rr.readyCheck)
-	}
+	startupProbe := resolveRoleStartupProbe(
+		preflightCfg, rr.readyCheck, inContainerSSHD, spec.SSH, ports, debugHoldActive, needsProbeHelper,
+	)
 	mainSecCtx := workerSecurityContext(opts, rdmaOn)
 	if inContainerSSHD {
 		ports = appendInContainerSSHDPort(ports, spec, rr)
@@ -202,7 +192,9 @@ func rolePodSpec(
 	}
 
 	initContainers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Sidecars)+2)
-	if boot := renderBootstrapInitContainer(task, roundName, rr, allRoles, preflightCfg, discoveryMounts, opts, compiled); boot != nil {
+	if boot := renderBootstrapInitContainer(
+		task, roundName, rr, allRoles, preflightCfg, needsProbeHelper, discoveryMounts, opts, compiled,
+	); boot != nil {
 		initContainers = append(initContainers, *boot)
 	}
 	auxMounts := mountsWithoutSSHKey(mounts)

@@ -300,9 +300,11 @@ func pickUniqueSSHPortName(used map[string]struct{}) string {
 }
 
 // BuiltinSSHDSidecar builds a zero-privilege native Kubernetes sidecar (restartPolicy=Always
-// initContainer) running the pure-Go SSH server when the main container uses an implicit ENTRYPOINT.
+// initContainer) running the bootstrapped pure-Go SSH server inside workerImage when the main
+// container uses an implicit ENTRYPOINT, so incoming SSH sessions have full access to the worker
+// image's shell and user/MPI binaries without requiring OpenSSH in the image.
 func BuiltinSSHDSidecar(
-	runtimeImage string,
+	workerImage string,
 	pullPolicy corev1.PullPolicy,
 	workingDir string,
 	sshd BuiltinSSHDArgs,
@@ -322,12 +324,16 @@ func BuiltinSSHDSidecar(
 	if !slices.ContainsFunc(sidecarEnv, func(e corev1.EnvVar) bool { return e.Name == "NVIDIA_VISIBLE_DEVICES" }) {
 		sidecarEnv = append(sidecarEnv, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"})
 	}
+	sidecarMounts := slices.Clone(mounts)
+	if !slices.ContainsFunc(sidecarMounts, func(m corev1.VolumeMount) bool { return m.Name == naming.RuntimeVolumeName }) {
+		sidecarMounts = append(sidecarMounts, RuntimeVolumeMount())
+	}
 	c := corev1.Container{
 		Name:            naming.ReservedContainerSSHD,
-		Image:           strings.TrimSpace(runtimeImage),
+		Image:           strings.TrimSpace(workerImage),
 		ImagePullPolicy: pullPolicy,
 		Command: []string{
-			runtimehelper.ContainerBinaryPath,
+			runtimehelper.RuntimeBinaryPath,
 			"sshd",
 			"--port", strconv.Itoa(int(port)),
 			"--authorized-keys", sshd.AuthorizedKeysPath,
@@ -342,7 +348,7 @@ func BuiltinSSHDSidecar(
 			ContainerPort: port,
 			Protocol:      corev1.ProtocolTCP,
 		}},
-		VolumeMounts: mounts,
+		VolumeMounts: sidecarMounts,
 		Resources: corev1.ResourceRequirements{
 			Requests: res,
 			Limits:   res.DeepCopy(),

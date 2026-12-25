@@ -22,6 +22,7 @@ package inject
 
 import (
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -123,6 +124,10 @@ func DebugHoldReadinessProbe() *corev1.Probe {
 // empty (implicit image ENTRYPOINT) so args-only containers are never broken.
 func WrapContainerWithDebugHold(c *corev1.Container, retainSec int64) bool {
 	if c == nil || retainSec <= 0 || len(c.Command) == 0 {
+		return false
+	}
+	if len(c.Command) >= 3 && c.Command[0] == posixShell && c.Command[1] == "-c" &&
+		strings.Contains(c.Command[2], DebugHoldFlagPath) {
 		return false
 	}
 	c.Command, c.Args = DebugRetainArgvCommand(c.Command, c.Args, retainSec)

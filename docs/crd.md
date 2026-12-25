@@ -211,7 +211,7 @@ spec:
 - 始终保留：`TASK_ID`、`RUN_ID`、`RESTART_COUNT`、`CHECKPOINT_DIR`、`ROLE_NAME`、`ROLE_INDEX`、`ROLE_REPLICAS`、`ROLE_LEADER_ADDR`、`TOTAL_WORKERS`、`LEADER_ADDR`、`JOBSET_DNS_SUBDOMAIN`、`TRAINING_HOSTFILE`、`TRAINING_TOPOLOGY_FILE`、`TRAINING_SSH_CONFIG`、`TRAINING_PREFLIGHT_RESULT_FILE`。
 - 当 `rendezvousScope != None` 时保留：`NNODES`、`NODE_RANK`、`MASTER_ADDR`、`MASTER_PORT` 及 `PET_*`（若全部角色均设为 `rendezvousScope: None`，允许在 `spec.env` 中显式传递这些变量）。
 
-> 角色名禁止与保留变量前缀碰撞（`role`、`pet`、`pet-*`）。多角色场景还会按角色注入可覆盖变量 `<ROLE>_HOST` 与 `<ROLE>_REPLICAS`。
+> 角色名需符合 DNS-1035 标签规范（`^[a-z]([-a-z0-9]*[a-z0-9])?$`，以小写字母开头），且禁止与保留变量前缀碰撞（`role`、`pet`、`pet-*`）。多角色场景还会按角色注入可覆盖变量 `<ROLE>_HOST` 与 `<ROLE>_REPLICAS`。
 
 ## CRD 字段参考
 
@@ -221,28 +221,33 @@ spec:
 
 | 字段 | 类型 | 默认 | 约束 / 说明 |
 | --- | --- | --- | --- |
-| `roles` | `[]RoleSpec` | 必填（1–8） | 统一角色列表；每项含 `name`、`replicas`(1–256)、`image`、`command`/`args`/`script`、`resources`(K8s 原生 `ResourceList`)、`rdma`、`ports`、`env`/`envFrom`、`podLabels`/`podAnnotations`、`nodeSelector`/`tolerations`、`topology`、`spreadPolicy`、`dependsOn`、`readyCheck`、`rendezvousScope`、`restartPolicy`(`Round\|Pod`)、`maxPodFailures`(1–100)、`preStopCommand`、`slots` |
+| `roles` | `[]RoleSpec` | 必填（1–8） | 统一角色列表；每项含 `name`（DNS-1035 标签，字母开头）、`replicas`(1–256)、`image`、`workingDir`、`command`/`args`/`script`、`resources`(K8s 原生 `ResourceList`)、`rdma`、`ports`、`env`/`envFrom`、`podLabels`/`podAnnotations`、`nodeSelector`/`tolerations`、`topology`、`spreadPolicy`、`dependsOn`、`readyCheck`、`rendezvousScope`、`restartPolicy`(`Round\|Pod`)、`maxPodFailures`(1–100)、`preStopCommand`、`slots` |
 | `leaderRole` | string | `roles[0].name` | 指定任务级默认 leader 角色（影响 `LEADER_ADDR`、`rendezvousScope: Task`、`sidecars[].leaderOnly`） |
 | `successPolicy` | `*SuccessPolicySpec` | `{operator: All}` | `{operator: All\|Any, targetRoles: []string}`，直接映射至 JobSet `SuccessPolicy` |
-| `image` | string | — | 顶层默认镜像（`roles[].image` 未设时必填） |
+| `image` / `imagePullPolicy` / `imagePullSecrets` | string / enum / list | — | 顶层默认镜像（`roles[].image` 未设时必填）、镜像拉取策略（`Always\|IfNotPresent\|Never`）与拉取凭据 Secret 引用列表（最多 8 项） |
+| `workingDir` | string | — | 顶层默认工作目录（绝对路径，可由 `roles[].workingDir` 覆盖） |
 | `command` / `args` / `script` | `[]string` / `[]string` / `string` | — | 顶层默认执行入口；`command`/`args` 为原生 exec argv，与 `script`（POSIX shell）互斥；角色级声明任一项即原子替换顶层入口 |
+| `env` / `envFrom` | `[]EnvVar` / `[]EnvFromSource` | — | 顶层默认环境变量（最多 128 项，禁止覆盖平台保留变量）与 ConfigMap/Secret 批量注入（最多 16 项），可与角色级合并/覆盖 |
 | `resources` | `ResourceList` | — | 顶层默认 K8s `ResourceList`（最多 12 项，正值，禁止 `hugepages-*`），按 key 与 `roles[].resources` 合并后对称渲染 Requests == Limits |
+| `sharedMemorySize` | `*Quantity` | 按 `sharedMemoryRatio` 推导 | 显式覆盖 `/dev/shm` 内存 `emptyDir` 的 `sizeLimit`（须 > 0 且不超过有效内存上限） |
+| `masterPort` | `int32` | `29500` | 分布式集合通信主端口（`1024`–`65535`，启用内置 SSH 时不可与 `ssh.port` 冲突） |
 | `podLabels` / `podAnnotations` | `map[string]string` | — | 透传至全部角色 PodTemplate（最多 32 项，须命中 `--passthrough-label-prefixes` 白名单，未命中键会在准入时输出 Warning 并触发控制器 `PassthroughFiltered` Warning Event；`podLabels` 禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`app.kubernetes.io/`、`jobset.sigs.k8s.io/` 保留前缀，`podAnnotations` 禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`jobset.sigs.k8s.io/` 保留前缀） |
 | `nodeSelector` / `tolerations` | map / list | — | 原生节点筛选（最多 32 项）与污点容忍（最多 32 项，按角色合并/追加） |
-| `schedulerName` / `priorityClassName` | string | — | 原生调度器名（Volcano/YuniKorn 等，受 `--allowed-schedulers` 护栏约束）与 Pod 优先级类（受 `--denied-priority-classes` 护栏约束，默认拒绝 `system-cluster-critical`/`system-node-critical`） |
+| `schedulerName` / `priorityClassName` / `runtimeClassName` / `serviceAccountName` | string | — | 原生调度器名（受 `--allowed-schedulers` 护栏约束）、Pod 优先级类（受 `--denied-priority-classes` 护栏约束）、容器运行时类（受 `--allowed-runtime-classes` 护栏约束）与自定义 ServiceAccount（受 `--allow-custom-service-account` 控制） |
 | `securityContext` | `*PodSecurityContextSpec` | — | 受控 Pod 级 UID/GID（`runAsUser`、`runAsGroup`、`fsGroup`、`runAsNonRoot`；受 `--require-non-root` 护栏约束） |
-| `volumes` | `[]TrainTaskVolume` | — | 最多 32 项，每项一选一 `persistentVolumeClaim`/`secret`/`configMap`/`emptyDir`，支持 `roles[]` 定向挂载，禁止重叠 `/dev/shm`、`/var/run/training` 及内核路径 |
-| `initContainers` / `sidecars` | list | — | 最多各 4 个，原生 `ResourceList`（最多 6 项，单容器上限 `cpu <= 16`、`memory <= 64Gi`、`ephemeral-storage <= 200Gi`）与 `command`/`args`/`script`，支持 `leaderOnly` / `roles[]`；`sidecars[]` 渲染为 K8s 原生 Sidecar 且支持 `readyCheck` |
+| `volumes` | `[]TrainTaskVolume` | — | 最多 32 项，每项一选一 `persistentVolumeClaim`/`secret`/`configMap`/`emptyDir`（`emptyDir.sizeLimit` 须 > 0），支持 `roles[]` 定向挂载，禁止重叠 `/dev/shm`、`/var/run/training` 及内核路径 |
+| `initContainers` / `sidecars` | list | — | 最多各 4 个，名称需符合 DNS-1123 标签规范，原生 `ResourceList`（最多 6 项，单容器上限 `cpu <= 16`、`memory <= 64Gi`、`ephemeral-storage <= 200Gi`）与 `command`/`args`/`script`，支持 `leaderOnly` / `roles[]`；`sidecars[]` 渲染为 K8s 原生 Sidecar 且支持 `readyCheck` |
 | `hostfile` | `*HostfileSpec` | — | `{format: OpenMPI\|Plain\|Both, roles: []string}`，通过 `training-bootstrap` initContainer 写入 `/var/run/training/hostfile` 与 `topology.json` |
-| `ssh` | `*SSHSpec` | — | `{secretName(可选，留空自动生成不可变 Ed25519 Secret), port(1024-65535, 默认 2222), serverRoles, clientRoles, image, privateKeyFile, authorizedKeysFile, hostKeyFile}`（文件名仅限 `[A-Za-z0-9._-]`，禁止路径穿越；默认注入纯 Go `ssh`/`sshd`，镜像无需预装 OpenSSH） |
+| `ssh` | `*SSHSpec` | — | `{secretName(可选，留空自动生成不可变 Ed25519 Secret), port(1024-65535, 默认 2222), serverRoles, clientRoles, image, privateKeyFile, authorizedKeysFile, hostKeyFile}`（文件名仅限 `[A-Za-z0-9._-]`，禁止路径穿越；默认注入纯 Go `ssh`/`sshd`，镜像无需预装 OpenSSH；仅填 `args` 的隐式 `ENTRYPOINT` 服务端角色自动使用业务镜像运行零特权 `training-sshd` 原生 Sidecar） |
 | `preflight` | `*PreflightSpec` | — | 作业级就地预检（`disabled`、`roles[]`、`checks.{gpu,rdma,minRDMAPorts,minRDMARateGbps,storage}`、`command`/`args`/`script`、`commandRoles[]`、`timeoutSeconds`(10–1800, 默认 180)、`failurePolicy`(`IsolateAndRetry\|FailFast`)），通过内置 `/training-runtime` 在主容器内共享真实 GPU/RDMA/挂载执行，失败不计 `meteredSeconds`、跳过 `DebugHolding` |
 | `topology` | `*TopologySpec` | — | `{required \| preferred \| unconstrained}`（Kueue TAS 注解，无队列降级为 `podAffinity`） |
 | `spreadPolicy` | enum | `Preferred` | `Preferred` / `Required` / `None`（主机级反亲和打散策略；在开启 Kueue TAS 的队列中，非满节点多副本角色请保持 `Preferred` 或 `None`，避免与 TAS 主机级 bin-packing 死锁） |
-| `checkpoint` / `preStopCommand` | struct / string | — | `checkpoint.dir` 注入 `CHECKPOINT_DIR`（非可写 PVC 本地路径在准入时返回 Warning），两者均将默认宽限期提升至 `120s` |
+| `checkpoint` / `preStopCommand` / `terminationGracePeriodSeconds` | struct / string / `*int64` | — | `checkpoint.dir` 注入 `CHECKPOINT_DIR`（非可写 PVC 本地路径在准入时返回 Warning），配置 `checkpoint` 或 `preStopCommand` 时默认宽限期提升至 `120s`，也可由 `terminationGracePeriodSeconds`（`0`–`3600`）显式指定 |
 | `rdma` | `*bool` | — | `true` 按 `--rdma-resource-name`/`--rdma-per-worker` 补齐设备资源与 `IPC_LOCK`；`false` 显式关闭 |
-| `debug` | `*DebugSpec` | — | `{retainOnFailureSeconds, releaseToken}`，失败保留现场（`retainOnFailureSeconds` 同 `runID` 冻结，`releaseToken` 边沿触发可变） |
+| `debug` | `*DebugSpec` | — | `{retainOnFailureSeconds, releaseToken}`，失败保留现场（`retainOnFailureSeconds` 同 `runID` 冻结，`releaseToken` 边沿触发可变；兼容 `readyCheck` 与就地预检） |
 | `faultTolerance` | `FaultTolerance` | — | `autoRestart`(true)、`maxRestarts`(10)、`maxPreemptions`(40)、`maxNodeFailures`(20)、`queueTimeoutSeconds`(86400)、`maxRuntimeSeconds`(604800)、`startupTimeoutSeconds`(900，可按大镜像调整)、`fastFailExitCodes` |
-| `excludedNodes` / `resumeToken` / `suspend` / `runID` | mutable | — | 声明式生命周期控制（同 `runID` 内仅可变字段可原地修改；递增 `runID` 解锁全部冻结字段） |
+| `ttlSecondsAfterFinished` | `*int32` | 控制器默认值 | 任务进入终态后保留最后一轮 `JobSet` 的秒数（`0`–`604800`，同 `runID` 可变） |
+| `excludedNodes` / `resumeToken` / `suspend` / `runID` | mutable | — | 声明式生命周期控制（`excludedNodes` 最多 64 项合法节点名，同 `runID` 内仅可变字段可原地修改；递增 `runID` 解锁全部冻结字段） |
 
 **`status` 关键字段（O(1) 常数空间）**：`phase`、`startingStep`、`message`、`reason`、`runID`、`round`、`startedRound`、`currentWorkers`、`resolvedTotalGPUs`、`workerSummary`、`roles[]`（有界 `<=8`，实时回读落盘 JobSet 后的有效 `resources`/`gpus`/`gpuType` 与副本计数）、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`observedDebugReleaseToken`、`debugHoldUntil`、`endpoints[]`、`meteredSeconds`、`conditions[]`（`SpecValid`、`Admitted`、`WorkersReady`、`Stopped`、`DebugHolding`）。
 
