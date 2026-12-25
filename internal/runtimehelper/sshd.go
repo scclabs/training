@@ -542,7 +542,7 @@ func mergeSessionEnv(base []string, overrides map[string]string, binDir string) 
 }
 
 func exitCodeFromError(err error) uint32 {
-	if err == nil {
+	if err == nil || errors.Is(err, exec.ErrWaitDelay) {
 		return 0
 	}
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {

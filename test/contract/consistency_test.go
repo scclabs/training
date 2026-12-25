@@ -56,8 +56,25 @@ func TestConsistencyAcrossCRDWebhookMetricsAndHelm(t *testing.T) {
 		if isFrozen && isMutable {
 			t.Errorf("Gate 1: TrainTaskSpec.%s (json:%q) cannot be in both FrozenSpecFields and MutableSpecFields", f.Name, jsonName)
 		}
-		if isFrozen && !strings.Contains(crd, "self."+jsonName) && !strings.Contains(crd, "has(self."+jsonName+")") {
-			t.Errorf("Gate 1: frozen field %q missing from TrainTask CRD CEL transition rules", jsonName)
+		if jsonName == "roles" {
+			if !strings.Contains(crd, "oldSelf.roles") {
+				t.Errorf("Gate 1: frozen field \"roles\" missing from TrainTask CRD CEL oldSelf transition rules")
+			}
+			continue
+		}
+		if isFrozen && !strings.Contains(crd, "oldSelf."+jsonName) {
+			t.Errorf("Gate 1: frozen field %q missing from TrainTask CRD CEL oldSelf transition rules", jsonName)
+		}
+	}
+	roleType := reflect.TypeFor[trainingv1alpha1.RoleSpec]()
+	for i := range roleType.NumField() {
+		rf := roleType.Field(i)
+		rJson, _, _ := strings.Cut(rf.Tag.Get("json"), ",")
+		if rJson == "" || rJson == "-" {
+			continue
+		}
+		if !strings.Contains(crd, "oldSelf.roles[i]."+rJson) {
+			t.Errorf("Gate 1: RoleSpec.%s (json:%q) missing from TrainTask CRD CEL oldSelf.roles[i] transition rules", rf.Name, rJson)
 		}
 	}
 

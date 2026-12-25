@@ -19,12 +19,14 @@ package enhancer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -61,8 +63,8 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode Pod: %w", err))
 	}
 	// Never double-mutate verified TrainTask pods or JobSet-owned Pods (handled at the JobSet layer).
-	if isVerifiedTrainTaskPod(ctx, m.Client, m.APIReader, req.Namespace, &pod, m.Options) ||
-		isVerifiedJobSetPod(ctx, m.Client, m.APIReader, req.Namespace, &pod) {
+	_, isJSPod := verifiedJobSetPod(ctx, m.Client, m.APIReader, req.Namespace, &pod)
+	if isVerifiedTrainTaskPod(ctx, m.Client, m.APIReader, req.Namespace, &pod, m.Options) || isJSPod {
 		return admission.Allowed("already managed or handled at JobSet layer")
 	}
 
@@ -127,6 +129,9 @@ func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) ([]string, e
 	}
 	pod.Labels[render.ManagedByLabel] = ManagedByValue
 	pod.Annotations[EnhancerAppliedAnnotation] = valTrue
+	if pol.WorkloadGroup != "" && pod.Annotations[AnnWorkloadGroup] == "" && pod.Labels[AnnWorkloadGroup] == "" {
+		pod.Annotations[AnnWorkloadGroup] = pol.WorkloadGroup
+	}
 
 	cIdx := TargetContainerIndex(pod.Spec.Containers, pol.ContainerName)
 	if cIdx < 0 {
@@ -142,10 +147,12 @@ func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) ([]string, e
 	pod.Annotations[TargetContainerAnnotation] = c.Name
 
 	var warnings []string
+	debugWrapped := false
 	if pol.DebugHoldSeconds > 0 {
 		if inject.WrapContainerWithDebugHold(c, pol.DebugHoldSeconds) {
 			pod.Annotations[inject.DebugHoldAnnotation] = valTrue
 			metrics.RecordEnhancerMutation("Pod", "debug_hold")
+			debugWrapped = true
 		} else {
 			warnings = append(warnings,
 				"Pod uses implicit image ENTRYPOINT (args-only); debug hold-on-failure skipped")
@@ -163,7 +170,7 @@ func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) ([]string, e
 			return nil, err
 		}
 		c.Command, c.Args = inject.WrapCommandWithPreflight(c.Command, c.Args, nil)
-		c.StartupProbe = inject.BuildPreflightStartupProbeForContainer(pfBoot, c.StartupProbe, 0, c.Ports)
+		c.StartupProbe = inject.BuildStartupProbeForContainerWithOptions(pfBoot, c.StartupProbe, 0, c.Ports, debugWrapped)
 		c.Env = inject.MergeMissingEnv(c.Env, inject.DiscoveryEnvVars(
 			true, false, "", false, false, m.Options.RelaxedWorkerSecurity,
 		))
@@ -183,6 +190,22 @@ func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) ([]string, e
 		}
 		pod.Annotations[PreflightEnabledAnnotation] = valTrue
 		metrics.RecordEnhancerMutation("Pod", "preflight")
+	} else if debugWrapped && c.StartupProbe != nil && runtimeImg != "" {
+		bootMounts, err := ensureRuntimeMounts(&pod.Spec, c, false, "")
+		if err != nil {
+			return nil, err
+		}
+		c.StartupProbe = inject.BuildStartupProbeForContainerWithOptions(nil, c.StartupProbe, 0, c.Ports, true)
+		bootCfg := runtimehelper.BootstrapConfig{
+			RuntimeDir:    naming.PlatformRuntimePath,
+			BinDir:        runtimehelper.RuntimeBinDir,
+			InstallBinary: true,
+		}
+		sysSecCtx := inject.HardenedSystemSecurityContext(m.Options.RelaxedWorkerSecurity)
+		bootInit := inject.BuiltinBootstrapInitContainer(runtimeImg, c.ImagePullPolicy, bootCfg, bootMounts, sysSecCtx)
+		if err := prependInitContainer(&pod.Spec, bootInit); err != nil {
+			return nil, err
+		}
 	}
 
 	return warnings, nil
@@ -282,7 +305,22 @@ func (v *PodValidator) handleCreate(ctx context.Context, req admission.Request) 
 	if pod.Labels[render.TaskLabel] != "" || pod.Labels[render.ManagedByLabel] == render.ManagedByValue {
 		return admission.Denied("reserved TrainTask ownership labels cannot be set on non-TrainTask Pods")
 	}
-	if isVerifiedJobSetPod(ctx, v.Client, v.APIReader, req.Namespace, &pod) {
+	if js, ok := verifiedJobSetPod(ctx, v.Client, v.APIReader, req.Namespace, &pod); ok {
+		if js == nil {
+			return admission.Allowed("JobSet-owned Pod handled at JobSet admission")
+		}
+		nsLabels, err := loadNamespaceLabels(ctx, v.Client, v.APIReader, req.Namespace)
+		if err != nil {
+			return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
+		}
+		pol, err := ResolvePolicy(js.ObjectMeta, nsLabels, v.Options, false)
+		if err != nil || !pol.EnforceGuardrails {
+			return admission.Allowed("JobSet-owned Pod handled at JobSet admission")
+		}
+		if errs := policy.ValidatePodSpec(&pod.Spec, field.NewPath("spec"), v.Options.Guardrails); len(errs) > 0 {
+			metrics.RecordEnhancerMutation("Pod", "guardrails_denied")
+			return admission.Denied(errs.ToAggregate().Error())
+		}
 		return admission.Allowed("JobSet-owned Pod handled at JobSet admission")
 	}
 	if pod.Labels[jobsetv1alpha2.JobSetNameKey] != "" {
@@ -336,6 +374,33 @@ func (v *PodValidator) handleUpdate(ctx context.Context, req admission.Request) 
 			return admission.Denied(fmt.Sprintf("internal enhancer annotation %q cannot be modified on Pod UPDATE", k))
 		}
 	}
+	if !newPod.DeletionTimestamp.IsZero() {
+		return admission.Allowed("deleting Pod allowed")
+	}
+
+	nsLabels, err := loadNamespaceLabels(ctx, v.Client, v.APIReader, req.Namespace)
+	if err != nil {
+		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
+	}
+	var pol ResolvedPolicy
+	if js, ok := verifiedJobSetPod(ctx, v.Client, v.APIReader, req.Namespace, &oldPod); ok {
+		if js == nil {
+			return admission.Allowed("")
+		}
+		pol, err = ResolvePolicy(js.ObjectMeta, nsLabels, v.Options, false)
+	} else {
+		pol, err = ResolvePolicy(newPod.ObjectMeta, nsLabels, v.Options, true)
+	}
+	if err != nil {
+		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
+	}
+	if !pol.EnforceGuardrails {
+		return admission.Allowed("")
+	}
+	if errs := policy.ValidatePodSpec(&newPod.Spec, field.NewPath("spec"), v.Options.Guardrails); len(errs) > 0 {
+		metrics.RecordEnhancerMutation("Pod", "guardrails_denied")
+		return admission.Denied(errs.ToAggregate().Error())
+	}
 	return admission.Allowed("")
 }
 
@@ -357,39 +422,74 @@ func isVerifiedTrainTaskPod(
 		return false
 	}
 	var tt trainingv1alpha1.TrainTask
-	err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: taskName}, &tt)
-	if apierrors.IsNotFound(err) {
-		err = apiReader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: taskName}, &tt)
-	}
-	return err == nil
-}
-
-func isVerifiedJobSetPod(
-	ctx context.Context,
-	reader, apiReader client.Reader,
-	namespace string,
-	pod *corev1.Pod,
-) bool {
-	if !HasJobOwnerReference(pod.ObjectMeta) {
+	if err := getWithDirectFallback(ctx, reader, apiReader, types.NamespacedName{Namespace: namespace, Name: taskName}, &tt); err != nil {
 		return false
 	}
 	jsName := pod.Labels[jobsetv1alpha2.JobSetNameKey]
 	if jsName == "" {
 		return false
 	}
+	var js jobsetv1alpha2.JobSet
+	if err := getWithDirectFallback(ctx, reader, apiReader, types.NamespacedName{Namespace: namespace, Name: jsName}, &js); err != nil {
+		return false
+	}
+	if !metav1.IsControlledBy(&js, &tt) {
+		return false
+	}
+	return podHasMatchingJobSetControllerRef(pod, &js)
+}
+
+func verifiedJobSetPod(
+	ctx context.Context,
+	reader, apiReader client.Reader,
+	namespace string,
+	pod *corev1.Pod,
+) (*jobsetv1alpha2.JobSet, bool) {
+	if !HasJobOwnerReference(pod.ObjectMeta) {
+		return nil, false
+	}
+	jsName := pod.Labels[jobsetv1alpha2.JobSetNameKey]
+	if jsName == "" {
+		return nil, false
+	}
 	if apiReader == nil || namespace == "" {
-		return true
+		return nil, true
 	}
 	var js jobsetv1alpha2.JobSet
-	err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: jsName}, &js)
-	if apierrors.IsNotFound(err) {
-		err = apiReader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: jsName}, &js)
+	if err := getWithDirectFallback(ctx, reader, apiReader, types.NamespacedName{Namespace: namespace, Name: jsName}, &js); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, false
+		}
+		return nil, false
 	}
-	if err != nil {
+	if !podHasMatchingJobSetControllerRef(pod, &js) {
+		return nil, false
+	}
+	return &js, true
+}
+
+func podHasMatchingJobSetControllerRef(pod *corev1.Pod, js *jobsetv1alpha2.JobSet) bool {
+	if pod == nil || js == nil {
 		return false
 	}
 	if uid := pod.Labels[jobsetv1alpha2.JobSetUIDKey]; uid != "" && string(js.UID) != uid {
 		return false
 	}
-	return true
+	for _, ref := range pod.OwnerReferences {
+		if ref.Kind != "Job" ||
+			(ref.APIVersion != "batch/v1" && !strings.HasPrefix(ref.APIVersion, "batch/")) ||
+			ref.UID == "" || ref.Controller == nil || !*ref.Controller {
+			continue
+		}
+		for i := range js.Spec.ReplicatedJobs {
+			prefix := js.Name + "-" + js.Spec.ReplicatedJobs[i].Name + "-"
+			if strings.HasPrefix(ref.Name, prefix) {
+				return true
+			}
+		}
+		if len(js.Spec.ReplicatedJobs) == 0 && strings.HasPrefix(ref.Name, js.Name+"-") {
+			return true
+		}
+	}
+	return false
 }

@@ -483,3 +483,64 @@ func TestPreflightAuditRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestPreflightHardeningRegressions(t *testing.T) {
+	t.Run("RunProbe pass-if-file short-circuits TCP check only after require-file", func(t *testing.T) {
+		tmp := t.TempDir()
+		reqFile := filepath.Join(tmp, "preflight.passed")
+		holdFile := filepath.Join(tmp, "debug.holding")
+		_ = os.WriteFile(holdFile, []byte("1\n"), 0o644)
+
+		var errBuf bytes.Buffer
+		// While preflight require-file is absent, pass-if-file must NOT bypass preflight gating.
+		if rc := RunProbe(context.Background(), ProbeConfig{
+			RequireFile: reqFile,
+			PassIfFile:  holdFile,
+			TCPPorts:    []int{1}, // closed port
+			Timeout:     time.Second,
+		}, &errBuf); rc == 0 {
+			t.Fatal("pass-if-file must not bypass missing require-file")
+		}
+		// Once require-file exists (or is unset), pass-if-file short-circuits readyCheck TCP probe.
+		_ = os.WriteFile(reqFile, []byte("ok\n"), 0o644)
+		errBuf.Reset()
+		if rc := RunProbe(context.Background(), ProbeConfig{
+			RequireFile: reqFile,
+			PassIfFile:  holdFile,
+			TCPPorts:    []int{1},
+			Timeout:     time.Second,
+		}, &errBuf); rc != 0 {
+			t.Fatalf("expected pass-if-file to short-circuit probe with rc=0, got rc=%d err=%s", rc, errBuf.String())
+		}
+	})
+
+	t.Run("rocm-smi and npu-smi verify visible device count >= ExpectedGPUs", func(t *testing.T) {
+		tmp := t.TempDir()
+		env := PreflightEnv{
+			DevDir: filepath.Join(tmp, "empty-dev"),
+			ShmDir: tmp,
+			LookPath: func(name string) (string, error) {
+				if name == "rocm-smi" {
+					return "/usr/bin/rocm-smi", nil
+				}
+				return "", os.ErrNotExist
+			},
+			RunSMI: func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				return []byte("GPU[0] : Unique ID: 0x111\n"), nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		fail := ExecutePreflight(
+			context.Background(), PreflightBootstrap{CheckGPU: true, ExpectedGPUs: 2}, &out, &errBuf, env,
+		)
+		if fail == nil || fail.Class != PreflightClassHardware ||
+			!strings.Contains(fail.Detail, "expected >=2 healthy GPUs, rocm-smi found 1") {
+			t.Fatalf("expected rocm-smi count mismatch failure, got: %+v", fail)
+		}
+		if ok := ExecutePreflight(
+			context.Background(), PreflightBootstrap{CheckGPU: true, ExpectedGPUs: 1}, &out, &errBuf, env,
+		); ok != nil {
+			t.Fatalf("expected 1 AMD GPU to pass when expected=1, got: %+v", ok)
+		}
+	})
+}

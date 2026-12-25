@@ -204,7 +204,7 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) f
 					Rule: admissionregistrationv1.Rule{
 						APIGroups:   []string{""},
 						APIVersions: []string{"v1"},
-						Resources:   []string{"pods"},
+						Resources:   []string{"pods", "pods/ephemeralcontainers"},
 						Scope:       &nsScope,
 					},
 				}},
@@ -228,7 +228,7 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) f
 					Rule: admissionregistrationv1.Rule{
 						APIGroups:   []string{""},
 						APIVersions: []string{"v1"},
-						Resources:   []string{"pods"},
+						Resources:   []string{"pods", "pods/ephemeralcontainers"},
 						Scope:       &nsScope,
 					},
 				}},

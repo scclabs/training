@@ -333,4 +333,15 @@ func TestFindWorkerPodRankZeroDoesNotFallbackToOtherIndexedRank(t *testing.T) {
 		!strings.Contains(err.Error(), "usage:") {
 		t.Fatalf("expected extra positional args usage error, got: %v", err)
 	}
+	// report-node usage reports "report-node" (not "exclude-node") and logs accepts --tail=-1 while rejecting --tail=-2.
+	if err := run(context.Background(), []string{"report-node", testCLITaskName}, &out, &errBuf); err == nil ||
+		!strings.Contains(err.Error(), "kubectl training report-node") {
+		t.Fatalf("expected report-node usage error, got: %v", err)
+	}
+	if err := validateSubcmdArgs(subcmdLogs, cliOptions{rank: 0, tailLines: -1}, []string{testCLITaskName}); err != nil {
+		t.Fatalf("expected --tail=-1 to pass validation, got: %v", err)
+	}
+	if err := validateSubcmdArgs(subcmdLogs, cliOptions{rank: 0, tailLines: -2}, []string{testCLITaskName}); err == nil {
+		t.Fatal("expected --tail=-2 to fail validation")
+	}
 }

@@ -282,4 +282,93 @@ func TestControllerDeepReviewRegressions(t *testing.T) {
 	if len(tkPrune.Status.ExcludedNodes) > maxAutoExcludedNodes+1 {
 		t.Fatalf("pruneExcludedNodes failed to bound excludedNodes: len=%d", len(tkPrune.Status.ExcludedNodes))
 	}
+
+	// 5. Debug releaseToken set outside DebugHolding updates ObservedDebugReleaseToken so a future
+	// DebugHolding round is not prematurely aborted by a stale token.
+	tkDbgTok := task("dbg-tok-sync", 1, 0)
+	tkDbgTok.Spec.Debug = &trainingv1alpha1.DebugSpec{
+		RetainOnFailureSeconds: 300,
+		ReleaseToken:           "pre-set-tok",
+	}
+	tkDbgTok.Status.Phase = trainingv1alpha1.PhaseQueued
+	tkDbgTok.Status.RunID = 1
+	tkDbgTok.Status.Round = 1
+	rDbg, cDbg := newReconciler(t, tkDbgTok)
+	reconcileOnce(t, rDbg, tkDbgTok.Name)
+	if got := getTask(t, cDbg, tkDbgTok.Name); got.Status.ObservedDebugReleaseToken != "pre-set-tok" {
+		t.Fatalf("ObservedDebugReleaseToken = %q, want pre-set-tok", got.Status.ObservedDebugReleaseToken)
+	}
+
+	// 6. In PhaseRunning, peer hardware/exit failure (detectWorkerFailure) takes priority over
+	// entering DebugHolding on another pod, isolating the faulty node immediately.
+	tkPeer := task("dbg-peer-xid", 2, 1)
+	tkPeer.Spec.Debug = &trainingv1alpha1.DebugSpec{RetainOnFailureSeconds: 300}
+	tkPeer.Status.Phase = trainingv1alpha1.PhaseRunning
+	tkPeer.Status.RunID = 1
+	tkPeer.Status.Round = 1
+	tkPeer.Status.StartedRound = 1
+	jsPeer := render.JobSet(tkPeer, render.Round{RunID: 1, Round: 1}, render.Options{})
+	jsPeer.UID = types.UID("js-peer-xid")
+	holdP := workerPod(tkPeer.Name, 1, "gn-good")
+	holdP.Name = "dbg-peer-xid-worker-0-0"
+	holdP.Labels[jobsetv1alpha2.JobSetUIDKey] = string(jsPeer.UID)
+	holdP.Annotations = map[string]string{render.DebugHoldAnnotation: "true"}
+	holdP.Status = corev1.PodStatus{
+		Phase: corev1.PodRunning,
+		Conditions: []corev1.PodCondition{{
+			Type: corev1.PodReady, Status: corev1.ConditionFalse,
+			LastTransitionTime: metav1.NewTime(fixedNow.Add(-10 * time.Second)),
+		}},
+		ContainerStatuses: []corev1.ContainerStatus{{
+			Name: render.NodeContainerName, Ready: false, Started: new(true),
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{
+				StartedAt: metav1.NewTime(fixedNow.Add(-20 * time.Second)),
+			}},
+		}},
+	}
+	failP := workerPod(tkPeer.Name, 1, "gn-xid")
+	failP.Name = "dbg-peer-xid-worker-0-1"
+	failP.Labels[jobsetv1alpha2.JobSetUIDKey] = string(jsPeer.UID)
+	failP.Status = corev1.PodStatus{
+		Phase: corev1.PodFailed,
+		ContainerStatuses: []corev1.ContainerStatus{{
+			Name: render.NodeContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode:   1,
+				Message:    "NVRM: Xid (PCI:0000:00:04): 79, GPU has fallen off the bus",
+				FinishedAt: metav1.NewTime(fixedNow.Add(-5 * time.Second)),
+			}},
+		}},
+	}
+	rPeer, cPeer := newReconciler(t, tkPeer, jsPeer, holdP, failP, gpuNode("gn-good", 8), gpuNode("gn-xid", 8))
+	reconcileOnce(t, rPeer, tkPeer.Name)
+	gotPeer := getTask(t, cPeer, tkPeer.Name)
+	if gotPeer.Status.Phase == trainingv1alpha1.PhaseDebugHolding || gotPeer.Status.Reason != trainingv1alpha1.ReasonNodeFailure {
+		t.Fatalf("expected peer Xid failure to enter Recovering(NodeFailure), got phase=%s reason=%s",
+			gotPeer.Status.Phase, gotPeer.Status.Reason)
+	}
+
+	// 7. updateStartingStep inspects InitContainerStatuses and skips PodInitializing on main container.
+	tkStep := task("init-step", 1, 0)
+	initPullPod := &corev1.Pod{
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{{
+				Name: "training-bootstrap",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+					Reason: "ImagePullBackOff",
+				}},
+			}},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: render.NodeContainerName,
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+					Reason: "PodInitializing",
+				}},
+			}},
+		},
+	}
+	r1.updateStartingStep(tkStep, []*corev1.Pod{initPullPod})
+	if tkStep.Status.StartingStep != trainingv1alpha1.StepPullingImage {
+		t.Fatalf("updateStartingStep = %q, want %q", tkStep.Status.StartingStep, trainingv1alpha1.StepPullingImage)
+	}
 }

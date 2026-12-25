@@ -62,7 +62,7 @@ type RoleDependencySpec struct {
 	// Role names the upstream role in spec.roles[].
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=24
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:Pattern=`^[a-z]([-a-z0-9]*[a-z0-9])?$`
 	Role string `json:"role"`
 
 	// Status selects Ready or Complete as the startup gate.
@@ -113,13 +113,13 @@ type TopologySpec struct {
 	// e.g. "topology.kubernetes.io/zone" or "cloud.provider.com/topology-block".
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$`
 	Required string `json:"required,omitempty"`
 
 	// Preferred expresses a soft preference for co-location within a topology domain.
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$`
 	Preferred string `json:"preferred,omitempty"`
 
 	// Unconstrained explicitly opts a role out of topology placement constraints (both Kueue TAS and standalone PodAffinity).
@@ -323,10 +323,11 @@ const (
 // targeting the leader / rank-0 pod (or all role pods) for TensorBoard, Ray Dashboard, or profiling.
 // +kubebuilder:validation:XValidation:rule="!has(self.exposeTarget) || (has(self.expose) && self.expose)",message="exposeTarget requires expose=true"
 type ContainerPortSpec struct {
-	// Name uniquely identifies the port within the task (RFC-1123 label, <=15 chars).
+	// Name uniquely identifies the port within the task (IANA RFC 6335 service name, <=15 chars).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=15
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:XValidation:rule="!self.contains('--') && self.matches('.*[a-z].*')",message="port name must contain at least one lowercase letter [a-z] and must not contain consecutive hyphens '--'"
 	Name string `json:"name"`
 
 	// ContainerPort is the TCP/UDP port number inside the container (1-65535).
@@ -343,7 +344,7 @@ type ContainerPortSpec struct {
 	// propagated to ServicePort.appProtocol and used as the URL scheme in status.endpoints[].
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$`
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
 	AppProtocol string `json:"appProtocol,omitempty"`
 
 	// Expose creates a ClusterIP Service exposing this port.
@@ -377,10 +378,10 @@ func (p ContainerPortSpec) EffectiveExposeTarget() PortExposeTarget {
 // +kubebuilder:validation:XValidation:rule="(has(self.rendezvousScope) && self.rendezvousScope == 'None') || !has(self.env) || self.env.all(e, !(e.name in ['NNODES','NODE_RANK','MASTER_ADDR','MASTER_PORT']) && !e.name.startsWith('PET_'))",message="role.env cannot override rendezvous variables (NNODES, NODE_RANK, MASTER_ADDR, MASTER_PORT, PET_*) unless rendezvousScope is None"
 // +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each role.envFrom entry must set exactly one of configMapRef or secretRef"
 type RoleSpec struct {
-	// Name uniquely identifies the role (DNS-1123 label, <=24 chars to fit JobSet's 63-char DNS-1035 pod name budget).
+	// Name uniquely identifies the role (DNS-1035 label starting with [a-z], <=24 chars to fit JobSet's 63-char DNS-1035 pod name budget).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=24
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:Pattern=`^[a-z]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
 
 	// Replicas is the number of pods for this role (1-256).
@@ -833,7 +834,7 @@ type DebugSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.configMap) || (has(self.configMap.name) && self.configMap.name.size() > 0)",message="volumes[].configMap.name is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.emptyDir.medium) || size(self.emptyDir.medium) == 0 || self.emptyDir.medium == 'Memory'",message="volumes[].emptyDir.medium must be empty or Memory (HugePages is forbidden)"
 // +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.emptyDir.medium) || self.emptyDir.medium != 'Memory' || has(self.emptyDir.sizeLimit)",message="volumes[].emptyDir.sizeLimit is required when medium is Memory"
-// +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.emptyDir.sizeLimit) || (type(self.emptyDir.sizeLimit) == int ? self.emptyDir.sizeLimit > 0 : (size(self.emptyDir.sizeLimit) > 0 && !self.emptyDir.sizeLimit.startsWith('-') && !(self.emptyDir.sizeLimit in ['0', '0.0', '00', '0n', '0u', '0m', '0k', '0M', '0G', '0T', '0P', '0E', '0Ki', '0Mi', '0Gi', '0Ti', '0Pi', '0Ei', '0.0Ki', '0.0Mi', '0.0Gi', '0.0Ti'])))",message="volumes[].emptyDir.sizeLimit must be > 0"
+// +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.emptyDir.sizeLimit) || (type(self.emptyDir.sizeLimit) == int ? self.emptyDir.sizeLimit > 0 : (size(self.emptyDir.sizeLimit) > 0 && !self.emptyDir.sizeLimit.startsWith('-') && !(self.emptyDir.sizeLimit in ['0', '+0', '0.0', '0.00', '00', '000', '0e0', '0E0', '0n', '0u', '0m', '0k', '0M', '0G', '0T', '0P', '0E', '0Ki', '0Mi', '0Gi', '0Ti', '0Pi', '0Ei', '0.0Ki', '0.0Mi', '0.0Gi', '0.0Ti'])))",message="volumes[].emptyDir.sizeLimit must be > 0"
 // +kubebuilder:validation:XValidation:rule="!has(self.subPath) || size(self.subPath) == 0 || (!self.subPath.startsWith('/') && !self.subPath.endsWith('/') && !self.subPath.contains('//') && !self.subPath.split('/').exists(seg, seg == '.' || seg == '..'))",message="volumes[].subPath must be a clean relative path without leading/trailing '/', '//', '.' or '..'"
 // +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/') && self.mountPath != '/'",message="volumes[].mountPath must be a non-root absolute path"
 // +kubebuilder:validation:XValidation:rule="!self.mountPath.endsWith('/') && !self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '.' || seg == '..')",message="volumes[].mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"
@@ -1150,7 +1151,8 @@ type TrainTaskSpec struct {
 	// +optional
 	Hostfile *HostfileSpec `json:"hostfile,omitempty"`
 
-	// SSH enables zero-Secret-RBAC SSH connectivity across roles via non-privileged sshd sidecars.
+	// SSH enables inter-pod SSH connectivity across roles using built-in non-privileged pure-Go ssh/sshd
+	// (with optional write-only auto-generated immutable Ed25519 Secret when secretName is omitted).
 	// +optional
 	SSH *SSHSpec `json:"ssh,omitempty"`
 
@@ -1180,6 +1182,9 @@ type TrainTaskSpec struct {
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern=`^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`
 	ExcludedNodes []string `json:"excludedNodes,omitempty"`
 
 	// ResumeToken declaratively continues a terminal task (Failed/Interrupted/Succeeded)

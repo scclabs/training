@@ -26,6 +26,7 @@ extract_rules() {
       if (buf != "") emit(buf)
     }
     function classify(b) {
+      if (b ~ /- apiGroups:\n  - ""\n  resources:\n  - events\n/) return "core_events"
       if (b ~ /\n  - secrets\n/) return "secrets"
       if (b ~ /\n  - traintasks\n/ || b ~ /\n  - traintasks\/status\n/ || b ~ /\n  - jobs\n/) return "traintask"
       if (b ~ /\n  - jobsets\n/) return "jobsets"
@@ -54,6 +55,7 @@ extract_rules() {
 }
 
 common_rules="$(extract_rules common)"
+core_events_rules="$(extract_rules core_events)"
 traintask_rules="$(extract_rules traintask)"
 jobsets_rules="$(extract_rules jobsets)"
 enhancer_rules="$(extract_rules enhancer)"
@@ -86,6 +88,23 @@ metadata:
 rules:
 EOF
   printf '%s\n' "$common_rules"
+  if [ -n "$core_events_rules" ]; then
+    cat <<'EOF'
+  {{- if $traintaskEnabled }}
+EOF
+    printf '%s\n' "$core_events_rules"
+    cat <<'EOF'
+  {{- else }}
+  - apiGroups:
+    - ""
+    resources:
+    - events
+    verbs:
+    - create
+    - patch
+  {{- end }}
+EOF
+  fi
   if [ -n "$jobsets_rules" ]; then
     cat <<'EOF'
   {{- if $traintaskEnabled }}
@@ -124,7 +143,7 @@ EOF
   fi
   if [ -n "$secret_rules" ]; then
     cat <<'EOF'
-  {{- if .Values.rbac.autoSSHSecret }}
+  {{- if and .Values.rbac.autoSSHSecret (or (not (hasKey .Values.controller "autoSSHSecret")) .Values.controller.autoSSHSecret) }}
 EOF
     printf '%s\n' "$secret_rules"
     cat <<'EOF'
@@ -186,8 +205,10 @@ mv "${dst}.tmp" "$dst"
 # Mirror metrics-auth TokenReview/SubjectAccessReview RBAC into Helm chart,
 # enabled only when secure metrics serving is turned on.
 metrics_src="config/rbac/metrics_auth_role.yaml"
+metrics_reader_src="config/rbac/metrics_reader_role.yaml"
 metrics_dst="charts/training/templates/metrics-auth-rbac.yaml"
 metrics_rules="$(sed -n '/^rules:/,$p' "$metrics_src" | tail -n +2 | sed 's/^/  /')"
+metrics_reader_rules="$(sed -n '/^rules:/,$p' "$metrics_reader_src" | tail -n +2 | sed 's/^/  /')"
 
 {
   cat <<'EOF'
@@ -217,6 +238,17 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "training.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-metrics-reader" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "training.labels" . | nindent 4 }}
+rules:
+EOF
+  printf '%s\n' "$metrics_reader_rules"
+  cat <<'EOF'
 {{- end }}
 EOF
 } > "${metrics_dst}.tmp"

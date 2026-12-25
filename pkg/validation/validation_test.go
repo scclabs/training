@@ -636,3 +636,109 @@ func TestFilteredPassthroughKeysAndWarnings(t *testing.T) {
 		}
 	}
 }
+
+func TestDeepReviewHardeningValidationRegressions(t *testing.T) {
+	digitRole := baseTask()
+	digitRole.Spec.Roles[0].Name = "0worker"
+	if errs := ValidateTrainTaskCreate(digitRole, Options{}); len(errs) == 0 {
+		t.Fatal("expected digit-leading role name 0worker to be rejected")
+	}
+
+	// 2. Port name RFC 6335 rules (reject all-digits or "--") and appProtocol without "+".
+	badPort := baseTask()
+	badPort.Spec.Roles[0].Ports = []trainingv1alpha1.ContainerPortSpec{
+		{Name: "8080", ContainerPort: 8080},
+		{Name: "a--b", ContainerPort: 8081, AppProtocol: "http+json"},
+	}
+	portErrs := ValidateTrainTaskCreate(badPort, Options{}).ToAggregate().Error()
+	for _, want := range []string{"ports[0].name", "ports[1].name", "appProtocol"} {
+		if !strings.Contains(portErrs, want) {
+			t.Fatalf("expected port validation error %q, got: %s", want, portErrs)
+		}
+	}
+
+	// 3. Duplicate Secret/ConfigMap items[].path, invalid ref names, env value+valueFrom, envFrom invalid prefix.
+	badEnvVol := baseTask()
+	badEnvVol.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "BAD_SECRET"}}
+	badEnvVol.Spec.Env = []corev1.EnvVar{{
+		Name:      "FOO",
+		Value:     "val1",
+		ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}},
+	}}
+	badEnvVol.Spec.EnvFrom = []corev1.EnvFromSource{{
+		Prefix:       "123BAD_",
+		ConfigMapRef: &corev1.ConfigMapEnvSource{Name: "BAD_CM"},
+	}}
+	badEnvVol.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
+		Name:      "sec",
+		MountPath: "/etc/sec",
+		Secret: &corev1.SecretVolumeSource{
+			SecretName: "my-sec",
+			Items: []corev1.KeyToPath{
+				{Key: "k1", Path: "sub/dup.pem"},
+				{Key: "k2", Path: "sub/dup.pem"},
+			},
+		},
+	}}
+	evErrs := ValidateTrainTaskCreate(badEnvVol, Options{}).ToAggregate().Error()
+	for _, want := range []string{
+		"imagePullSecrets",
+		"may not specify both value and valueFrom",
+		"prefix",
+		"configMapRef.name",
+		"Duplicate value",
+	} {
+		if !strings.Contains(evErrs, want) {
+			t.Fatalf("expected env/volume validation error %q, got: %s", want, evErrs)
+		}
+	}
+
+	// 4. Tolerations, ExcludedNodes, and ssh.port == masterPort collision.
+	badSched := baseTask()
+	badSched.Spec.MasterPort = new(int32(2222))
+	badSched.Spec.SSH = &trainingv1alpha1.SSHSpec{
+		Port:        2222,
+		ServerRoles: []string{testRoleWorker},
+	}
+	badSched.Spec.ExcludedNodes = []string{"-invalid-node"}
+	badSched.Spec.Tolerations = []corev1.Toleration{{
+		Operator: corev1.TolerationOpExists,
+		Value:    "must-be-empty",
+	}}
+	schedErrs := ValidateTrainTaskCreate(badSched, Options{}).ToAggregate().Error()
+	for _, want := range []string{"collides with rendezvous masterPort", "excludedNodes", "tolerations"} {
+		if !strings.Contains(schedErrs, want) {
+			t.Fatalf("expected scheduling/SSH validation error %q, got: %s", want, schedErrs)
+		}
+	}
+
+	// 5. Ascend NPU huawei.com/* blocked on sidecars; nil vs empty map immutability; suspend=true mutable validation.
+	sidecarNPU := baseTask()
+	sidecarNPU.Spec.Sidecars = []trainingv1alpha1.SidecarSpec{{
+		Name:    "Bad_Name",
+		Image:   testBusyboxImg,
+		Command: []string{testCmdSleep, "10"},
+		Resources: corev1.ResourceList{
+			"huawei.com/Ascend910": resource.MustParse("1"),
+		},
+	}}
+	scErrs := ValidateTrainTaskCreate(sidecarNPU, Options{}).ToAggregate().Error()
+	if !strings.Contains(scErrs, "sidecars[0].name") || !strings.Contains(scErrs, "huawei.com/Ascend910") {
+		t.Fatalf("expected sidecar name and huawei.com/* errors, got: %s", scErrs)
+	}
+
+	oldTk := baseTask()
+	newEmptyMaps := oldTk.DeepCopy()
+	newEmptyMaps.Spec.PodLabels = map[string]string{}
+	newEmptyMaps.Spec.NodeSelector = map[string]string{}
+	if errs := ValidateTrainTaskUpdate(oldTk, newEmptyMaps, Options{}); len(errs) != 0 {
+		t.Fatalf("nil -> empty map should be treated as unchanged on update, got: %v", errs)
+	}
+
+	suspBadMutable := oldTk.DeepCopy()
+	suspBadMutable.Spec.Suspend = true
+	suspBadMutable.Spec.ExcludedNodes = []string{"bad node!"}
+	if errs := ValidateTrainTaskUpdate(oldTk, suspBadMutable, Options{}); len(errs) == 0 {
+		t.Fatal("suspend=true update must still validate mutable fields such as excludedNodes")
+	}
+}

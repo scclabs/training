@@ -5,7 +5,10 @@ metadata:
   name: {{ include "training.metricsServiceName" . }}-allow
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "training.labels" . | nindent 4 }}
+    helm.sh/chart: {{ include "training.chart" . }}
+    {{- include "training.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/component: metrics
 spec:
   podSelector:

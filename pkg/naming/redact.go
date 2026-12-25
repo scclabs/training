@@ -34,9 +34,10 @@ var secretRules = []redactRule{
 	{
 		re: regexp.MustCompile(
 			`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*(?:\r?\n(?:(?:Proc-Type|DEK-Info):[^\r\n]*|))*(?:\r?\n)*` +
-				`(?:[A-Za-z0-9+/=]{8,}(?:\r?\n[A-Za-z0-9+/=]{8,})*)?`,
+				`(?:[A-Za-z0-9+/=]{8,}(?:\r?\n[A-Za-z0-9+/=]{8,})*(?:\r?\n[A-Za-z0-9+/]{1,7}={0,2}(\r?\n|\.\.\.|$))?|` +
+				`[A-Za-z0-9+/]{1,7}={0,2}(\r?\n|\.\.\.|$))?`,
 		),
-		repl: "[REDACTED_PRIVATE_KEY]",
+		repl: "[REDACTED_PRIVATE_KEY]${1}${2}",
 	},
 	// Authorization Bearer, Basic, Token, and ApiKey headers/credentials.
 	{

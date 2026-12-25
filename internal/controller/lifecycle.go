@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -80,16 +79,12 @@ func (r *TrainTaskReconciler) reconcile(
 		RecoveringFromNodeFailure: task.Status.Reason == trainingv1alpha1.ReasonNodeFailure && roundNum > 1,
 	}
 
-	if handled, res := r.syncSpecExcludedNodes(ctx, task, round, now, delta); handled {
-		return res, nil
-	}
-
 	if task.Status.Phase.IsTerminal() {
 		return r.maybeCleanupTTL(ctx, task, now, delta), nil
 	}
 
-	// Enforce MaxRuntimeSeconds BEFORE defense-in-depth validation so an invalid metadata/spec
-	// edit can never bypass runtime ceilings on an actively running workload.
+	// Enforce MaxRuntimeSeconds BEFORE defense-in-depth validation or node exclusion handling so
+	// an invalid metadata/spec edit can never bypass runtime ceilings on an actively running workload.
 	liveSec := task.Status.LiveMeteredSeconds(now)
 	if limit := task.Spec.EffectiveMaxRuntimeSeconds(); limit > 0 && liveSec >= limit {
 		r.endRun(task, now, trainingv1alpha1.ReasonMaxRuntimeExceeded, delta)
@@ -99,6 +94,10 @@ func (r *TrainTaskReconciler) reconcile(
 	specValid := r.validateDefenseInDepth(task, prevObservedGen)
 	if !specValid && task.Status.StartedRound == 0 {
 		return ctrl.Result{}, nil
+	}
+
+	if handled, res := r.syncSpecExcludedNodes(ctx, task, round, now, delta); handled {
+		return res, nil
 	}
 
 	if task.Status.Phase == trainingv1alpha1.PhaseRecovering && task.Status.NextRoundAfter != nil {
@@ -736,7 +735,11 @@ func (r *TrainTaskReconciler) observeStartingRound(
 		holdPod, holdWait := detectDebugHoldPod(task, pods, now)
 		if holdPod != nil {
 			r.openSegmentFromPods(task, pods, now, false)
-			return r.enterDebugHolding(task, holdPod, now, delta)
+			res := r.enterDebugHolding(task, holdPod, now, delta)
+			if unknownWait > 0 && (res.RequeueAfter == 0 || unknownWait < res.RequeueAfter) {
+				res.RequeueAfter = unknownWait
+			}
+			return res
 		}
 		r.updateStartingStep(task, pods)
 		stepFailed, eventDelay := r.detectStartupFailure(ctx, task, h, round, pods, now, delta)
@@ -849,7 +852,7 @@ func (r *TrainTaskReconciler) resetForContinue(task *trainingv1alpha1.TrainTask,
 	task.Status.PreemptionCount = 0
 	task.Status.NodeFailureCount = 0
 	task.Status.LastFailureSummary = ""
-	task.Status.ExcludedNodes = slices.Clone(task.Spec.ExcludedNodes)
+	task.Status.ExcludedNodes = sanitizeExcludedNodes(task.Spec.ExcludedNodes)
 	task.Status.CurrentWorkers = task.Spec.DesiredTotalWorkers()
 	task.Status.Round = max(task.Status.Round, 0) + 1
 	task.Status.StartedRound = 0

@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -46,6 +47,7 @@ import (
 	trainingv1alpha1 "github.com/scclabs/training/api/v1alpha1"
 	"github.com/scclabs/training/internal/diagnosis"
 	"github.com/scclabs/training/internal/render"
+	"github.com/scclabs/training/pkg/naming"
 	"github.com/scclabs/training/pkg/validation"
 )
 
@@ -151,6 +153,9 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if !beginRejected {
 		r.applyResumeToken(&task)
+		if task.Status.Phase != trainingv1alpha1.PhaseDebugHolding {
+			r.applyDebugReleaseToken(&task)
+		}
 		task.Status.ObservedGeneration = task.Generation
 		result, err = r.reconcile(ctx, &task, prevObservedGen, now, delta)
 		if err != nil {
@@ -258,6 +263,35 @@ func (r *TrainTaskReconciler) applyResumeToken(task *trainingv1alpha1.TrainTask)
 	}
 }
 
+func (r *TrainTaskReconciler) applyDebugReleaseToken(task *trainingv1alpha1.TrainTask) {
+	if tok := debugReleaseToken(task); tok != "" && tok != task.Status.ObservedDebugReleaseToken {
+		task.Status.ObservedDebugReleaseToken = tok
+	}
+}
+
+func sanitizeExcludedNodes(nodes []string) []string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(nodes))
+	for _, raw := range nodes {
+		name := strings.TrimSpace(raw)
+		if isValidExcludedNodeName(name) && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func isValidExcludedNodeName(name string) bool {
+	return name != "" && len(name) <= 63 &&
+		naming.ValidateResourceName(name) == nil &&
+		len(k8svalidation.IsValidLabelValue(name)) == 0
+}
+
 func (r *TrainTaskReconciler) beginRun(
 	task *trainingv1alpha1.TrainTask,
 	now time.Time,
@@ -290,7 +324,7 @@ func (r *TrainTaskReconciler) beginRun(
 	task.Status.PreemptionCount = 0
 	task.Status.NodeFailureCount = 0
 	task.Status.LastFailureSummary = ""
-	task.Status.ExcludedNodes = slices.Clone(task.Spec.ExcludedNodes)
+	task.Status.ExcludedNodes = sanitizeExcludedNodes(task.Spec.ExcludedNodes)
 	task.Status.ObservedResumeToken = strings.TrimSpace(task.Spec.ResumeToken)
 	task.Status.ObservedDebugReleaseToken = debugReleaseToken(task)
 	task.Status.MeteredSeconds = 0
@@ -347,7 +381,7 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 	var affectedRunning bool
 	for _, rawNode := range task.Spec.ExcludedNodes {
 		nodeName := strings.TrimSpace(rawNode)
-		if nodeName == "" || slices.Contains(task.Status.ExcludedNodes, nodeName) {
+		if !isValidExcludedNodeName(nodeName) || slices.Contains(task.Status.ExcludedNodes, nodeName) {
 			continue
 		}
 		r.excludeNode(task, nodeName, delta)
@@ -359,6 +393,9 @@ func (r *TrainTaskReconciler) syncSpecExcludedNodes(
 	h, hasJS, jsErr := r.getRoundJobSet(ctx, task, round)
 	var currentUID types.UID
 	if jsErr == nil && hasJS && h.controlledByTask {
+		if h.done && h.outcomeReason == trainingv1alpha1.ReasonSucceeded {
+			return false, ctrl.Result{}
+		}
 		currentUID = h.uid
 	}
 

@@ -17,15 +17,6 @@ rules:
   - apiGroups:
     - ""
     resources:
-    - events
-    verbs:
-    - create
-    - get
-    - list
-    - patch
-  - apiGroups:
-    - ""
-    resources:
     - nodes
     - pods
     verbs:
@@ -50,6 +41,25 @@ rules:
     verbs:
     - create
     - patch
+  {{- if $traintaskEnabled }}
+  - apiGroups:
+    - ""
+    resources:
+    - events
+    verbs:
+    - create
+    - get
+    - list
+    - patch
+  {{- else }}
+  - apiGroups:
+    - ""
+    resources:
+    - events
+    verbs:
+    - create
+    - patch
+  {{- end }}
   {{- if $traintaskEnabled }}
   - apiGroups:
     - jobset.x-k8s.io
@@ -108,7 +118,7 @@ rules:
     - list
     - watch
   {{- end }}
-  {{- if .Values.rbac.autoSSHSecret }}
+  {{- if and .Values.rbac.autoSSHSecret (or (not (hasKey .Values.controller "autoSSHSecret")) .Values.controller.autoSSHSecret) }}
   - apiGroups:
     - ""
     resources:

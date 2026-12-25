@@ -174,4 +174,17 @@ func TestRedactSecretsDeepReviewRegressions(t *testing.T) {
 			t.Fatalf("RedactSecrets leaked %q in %q", leaked, out)
 		}
 	}
+
+	// Trailing 1-7 char truncated PEM tail (at EOF, before "...", or before newline) must be redacted.
+	const shortTail = "ZXY9"
+	for _, inTail := range []string{
+		"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n" + shortTail,
+		"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n" + shortTail + "...",
+		"-----BEGIN PRIVATE KEY-----\n" + shortTail + "==",
+	} {
+		got := RedactSecrets(inTail)
+		if strings.Contains(got, shortTail) {
+			t.Fatalf("RedactSecrets(%q) leaked short tail %q in %q", inTail, shortTail, got)
+		}
+	}
 }

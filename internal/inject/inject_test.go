@@ -263,4 +263,20 @@ func TestInjectDeepReviewRegressions(t *testing.T) {
 	if !strings.Contains(cmd[2], "skipping debug hold") {
 		t.Fatalf("DebugRetainScriptCommand must fail fast on unwritable marker, got: %s", cmd[2])
 	}
+
+	// 5. WrapContainerWithDebugHold is idempotent and BuildStartupProbeForContainerWithOptions adds --pass-if-file.
+	c := &corev1.Container{Name: "trainer", Command: []string{"python3"}, Args: []string{"run.py"}}
+	if !WrapContainerWithDebugHold(c, 300) {
+		t.Fatal("first WrapContainerWithDebugHold should wrap")
+	}
+	firstCmd := slices.Clone(c.Command)
+	if WrapContainerWithDebugHold(c, 300) || !slices.Equal(c.Command, firstCmd) {
+		t.Fatalf("second WrapContainerWithDebugHold must be a no-op, got %v", c.Command)
+	}
+	probe := BuildStartupProbeForContainerWithOptions(nil, &corev1.Probe{
+		TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(6379)},
+	}, 0, nil, true)
+	if !strings.Contains(strings.Join(probe.Exec.Command, " "), "--pass-if-file "+DebugHoldFlagPath) {
+		t.Fatalf("expected --pass-if-file in debug-hold startupProbe, got %v", probe.Exec.Command)
+	}
 }

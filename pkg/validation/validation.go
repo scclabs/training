@@ -276,9 +276,16 @@ func ValidateTrainTaskUpdate(oldTask, newTask *trainingv1alpha1.TrainTask, opts 
 		// Allow suspending a running task within the same runID even if operator security guardrails
 		// were tightened after creation, as long as no frozen fields changed and metadata/mutable fields are valid.
 		if newTask.Spec.Suspend && !oldTask.Spec.Suspend && len(immutErrs) == 0 {
+			specPath := field.NewPath("spec")
 			errs = append(errs, validateMetadata(newTask, opts)...)
-			errs = append(errs, validateFaultTolerance(field.NewPath("spec", "faultTolerance"), newTask.Spec.FaultTolerance)...)
-			errs = append(errs, validateExcludedNodes(field.NewPath("spec", "excludedNodes"), newTask.Spec.ExcludedNodes)...)
+			errs = append(errs, validateCoreEnumsAndLimits(specPath, &newTask.Spec)...)
+			errs = append(errs, validateFaultTolerance(specPath.Child("faultTolerance"), newTask.Spec.FaultTolerance)...)
+			errs = append(errs, validateExcludedNodes(specPath.Child("excludedNodes"), newTask.Spec.ExcludedNodes)...)
+			if newTask.Spec.Debug != nil && len(newTask.Spec.Debug.ReleaseToken) > 64 {
+				errs = append(errs, field.TooLong(
+					specPath.Child("debug", "releaseToken"), newTask.Spec.Debug.ReleaseToken, 64,
+				))
+			}
 			return errs
 		}
 	}
@@ -304,9 +311,9 @@ func ValidateRunIDImmutability(oldSpec, newSpec *trainingv1alpha1.TrainTaskSpec)
 		{"workingDir", oldSpec.WorkingDir != newSpec.WorkingDir},
 		{"imagePullSecrets", !reflect.DeepEqual(oldSpec.ImagePullSecrets, newSpec.ImagePullSecrets)},
 		{"imagePullPolicy", oldSpec.ImagePullPolicy != newSpec.ImagePullPolicy},
-		{"podLabels", !reflect.DeepEqual(oldSpec.PodLabels, newSpec.PodLabels)},
-		{"podAnnotations", !reflect.DeepEqual(oldSpec.PodAnnotations, newSpec.PodAnnotations)},
-		{"nodeSelector", !reflect.DeepEqual(oldSpec.NodeSelector, newSpec.NodeSelector)},
+		{"podLabels", !maps.Equal(oldSpec.PodLabels, newSpec.PodLabels)},
+		{"podAnnotations", !maps.Equal(oldSpec.PodAnnotations, newSpec.PodAnnotations)},
+		{"nodeSelector", !maps.Equal(oldSpec.NodeSelector, newSpec.NodeSelector)},
 		{"tolerations", !reflect.DeepEqual(oldSpec.Tolerations, newSpec.Tolerations)},
 		{"env", !reflect.DeepEqual(oldSpec.Env, newSpec.Env)},
 		{"envFrom", !reflect.DeepEqual(oldSpec.EnvFrom, newSpec.EnvFrom)},
@@ -361,10 +368,16 @@ func rolesEqual(a, b []trainingv1alpha1.RoleSpec) bool {
 	}
 	for i := range a {
 		ra, rb := a[i], b[i]
-		if !ResourceListSemanticEqual(ra.Resources, rb.Resources) {
+		if !ResourceListSemanticEqual(ra.Resources, rb.Resources) ||
+			!maps.Equal(ra.PodLabels, rb.PodLabels) ||
+			!maps.Equal(ra.PodAnnotations, rb.PodAnnotations) ||
+			!maps.Equal(ra.NodeSelector, rb.NodeSelector) {
 			return false
 		}
 		ra.Resources, rb.Resources = nil, nil
+		ra.PodLabels, rb.PodLabels = nil, nil
+		ra.PodAnnotations, rb.PodAnnotations = nil, nil
+		ra.NodeSelector, rb.NodeSelector = nil, nil
 		if !reflect.DeepEqual(ra, rb) {
 			return false
 		}
@@ -464,9 +477,7 @@ func ValidateTrainTaskSpec(
 	errs = append(errs, validatePodLabels(p.Child("podLabels"), spec.PodLabels)...)
 	errs = append(errs, validatePodAnnotations(p.Child("podAnnotations"), spec.PodAnnotations)...)
 	errs = append(errs, validateNodeSelector(p.Child("nodeSelector"), spec.NodeSelector)...)
-	if len(spec.Tolerations) > 32 {
-		errs = append(errs, field.TooMany(p.Child("tolerations"), len(spec.Tolerations), 32))
-	}
+	errs = append(errs, validateTolerations(p.Child("tolerations"), spec.Tolerations)...)
 	errs = append(errs, ValidateAllMounts(p, spec, definedRoles)...)
 	errs = append(errs, validateTopology(p.Child("topology"), spec.Topology)...)
 	errs = append(errs, validateCheckpoint(p.Child("checkpoint"), spec.Checkpoint)...)
@@ -478,7 +489,7 @@ func ValidateTrainTaskSpec(
 	)...)
 	errs = append(errs, validateCrossContainerExposedPorts(p, spec)...)
 	errs = append(errs, validateHostfile(p.Child("hostfile"), spec.Hostfile, definedRoles)...)
-	errs = append(errs, validateSSH(p.Child("ssh"), spec.SSH, definedRoles, opts)...)
+	errs = append(errs, validateSSH(p.Child("ssh"), spec.SSH, spec, definedRoles, opts)...)
 	errs = append(errs, validatePreflight(p.Child("preflight"), spec, definedRoles, opts)...)
 	errs = append(errs, validateDebug(p.Child("debug"), spec.Debug, spec)...)
 	errs = append(errs, validateExcludedNodes(p.Child("excludedNodes"), spec.ExcludedNodes)...)

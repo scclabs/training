@@ -520,6 +520,19 @@ func checkGPUPreflight(ctx context.Context, cfg PreflightBootstrap, env Prefligh
 				Detail:   fmt.Sprintf("rocm-smi failed: %s (%v)", strings.TrimSpace(string(out)), runErr),
 			}
 		}
+		count := countROCmSMIDevices(string(out))
+		if count == 0 {
+			count = countAcceleratorDevices(env.DevDir)
+		}
+		want := max(expected, 1)
+		if count < want {
+			return &PreflightFailure{
+				Class:    PreflightClassHardware,
+				Check:    preflightCheckGPU,
+				ExitCode: 1,
+				Detail:   fmt.Sprintf("expected >=%d healthy GPUs, rocm-smi found %d", want, count),
+			}
+		}
 		return nil
 	}
 
@@ -536,6 +549,19 @@ func checkGPUPreflight(ctx context.Context, cfg PreflightBootstrap, env Prefligh
 				Check:    preflightCheckGPU,
 				ExitCode: 1,
 				Detail:   fmt.Sprintf("npu-smi failed: %s (%v)", strings.TrimSpace(string(out)), runErr),
+			}
+		}
+		count := countNPUSMIDevices(string(out))
+		if count == 0 {
+			count = countAcceleratorDevices(env.DevDir)
+		}
+		want := max(expected, 1)
+		if count < want {
+			return &PreflightFailure{
+				Class:    PreflightClassHardware,
+				Check:    preflightCheckGPU,
+				ExitCode: 1,
+				Detail:   fmt.Sprintf("expected >=%d healthy NPUs, npu-smi found %d", want, count),
 			}
 		}
 		return nil
@@ -577,6 +603,44 @@ func inferExpectedGPUs(env PreflightEnv) int {
 	return countAcceleratorDevices(env.DevDir)
 }
 
+func countROCmSMIDevices(out string) int {
+	seen := make(map[string]struct{})
+	for line := range strings.SplitSeq(out, "\n") {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		_, rest, ok := strings.Cut(lower, "gpu[")
+		if !ok {
+			continue
+		}
+		id, _, ok := strings.Cut(rest, "]")
+		id = strings.TrimSpace(id)
+		if !ok || id == "" {
+			continue
+		}
+		if _, err := strconv.Atoi(id); err == nil {
+			seen[id] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+var npuTableRowRE = regexp.MustCompile(`^\|\s*(\d+)\s+[A-Za-z0-9_-]+`)
+
+func countNPUSMIDevices(out string) int {
+	count := 0
+	for line := range strings.SplitSeq(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if npuTableRowRE.MatchString(trimmed) {
+			count++
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "npu id") && strings.Contains(lower, ":") {
+			count++
+		}
+	}
+	return count
+}
+
 func countAcceleratorDevices(devDir string) int {
 	entries, err := os.ReadDir(devDir)
 	if err != nil {
@@ -595,7 +659,16 @@ func countAcceleratorDevices(devDir string) int {
 		}
 	}
 	if count == 0 && hasKFD {
-		return 1
+		if driEntries, driErr := os.ReadDir(filepath.Join(devDir, "dri")); driErr == nil {
+			for _, de := range driEntries {
+				if hasNumberedPrefix(de.Name(), "renderD") {
+					count++
+				}
+			}
+		}
+		if count == 0 {
+			return 1
+		}
 	}
 	return count
 }
@@ -729,7 +802,7 @@ func runCustomPreflight(
 	cmd.WaitDelay = 2 * time.Second
 
 	err := cmd.Run()
-	if err == nil {
+	if err == nil || (errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil) {
 		return nil
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {

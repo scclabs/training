@@ -883,7 +883,7 @@ func TestBuiltinRuntimeSSHAndAutoSecretRender(t *testing.T) {
 	if !slices.Equal(argvPod.Containers[0].Args, []string{"300"}) {
 		t.Fatalf("argv-worker lost original args: %v", argvPod.Containers[0].Args)
 	}
-	assertBuiltinSSHDSidecarFallback(t, entryPod, opts.RuntimeImage)
+	assertBuiltinSSHDSidecarFallback(t, entryPod, entryPod.Containers[0].Image)
 	assertBuiltinSSHClientLauncher(t, launcherPod)
 }
 
@@ -932,7 +932,7 @@ func assertBuiltinInContainerSSHD(t *testing.T, name string, pod corev1.PodSpec)
 	}
 }
 
-func assertBuiltinSSHDSidecarFallback(t *testing.T, pod corev1.PodSpec, runtimeImg string) {
+func assertBuiltinSSHDSidecarFallback(t *testing.T, pod corev1.PodSpec, workerImg string) {
 	t.Helper()
 	var entrySSHD *corev1.Container
 	for i := range pod.InitContainers {
@@ -940,9 +940,9 @@ func assertBuiltinSSHDSidecarFallback(t *testing.T, pod corev1.PodSpec, runtimeI
 			entrySSHD = &pod.InitContainers[i]
 		}
 	}
-	if entrySSHD == nil || entrySSHD.Image != runtimeImg ||
-		len(entrySSHD.Command) < 2 || entrySSHD.Command[0] != "/training-runtime" || entrySSHD.Command[1] != "sshd" {
-		t.Fatalf("entrypoint-worker expected pure-Go training-sshd sidecar, got %+v", entrySSHD)
+	if entrySSHD == nil || entrySSHD.Image != workerImg ||
+		len(entrySSHD.Command) < 2 || entrySSHD.Command[0] != "/var/run/training/bin/training-runtime" || entrySSHD.Command[1] != "sshd" {
+		t.Fatalf("entrypoint-worker expected pure-Go training-sshd sidecar in worker image, got %+v", entrySSHD)
 	}
 	if len(entrySSHD.SecurityContext.Capabilities.Add) != 0 {
 		t.Fatalf("pure-Go training-sshd sidecar must require zero Linux capabilities, got %+v", entrySSHD.SecurityContext)

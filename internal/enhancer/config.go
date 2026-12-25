@@ -228,7 +228,9 @@ func IsTrainTaskJobSet(meta metav1.ObjectMeta) bool {
 // HasJobOwnerReference reports whether a Pod is owned by a batch/v1 Job controller.
 func HasJobOwnerReference(meta metav1.ObjectMeta) bool {
 	for _, ref := range meta.OwnerReferences {
-		if ref.Kind == "Job" && (ref.APIVersion == "batch/v1" || strings.HasPrefix(ref.APIVersion, "batch/")) {
+		if ref.Kind == "Job" &&
+			(ref.APIVersion == "batch/v1" || strings.HasPrefix(ref.APIVersion, "batch/")) &&
+			ref.UID != "" {
 			return true
 		}
 	}

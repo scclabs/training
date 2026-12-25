@@ -261,20 +261,29 @@ func handshakeSSHClientConn(
 
 func parseSSHClientArgs(args []string) (sshClientArgs, error) {
 	var out sshClientArgs
+	hostParsed := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			if i+1 < len(args) {
-				out.host, out.user = splitUserHost(args[i+1], out.user, out.cliUserFlag)
-				out.origHost = out.host
-				out.remoteArgs = args[i+2:]
+			if !hostParsed {
+				if i+1 < len(args) {
+					out.host, out.user = splitUserHost(args[i+1], out.user, out.cliUserFlag)
+					out.origHost = out.host
+					out.remoteArgs = args[i+2:]
+				}
+			} else {
+				out.remoteArgs = args[i+1:]
 			}
 			return out, nil
 		}
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			out.host, out.user = splitUserHost(arg, out.user, out.cliUserFlag)
-			out.origHost = out.host
-			out.remoteArgs = args[i+1:]
+			if !hostParsed {
+				out.host, out.user = splitUserHost(arg, out.user, out.cliUserFlag)
+				out.origHost = out.host
+				hostParsed = true
+				continue
+			}
+			out.remoteArgs = args[i:]
 			return out, nil
 		}
 		if err := parseSSHFlagCluster(arg[1:], args, &i, &out); err != nil {
@@ -310,7 +319,7 @@ func parseSSHFlagCluster(cluster string, args []string, idx *int, out *sshClient
 			out.quiet = true
 		case 'V':
 			out.printVersion = true
-		case '4', '6', 'A', 'a', 'C', 'f', 'G', 'g', 'K', 'k', 'M', 's', 'T', 't', 'v', 'X', 'x', 'Y', 'y':
+		case '1', '2', '4', '6', 'A', 'a', 'C', 'f', 'G', 'g', 'K', 'k', 'M', 's', 'T', 't', 'v', 'X', 'x', 'Y', 'y':
 			// Accepted for OpenSSH/MPI/pdsh CLI compatibility.
 		default:
 			return fmt.Errorf("unknown option -%c", flag)
@@ -517,19 +526,42 @@ func applySSHConfigOption(raw string, cfg *sshClientArgs, override bool) {
 }
 
 func resolveHostKeyCallback(cfg sshClientArgs) (ssh.HostKeyCallback, error) {
+	acceptNew := false
 	switch cfg.strictHostKeyChecking {
 	case "no", "off":
 		return ssh.InsecureIgnoreHostKey(), nil
+	case "accept-new":
+		acceptNew = true
 	case strictHostKeyCheckingYes:
 	default:
 		return nil, fmt.Errorf("unsupported StrictHostKeyChecking value %q", cfg.strictHostKeyChecking)
 	}
 	files := make([]string, 0, len(cfg.knownHostsFiles))
+	var existingFiles []string
 	for _, f := range cfg.knownHostsFiles {
 		if f == "" || f == "/dev/null" {
 			continue
 		}
 		files = append(files, f)
+		if st, err := os.Stat(f); err == nil && st.Size() > 0 {
+			existingFiles = append(existingFiles, f)
+		}
+	}
+	if acceptNew {
+		if len(existingFiles) == 0 {
+			return ssh.InsecureIgnoreHostKey(), nil
+		}
+		cb, err := knownhosts.New(existingFiles...)
+		if err != nil {
+			return nil, fmt.Errorf("load known_hosts: %w", err)
+		}
+		return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			err := cb(hostname, remote, key)
+			if ke, ok := errors.AsType[*knownhosts.KeyError](err); ok && len(ke.Want) == 0 {
+				return nil
+			}
+			return err
+		}, nil
 	}
 	if len(files) == 0 {
 		return nil, fmt.Errorf("StrictHostKeyChecking=yes requires UserKnownHostsFile")

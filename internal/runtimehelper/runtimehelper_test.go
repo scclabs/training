@@ -634,3 +634,77 @@ func TestSSHDMissingHostKeyFallsBackToEphemeralSigner(t *testing.T) {
 	}
 	_ = srv.Close()
 }
+
+func TestHardeningSSHAndRunnerRegressions(t *testing.T) {
+	// 1. pdsh-style "-2" flag and option flags appearing after <host> before remote command,
+	// plus StrictHostKeyChecking=accept-new and StagePrivateKey (0600 copy from 0444 mount).
+	tmp := t.TempDir()
+	hostPEM, _, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	privPEM, pubAuth, err := GenerateEd25519KeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keysDir := filepath.Join(tmp, "keys")
+	if err := os.MkdirAll(keysDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostKeyPath := filepath.Join(keysDir, "ssh_host_ed25519_key")
+	privPath := filepath.Join(keysDir, "id_rsa")
+	authPath := filepath.Join(keysDir, "authorized_keys")
+	_ = os.WriteFile(hostKeyPath, hostPEM, 0o444)
+	_ = os.WriteFile(privPath, privPEM, 0o444)
+	_ = os.WriteFile(authPath, pubAuth, 0o444)
+
+	cfgPath := filepath.Join(tmp, "ssh", "config")
+	knownPath := filepath.Join(tmp, "ssh", "known_hosts")
+	if err := RunBootstrap(BootstrapConfig{
+		RuntimeDir: tmp,
+		SSHClient: &SSHClientBootstrap{
+			Port:            2222,
+			PrivateKeyPath:  privPath,
+			ConfigPath:      cfgPath,
+			HostKeyPath:     hostKeyPath,
+			KnownHostsPath:  knownPath,
+			StagePrivateKey: true,
+		},
+	}, ""); err != nil {
+		t.Fatalf("RunBootstrap StagePrivateKey: %v", err)
+	}
+	stagedKey := filepath.Join(tmp, "ssh", "id_rsa")
+	st, err := os.Stat(stagedKey)
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("expected staged private key with mode 0600, got st=%v err=%v", st, err)
+	}
+
+	srv, err := StartSSHD(t.Context(), SSHDConfig{
+		ListenAddr:         testLoopbackAddr,
+		AuthorizedKeysPath: authPath,
+		HostKeyPath:        hostKeyPath,
+		BinDir:             filepath.Join(tmp, "bin"),
+		BaseEnv:            []string{"PATH=" + os.Getenv("PATH")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	host, portStr, _ := net.SplitHostPort(srv.Addr().String())
+
+	// pdsh order: ssh -2 -a -x -luser <host> -p <port> -F <cfg> -o StrictHostKeyChecking=accept-new echo ok
+	var out, errBuf bytes.Buffer
+	rc := RunSSHClient(t.Context(), []string{
+		"-2", "-a", "-x", "-l", "runner", host,
+		"-p", portStr, "-F", cfgPath, "-o", "StrictHostKeyChecking=accept-new",
+		"printf", "pdsh-ok",
+	}, nil, &out, &errBuf)
+	if rc != 0 || strings.TrimSpace(out.String()) != "pdsh-ok" {
+		t.Fatalf("pdsh-style SSH invocation failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+
+	// 2. exitCodeFromError treats exec.ErrWaitDelay as exit code 0 (clean child exit with background grandchild FD).
+	if got := exitCodeFromError(exec.ErrWaitDelay); got != 0 {
+		t.Fatalf("exitCodeFromError(exec.ErrWaitDelay) = %d, want 0", got)
+	}
+}

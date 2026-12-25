@@ -270,7 +270,7 @@ webhooks:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["pods"]
+        resources: ["pods", "pods/ephemeralcontainers"]
         scope: Namespaced
   - name: vpod-ns.enhancer.training.scclabs.dev
     admissionReviewVersions: ["v1"]
@@ -298,7 +298,7 @@ webhooks:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["pods"]
+        resources: ["pods", "pods/ephemeralcontainers"]
         scope: Namespaced
   {{- end }}
 {{- end }}

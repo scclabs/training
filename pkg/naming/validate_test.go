@@ -55,10 +55,15 @@ func TestPathOverlapsRootAndNested(t *testing.T) {
 }
 
 func TestValidateRelativeKeyPath(t *testing.T) {
-	if err := ValidateRelativeKeyPath("config.yaml"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	for _, good := range []string{"config.yaml", "nested/dir/app.conf"} {
+		if err := ValidateRelativeKeyPath(good); err != nil {
+			t.Fatalf("ValidateRelativeKeyPath(%q) unexpected error: %v", good, err)
+		}
 	}
-	for _, bad := range []string{"", "/abs/path", "../escape", "a/../b", "has space", "a\x00b"} {
+	for _, bad := range []string{
+		"", ".", "..", "dir/", "a//b", "a/./b", "./cfg",
+		"/abs/path", "../escape", "a/../b", "has space", "a\x00b",
+	} {
 		if err := ValidateRelativeKeyPath(bad); err == nil {
 			t.Errorf("ValidateRelativeKeyPath(%q) succeeded, want rejection", bad)
 		}

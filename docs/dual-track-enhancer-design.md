@@ -37,8 +37,8 @@ Kubernetes 分布式 AI 训练生态已呈现分层收敛态势：
                   │                             │  │                               │
                   │  • 1:N 多轮 JobSet 状态机    │  │  • JobSet Mutating/Validating │
                   │  • 三本独立预算 + 抖动退避   │  │    Webhook (CREATE + UPDATE)  │
-                  │  • 任务级 excludedNodes     │  │  • Pod Mutating/Validating    │
-                  │  • 备机提权回补             │  │    Webhook (CREATE, Opt-in)   │
+                  │  • 任务级 excludedNodes     │  │  • Pod Mutating (CREATE) &    │
+                  │  • 备机提权回补             │  │    Validating (CREATE+UPDATE) │
                   │  • runID / resumeToken      │  │  • 旁路只读 Controller：       │
                   │  • meteredSeconds 精准计时  │  │    - 自动 SSH Secret (盲写)   │
                   │                             │  │    - 灰故障/预检反投毒上报     │
@@ -90,7 +90,7 @@ Kubernetes 分布式 AI 训练生态已呈现分层收敛态势：
 | `enhance.training.scclabs.dev/pod-enabled` | Namespace Label | `"true"` | 允许该命名空间内所有非 `TrainTask`/非 `JobSet` Pod 自动进入 Pod 层增强 Webhook |
 | `training.scclabs.dev/managed-by` | Webhook 自动写入（`JobSet`/`Pod`/`Service`） | `"training-enhancer"` | 与 `TrainTask`（`training-controller`）隔离，同时作为 Informer 精简标签选择器，保持 O(1) 内存占用 |
 | `training.scclabs.dev/enhancer-applied` | Webhook 自动写入 Annotation | `"true"` | 标记已完成首次增强；用于 `JobSet` `UPDATE` 时保护注入字段免被 Kubeflow Trainer SSA Reconcile 回滚 |
-| `training.scclabs.dev/pod-group` | Pod Mutating Webhook 自动写入 Label | `<group-key>` | 独立增强 Pod 的稳定分组归因标签（供 `PodGroupReconciler` 按组聚合预检与灰故障诊断） |
+| `enhance.training.scclabs.dev/workload-group` | Namespace Label / Pod Label & Annotation（命名空间配置由 Pod Mutating Webhook 自动透传至 Pod Annotation） | `<group-key>` | 独立增强 Pod 的稳定分组归因标识（供 `PodGroupReconciler` 按组聚合预检与灰故障诊断） |
 
 ### 3.2 `JobSet` 与 `Pod` 增强配置键
 
@@ -148,7 +148,7 @@ Kubeflow Trainer v2 使用 Server-Side Apply 持续调谐其拥有的 `JobSet`�
   - 当 `--enable-enhancer=false` 时：缓存选择器与 Transform **100% 保持现状**，零额外内存。
   - 当 `--enable-enhancer=true` 时：
     - `Pod` / `Service` / `JobSet` 标签选择器调整为 `training.scclabs.dev/managed-by in (training-controller, training-enhancer)`（或纯 Enhancer 模式下仅 `training-enhancer`），绝不缓存集群无关业务 Pod；
-    - `Pod` Transform 额外保留通用分组标签（`jobset.sigs.k8s.io/jobset-name`、`jobset.sigs.k8s.io/replicatedjob-name`、`jobset.sigs.k8s.io/job-index`、`ray.io/cluster`、`volcano.sh/job-name`、`training.kubeflow.org/job-name`、`enhance.training.scclabs.dev/workload-group`、`training.scclabs.dev/pod-group`、`training.scclabs.dev/managed-by`）及精简 `OwnerReferences`；
+    - `Pod` Transform 额外保留通用分组标签（`jobset.sigs.k8s.io/jobset-name`、`jobset.sigs.k8s.io/replicatedjob-name`、`jobset.sigs.k8s.io/job-index`、`ray.io/cluster`、`volcano.sh/job-name`、`training.kubeflow.org/job-name`、`job-name`、`enhance.training.scclabs.dev/workload-group`、`training.scclabs.dev/managed-by`）及精简 `OwnerReferences`；
     - `JobSet` Transform 保留 `Spec.Network` 及 Enhancer 所需的 `training.scclabs.dev/*`、`enhance.training.scclabs.dev/*` 注解与标签；
     - `Namespace` 缓存仅保留 `Name` 与 `enhance.training.scclabs.dev/*` 标签。
 

@@ -33,4 +33,16 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "training.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-metrics-reader" (include "training.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "training.labels" . | nindent 4 }}
+rules:
+  - nonResourceURLs:
+    - "/metrics"
+    verbs:
+    - get
 {{- end }}

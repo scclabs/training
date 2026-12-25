@@ -47,12 +47,13 @@ Operator 通过两个可独立开关的运行轨道复用同一套安全护栏�
 ```text
 Queued → Starting → Running ────────────────→ Succeeded
    ↑         │          │   ├→ DebugHolding ─┐
-   │         │          │   ├→ Recovering ───┴→ (下一轮) Starting
-   └─────────┴──────────┴───┴→ Failed / Stopped / Interrupted
+   │         │          │   │                ▼
+   │         │          │   └→ Recovering ───→ (下一轮) Starting / Queued
+   └─────────┴──────────┴────→ Failed / Stopped / Interrupted
 ```
 
-- `Starting` 子步骤（`status.startingStep`）：`AllocatingResources` → `MountingStorage` → `PullingImage` → `StartingContainers` → `PreflightCheck`（只要任一 Pod 处于 `Unschedulable` 即保持 `AllocatingResources`）。
-- `DebugHolding`：worker 容器非 0 退出后保持存活等待排查，到达 `status.debugHoldUntil` 或设置新的 `spec.debug.releaseToken` 后结束本轮。
+- `Starting` 子步骤（`status.startingStep`）：`AllocatingResources` → `MountingStorage` → `PullingImage` → `StartingContainers` → `PreflightCheck`（同步汇总 `initContainerStatuses` 与主容器等待原因；只要任一 Pod 处于 `Unschedulable` 即保持 `AllocatingResources`）。
+- `DebugHolding`：worker 容器（含 `Starting` 阶段 `readyCheck` 期间失败的主容器）非 0 退出后保持存活等待排查，到达 `status.debugHoldUntil` 或设置新的 `spec.debug.releaseToken` 后进入 `Recovering`（或预算耗尽进入 `Failed`）。
 - `Recovering`：±20% 抖动指数退避（最长 60s），`status.round` 自增并重建新一轮 `JobSet`（重建前自动清扫任何残留旧轮次 JobSet）。
 
 ## 原因码（`status.reason`）

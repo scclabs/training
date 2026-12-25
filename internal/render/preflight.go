@@ -276,11 +276,15 @@ func buildPreflightStartupProbe(
 	rc *trainingv1alpha1.ReadyCheckSpec,
 	inContainerSSHD bool,
 	ssh *trainingv1alpha1.SSHSpec,
+	debugHold bool,
 ) *corev1.Probe {
 	cmd := []string{
 		runtimehelper.RuntimeBinaryPath,
 		"probe",
 		"--require-file", runtimehelper.PreflightPassedPath,
+	}
+	if debugHold {
+		cmd = append(cmd, "--pass-if-file", DebugHoldFlagPath)
 	}
 
 	var tcpPorts []string
@@ -355,4 +359,48 @@ func buildPreflightStartupProbe(
 		TimeoutSeconds:      timeout,
 		FailureThreshold:    failureThreshold,
 	}
+}
+
+func resolveRoleStartupProbe(
+	preflightCfg *runtimehelper.PreflightBootstrap,
+	rc *trainingv1alpha1.ReadyCheckSpec,
+	inContainerSSHD bool,
+	sshSpec *trainingv1alpha1.SSHSpec,
+	ports []corev1.ContainerPort,
+	debugHoldActive, needsProbeHelper bool,
+) *corev1.Probe {
+	switch {
+	case preflightCfg != nil:
+		return buildPreflightStartupProbe(preflightCfg, rc, inContainerSSHD, sshSpec, debugHoldActive)
+	case needsProbeHelper:
+		var probeSSHPort int32
+		if inContainerSSHD {
+			probeSSHPort = effectiveSSHPort(sshSpec)
+		}
+		return inject.BuildStartupProbeForContainerWithOptions(
+			nil, buildStartupProbe(rc), probeSSHPort, ports, true,
+		)
+	default:
+		startupProbe := buildStartupProbe(rc)
+		if debugHoldActive && startupProbe != nil && startupProbe.Exec != nil && len(startupProbe.Exec.Command) > 0 {
+			wrapped := make([]string, 0, 4+len(startupProbe.Exec.Command))
+			wrapped = append(wrapped, posixShell, "-c", "test -f "+DebugHoldFlagPath+` || exec "$@"`, "_")
+			wrapped = append(wrapped, startupProbe.Exec.Command...)
+			startupProbe.Exec.Command = wrapped
+		}
+		return startupProbe
+	}
+}
+
+func resolveTerminationGraceSeconds(spec *trainingv1alpha1.TrainTaskSpec, rr resolvedRole, opts Options) int64 {
+	if spec.TerminationGracePeriodSeconds != nil {
+		return *spec.TerminationGracePeriodSeconds
+	}
+	if spec.Checkpoint != nil || rr.preStopCommand != "" {
+		if opts.DefaultCheckpointGraceSeconds > 0 {
+			return opts.DefaultCheckpointGraceSeconds
+		}
+		return DefaultCheckpointGraceSeconds
+	}
+	return 30
 }

@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -136,10 +137,7 @@ func isVerifiedTrainTaskJobSet(
 			continue
 		}
 		var tt trainingv1alpha1.TrainTask
-		err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &tt)
-		if apierrors.IsNotFound(err) {
-			err = apiReader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &tt)
-		}
+		err := getWithDirectFallback(ctx, reader, apiReader, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &tt)
 		if err == nil && tt.UID == ref.UID &&
 			meta.Labels[render.TaskLabel] == ref.Name &&
 			meta.Labels[render.ManagedByLabel] == render.ManagedByValue {
@@ -147,6 +145,30 @@ func isVerifiedTrainTaskJobSet(
 		}
 	}
 	return false
+}
+
+// getWithDirectFallback reads from the informer cache reader when available and falls back to
+// apiReader on any cache miss or namespace-scope error (such as multiNamespaceCache errors when
+// --watch-namespaces restricts informers while cluster-scoped webhooks receive requests).
+func getWithDirectFallback(
+	ctx context.Context,
+	reader, apiReader client.Reader,
+	key types.NamespacedName,
+	obj client.Object,
+) error {
+	if reader != nil {
+		err := reader.Get(ctx, key, obj)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || apiReader == nil {
+			return err
+		}
+	}
+	if apiReader != nil {
+		return apiReader.Get(ctx, key, obj)
+	}
+	return apierrors.NewNotFound(corev1.Resource("object"), key.Name)
 }
 
 func stripInternalJobSetMarkers(js *jobsetv1alpha2.JobSet) bool {
@@ -386,10 +408,12 @@ func (m *JobSetMutator) mutateReplicatedJob(
 		warnings = append(warnings, pfWarn)
 	}
 
+	debugWrapped := false
 	if pol.DebugHoldSeconds > 0 {
 		if inject.WrapContainerWithDebugHold(c, pol.DebugHoldSeconds) {
 			podTpl.Annotations[inject.DebugHoldAnnotation] = valTrue
 			used.debug = true
+			debugWrapped = true
 		} else {
 			warnings = append(warnings, fmt.Sprintf(
 				"replicatedJob %q uses implicit image ENTRYPOINT (args-only); debug hold-on-failure skipped", rj.Name))
@@ -398,12 +422,18 @@ func (m *JobSetMutator) mutateReplicatedJob(
 
 	isSSHServer := pol.SSHBuiltin && roleMatchesSSHServer(pol.SSHServerRoles, rj.Name, allRoles)
 	isSSHClient := pol.SSHBuiltin && (len(pol.SSHClientRoles) == 0 || slices.Contains(pol.SSHClientRoles, rj.Name))
-	if pfBoot == nil && hostfileBoot == nil && !isSSHServer && !isSSHClient {
+	if isSSHServer && len(c.Command) == 0 && ExtractContainerGPUs(c, m.Options.GPUResourceNames) > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"replicatedJob %q uses implicit image ENTRYPOINT (args-only) with built-in SSH; sidecar sshd runs in worker image without sharing main container GPU allocation",
+			rj.Name))
+	}
+	needsDebugStartupProbe := debugWrapped && pfBoot == nil && c.StartupProbe != nil && runtimeImg != ""
+	if pfBoot == nil && hostfileBoot == nil && !isSSHServer && !isSSHClient && !needsDebugStartupProbe {
 		return warnings, nil
 	}
 
 	if err := m.injectRoleRuntime(
-		podTpl, c, pol, runtimeImg, sshSecretName, hostfileBoot, pfBoot, isSSHServer, isSSHClient,
+		podTpl, c, pol, runtimeImg, sshSecretName, hostfileBoot, pfBoot, isSSHServer, isSSHClient, debugWrapped,
 	); err != nil {
 		return nil, fmt.Errorf("replicatedJob %q: %w", rj.Name, err)
 	}
@@ -426,7 +456,7 @@ func (m *JobSetMutator) injectRoleRuntime(
 	runtimeImg, sshSecretName string,
 	hostfileBoot *runtimehelper.HostfileBootstrap,
 	pfBoot *runtimehelper.PreflightBootstrap,
-	isSSHServer, isSSHClient bool,
+	isSSHServer, isSSHClient, debugHold bool,
 ) error {
 	bootstrapMounts, err := ensureRuntimeMounts(&podTpl.Spec, c, isSSHServer || isSSHClient, sshSecretName)
 	if err != nil {
@@ -439,6 +469,7 @@ func (m *JobSetMutator) injectRoleRuntime(
 		sshdArgs = &a
 	}
 
+	installProbeBinary := false
 	if pfBoot != nil {
 		var wrapSSH *inject.BuiltinSSHDArgs
 		var probeSSHPort int32
@@ -447,12 +478,20 @@ func (m *JobSetMutator) injectRoleRuntime(
 			probeSSHPort = pol.SSHPort
 		}
 		c.Command, c.Args = inject.WrapCommandWithPreflight(c.Command, c.Args, wrapSSH)
-		c.StartupProbe = inject.BuildPreflightStartupProbeForContainer(pfBoot, c.StartupProbe, probeSSHPort, c.Ports)
+		c.StartupProbe = inject.BuildStartupProbeForContainerWithOptions(pfBoot, c.StartupProbe, probeSSHPort, c.Ports, debugHold)
 		podTpl.Annotations[PreflightEnabledAnnotation] = valTrue
-	} else if inContainerSSHD {
-		c.Command, c.Args = inject.WrapCommandWithBuiltinSSHD(c.Command, c.Args, *sshdArgs)
-		if c.StartupProbe == nil {
-			c.StartupProbe = inject.SSHDStartupProbe(pol.SSHPort)
+	} else {
+		var probeSSHPort int32
+		if inContainerSSHD {
+			c.Command, c.Args = inject.WrapCommandWithBuiltinSSHD(c.Command, c.Args, *sshdArgs)
+			probeSSHPort = pol.SSHPort
+			if c.StartupProbe == nil && !debugHold {
+				c.StartupProbe = inject.SSHDStartupProbe(pol.SSHPort)
+			}
+		}
+		if debugHold && (c.StartupProbe != nil || probeSSHPort > 0) {
+			c.StartupProbe = inject.BuildStartupProbeForContainerWithOptions(nil, c.StartupProbe, probeSSHPort, c.Ports, true)
+			installProbeBinary = true
 		}
 	}
 
@@ -466,7 +505,7 @@ func (m *JobSetMutator) injectRoleRuntime(
 		c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
 	}
 
-	bootCfg := buildBootstrapConfig(pol, hostfileBoot, pfBoot, isSSHServer, isSSHClient)
+	bootCfg := buildBootstrapConfig(pol, hostfileBoot, pfBoot, isSSHServer, isSSHClient, installProbeBinary)
 	sysSecCtx := inject.HardenedSystemSecurityContext(m.Options.RelaxedWorkerSecurity)
 	if err := prependInitContainer(&podTpl.Spec, inject.BuiltinBootstrapInitContainer(
 		runtimeImg, c.ImagePullPolicy, bootCfg, bootstrapMounts, sysSecCtx,
@@ -474,8 +513,13 @@ func (m *JobSetMutator) injectRoleRuntime(
 		return err
 	}
 	if isSSHServer && !inContainerSSHD {
+		sidecarImg := strings.TrimSpace(c.Image)
+		if sidecarImg == "" {
+			sidecarImg = runtimeImg
+		}
+		sidecarSecCtx := sshdSidecarSecurityContext(podTpl.Spec.SecurityContext, c.SecurityContext, m.Options.RelaxedWorkerSecurity)
 		sidecar := inject.BuiltinSSHDSidecar(
-			runtimeImg, c.ImagePullPolicy, c.WorkingDir, *sshdArgs, c.VolumeMounts, c.Env, c.EnvFrom, sysSecCtx,
+			sidecarImg, c.ImagePullPolicy, c.WorkingDir, *sshdArgs, c.VolumeMounts, c.Env, c.EnvFrom, sidecarSecCtx,
 		)
 		if len(sidecar.Ports) > 0 {
 			sidecar.Ports[0].Name = inject.PickSSHPortName(&podTpl.Spec)
@@ -487,16 +531,35 @@ func (m *JobSetMutator) injectRoleRuntime(
 	return nil
 }
 
+func sshdSidecarSecurityContext(
+	podSec *corev1.PodSecurityContext,
+	cSec *corev1.SecurityContext,
+	relaxed bool,
+) *corev1.SecurityContext {
+	sc := inject.HardenedSystemSecurityContext(relaxed)
+	if cSec != nil && cSec.RunAsUser != nil && *cSec.RunAsUser > 0 {
+		sc.RunAsUser = new(*cSec.RunAsUser)
+	} else if podSec != nil && podSec.RunAsUser != nil && *podSec.RunAsUser > 0 {
+		sc.RunAsUser = new(*podSec.RunAsUser)
+	}
+	if cSec != nil && cSec.RunAsGroup != nil && *cSec.RunAsGroup > 0 {
+		sc.RunAsGroup = new(*cSec.RunAsGroup)
+	} else if podSec != nil && podSec.RunAsGroup != nil && *podSec.RunAsGroup > 0 {
+		sc.RunAsGroup = new(*podSec.RunAsGroup)
+	}
+	return sc
+}
+
 func buildBootstrapConfig(
 	pol ResolvedPolicy,
 	hostfileBoot *runtimehelper.HostfileBootstrap,
 	pfBoot *runtimehelper.PreflightBootstrap,
-	isSSHServer, isSSHClient bool,
+	isSSHServer, isSSHClient, installProbeBinary bool,
 ) runtimehelper.BootstrapConfig {
 	cfg := runtimehelper.BootstrapConfig{
 		RuntimeDir:    naming.PlatformRuntimePath,
 		BinDir:        runtimehelper.RuntimeBinDir,
-		InstallBinary: pfBoot != nil || pol.SSHBuiltin,
+		InstallBinary: pfBoot != nil || pol.SSHBuiltin || installProbeBinary,
 		Hostfile:      hostfileBoot,
 		Preflight:     pfBoot,
 	}
@@ -877,12 +940,21 @@ func (v *JobSetValidator) handleUpdate(ctx context.Context, req admission.Reques
 	if err := json.Unmarshal(req.Object.Raw, &newJS); err != nil {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode new JobSet: %w", err))
 	}
+	if !newJS.DeletionTimestamp.IsZero() {
+		return admission.Allowed("deleting JobSet allowed")
+	}
 	if IsTrainTaskJobSet(newJS.ObjectMeta) && !IsTrainTaskJobSet(oldJS.ObjectMeta) {
 		return admission.Denied("TrainTask OwnerReference cannot be added on JobSet UPDATE")
 	}
 	if newJS.Labels[render.TaskLabel] != oldJS.Labels[render.TaskLabel] ||
 		newJS.Labels[render.ManagedByLabel] != oldJS.Labels[render.ManagedByLabel] {
 		return admission.Denied("training.scclabs.dev ownership labels cannot be modified on JobSet UPDATE")
+	}
+	for i := range newJS.Spec.ReplicatedJobs {
+		podLabels := newJS.Spec.ReplicatedJobs[i].Template.Spec.Template.Labels
+		if podLabels[render.TaskLabel] != "" || podLabels[render.ManagedByLabel] == render.ManagedByValue {
+			return admission.Denied("reserved TrainTask ownership labels cannot be set on non-TrainTask JobSet PodTemplates")
+		}
 	}
 	if newJS.Annotations[AutoSSHSecretAnnotation] != oldJS.Annotations[AutoSSHSecretAnnotation] ||
 		newJS.Annotations[EnhancerAppliedAnnotation] != oldJS.Annotations[EnhancerAppliedAnnotation] {
@@ -893,31 +965,29 @@ func (v *JobSetValidator) handleUpdate(ctx context.Context, req admission.Reques
 			return admission.Denied(fmt.Sprintf("invalid %s: %v", AnnExposePorts, err))
 		}
 	}
-	if enhancerAnnotationsChanged(oldJS.Annotations, newJS.Annotations) ||
-		enhancerAnnotationsChanged(oldJS.Labels, newJS.Labels) {
-		nsLabels, err := loadNamespaceLabels(ctx, v.Client, v.APIReader, req.Namespace)
-		if err != nil {
-			return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
-		}
-		if _, err := ResolvePolicy(newJS.ObjectMeta, nsLabels, v.Options, false); err != nil {
-			return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
-		}
+
+	nsLabels, err := loadNamespaceLabels(ctx, v.Client, v.APIReader, req.Namespace)
+	if err != nil {
+		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
+	}
+	pol, err := ResolvePolicy(newJS.ObjectMeta, nsLabels, v.Options, false)
+	if err != nil {
+		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
+	}
+	if !pol.EnforceGuardrails {
+		return admission.Allowed("")
+	}
+	var errs field.ErrorList
+	for i := range newJS.Spec.ReplicatedJobs {
+		rj := &newJS.Spec.ReplicatedJobs[i]
+		p := field.NewPath("spec", "replicatedJobs").Index(i).Child("template", "spec", "template", "spec")
+		errs = append(errs, policy.ValidatePodSpec(&rj.Template.Spec.Template.Spec, p, v.Options.Guardrails)...)
+	}
+	if len(errs) > 0 {
+		metrics.RecordEnhancerMutation("JobSet", "guardrails_denied")
+		return admission.Denied(errs.ToAggregate().Error())
 	}
 	return admission.Allowed("")
-}
-
-func enhancerAnnotationsChanged(oldAnns, newAnns map[string]string) bool {
-	for k, v := range newAnns {
-		if strings.HasPrefix(k, Prefix) && oldAnns[k] != v {
-			return true
-		}
-	}
-	for k, v := range oldAnns {
-		if strings.HasPrefix(k, Prefix) && newAnns[k] != v {
-			return true
-		}
-	}
-	return false
 }
 
 func loadNamespaceLabels(ctx context.Context, r, apiReader client.Reader, namespace string) (map[string]string, error) {
@@ -925,28 +995,13 @@ func loadNamespaceLabels(ctx context.Context, r, apiReader client.Reader, namesp
 		return nil, nil
 	}
 	var ns corev1.Namespace
-	var err error
-	if r != nil {
-		err = r.Get(ctx, types.NamespacedName{Name: namespace}, &ns)
-		if err == nil {
-			return ns.Labels, nil
+	if err := getWithDirectFallback(ctx, r, apiReader, types.NamespacedName{Name: namespace}, &ns); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
 		}
-		if !apierrors.IsNotFound(err) {
-			return nil, err
-		}
+		return nil, err
 	}
-	// Fall back to direct APIReader on cache NotFound so newly created namespaces with opt-in
-	// or guardrail labels cannot be bypassed before the Namespace informer syncs.
-	if apiReader != nil {
-		if directErr := apiReader.Get(ctx, types.NamespacedName{Name: namespace}, &ns); directErr != nil {
-			if apierrors.IsNotFound(directErr) {
-				return nil, nil
-			}
-			return nil, directErr
-		}
-		return ns.Labels, nil
-	}
-	return nil, nil
+	return ns.Labels, nil
 }
 
 func replicatedJobCompletions(rj *jobsetv1alpha2.ReplicatedJob) int32 {

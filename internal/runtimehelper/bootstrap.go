@@ -247,9 +247,19 @@ func writeSSHClientConfig(cfg *SSHClientBootstrap) error {
 			return fmt.Errorf("read host key %s: %w", cfg.HostKeyPath, err)
 		}
 	}
+	identityPath := cfg.PrivateKeyPath
+	if cfg.StagePrivateKey && cfg.PrivateKeyPath != "" {
+		if rawKey, err := os.ReadFile(cfg.PrivateKeyPath); err == nil {
+			staged := filepath.Join(sshDir, filepath.Base(cfg.PrivateKeyPath))
+			if err := os.WriteFile(staged, rawKey, 0o600); err != nil {
+				return fmt.Errorf("stage ssh private key %s: %w", staged, err)
+			}
+			identityPath = staged
+		}
+	}
 	content := fmt.Sprintf(
 		"Host *\n  Port %d\n  IdentityFile %s\n  StrictHostKeyChecking %s\n  UserKnownHostsFile %s\n  LogLevel ERROR\n",
-		port, cfg.PrivateKeyPath, strict, userKnownHosts,
+		port, identityPath, strict, userKnownHosts,
 	)
 	if err := os.WriteFile(cfg.ConfigPath, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write ssh config %s: %w", cfg.ConfigPath, err)
