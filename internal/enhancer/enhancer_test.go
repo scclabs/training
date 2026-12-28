@@ -51,6 +51,9 @@ const (
 	testJSName          = "kf-train-1"
 	testNodeName        = "node"
 	testHostfileOpenMPI = "OpenMPI"
+	testImageBusybox    = "busybox"
+	testWorkerRole      = "worker"
+	testTrainerName     = "trainer"
 )
 
 func newTestScheme(t *testing.T) *runtime.Scheme {
@@ -320,7 +323,7 @@ func TestJobSetAndPodValidatorsEnforceGuardrailsAndSkipTrainTask(t *testing.T) {
 		Labels:    map[string]string{AnnEnabled: valTrue},
 		Spec: corev1.PodSpec{
 			PriorityClassName: "system-cluster-critical",
-			Containers:        []corev1.Container{{Name: "trainer", Image: "busybox"}},
+			Containers:        []corev1.Container{{Name: testTrainerName, Image: testImageBusybox}},
 		},
 	}
 	rawBad, _ := json.Marshal(badPod)
@@ -408,7 +411,7 @@ func TestEnhancerReconcilerSecretServicesPreflightAndGreyFault(t *testing.T) {
 		},
 		Spec: jobsetv1alpha2.JobSetSpec{
 			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
-				Name:     "worker",
+				Name:     testWorkerRole,
 				Replicas: 1,
 				Template: batchv1.JobTemplateSpec{
 					Spec: batchv1.JobSpec{
@@ -428,7 +431,7 @@ func TestEnhancerReconcilerSecretServicesPreflightAndGreyFault(t *testing.T) {
 		Labels: map[string]string{
 			render.ManagedByLabel:                ManagedByValue,
 			jobsetv1alpha2.JobSetNameKey:         testJSName,
-			jobsetv1alpha2.ReplicatedJobNameKey:  "worker",
+			jobsetv1alpha2.ReplicatedJobNameKey:  testWorkerRole,
 			batchv1.JobCompletionIndexAnnotation: "0",
 		},
 		Annotations: map[string]string{TargetContainerAnnotation: testNodeName},
@@ -593,7 +596,7 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 
 	// 5. restoreReplicatedJobTemplate clears nil scheduling fields and replaces deleted labels.
 	oldRJ := &jobsetv1alpha2.ReplicatedJob{
-		Name: roleTrainer,
+		Name: testTrainerName,
 		Template: batchv1.JobTemplateSpec{
 			Spec: batchv1.JobSpec{
 				Template: corev1.PodTemplateSpec{
@@ -689,7 +692,7 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 		Annotations: map[string]string{AnnEnabled: valTrue},
 		Spec: jobsetv1alpha2.JobSetSpec{
 			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
-				Name: roleTrainer,
+				Name: testTrainerName,
 				Template: batchv1.JobTemplateSpec{
 					Spec: batchv1.JobSpec{
 						Template: corev1.PodTemplateSpec{
@@ -827,4 +830,49 @@ func MustParseExposePorts(t *testing.T, raw string) []ExposedPortSpec {
 		t.Fatalf("ParseExposePorts(%q): %v", raw, err)
 	}
 	return ports
+}
+
+func TestMutatorsSetTerminationPolicyWithoutPreflight(t *testing.T) {
+	s := newTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(s).Build()
+	opts := Options{RuntimeImage: "ghcr.io/scclabs/training:test"}
+	nsLabels := map[string]string{AnnEnabled: valTrue, AnnPreflight: string(PreflightModeDisabled)}
+
+	js := &jobsetv1alpha2.JobSet{
+		Name: "no-pf-js", Namespace: testNS,
+		Spec: jobsetv1alpha2.JobSetSpec{ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+			Name: testWorkerRole,
+			Template: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers:    []corev1.Container{{Name: testTrainerName, Image: testImageBusybox, Command: []string{"/bin/sh"}}},
+			}}}},
+		}}},
+	}
+	pol, err := ResolvePolicy(js.ObjectMeta, nsLabels, opts, false)
+	if err != nil {
+		t.Fatalf("ResolvePolicy JobSet: %v", err)
+	}
+	jsMut := &JobSetMutator{Client: c, Options: opts}
+	if _, err := jsMut.mutateJobSet(js, testNS, pol); err != nil {
+		t.Fatalf("mutateJobSet: %v", err)
+	}
+	if got := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0].TerminationMessagePolicy; got != corev1.TerminationMessageFallbackToLogsOnError {
+		t.Fatalf("JobSet terminationMessagePolicy = %q, want FallbackToLogsOnError", got)
+	}
+
+	pod := &corev1.Pod{
+		Name: "no-pf-pod", Namespace: testNS,
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: testTrainerName, Image: testImageBusybox, Command: []string{"/bin/sh"}}}},
+	}
+	podPol, err := ResolvePolicy(pod.ObjectMeta, nsLabels, opts, true)
+	if err != nil {
+		t.Fatalf("ResolvePolicy Pod: %v", err)
+	}
+	podMut := &PodMutator{Client: c, Options: opts}
+	if _, err := podMut.mutatePod(pod, podPol); err != nil {
+		t.Fatalf("mutatePod: %v", err)
+	}
+	if got := pod.Spec.Containers[0].TerminationMessagePolicy; got != corev1.TerminationMessageFallbackToLogsOnError {
+		t.Fatalf("Pod terminationMessagePolicy = %q, want FallbackToLogsOnError", got)
+	}
 }

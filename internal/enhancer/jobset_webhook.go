@@ -401,6 +401,9 @@ func (m *JobSetMutator) mutateReplicatedJob(
 	}
 	c := &podTpl.Spec.Containers[cIdx]
 	podTpl.Annotations[TargetContainerAnnotation] = c.Name
+	if c.TerminationMessagePolicy == "" {
+		c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
+	}
 
 	var warnings []string
 	pfBoot, pfWarn := m.resolveRolePreflight(rj, c, pol, runtimeImg)
@@ -501,10 +504,6 @@ func (m *JobSetMutator) injectRoleRuntime(
 	c.Env = inject.MergeMissingEnv(c.Env, inject.DiscoveryEnvVars(
 		pfBoot != nil, hostfileBoot != nil, pol.HostfileFormat, isSSHClient, pol.SSHBuiltin, m.Options.RelaxedWorkerSecurity,
 	))
-	if c.TerminationMessagePolicy == "" {
-		c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
-	}
-
 	bootCfg := buildBootstrapConfig(pol, hostfileBoot, pfBoot, isSSHServer, isSSHClient, installProbeBinary)
 	sysSecCtx := inject.HardenedSystemSecurityContext(m.Options.RelaxedWorkerSecurity)
 	if err := prependInitContainer(&podTpl.Spec, inject.BuiltinBootstrapInitContainer(
