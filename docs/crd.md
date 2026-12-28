@@ -249,7 +249,7 @@ spec:
 | `ttlSecondsAfterFinished` | `*int32` | 控制器默认值 | 任务进入终态后保留最后一轮 `JobSet` 的秒数（`0`–`604800`，同 `runID` 可变） |
 | `excludedNodes` / `resumeToken` / `suspend` / `runID` | mutable | — | 声明式生命周期控制（`excludedNodes` 最多 64 项合法节点名，同 `runID` 内仅可变字段可原地修改；递增 `runID` 解锁全部冻结字段） |
 
-**`status` 关键字段（O(1) 常数空间）**：`phase`、`startingStep`、`message`、`reason`、`runID`、`round`、`startedRound`、`currentWorkers`、`resolvedTotalGPUs`、`workerSummary`、`roles[]`（有界 `<=8`，实时回读落盘 JobSet 后的有效 `resources`/`gpus`/`gpuType` 与副本计数）、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`observedDebugReleaseToken`、`debugHoldUntil`、`endpoints[]`、`meteredSeconds`、`conditions[]`（`SpecValid`、`Admitted`、`WorkersReady`、`Stopped`、`DebugHolding`）。
+**`status` 关键字段（O(1) 常数空间）**：`phase`、`startingStep`、`message`、`reason`、`runID`、`round`、`startedRound`、`currentWorkers`、`resolvedTotalGPUs`、`workerSummary`、`roles[]`（有界 `<=8`，实时回读落盘 JobSet 后的有效 `resources`/`gpus`/`gpuType` 与副本计数）、`restartCount`、`preemptionCount`、`nodeFailureCount`、`lastFailureSummary`、`excludedNodes`、`observedResumeToken`、`observedDebugReleaseToken`、`debugHoldUntil`、`endpoints[]`（仅在 `Running` 期间可见，任务进入终态后自动回收清空）、`meteredSeconds`、`conditions[]`（`SpecValid`、`Admitted`、`WorkersReady`、`Stopped`、`DebugHolding`）。
 
 ## v0.9.x → v0.10.0 迁移指南
 
