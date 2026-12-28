@@ -463,3 +463,59 @@ func FuzzIsSuspectedGreyFault(f *testing.F) {
 }
 
 var _ = apierrors.IsNotFound
+
+// #45: StartError containers report Terminated.StartedAt at the Unix epoch, which must not
+// anchor a metering segment and inflate meteredSeconds by decades.
+func TestOpenSegmentIgnoresEpochStartErrorStartedAt(t *testing.T) {
+	podStart := fixedNow.Add(-5 * time.Second)
+	epoch := metav1.NewTime(time.Unix(0, 0).UTC())
+	pods := []*corev1.Pod{{
+		Status: corev1.PodStatus{
+			StartTime: &metav1.Time{Time: podStart},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: render.NodeContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					StartedAt:  epoch,
+					FinishedAt: metav1.NewTime(fixedNow.Add(-4 * time.Second)),
+					ExitCode:   1,
+					Reason:     "StartError",
+				}},
+			}},
+		},
+	}}
+	tk := task("start-error-meter", 1, 0)
+	tk.Status.SegmentStartedAt = nil
+	tk.Status.MeteredSeconds = 0
+	r, _ := newReconciler(t, tk)
+	r.openSegmentFromPods(tk, pods, fixedNow, false)
+	if tk.Status.SegmentStartedAt != nil {
+		t.Fatalf("StartError epoch StartedAt must not open segment, got %v", tk.Status.SegmentStartedAt)
+	}
+	r.openSegmentFromPods(tk, pods, fixedNow, true)
+	if tk.Status.SegmentStartedAt == nil || !tk.Status.SegmentStartedAt.Time.Equal(podStart) {
+		t.Fatalf("fallback SegmentStartedAt = %v, want pod StartTime %v", tk.Status.SegmentStartedAt, podStart)
+	}
+}
+
+// #45: a container StartedAt earlier than the TrainTask creation time is not a valid anchor.
+func TestOpenSegmentIgnoresStartedAtBeforeTaskCreation(t *testing.T) {
+	pods := []*corev1.Pod{{
+		Status: corev1.PodStatus{
+			StartTime: &metav1.Time{Time: fixedNow.Add(-2 * time.Hour)},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: render.NodeContainerName,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{
+					StartedAt: metav1.NewTime(fixedNow.Add(-2 * time.Hour)),
+				}},
+			}},
+		},
+	}}
+	tk := task("stale-start-meter", 1, 0)
+	tk.CreationTimestamp = metav1.NewTime(fixedNow.Add(-time.Hour))
+	tk.Status.SegmentStartedAt = nil
+	r, _ := newReconciler(t, tk)
+	r.openSegmentFromPods(tk, pods, fixedNow, false)
+	if tk.Status.SegmentStartedAt != nil {
+		t.Fatalf("StartedAt before task creation must not open segment, got %v", tk.Status.SegmentStartedAt)
+	}
+}
