@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -666,6 +667,8 @@ func TestNodeUnknownRespectsGracePeriod(t *testing.T) {
 	now := fixedNow
 	r, c := newReconciler(t, tk, pod, node, js)
 	r.Now = func() time.Time { return now }
+	rec := &capturingRecorder{}
+	r.Recorder = rec
 
 	// Within 1m grace: task stays Running and node is not excluded.
 	reconcileOnce(t, r, tk.Name)
@@ -682,6 +685,18 @@ func TestNodeUnknownRespectsGracePeriod(t *testing.T) {
 	if got.Status.Phase != trainingv1alpha1.PhaseRecovering || len(got.Status.ExcludedNodes) != 1 {
 		t.Fatalf("prolonged NodeReady=Unknown must exclude node: phase=%q excluded=%v",
 			got.Status.Phase, got.Status.ExcludedNodes)
+	}
+	var suspected int
+	for _, ev := range rec.events {
+		if ev.reason == testSuspectedNodeFaultReason && strings.Contains(ev.message, "reason=NodeNotReady") {
+			suspected++
+			if nodeRef, ok := ev.related.(*corev1.Node); !ok || nodeRef.Name != "gn-blip" {
+				t.Fatalf("SuspectedNodeFault related = %#v, want Node gn-blip", ev.related)
+			}
+		}
+	}
+	if suspected != 1 {
+		t.Fatalf("expected 1 SuspectedNodeFault(NodeNotReady) event after Unknown grace expiry, got events: %+v", rec.events)
 	}
 }
 
