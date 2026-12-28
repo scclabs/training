@@ -17,6 +17,7 @@ limitations under the License.
 package diagnosis
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,16 @@ func TestGreyFaultPatternsAndRedaction(t *testing.T) {
 	}
 	if IsSuspectedHardwareOrCommFault("File nccl_utils.py line 42: maxid=100 ValueError", nil) {
 		t.Fatal("expected ordinary Python trace not to false-match grey fault")
+	}
+	torchrunAbort := "  rank      : 13 (local_rank: 5)\n  exitcode  : -6 (pid: 176)  (SIGABRT)\n  error_file: <N/A>\n  traceback : Signal 6 (SIGABRT) received by PID 176"
+	if !IsSuspectedHardwareOrCommFault(torchrunAbort, nil) {
+		t.Fatal("expected torchrun SIGABRT exitcode -6 summary to match grey fault")
+	}
+	if IsSuspectedHardwareOrCommFault("  exitcode  : -6 (pid: 176)\n  traceback : Python abort", nil) {
+		t.Fatal("expected exitcode -6 without SIGABRT not to match grey fault")
+	}
+	if IsSuspectedHardwareOrCommFault("  exitcode  : -11 (pid: 176)  (SIGSEGV)", nil) {
+		t.Fatal("expected SIGSEGV exitcode -11 not to match grey fault")
 	}
 
 	extra, err := ParseNodeFaultPatterns([]string{`(?i)custom-xpu-fatal`})
@@ -294,5 +305,16 @@ func TestDiagnosisDeepReviewRegressions(t *testing.T) {
 	})
 	if stRes.ShouldIsolate {
 		t.Fatalf("storage failure without Ready peer must not isolate node, got %+v", stRes)
+	}
+}
+
+func TestBuildSuspectedNodeFaultEventMessageLength(t *testing.T) {
+	evidence := strings.Repeat("rank 13 exitcode -6 SIGABRT\n", 60)
+	_, _, msg := BuildSuspectedNodeFaultEvent("g0008", "task=training-e2e/t3-d7-freeze", "training", "SuspectedHardwareOrCommFault", "run=1 round=1", evidence)
+	if len(msg) > MaxFailureSummaryLen {
+		t.Fatalf("event message length = %d, want <= %d", len(msg), MaxFailureSummaryLen)
+	}
+	if !strings.Contains(msg, "node=g0008") || !strings.Contains(msg, "source=training") || !strings.Contains(msg, "SIGABRT") {
+		t.Fatalf("event message lost required context: %q", msg)
 	}
 }

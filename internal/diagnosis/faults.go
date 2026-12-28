@@ -62,6 +62,9 @@ var GreyFaultPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\brccl\b.*(?:error|timeout|watchdog|fail)`),
 	regexp.MustCompile(`(?i)\b(?:hip error|gpu reset|aicore error)\b`),
 	regexp.MustCompile(`(?i)\bhccl\b.*(?:error|timeout|fail|abort)`),
+	// torchrun failure summaries truncate NCCL watchdog context and retain only the
+	// SIGABRT exitcode -6 signature from the aborted peer ranks.
+	regexp.MustCompile(`(?is)(?:\bexitcode\s*:\s*-6\b.*\bSIGABRT\b|\bSIGABRT\b.*\bexitcode\s*:\s*-6\b)`),
 }
 
 // ParseNodeFaultPatterns compiles optional operator-supplied hardware/fabric fault regex patterns.
@@ -249,15 +252,20 @@ func BuildSuspectedNodeFaultEvent(
 	annotations = map[string]string{
 		EvidenceSourceAnnotation: EvidenceSourceTenantPod,
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "node=%s", nodeName)
+	var prefix strings.Builder
+	fmt.Fprintf(&prefix, "node=%s", nodeName)
 	if workloadTag != "" {
-		fmt.Fprintf(&b, " %s", workloadTag)
+		fmt.Fprintf(&prefix, " %s", workloadTag)
 	}
-	fmt.Fprintf(&b, " source=%s reason=%s", source, reason)
+	fmt.Fprintf(&prefix, " source=%s reason=%s", source, reason)
 	if extraMeta != "" {
-		fmt.Fprintf(&b, " %s", extraMeta)
+		fmt.Fprintf(&prefix, " %s", extraMeta)
 	}
-	fmt.Fprintf(&b, ": %s", redacted)
-	return related, annotations, b.String()
+	head := prefix.String() + ": "
+	// Kubernetes Event messages are capped at 1024 characters; keep the structured
+	// context prefix and truncate the evidence tail so the event is accepted.
+	if budget := MaxFailureSummaryLen - len(head); len(redacted) > budget {
+		redacted = naming.TruncateTailUTF8(redacted, max(budget-3, 1))
+	}
+	return related, annotations, head + redacted
 }
