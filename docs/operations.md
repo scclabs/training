@@ -37,6 +37,7 @@ kubectl training status hello -n training-demo
 kubectl training stop hello -n training-demo
 kubectl training continue hello -n training-demo
 kubectl training rerun hello -n training-demo
+# 并发执行多次 rerun 均通过乐观锁重试成功，最后写入的 runID 生效
 kubectl training exclude-node hello gn-01 -n training-demo
 kubectl training report-worker hello 0 --role worker -n training-demo
 kubectl training release-debug hello -n training-demo
