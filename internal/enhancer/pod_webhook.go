@@ -145,6 +145,9 @@ func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) ([]string, e
 	}
 	c := &pod.Spec.Containers[cIdx]
 	pod.Annotations[TargetContainerAnnotation] = c.Name
+	if c.TerminationMessagePolicy == "" {
+		c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
+	}
 
 	var warnings []string
 	debugWrapped := false
@@ -174,9 +177,6 @@ func (m *PodMutator) mutatePod(pod *corev1.Pod, pol ResolvedPolicy) ([]string, e
 		c.Env = inject.MergeMissingEnv(c.Env, inject.DiscoveryEnvVars(
 			true, false, "", false, false, m.Options.RelaxedWorkerSecurity,
 		))
-		if c.TerminationMessagePolicy == "" {
-			c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
-		}
 		bootCfg := runtimehelper.BootstrapConfig{
 			RuntimeDir:    naming.PlatformRuntimePath,
 			BinDir:        runtimehelper.RuntimeBinDir,
