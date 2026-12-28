@@ -729,7 +729,7 @@ func (r *TrainTaskReconciler) observeStartingRound(
 			return ctrl.Result{RequeueAfter: pfSettle}
 		}
 	}
-	if unhealthy, unknownWait := r.excludeUnhealthyPodNodes(ctx, task, pods, now, true, delta); unhealthy {
+	if unhealthy, unknownWait := r.excludeUnhealthyPodNodes(ctx, task, round, pods, now, true, delta); unhealthy {
 		return r.finishRound(ctx, task, round, now, trainingv1alpha1.ReasonNodeFailure, "", delta)
 	} else {
 		holdPod, holdWait := detectDebugHoldPod(task, pods, now)

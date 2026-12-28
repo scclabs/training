@@ -79,6 +79,11 @@ func (e NodeHealthEntry) IsHardUnhealthyAt(now time.Time) bool {
 	}
 }
 
+// UnknownExpiredAt reports whether the node is NodeReady=Unknown beyond the grace period.
+func (e NodeHealthEntry) UnknownExpiredAt(now time.Time) bool {
+	return e.state == nodeStateUnknown && now.Sub(time.Unix(0, e.unknownSinceUnix)) > NodeUnknownGrace
+}
+
 func conditionAppliesToPod(condSinceUnix int64, p *corev1.Pod) bool {
 	if condSinceUnix == 0 || p == nil || p.CreationTimestamp.IsZero() {
 		return true

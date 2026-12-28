@@ -84,6 +84,7 @@ func (r *TrainTaskReconciler) mapNodeToTasks(ctx context.Context, obj client.Obj
 func (r *TrainTaskReconciler) excludeUnhealthyPodNodes(
 	ctx context.Context,
 	task *trainingv1alpha1.TrainTask,
+	round render.Round,
 	pods []*corev1.Pod,
 	now time.Time,
 	proactive bool,
@@ -139,6 +140,10 @@ func (r *TrainTaskReconciler) excludeUnhealthyPodNodes(
 		unhealthy, wait := diagnosis.EntryHealthForPod(entry, now, p, proactive)
 		if unhealthy {
 			r.excludeNode(task, nodeName, delta)
+			if entry.UnknownExpiredAt(now) {
+				r.reportSuspectedNode(task, round, nodeName, "training", "NodeNotReady",
+					fmt.Sprintf("node %s NodeReady=Unknown exceeded %s grace period", nodeName, diagnosis.NodeUnknownGrace), delta)
+			}
 			foundUnhealthy = true
 			markSettled(nodeName)
 			continue
