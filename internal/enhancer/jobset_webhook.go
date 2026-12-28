@@ -76,7 +76,8 @@ func (m *JobSetMutator) Handle(ctx context.Context, req admission.Request) admis
 	if err := json.Unmarshal(req.Object.Raw, &js); err != nil {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode JobSet: %w", err))
 	}
-	if isVerifiedTrainTaskJobSet(ctx, m.Client, m.APIReader, req.Namespace, js.ObjectMeta, m.Options) {
+	verifiedTT := isVerifiedTrainTaskJobSet(ctx, m.Client, m.APIReader, req.Namespace, js.ObjectMeta, m.Options)
+	if verifiedTT {
 		return admission.Allowed("TrainTask-managed JobSet skipped")
 	}
 
@@ -87,7 +88,7 @@ func (m *JobSetMutator) Handle(ctx context.Context, req admission.Request) admis
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
 	}
-	pol, err := ResolvePolicy(js.ObjectMeta, nsLabels, m.Options, false)
+	pol, err := ResolvePolicyFor(js.ObjectMeta, nsLabels, m.Options, false, m.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(js.ObjectMeta))
 	if err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
 	}
@@ -904,7 +905,7 @@ func (v *JobSetValidator) handleCreate(ctx context.Context, req admission.Reques
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
 	}
-	pol, err := ResolvePolicy(js.ObjectMeta, nsLabels, v.Options, false)
+	pol, err := ResolvePolicyFor(js.ObjectMeta, nsLabels, v.Options, false, v.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(js.ObjectMeta))
 	if err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
 	}
@@ -969,7 +970,7 @@ func (v *JobSetValidator) handleUpdate(ctx context.Context, req admission.Reques
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
 	}
-	pol, err := ResolvePolicy(newJS.ObjectMeta, nsLabels, v.Options, false)
+	pol, err := ResolvePolicyFor(newJS.ObjectMeta, nsLabels, v.Options, false, v.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(newJS.ObjectMeta))
 	if err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
 	}

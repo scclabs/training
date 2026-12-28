@@ -75,7 +75,7 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
 	}
-	pol, err := ResolvePolicy(pod.ObjectMeta, nsLabels, m.Options, true)
+	pol, err := ResolvePolicyFor(pod.ObjectMeta, nsLabels, m.Options, true, m.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(pod.ObjectMeta))
 	if err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
 	}
@@ -313,7 +313,9 @@ func (v *PodValidator) handleCreate(ctx context.Context, req admission.Request) 
 		if err != nil {
 			return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
 		}
-		pol, err := ResolvePolicy(js.ObjectMeta, nsLabels, v.Options, false)
+		jsTrainTaskOwned := isVerifiedTrainTaskJobSet(ctx, v.Client, v.APIReader, req.Namespace, js.ObjectMeta, v.Options) ||
+			(v.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(js.ObjectMeta))
+		pol, err := ResolvePolicyFor(js.ObjectMeta, nsLabels, v.Options, false, jsTrainTaskOwned)
 		if err != nil || !pol.EnforceGuardrails {
 			return admission.Allowed("JobSet-owned Pod handled at JobSet admission")
 		}
@@ -334,7 +336,7 @@ func (v *PodValidator) handleCreate(ctx context.Context, req admission.Request) 
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
 	}
-	pol, err := ResolvePolicy(pod.ObjectMeta, nsLabels, v.Options, true)
+	pol, err := ResolvePolicyFor(pod.ObjectMeta, nsLabels, v.Options, true, v.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(pod.ObjectMeta))
 	if err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
 	}
@@ -387,9 +389,11 @@ func (v *PodValidator) handleUpdate(ctx context.Context, req admission.Request) 
 		if js == nil {
 			return admission.Allowed("")
 		}
-		pol, err = ResolvePolicy(js.ObjectMeta, nsLabels, v.Options, false)
+		jsTrainTaskOwned := isVerifiedTrainTaskJobSet(ctx, v.Client, v.APIReader, req.Namespace, js.ObjectMeta, v.Options) ||
+			(v.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(js.ObjectMeta))
+		pol, err = ResolvePolicyFor(js.ObjectMeta, nsLabels, v.Options, false, jsTrainTaskOwned)
 	} else {
-		pol, err = ResolvePolicy(newPod.ObjectMeta, nsLabels, v.Options, true)
+		pol, err = ResolvePolicyFor(newPod.ObjectMeta, nsLabels, v.Options, true, v.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(newPod.ObjectMeta))
 	}
 	if err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))

@@ -142,7 +142,7 @@ Kubeflow Trainer v2 使用 Server-Side Apply 持续调谐其拥有的 `JobSet`�
 
 ### 4.3 零死锁 Webhook 隔离与低内存 Informer 缓存
 - **Webhook 安全边界**：
-  - `JobSet` Webhook：`namespaceSelector` 排除 `kube-system`、`kube-public`、`kube-node-lease` 及 `{{ .Release.Namespace }}`；`objectSelector` 不排除 `training.scclabs.dev/task`（防止租户伪造标签绕过安全护栏），改为在 Handler 内结合真实 `TrainTask` Controller `OwnerReference` 与 APIReader 核验实现防双处理与防绕过。
+  - `JobSet` Webhook：`namespaceSelector` 排除 `kube-system`、`kube-public`、`kube-node-lease` 及 `{{ .Release.Namespace }}`；`objectSelector` 不排除 `training.scclabs.dev/task`（防止租户伪造标签绕过安全护栏），改为在 Handler 内结合真实 `TrainTask` Controller `OwnerReference` 与 APIReader 核验实现防双处理与防绕过；策略解析（`ResolvePolicyFor`）复用核验后的所有权结论，伪造 `TrainTask` OwnerReference 的对象按外部负载纳入护栏校验。
   - `Pod` Webhook：拆为两条精确规则（仅拦截显式打 `enhance.training.scclabs.dev/enabled=true` 标签的 Pod，或位于 `enhance.training.scclabs.dev/pod-enabled=true` 命名空间的 Pod）；Validating Webhook 同时覆盖 `CREATE` 与 `UPDATE` 且不在 `objectSelector` 中豁免 `jobset.sigs.k8s.io/jobset-name`（在 Handler 中查验真实 `JobSet` / `TrainTask` 所有权，防止租户伪造标签绕过校验），且 `enhancer.webhookFailurePolicy` 默认 `Ignore`（严格护栏场景可设为 `Fail`），杜绝集群级 Pod 死锁风险。
 - **Informer 内存边界（[`cmd/cache.go`](../cmd/cache.go)）**：
   - 当 `--enable-enhancer=false` 时：缓存选择器与 Transform **100% 保持现状**，零额外内存。

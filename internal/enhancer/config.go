@@ -249,6 +249,12 @@ func IsTrainTaskOwned(meta metav1.ObjectMeta) bool {
 	return false
 }
 
+// isTrainTaskOwnedInPureMode reports whether an object carries both TrainTask ownership
+// labels and ownership references when live TrainTask verification is disabled.
+func isTrainTaskOwnedInPureMode(meta metav1.ObjectMeta) bool {
+	return meta.Labels[render.TaskLabel] != "" && IsTrainTaskOwned(meta)
+}
+
 // lookupConfig returns the highest-precedence config value across object annotations,
 // object labels, and namespace labels.
 func lookupConfig(meta metav1.ObjectMeta, nsLabels map[string]string, key string) (string, bool) {
@@ -318,7 +324,20 @@ func ResolvePolicy(
 	opts Options,
 	forPod bool,
 ) (ResolvedPolicy, error) {
-	if IsTrainTaskOwned(meta) {
+	return ResolvePolicyFor(meta, nsLabels, opts, forPod, IsTrainTaskOwned(meta))
+}
+
+// ResolvePolicyFor is ResolvePolicy with an explicit trainTaskOwned decision supplied by the
+// caller after authoritative ownership verification, so a forged TrainTask OwnerReference
+// cannot bypass enhancer guardrails.
+func ResolvePolicyFor(
+	meta metav1.ObjectMeta,
+	nsLabels map[string]string,
+	opts Options,
+	forPod bool,
+	trainTaskOwned bool,
+) (ResolvedPolicy, error) {
+	if trainTaskOwned {
 		return ResolvedPolicy{}, nil
 	}
 	if err := validateKnownEnhancerKeys(meta.Annotations); err != nil {
