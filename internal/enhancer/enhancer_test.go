@@ -54,6 +54,10 @@ const (
 	testImageBusybox    = "busybox"
 	testWorkerRole      = "worker"
 	testTrainerName     = "trainer"
+	valEnforce          = "enforce"
+	testAPIVersion      = "training.scclabs.dev/v1alpha1"
+	testKindTrainTask   = "TrainTask"
+	testTaskName        = "task-1"
 )
 
 func newTestScheme(t *testing.T) *runtime.Scheme {
@@ -76,7 +80,7 @@ func TestResolvePolicyPrecedenceAndValidation(t *testing.T) {
 		AnnEnabled:          valTrue,
 		AnnPreflight:        "auto",
 		AnnPreflightTimeout: "120",
-		AnnGuardrails:       "enforce",
+		AnnGuardrails:       valEnforce,
 	}
 	meta := metav1.ObjectMeta{
 		Name: "job-1",
@@ -133,8 +137,8 @@ func TestResolvePolicyPrecedenceAndValidation(t *testing.T) {
 		Name:   "job-3",
 		Labels: map[string]string{render.TaskLabel: "my-task"},
 		OwnerReferences: []metav1.OwnerReference{{
-			APIVersion: "training.scclabs.dev/v1alpha1",
-			Kind:       "TrainTask",
+			APIVersion: testAPIVersion,
+			Kind:       testKindTrainTask,
 			Name:       "my-task",
 			UID:        types.UID("tt-uid-1"),
 		}},
@@ -358,7 +362,7 @@ func TestJobSetAndPodValidatorsEnforceGuardrailsAndSkipTrainTask(t *testing.T) {
 
 	// Genuine TrainTask-owned Pod (backed by batch/v1 Job OwnerReference) must be skipped untouched.
 	ttPod := badPod.DeepCopy()
-	ttPod.Labels[render.TaskLabel] = "task-1"
+	ttPod.Labels[render.TaskLabel] = testTaskName
 	ttPod.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: "batch/v1",
 		Kind:       "Job",
@@ -653,7 +657,7 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 	_ = trainingv1alpha1.AddToScheme(s)
 	nsObj := &corev1.Namespace{
 		Name:   testNS,
-		Labels: map[string]string{LabelPodEnabled: valTrue, AnnGuardrails: "enforce"},
+		Labels: map[string]string{LabelPodEnabled: valTrue, AnnGuardrails: valEnforce},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(nsObj).Build()
 	pv := &PodValidator{
@@ -894,5 +898,140 @@ func TestMutatorsSetTerminationPolicyWithoutPreflight(t *testing.T) {
 	}
 	if got := pod.Spec.Containers[0].TerminationMessagePolicy; got != corev1.TerminationMessageFallbackToLogsOnError {
 		t.Fatalf("Pod terminationMessagePolicy = %q, want FallbackToLogsOnError", got)
+	}
+}
+
+func TestForgedTrainTaskOwnerReferenceDoesNotBypassGuardrails(t *testing.T) {
+	s := newTestScheme(t)
+	_ = trainingv1alpha1.AddToScheme(s)
+	nsObj := &corev1.Namespace{
+		Name:   testNS,
+		Labels: map[string]string{AnnEnabled: valTrue, AnnGuardrails: valEnforce},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(nsObj).Build()
+	opts := Options{
+		EnforceGuardrails: true,
+		Guardrails:        policy.GuardrailOptions{RequireNonRoot: true},
+	}
+
+	privilegedPodSpec := corev1.PodSpec{Containers: []corev1.Container{{
+		Name: "trainer", Image: "busybox",
+		SecurityContext: &corev1.SecurityContext{RunAsUser: new(int64(0))},
+	}}}
+	forgedJS := &jobsetv1alpha2.JobSet{
+		Name: "forged-js", Namespace: testNS,
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: testAPIVersion,
+			Kind:       testKindTrainTask,
+			Name:       "ghost-task",
+			UID:        types.UID("00000000-0000-0000-0000-000000000000"),
+		}},
+		Spec: jobsetv1alpha2.JobSetSpec{ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
+			Name:     testWorkerRole,
+			Template: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: privilegedPodSpec}}},
+		}}},
+	}
+	rawForged, _ := json.Marshal(forgedJS)
+
+	jsVal := &JobSetValidator{Client: cl, APIReader: cl, Options: opts}
+	resp := jsVal.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testNS,
+		Object:    runtime.RawExtension{Raw: rawForged},
+	})
+	if resp.Allowed || !strings.Contains(resp.Result.Message, "runAsUser=0") {
+		t.Fatalf("expected forged TrainTask ownerReference JobSet to be denied by guardrails, got allowed=%v res=%+v", resp.Allowed, resp.Result)
+	}
+
+	jsMut := &JobSetMutator{Client: cl, APIReader: cl, Options: opts}
+	mutResp := jsMut.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testNS,
+		Object:    runtime.RawExtension{Raw: rawForged},
+	})
+	if !mutResp.Allowed || len(mutResp.Patches) == 0 {
+		t.Fatalf("expected forged TrainTask ownerReference JobSet to be mutated as external workload, got allowed=%v patches=%d", mutResp.Allowed, len(mutResp.Patches))
+	}
+
+	// A genuinely verified TrainTask-owned JobSet remains skipped by both mutator and validator.
+	realTT := &trainingv1alpha1.TrainTask{
+		Name: testTaskName, Namespace: testNS, UID: types.UID("tt-uid-1"),
+	}
+	clReal := fake.NewClientBuilder().WithScheme(s).WithObjects(nsObj, realTT).Build()
+	verifiedJS := forgedJS.DeepCopy()
+	verifiedJS.Name = "verified-js"
+	verifiedJS.Labels = map[string]string{
+		render.TaskLabel:      testTaskName,
+		render.ManagedByLabel: render.ManagedByValue,
+	}
+	verifiedJS.OwnerReferences[0].Name = testTaskName
+	verifiedJS.OwnerReferences[0].UID = "tt-uid-1"
+	rawVerified, _ := json.Marshal(verifiedJS)
+
+	verifiedVal := &JobSetValidator{Client: clReal, APIReader: clReal, Options: opts}
+	if vResp := verifiedVal.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testNS,
+		Object:    runtime.RawExtension{Raw: rawVerified},
+	}); !vResp.Allowed {
+		t.Fatalf("expected verified TrainTask-owned JobSet to be skipped by validator, got %+v", vResp.Result)
+	}
+	verifiedMut := &JobSetMutator{Client: clReal, APIReader: clReal, Options: opts}
+	if vResp := verifiedMut.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testNS,
+		Object:    runtime.RawExtension{Raw: rawVerified},
+	}); !vResp.Allowed || len(vResp.Patches) != 0 {
+		t.Fatalf("expected verified TrainTask-owned JobSet to be skipped by mutator, got allowed=%v patches=%d", vResp.Allowed, len(vResp.Patches))
+	}
+
+	// Pure Enhancer mode (TrainTask controller disabled) preserves mutator skip semantics for
+	// labeled TrainTask-owned objects, but forged ownerReferences without labels stay guarded.
+	pureOpts := opts
+	pureOpts.DisableTrainTaskOwnership = true
+	pureMut := &JobSetMutator{Client: clReal, APIReader: clReal, Options: pureOpts}
+	if vResp := pureMut.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testNS,
+		Object:    runtime.RawExtension{Raw: rawVerified},
+	}); !vResp.Allowed || len(vResp.Patches) != 0 {
+		t.Fatalf("expected TrainTask-owned JobSet to be skipped by mutator in pure Enhancer mode, got allowed=%v patches=%d", vResp.Allowed, len(vResp.Patches))
+	}
+	pureVal := &JobSetValidator{Client: cl, APIReader: cl, Options: pureOpts}
+	if vResp := pureVal.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testNS,
+		Object:    runtime.RawExtension{Raw: rawForged},
+	}); vResp.Allowed {
+		t.Fatalf("expected forged ownerReference JobSet to be denied in pure Enhancer mode, got allowed=%v", vResp.Allowed)
+	}
+	pureMutForged := &JobSetMutator{Client: cl, APIReader: cl, Options: pureOpts}
+	if vResp := pureMutForged.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testNS,
+		Object:    runtime.RawExtension{Raw: rawForged},
+	}); !vResp.Allowed || len(vResp.Patches) == 0 {
+		t.Fatalf("expected forged ownerReference JobSet to be mutated in pure Enhancer mode, got allowed=%v patches=%d", vResp.Allowed, len(vResp.Patches))
+	}
+
+	// Forged TrainTask ownerReference on a bare Pod must also be subject to Pod guardrails.
+	forgedPod := &corev1.Pod{
+		Name: "forged-pod", Namespace: testNS,
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: testAPIVersion,
+			Kind:       testKindTrainTask,
+			Name:       "ghost-task",
+			UID:        types.UID("00000000-0000-0000-0000-000000000000"),
+		}},
+		Spec: privilegedPodSpec,
+	}
+	rawPod, _ := json.Marshal(forgedPod)
+	podVal := &PodValidator{Client: cl, APIReader: cl, Options: opts}
+	if pResp := podVal.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testNS,
+		Object:    runtime.RawExtension{Raw: rawPod},
+	}); pResp.Allowed {
+		t.Fatalf("expected forged TrainTask ownerReference Pod to be denied by guardrails, got allowed=%v", pResp.Allowed)
 	}
 }
