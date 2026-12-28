@@ -100,10 +100,16 @@ func TestResolvePolicyPrecedenceAndValidation(t *testing.T) {
 	}
 
 	// Explicit enabled=false on object disables mutations while preserving namespace guardrails.
-	optOut := metav1.ObjectMeta{Name: "job-2", Annotations: map[string]string{AnnEnabled: "false"}}
+	optOut := metav1.ObjectMeta{Name: "job-2", Annotations: map[string]string{AnnEnabled: valFalse}}
 	pol2, err := ResolvePolicy(optOut, nsLabels, Options{}, false)
 	if err != nil || pol2.Enabled || !pol2.EnforceGuardrails {
 		t.Fatalf("expected enabled=false to disable mutation while preserving guardrails, got pol=%+v err=%v", pol2, err)
+	}
+
+	// Operator-enforced guardrails apply even when the namespace is not opted in and the object opts out.
+	polOp, err := ResolvePolicy(optOut, nil, Options{EnforceGuardrails: true}, false)
+	if err != nil || polOp.Enabled || !polOp.EnforceGuardrails {
+		t.Fatalf("expected operator guardrails to apply on enabled=false object, got pol=%+v err=%v", polOp, err)
 	}
 
 	// Object cannot downgrade namespace/operator guardrails to off.
@@ -334,6 +340,20 @@ func TestJobSetAndPodValidatorsEnforceGuardrailsAndSkipTrainTask(t *testing.T) {
 	})
 	if resp.Allowed || !strings.Contains(resp.Result.Message, "system-cluster-critical") {
 		t.Fatalf("expected PodValidator to deny bad Pod, got allowed=%v res=%+v", resp.Allowed, resp.Result)
+	}
+
+	// Operator-enforced guardrails must also deny an opt-out object in a non-opted-in namespace.
+	optOutPod := badPod.DeepCopy()
+	delete(optOutPod.Labels, AnnEnabled)
+	optOutPod.Annotations = map[string]string{AnnEnabled: valFalse}
+	rawOptOut, _ := json.Marshal(optOutPod)
+	respOptOut := podVal.Handle(context.Background(), admission.Request{
+		Operation: admissionv1.Create,
+		Namespace: testDefaultNS,
+		Object:    runtime.RawExtension{Raw: rawOptOut},
+	})
+	if respOptOut.Allowed || !strings.Contains(respOptOut.Result.Message, "system-cluster-critical") {
+		t.Fatalf("expected PodValidator to deny guardrail violation on enabled=false Pod, got allowed=%v res=%+v", respOptOut.Allowed, respOptOut.Result)
 	}
 
 	// Genuine TrainTask-owned Pod (backed by batch/v1 Job OwnerReference) must be skipped untouched.

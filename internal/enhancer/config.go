@@ -353,7 +353,7 @@ func ResolvePolicy(
 		case valFalse, "0", valOff, string(PreflightModeDisabled):
 			return ResolvedPolicy{
 				Enabled:           false,
-				EnforceGuardrails: nsOptedIn && nsOrOpGuardrails,
+				EnforceGuardrails: nsOrOpGuardrails,
 			}, nil
 		case valTrue, "1", "on", valEnabled:
 		default:
