@@ -78,7 +78,7 @@ func (r *TrainTaskReconciler) openSegmentFromPods(
 			case cs.State.Terminated != nil && !cs.State.Terminated.StartedAt.IsZero():
 				t = cs.State.Terminated.StartedAt.Time
 			}
-			if !t.IsZero() && (!foundContainerStart || t.Before(start)) {
+			if validContainerStart(t, task.CreationTimestamp.Time) && (!foundContainerStart || t.Before(start)) {
 				start = t
 				foundContainerStart = true
 			}
@@ -134,6 +134,19 @@ func (r *TrainTaskReconciler) closeSegment(task *trainingv1alpha1.TrainTask, now
 		"meteredSeconds", task.Status.MeteredSeconds,
 		"endReason", reason,
 	)
+}
+
+// validContainerStart reports whether a container start timestamp is a usable metering anchor.
+// StartError containers report StartedAt at the Unix epoch, and stale timestamps predating the
+// TrainTask creation must not inflate meteredSeconds.
+func validContainerStart(t, taskCreated time.Time) bool {
+	if t.IsZero() || t.Unix() <= 0 {
+		return false
+	}
+	if !taskCreated.IsZero() && t.Before(taskCreated) {
+		return false
+	}
+	return true
 }
 
 func timePtr(t time.Time) *metav1.Time {
