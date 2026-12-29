@@ -1712,8 +1712,7 @@ spec:
                     type: integer
                 type: object
               serviceAccountName:
-                description: ServiceAccountName overrides the worker pod ServiceAccount
-                  (requires operator opt-in).
+                description: ServiceAccountName overrides the default worker pod ServiceAccount.
                 maxLength: 253
                 type: string
               sidecars:

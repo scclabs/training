@@ -57,10 +57,10 @@ controller:
   sharedMemoryRatio: 0.5
   # Fallback /dev/shm sizeLimit when role memory is unset (e.g. "8Gi" for external webhooks requiring positive Memory emptyDir sizeLimit; empty omits sizeLimit).
   defaultSharedMemorySize: ""
-  # ServiceAccount for worker pods; empty uses the namespace default.
+  # Default ServiceAccount for worker pods; empty uses the namespace default with
+  # automountServiceAccountToken=false. Cluster-level tenant ServiceAccount policies
+  # are delegated to Kubernetes RBAC / ValidatingAdmissionPolicy / Kyverno / OPA.
   workerServiceAccount: ""
-  # Allow TrainTasks to specify a custom spec.serviceAccountName.
-  allowCustomServiceAccount: false
   # Kueue LocalQueue that admits tasks without the kueue.x-k8s.io/queue-name label.
   defaultQueueName: ""
   # When true and defaultQueueName is set, reject kueue.x-k8s.io/queue-name=none opt-out.
@@ -75,15 +75,9 @@ controller:
   allowRDMAIPCLock: true
   # Drop all container capabilities (preserving IPC_LOCK when RDMA is enabled and allowed) and
   # set allowPrivilegeEscalation=false on worker containers.
+  # Cluster-level PodSpec security policies (non-root, PriorityClass, RuntimeClass, Scheduler)
+  # are delegated to the cluster policy layer (PSA / ValidatingAdmissionPolicy / Kyverno / OPA).
   strictWorkerSecurity: true
-  # Require worker, init, and sidecar containers to run as non-root.
-  requireNonRoot: false
-  # Comma-separated PriorityClassNames disallowed on TrainTasks.
-  deniedPriorityClasses: system-cluster-critical,system-node-critical
-  # Optional comma-separated RuntimeClassName allowlist for TrainTasks (empty allows any).
-  allowedRuntimeClasses: ""
-  # Optional comma-separated schedulerName allowlist for TrainTasks (empty allows any).
-  allowedSchedulers: ""
   # Comma-separated non-Kueue label prefixes propagated to child objects.
   passthroughLabelPrefixes: ""
   # Optional RDMA extended resource name auto-filled when rdma: true (empty disables auto-fill).
@@ -161,11 +155,10 @@ enhancer:
   enabled: false
   # Auto-enable built-in GPU/RDMA/storage preflight on opted-in external workloads when annotation is omitted.
   defaultPreflight: false
-  # Enforce cluster PodSpec security guardrails on opted-in external workloads by default.
-  enforceGuardrails: false
   concurrentReconciles: 8
   # Ignore by default so external open-source workloads are never blocked during controller upgrades;
-  # set Fail when strict admission guardrail enforcement is required.
+  # set Fail when strict admission validation is required. Cluster-level PodSpec security policies
+  # are delegated to PSA / ValidatingAdmissionPolicy / Kyverno / OPA.
   webhookFailurePolicy: Ignore
   podWebhook:
     # Enable tightly scoped Pod opt-in webhooks (for KubeRay/Volcano/PyTorchJob/MPIJob/standalone Pods).

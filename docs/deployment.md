@@ -63,8 +63,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
   --namespace training-system --create-namespace \
   -f charts/training/values-production.yaml \
   --set enhancer.enabled=true \
-  --set enhancer.defaultPreflight=true \
-  --set enhancer.enforceGuardrails=true
+  --set enhancer.defaultPreflight=true
 ```
 
 在租户命名空间打标 `enhance.training.scclabs.dev/enabled=true`（对 Kubeflow Trainer v2 / 原生 `JobSet` 生效）或 `enhance.training.scclabs.dev/pod-enabled=true`（对 KubeRay / Volcano / `PyTorchJob` / `MPIJob` 等非 `JobSet` Pod 生效；也可直接在 Pod 模板上打标签 `enhance.training.scclabs.dev/enabled=true`），并按需附加 `enhance.training.scclabs.dev/*` 注解即可透明生效，示例见 [`examples/enhancer/`](../examples/enhancer/)。
@@ -82,12 +81,10 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `controller.runtimeImage` / `autoSSHSecret` | `""`(默认同 operator 镜像) / `true` | 内置纯 Go `/training-runtime` 辅助镜像（免业务镜像预装 `ssh`/`sshd`，设为 `"none"` 关闭）与 `spec.ssh.secretName` 留空时自动盲写创建不可变 Ed25519 Secret 开关（配套 `rbac.autoSSHSecret`） |
 | `controller.bootstrapImage` / `sshdImage` | `""` / `""` | 传统 Shell 模式 `training-bootstrap` 与自定义 OpenSSH `training-sshd` 原生 Sidecar 覆盖镜像（留空默认走内置纯 Go 运行时） |
 | `controller.sharedMemoryRatio` / `defaultSharedMemorySize` | `0.5` / `""` | `/dev/shm` 占内存上限比例；当角色未显式声明内存且 `defaultWorkerMemory=""`（如对接外部 Webhook）时，若设置了 `defaultSharedMemorySize`（`values-workspace.yaml` 默认 `"8Gi"`）则填充正值 `sizeLimit` 以满足严格准入策略 |
-| `controller.workerServiceAccount` / `allowCustomServiceAccount` | `""` / `false` | worker Pod ServiceAccount 与任务级自定义开关 |
+| `controller.workerServiceAccount` | `""` | 默认 worker Pod ServiceAccount（留空且任务未指定 `spec.serviceAccountName` 时自动关闭 `automountServiceAccountToken`；租户 SA 权限限制交由集群 RBAC / VAP / Kyverno / OPA） |
 | `controller.defaultQueueName` / `enforceDefaultQueue` | `""` / `false` | 全局默认 LocalQueue 及是否禁止 `queue-name=none` 跳过 |
 | `controller.recoveryPriorityClass` | `""` | 可选 Kueue `WorkloadPriorityClass`：当排队任务因 `NodeFailure` 进入恢复轮次（`round > 1`）时自动注入 `kueue.x-k8s.io/priority-class`，防止整轮重建在满载队列中被新任务插队 |
 | `controller.allowHostNetwork` / `allowRDMAIPCLock` / `strictWorkerSecurity` | `false` / `true` / `true` | RDMA `hostNetwork` 许可（默认关闭，需 hostNetwork 的 RDMA 集群显式设为 `true`）、RDMA `IPC_LOCK` 注入（PSA `baseline` 设为 `false`）与严格容器安全上下文 |
-| `controller.requireNonRoot` / `deniedPriorityClasses` | `false` / `system-cluster-critical,system-node-critical` | 集群安全护栏：强制 worker/init/sidecar 非 root 运行，禁止抢占系统关键优先级类 |
-| `controller.allowedRuntimeClasses` / `allowedSchedulers` | `""` / `""` | 可选的 `runtimeClassName` 与 `schedulerName` 白名单（逗号分隔，留空不限制） |
 | `controller.passthroughLabelPrefixes` | `""` | 非 Kueue 标签透传白名单前缀（逗号分隔，无平台硬编码）；统一作用于任务级 `metadata.labels` 与 `spec.podLabels` / `spec.podAnnotations`（`values-workspace.yaml` 设为 `workspace.scclabs.dev/,modeldock.scclabs.dev/,datadock.scclabs.dev/`）；未命中白名单的 `podLabels`/`podAnnotations` 会在准入 Webhook 返回 Warning 且由控制器发出 `PassthroughFiltered` Warning Event |
 | `controller.rdmaResourceName` / `rdmaPerWorker` | `""` / `1` | `rdma: true` 时补齐的默认 RDMA 设备资源名与数量（留空仅注入能力/网络，不强加不存在的扩展资源） |
 | `controller.defaultTTLSecondsAfterFinished` / `deleteFinishedTasksAfterSeconds` | `-1` / `-1` | 终态子资源默认 TTL 与终态 `TrainTask` CR 自动 GC 保留秒数（支持设为 `0` 立即回收，`-1` 关闭） |
@@ -99,8 +96,8 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 | `metrics.enabled` / `metrics.secure` / `metrics.port` / `metrics.certManager.enabled` / `metrics.customCert` | `true` / `false` / `8080` / `false` / `false` | Prometheus 控制面指标（`values-production.yaml` 开启 `metrics.secure: true`、端口 `8443`、cert-manager TLS 证书与 `insecureSkipVerify: false`；使用自备 TLS 证书时设 `metrics.certManager.enabled: false` 与 `metrics.customCert: true`）；默认渲染 `metrics.networkPolicy.enabled=true` 的 NetworkPolicy，仅允许带 `metrics: enabled` 标签的命名空间抓取指标（可设为 `false` 关闭） |
 | `webhook.enabled` / `webhook.failurePolicy` / `webhook.caBundle` | `false` / `Fail` / `""` | 全集群范围 `TrainTask` 准入校验 Webhook（`values-production.yaml` 设为 `true`，无命名空间豁免绕过）；关闭 `webhook.certManager.enabled` 时可通过 `webhook.caBundle` 与 `webhook.annotations` 对接自备证书 |
 | `traintask.enabled` | `true` | 是否启用 `TrainTask` CRD 控制器与 Webhook（`--enable-traintask`；纯外置增强模式下设为 `false` 并配 `crds.install: false`） |
-| `enhancer.enabled` / `enhancer.webhookFailurePolicy` | `false` / `Ignore` | 是否启用开源训练工作负载外置增强轨道（`--enable-enhancer`，需 `webhook.enabled: true`）；默认 `Ignore` 避免控制器升级阻塞外部工作负载，严格护栏场景可设 `Fail` |
-| `enhancer.defaultPreflight` / `enhancer.enforceGuardrails` | `false` / `false` | 对 opt-in 外部工作负载默认开启内置 GPU/RDMA/存储就地预检（`--enhancer-default-preflight`）与集群级 PodSpec 安全护栏（`--enhancer-enforce-guardrails`） |
+| `enhancer.enabled` / `enhancer.webhookFailurePolicy` | `false` / `Ignore` | 是否启用开源训练工作负载外置增强轨道（`--enable-enhancer`，需 `webhook.enabled: true`）；默认 `Ignore` 避免控制器升级阻塞外部工作负载，严格校验场景可设 `Fail` |
+| `enhancer.defaultPreflight` | `false` | 对 opt-in 外部工作负载默认开启内置 GPU/RDMA/存储就地预检（`--enhancer-default-preflight`） |
 | `enhancer.concurrentReconciles` / `enhancer.podWebhook.enabled` | `8` / `true` | `Enhancer` 旁路控制器并发度（`--concurrent-enhancer-reconciles`）与面向 KubeRay/Volcano/PyTorchJob/MPIJob/独立 Pod 的精准作用域 Pod Webhook 开关 |
 | `crds.install` / `crds.keep` | `true` / `true` | 安装 `TrainTask` CRD，`helm uninstall` 默认保留（升级 CRD 请执行 `kubectl apply --server-side -f config/crd/bases/training.scclabs.dev_traintasks.yaml`） |
 
@@ -109,6 +106,7 @@ helm upgrade --install training oci://ghcr.io/scclabs/charts/training \
 - **极简最小权限面（按轨隔离）**：Operator **永不拥有 `secrets` 的 `get`/`list`/`watch`/`update`/`patch`/`delete` 权限**（仅在 `rbac.autoSSHSecret=true` 且 `controller.autoSSHSecret=true` 时授予盲写 `create` 用于创建带 `OwnerReference` 的一次性不可变 SSH Secret；当设 `rbac.autoSSHSecret=false` 时 Chart 会自动同步将控制器 `--auto-ssh-secret=false` 关闭，避免无权限报错），且**不拥有任何 `configmaps`、`pods/log`、`networking.k8s.io`、`workspace.scclabs.dev`、`modeldock.scclabs.dev`、`nodehealth.scclabs.dev` 或 `finalizers` 权限**；Helm ClusterRole 按双轨自动最小化——仅 `traintask.enabled=true` 时授予 `traintasks`/`traintasks/status`/`batch/jobs`、`jobsets` 的 `create;delete` 以及核心 `events` 的 `get;list`（纯外置增强模式下 `jobsets` 严格只读 `get;list;watch` 且 `events` 仅保留 `create;patch`），仅 `enhancer.enabled=true` 时授予 `namespaces` 只读 `get;list;watch`，`services` 仅 `get;list;watch;create;patch;delete`；`metrics-auth-rbac`（含 `<fullname>-metrics-auth` 与供 Prometheus 抓取端绑定的 `<fullname>-metrics-reader` ClusterRole）仅在 `metrics.secure=true` 时渲染。
 - **Webhook 强一致与纵深防御**：生产环境启用 `webhook.failurePolicy: Fail`（TLS 1.2+，`/readyz` 探针校验 Webhook 就绪，拦截全命名空间 `TrainTask`）；未启用 Webhook 时，CRD CEL 与控制器入口复用 `pkg/validation` 兜底纵深防御。
 - **凭据隔离**：`envFrom`、`spec.volumes[].secret` 与 `spec.ssh` 密钥卷均由 kubelet 在节点侧直接只读挂载，控制器永不读取任何 Secret 明文。`training-bootstrap` initContainer 仅挂载 `training-runtime` 与 `training-ssh-key` 两个系统卷，无法访问业务数据卷或凭据卷。**命名空间即信任域**：`envFrom` 与 `volumes[].secret` 只校验 Secret 名称格式，不校验存在性或归属，因此 Pod 可按名称读取所在命名空间内任意 Secret；互相不信任的团队应使用独立命名空间，且平台控制面 Secret 不应与租户任务放在同一命名空间。
+- **薄控制器职责与集群策略层解耦**：`training` 遵循标准开源薄 Operator 模式，仅负责自身安全的 PSS-Baseline worker Pod 渲染默认值（`allowHostNetwork: false`、`strictWorkerSecurity: true`、无 SA 时 `automountServiceAccountToken: false`）及 `training.scclabs.dev` 所有权防伪造校验；集群级多租户 PodSpec 安全护栏（非 root、特权容器/HostPath/Capabilities 阻断）以及租户级 `ServiceAccount` / `PriorityClass` / `RuntimeClass` / `SchedulerName` 准入限制交由集群策略层（如 **Workspace** 的 PSA + ValidatingAdmissionPolicy，或独立的 **PSA / Kyverno / OPA**）集中治理。
 - **Worker 与 SSH 安全**：默认注入 `privileged: false`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]` 与 `seccompProfile: RuntimeDefault`；内置纯 Go `sshd` 始终 `Drop: ["ALL"]` 且**无需任何附加 Linux Capabilities**（原生兼容 `runAsNonRoot` 与 PSA `restricted`）并收紧 `AcceptEnv` 白名单；传统 OpenSSH 模式仅在非 root Pod 的脚本角色中于主容器内运行（零附加能力），UID 0 时 sshd 运行在独立 `training-sshd` 原生 Sidecar 中并按需保留最小 privsep 能力，主容器始终保持 `Drop: ["ALL"]` 且不追加能力。**SSH 主机密钥校验**：自动生成的 SSH Secret 含 `ssh_host_ed25519_key`，服务端与客户端 Pod 均挂载该密钥；客户端 `ssh_config` 写入 `StrictHostKeyChecking yes` 并以 `[*]:<port>` 形式的 `known_hosts` 钉住该主机公钥，纯 Go 客户端按 `known_hosts` 校验主机密钥（显式 `StrictHostKeyChecking=no` 仍可关闭）；仅当自定义 Secret 未提供主机密钥时回退为宽松模式，bootstrap 自动生成的主机私钥权限为 `0600`。在强制 PSA `baseline` 的集群中，叠加 `values-workspace.yaml` 或设置 `--set controller.allowRDMAIPCLock=false --set controller.allowHostNetwork=false`。
 
 ## 与外部节点健康系统的零耦合联动

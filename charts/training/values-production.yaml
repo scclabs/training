@@ -1,4 +1,6 @@
 # Production HA overlay: 2 replicas with leader election, PDB, cert-manager admission webhook, and HTTPS metrics.
+# Cluster-level PodSpec security guardrails and tenant RBAC/PriorityClass/RuntimeClass policies are
+# delegated to the cluster policy layer (PSA / ValidatingAdmissionPolicy / Kyverno / OPA / Workspace).
 replicaCount: 2
 leaderElection: true
 

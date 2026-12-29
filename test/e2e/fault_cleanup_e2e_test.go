@@ -52,7 +52,6 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 		webhookNamespace:    ns,
 		defaultQueueName:    e2eDefaultQueue,
 		enforceDefaultQueue: true,
-		allowCustomSA:       false,
 	})
 
 	baseTask := func(name string) *trainingv1alpha1.TrainTask {
@@ -85,8 +84,8 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 		{"queue-opt-out-when-enforced", func(tk *trainingv1alpha1.TrainTask) {
 			tk.Labels = map[string]string{render.QueueNameLabel: render.NoQueue}
 		}},
-		{"custom-service-account-forbidden", func(tk *trainingv1alpha1.TrainTask) {
-			tk.Spec.ServiceAccountName = "cluster-admin-sa"
+		{"invalid-service-account-name", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.ServiceAccountName = "INVALID_SA"
 		}},
 		{"volume-missing-source", func(tk *trainingv1alpha1.TrainTask) {
 			tk.Spec.Volumes = []trainingv1alpha1.TrainTaskVolume{{
@@ -229,15 +228,14 @@ func TestE2E_InvalidInputs_Webhook_CEL_And_DefenseInDepth(t *testing.T) {
 		enableWebhook:       false,
 		defaultQueueName:    e2eDefaultQueue,
 		enforceDefaultQueue: true,
-		allowCustomSA:       false,
 	})
 	bypass := &trainingv1alpha1.TrainTask{
-		Name:      "bypass-sa",
+		Name:      "bypass-queue-optout",
 		Namespace: noWhNS,
+		Labels:    map[string]string{render.QueueNameLabel: render.NoQueue},
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:              e2eTestImage,
-			ServiceAccountName: "forbidden-sa",
-			Roles:              []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
+			Image: e2eTestImage,
+			Roles: []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), bypass); err != nil {

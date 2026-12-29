@@ -31,16 +31,11 @@ import (
 )
 
 // defaultInstallValidationOpts mirrors cmd/defaultManagerFlags() for a stock install:
-// allowHostNetwork=false, requireNonRoot=false, allowCustomServiceAccount=false,
-// deniedPriorityClasses={system-cluster-critical,system-node-critical},
-// allowedRuntimeClasses/AllowedSchedulers empty.
+// allowHostNetwork=false.
 func defaultInstallValidationOpts() validation.Options {
 	return validation.Options{
-		AllowHostNetwork:          false,
-		RequireNonRoot:            false,
-		AllowCustomServiceAccount: false,
-		DeniedPriorityClasses:     []string{"system-cluster-critical", "system-node-critical"},
-		GPUResourceNames:          []string{"nvidia.com/gpu"},
+		AllowHostNetwork: false,
+		GPUResourceNames: []string{"nvidia.com/gpu"},
 	}
 }
 
@@ -124,45 +119,39 @@ func TestTenantSchedulingAndIdentityFieldsRenderedVerbatim(t *testing.T) {
 	}
 }
 
-// The only priority-class guard is a denylist; the two built-in critical classes are denied,
-// any other existing PriorityClass is accepted.
-func TestTenantPriorityClassDenylistOnlyBlocksBuiltins(t *testing.T) {
+// Safe default worker Pod rendering: when serviceAccountName is empty (and no operator
+// default is set), AutomountServiceAccountToken is explicitly disabled. When spec.serviceAccountName
+// is specified with a valid DNS-1123 name, it is rendered verbatim (tenant SA restrictions belong
+// to Kubernetes RBAC / ValidatingAdmissionPolicy / Kyverno / OPA).
+func TestWorkerServiceAccountSafeDefaultAndExplicitOverride(t *testing.T) {
 	vopts := defaultInstallValidationOpts()
 
-	denied := baseTask(1, 0)
-	denied.Spec.PriorityClassName = "system-node-critical"
-	if errs := validation.ValidateTrainTaskSpec(&denied.Spec, field.NewPath("spec"), vopts); len(errs) == 0 {
-		t.Fatalf("system-node-critical should be denied")
+	// Empty SA disables service account token automount.
+	emptySA := baseTask(1, 0)
+	psDefault := WorkerPodSpec(emptySA, Round{RunID: 1, Round: 1}, Options{})
+	if psDefault.ServiceAccountName != "" {
+		t.Fatalf("rendered ServiceAccountName=%q, want empty", psDefault.ServiceAccountName)
+	}
+	if psDefault.AutomountServiceAccountToken == nil || *psDefault.AutomountServiceAccountToken {
+		t.Fatalf("AutomountServiceAccountToken not disabled when ServiceAccountName is empty")
 	}
 
-	allowed := baseTask(1, 0)
-	allowed.Spec.PriorityClassName = "some-other-existing-class"
-	if errs := validation.ValidateTrainTaskSpec(&allowed.Spec, field.NewPath("spec"), vopts); len(errs) != 0 {
-		t.Fatalf("non-denylisted priority class should pass, got: %v", errs)
+	// Valid explicit spec.serviceAccountName passes format validation and overrides operator default.
+	explicitSA := baseTask(1, 0)
+	explicitSA.Spec.ServiceAccountName = "ml-worker-sa"
+	if errs := validation.ValidateTrainTaskSpec(&explicitSA.Spec, field.NewPath("spec"), vopts); len(errs) != 0 {
+		t.Fatalf("valid serviceAccountName should pass validation, got: %v", errs)
 	}
-}
-
-// H2.2: custom serviceAccountName is REFUTED by default (flag off) — validation rejects it and
-// rendering never wires the tenant SA.
-func TestTenantCustomServiceAccountBlockedByDefault(t *testing.T) {
-	task := baseTask(1, 0)
-	task.Spec.ServiceAccountName = "cluster-admin"
-
-	vopts := defaultInstallValidationOpts()
-	errs := validation.ValidateTrainTaskSpec(&task.Spec, field.NewPath("spec"), vopts)
-	if len(errs) == 0 {
-		t.Fatalf("custom serviceAccountName should be rejected with default flags")
-	}
-	if !strings.Contains(errs.ToAggregate().Error(), "custom serviceAccountName is disabled") {
-		t.Fatalf("unexpected error: %v", errs)
+	psExplicit := WorkerPodSpec(explicitSA, Round{RunID: 1, Round: 1}, Options{ServiceAccountName: "default-worker"})
+	if psExplicit.ServiceAccountName != "ml-worker-sa" {
+		t.Fatalf("rendered ServiceAccountName=%q, want ml-worker-sa", psExplicit.ServiceAccountName)
 	}
 
-	ps := WorkerPodSpec(task, Round{RunID: 1, Round: 1}, Options{})
-	if ps.ServiceAccountName != "" {
-		t.Fatalf("rendered ServiceAccountName=%q, want empty", ps.ServiceAccountName)
-	}
-	if ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken {
-		t.Fatalf("AutomountServiceAccountToken not disabled")
+	// Invalid DNS-1123 serviceAccountName is rejected by schema validation.
+	badSA := baseTask(1, 0)
+	badSA.Spec.ServiceAccountName = "INVALID_SA"
+	if errs := validation.ValidateTrainTaskSpec(&badSA.Spec, field.NewPath("spec"), vopts); len(errs) == 0 {
+		t.Fatalf("invalid DNS-1123 serviceAccountName should be rejected")
 	}
 }
 

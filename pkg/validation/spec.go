@@ -1546,25 +1546,18 @@ func validatePreStop(p *field.Path, cmd string) field.ErrorList {
 func validateSchedulingAndIdentity(
 	p *field.Path,
 	spec *trainingv1alpha1.TrainTaskSpec,
-	opts Options,
 ) field.ErrorList {
 	var errs field.ErrorList
 	if spec.SchedulerName != "" {
 		if nameErrs := k8svalidation.IsDNS1123Label(spec.SchedulerName); len(nameErrs) > 0 {
 			errs = append(errs, field.Invalid(p.Child("schedulerName"), spec.SchedulerName,
 				strings.Join(nameErrs, "; ")))
-		} else if len(opts.AllowedSchedulers) > 0 && !slices.Contains(opts.AllowedSchedulers, spec.SchedulerName) {
-			errs = append(errs, field.Forbidden(p.Child("schedulerName"),
-				fmt.Sprintf("schedulerName %q is not in operator allowed list", spec.SchedulerName)))
 		}
 	}
 	if spec.PriorityClassName != "" {
 		if nameErrs := k8svalidation.IsDNS1123Subdomain(spec.PriorityClassName); len(nameErrs) > 0 {
 			errs = append(errs, field.Invalid(p.Child("priorityClassName"), spec.PriorityClassName,
 				strings.Join(nameErrs, "; ")))
-		} else if slices.Contains(opts.DeniedPriorityClasses, spec.PriorityClassName) {
-			errs = append(errs, field.Forbidden(p.Child("priorityClassName"),
-				fmt.Sprintf("priorityClassName %q is forbidden by operator policy", spec.PriorityClassName)))
 		}
 	}
 	if sc := spec.SecurityContext; sc != nil {
@@ -1578,46 +1571,22 @@ func validateSchedulingAndIdentity(
 		if sc.FSGroup != nil && *sc.FSGroup < 0 {
 			errs = append(errs, field.Invalid(scp.Child("fsGroup"), *sc.FSGroup, "must be >= 0"))
 		}
-		if opts.RequireNonRoot {
-			if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
-				errs = append(errs, field.Forbidden(scp.Child("runAsNonRoot"),
-					"runAsNonRoot=true is required by operator policy"))
-			}
-			if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
-				errs = append(errs, field.Forbidden(scp.Child("runAsUser"),
-					"runAsUser=0 is forbidden when non-root policy is enforced"))
-			}
-		}
-	} else if opts.RequireNonRoot {
-		errs = append(errs, field.Forbidden(p.Child("securityContext", "runAsNonRoot"),
-			"securityContext.runAsNonRoot=true is required by operator policy"))
 	}
-	errs = append(errs, validateServiceAccount(p.Child("serviceAccountName"), spec.ServiceAccountName, opts)...)
-	errs = append(errs, validateRuntimeClass(p.Child("runtimeClassName"), spec.RuntimeClassName, opts)...)
+	errs = append(errs, validateServiceAccount(p.Child("serviceAccountName"), spec.ServiceAccountName)...)
+	errs = append(errs, validateRuntimeClass(p.Child("runtimeClassName"), spec.RuntimeClassName)...)
 	return errs
 }
 
-func validateServiceAccount(p *field.Path, sa string, opts Options) field.ErrorList {
+func validateServiceAccount(p *field.Path, sa string) field.ErrorList {
 	if sa == "" {
 		return nil
-	}
-	if !opts.AllowCustomServiceAccount {
-		return field.ErrorList{field.Forbidden(p,
-			"custom serviceAccountName is disabled by operator policy")}
 	}
 	return validateDNS1123SubdomainRef(p, sa)
 }
 
-func validateRuntimeClass(p *field.Path, rc string, opts Options) field.ErrorList {
+func validateRuntimeClass(p *field.Path, rc string) field.ErrorList {
 	if rc == "" {
 		return nil
 	}
-	if errs := validateDNS1123SubdomainRef(p, rc); len(errs) > 0 {
-		return errs
-	}
-	if len(opts.AllowedRuntimeClasses) > 0 && !slices.Contains(opts.AllowedRuntimeClasses, rc) {
-		return field.ErrorList{field.Forbidden(p,
-			fmt.Sprintf("runtimeClassName %q is not in operator allowed list", rc))}
-	}
-	return nil
+	return validateDNS1123SubdomainRef(p, rc)
 }

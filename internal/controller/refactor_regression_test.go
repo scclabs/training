@@ -74,7 +74,7 @@ func TestInvalidRerunPreservesActiveRun(t *testing.T) {
 	tk := task("atomic-rerun", 1, 0)
 	tk.Status.StartedRound = 2
 	tk.Spec.RunID = 2
-	tk.Spec.PriorityClassName = "system-cluster-critical"
+	tk.Spec.SSH = &trainingv1alpha1.SSHSpec{ServerRoles: []string{testRoleWorker}}
 
 	oldJS := &jobsetv1alpha2.JobSet{
 		Name:      render.JobSetName(tk, render.Round{RunID: 1, Round: 2}),
@@ -82,7 +82,7 @@ func TestInvalidRerunPreservesActiveRun(t *testing.T) {
 		Labels:    render.ObjectLabels(tk.Name, render.Round{RunID: 1, Round: 2}),
 	}
 	r, c := newReconciler(t, tk, oldJS)
-	r.DeniedPriorityClasses = []string{"system-cluster-critical", "system-node-critical"}
+	r.DisableAutoSSHSecret = true
 
 	reconcileOnce(t, r, tk.Name)
 

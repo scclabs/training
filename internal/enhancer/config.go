@@ -37,7 +37,6 @@ import (
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/internal/runtimehelper"
 	"github.com/scclabs/training/pkg/naming"
-	"github.com/scclabs/training/pkg/policy"
 	"github.com/scclabs/training/pkg/validation"
 )
 
@@ -87,7 +86,6 @@ const (
 	AnnIgnorePreemptionRestarts = Prefix + "ignore-preemption-restarts"
 	AnnExposePorts              = Prefix + "expose-ports"
 	AnnContainer                = Prefix + "container"
-	AnnGuardrails               = Prefix + "guardrails"
 	AnnWorkloadGroup            = Prefix + "workload-group"
 
 	// Webhook paths served on the shared controller-runtime webhook server.
@@ -109,8 +107,6 @@ type Options struct {
 	DefaultPreflightMinReplicas    int32
 	DefaultPreflightTimeoutSeconds int32
 	PreflightSettleDuration        time.Duration
-	EnforceGuardrails              bool
-	Guardrails                     policy.GuardrailOptions
 	UnhealthyNodeConditions        []diagnosis.NodeConditionRule
 	UnhealthyNodeTaints            []diagnosis.NodeTaintRule
 	ExtraNodeFaultPatterns         []*regexp.Regexp
@@ -184,7 +180,6 @@ type ResolvedPolicy struct {
 	IgnorePreemptionRestarts bool
 	ExposePorts              []ExposedPortSpec
 	ContainerName            string
-	EnforceGuardrails        bool
 	WorkloadGroup            string
 }
 
@@ -210,7 +205,6 @@ var knownEnhancerKeys = map[string]struct{}{
 	AnnIgnorePreemptionRestarts: {},
 	AnnExposePorts:              {},
 	AnnContainer:                {},
-	AnnGuardrails:               {},
 	AnnWorkloadGroup:            {},
 }
 
@@ -279,15 +273,6 @@ func isDisablingValue(v string) bool {
 	}
 }
 
-func isGuardrailsEnforced(raw string) bool {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "enforce", valTrue, "on":
-		return true
-	default:
-		return false
-	}
-}
-
 func validateKnownEnhancerKeys(m map[string]string) error {
 	for k := range m {
 		if !strings.HasPrefix(k, Prefix) {
@@ -329,7 +314,7 @@ func ResolvePolicy(
 
 // ResolvePolicyFor is ResolvePolicy with an explicit trainTaskOwned decision supplied by the
 // caller after authoritative ownership verification, so a forged TrainTask OwnerReference
-// cannot bypass enhancer guardrails.
+// cannot skip enhancer ownership checks or opt-in policy validation.
 func ResolvePolicyFor(
 	meta metav1.ObjectMeta,
 	nsLabels map[string]string,
@@ -350,10 +335,8 @@ func ResolvePolicyFor(
 	nsOptedIn := isTruthy(nsLabels[AnnEnabled]) ||
 		(forPod && isTruthy(nsLabels[LabelPodEnabled])) ||
 		hasAnyActiveEnhancerKey(nsLabels)
-	nsOrOpGuardrails := opts.EnforceGuardrails || isGuardrailsEnforced(nsLabels[AnnGuardrails])
 
-	// Explicit enabled=false on object disables mutations, but cannot disable cluster/namespace
-	// guardrails when the namespace itself opted into enhancement.
+	// Explicit enabled=false on object disables enhancement mutations.
 	// Note: for Pod admission, a namespace opting out JobSets via enabled=false does not override
 	// namespace pod-enabled=true unless the Pod itself explicitly sets enabled=false.
 	var enabledRaw string
@@ -370,10 +353,7 @@ func ResolvePolicyFor(
 	if hasEnabled {
 		switch strings.ToLower(enabledRaw) {
 		case valFalse, "0", valOff, string(PreflightModeDisabled):
-			return ResolvedPolicy{
-				Enabled:           false,
-				EnforceGuardrails: nsOrOpGuardrails,
-			}, nil
+			return ResolvedPolicy{Enabled: false}, nil
 		case valTrue, "1", "on", valEnabled:
 		default:
 			return ResolvedPolicy{}, fmt.Errorf("%s must be true or false, got %q", AnnEnabled, enabledRaw)
@@ -393,7 +373,6 @@ func ResolvePolicyFor(
 		Enabled:                 true,
 		PreflightTimeoutSeconds: opts.EffectivePreflightTimeout(),
 		SSHPort:                 runtimehelper.DefaultSSHPort,
-		EnforceGuardrails:       nsOrOpGuardrails,
 	}
 
 	if err := resolvePreflightPolicy(&p, meta, nsLabels, opts); err != nil {
@@ -404,7 +383,7 @@ func ResolvePolicyFor(
 			return ResolvedPolicy{}, err
 		}
 	}
-	if err := resolveCommonPolicy(&p, meta, nsLabels, nsOrOpGuardrails); err != nil {
+	if err := resolveCommonPolicy(&p, meta, nsLabels); err != nil {
 		return ResolvedPolicy{}, err
 	}
 	return p, nil
@@ -618,7 +597,6 @@ func resolveCommonPolicy(
 	p *ResolvedPolicy,
 	meta metav1.ObjectMeta,
 	nsLabels map[string]string,
-	nsOrOpGuardrails bool,
 ) error {
 	if raw, ok := lookupConfig(meta, nsLabels, AnnDebugHoldSeconds); ok && raw != "" {
 		v, err := strconv.ParseInt(raw, 10, 64)
@@ -632,19 +610,6 @@ func resolveCommonPolicy(
 			return fmt.Errorf("%s invalid container name %q: %s", AnnContainer, raw, strings.Join(errs, "; "))
 		}
 		p.ContainerName = raw
-	}
-	if raw, ok := lookupConfig(meta, nsLabels, AnnGuardrails); ok && raw != "" {
-		switch strings.ToLower(raw) {
-		case "enforce", valTrue, "on":
-			p.EnforceGuardrails = true
-		case valOff, valFalse, string(PreflightModeDisabled):
-			if nsOrOpGuardrails {
-				return fmt.Errorf("%s cannot disable guardrails enforced by operator or namespace policy", AnnGuardrails)
-			}
-			p.EnforceGuardrails = false
-		default:
-			return fmt.Errorf("%s must be enforce or off, got %q", AnnGuardrails, raw)
-		}
 	}
 	if raw, ok := lookupConfig(meta, nsLabels, AnnWorkloadGroup); ok && raw != "" {
 		if len(raw) > 128 || naming.HasControlOrNUL(raw) {

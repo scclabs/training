@@ -535,9 +535,16 @@ func TestDeepReviewValidationRegressions(t *testing.T) {
 		t.Fatal("expected out-of-range preflight.timeoutSeconds rejected even when disabled=true")
 	}
 
-	// 5. Update allows DeletionTimestamp != nil and pure suspend=true under tightened guardrails.
-	strictOpts := Options{RequireNonRoot: true}
+	// 5. Update allows DeletionTimestamp != nil and pure suspend=true under tightened operator policy.
+	strictOpts := Options{DisableAutoSSHSecret: true}
 	oldTk := baseTask()
+	oldTk.Spec.SSH = &trainingv1alpha1.SSHSpec{ServerRoles: []string{"worker"}}
+	if errs := ValidateTrainTaskCreate(oldTk, Options{}); len(errs) != 0 {
+		t.Fatalf("auto-SSH task must pass permissive options, got: %v", errs)
+	}
+	if errs := ValidateTrainTaskCreate(oldTk, strictOpts); len(errs) == 0 {
+		t.Fatal("auto-SSH task must be rejected under tightened DisableAutoSSHSecret policy")
+	}
 	delTk := oldTk.DeepCopy()
 	now := metav1.Now()
 	delTk.DeletionTimestamp = &now

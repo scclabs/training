@@ -423,15 +423,10 @@ type managerOpts struct {
 	rdmaPerWorker            *int
 	defaultTTLSeconds        *int
 	deleteFinishedAfterSecs  *int
-	allowCustomSA            bool
 	allowHostNetwork         *bool
 	allowRDMAIPCLock         *bool
-	requireNonRoot           bool
 	runtimeImage             string
 	autoSSHSecret            *bool
-	deniedPriorityClasses    []string
-	allowedRuntimeClasses    []string
-	allowedSchedulers        []string
 	gpuLabels                []string
 	tolerationByResource     string
 	passthroughLabelPrefixes []string
@@ -468,9 +463,6 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 		{"--rdma-resource-name", opts.rdmaResourceName},
 		{"--gpu-node-labels", strings.Join(opts.gpuLabels, ",")},
 		{"--toleration-by-resource", opts.tolerationByResource},
-		{"--denied-priority-classes", strings.Join(opts.deniedPriorityClasses, ",")},
-		{"--allowed-runtime-classes", strings.Join(opts.allowedRuntimeClasses, ",")},
-		{"--allowed-schedulers", strings.Join(opts.allowedSchedulers, ",")},
 		{"--passthrough-label-prefixes", strings.Join(opts.passthroughLabelPrefixes, ",")},
 		{"--unhealthy-node-conditions", strings.Join(opts.unhealthyNodeConditions, ",")},
 		{"--unhealthy-node-taints", strings.Join(opts.unhealthyNodeTaints, ",")},
@@ -485,8 +477,6 @@ func buildManagerArgs(opts managerOpts, probeAddr, metricsAddr string) []string 
 		on   bool
 	}{
 		{"--enforce-default-queue", opts.enforceDefaultQueue},
-		{"--allow-custom-service-account", opts.allowCustomSA},
-		{"--require-non-root", opts.requireNonRoot},
 	} {
 		if pair.on {
 			args = append(args, pair.flag+"=true")

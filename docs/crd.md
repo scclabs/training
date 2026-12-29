@@ -233,8 +233,8 @@ spec:
 | `masterPort` | `int32` | `29500` | 分布式集合通信主端口（`1024`–`65535`，启用内置 SSH 时不可与 `ssh.port` 冲突） |
 | `podLabels` / `podAnnotations` | `map[string]string` | — | 透传至全部角色 PodTemplate（最多 32 项，须命中 `--passthrough-label-prefixes` 白名单，未命中键会在准入时输出 Warning 并触发控制器 `PassthroughFiltered` Warning Event；`podLabels` 禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`app.kubernetes.io/`、`jobset.sigs.k8s.io/` 保留前缀，`podAnnotations` 禁止 `kueue.x-k8s.io/`、`training.scclabs.dev/`、`jobset.sigs.k8s.io/` 保留前缀） |
 | `nodeSelector` / `tolerations` | map / list | — | 原生节点筛选（最多 32 项）与污点容忍（最多 32 项，按角色合并/追加） |
-| `schedulerName` / `priorityClassName` / `runtimeClassName` / `serviceAccountName` | string | — | 原生调度器名（受 `--allowed-schedulers` 护栏约束）、Pod 优先级类（受 `--denied-priority-classes` 护栏约束）、容器运行时类（受 `--allowed-runtime-classes` 护栏约束）与自定义 ServiceAccount（受 `--allow-custom-service-account` 控制） |
-| `securityContext` | `*PodSecurityContextSpec` | — | 受控 Pod 级 UID/GID（`runAsUser`、`runAsGroup`、`fsGroup`、`runAsNonRoot`；受 `--require-non-root` 护栏约束） |
+| `schedulerName` / `priorityClassName` / `runtimeClassName` / `serviceAccountName` | string | — | 原生调度器名、Pod 优先级类、容器运行时类与自定义 ServiceAccount（仅校验 DNS-1123 格式；集群级多租户策略约束交由 PSA / ValidatingAdmissionPolicy / Kyverno / OPA / Workspace 统一执行） |
+| `securityContext` | `*PodSecurityContextSpec` | — | 受控 Pod 级 UID/GID（`runAsUser`、`runAsGroup`、`fsGroup`、`runAsNonRoot`；非 root 强制策略交由集群 PSA / VAP 统一执行） |
 | `volumes` | `[]TrainTaskVolume` | — | 最多 32 项，每项一选一 `persistentVolumeClaim`/`secret`/`configMap`/`emptyDir`（`emptyDir.sizeLimit` 须 > 0），支持 `roles[]` 定向挂载，禁止重叠 `/dev/shm`、`/var/run/training` 及内核路径 |
 | `initContainers` / `sidecars` | list | — | 最多各 4 个，名称需符合 DNS-1123 标签规范，原生 `ResourceList`（最多 6 项，单容器上限 `cpu <= 16`、`memory <= 64Gi`、`ephemeral-storage <= 200Gi`）与 `command`/`args`/`script`，支持 `leaderOnly` / `roles[]`；`sidecars[]` 渲染为 K8s 原生 Sidecar 且支持 `readyCheck` |
 | `hostfile` | `*HostfileSpec` | — | `{format: OpenMPI\|Plain\|Both, roles: []string}`，通过 `training-bootstrap` initContainer 写入 `/var/run/training/hostfile` 与 `topology.json` |

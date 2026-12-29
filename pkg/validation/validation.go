@@ -166,15 +166,10 @@ func FormatFilteredPassthroughWarning(task *trainingv1alpha1.TrainTask, prefixes
 type Options struct {
 	DefaultQueueName            string
 	EnforceDefaultQueue         bool
-	AllowCustomServiceAccount   bool
 	AllowHostNetwork            bool
-	RequireNonRoot              bool
 	DisableAutoSSHSecret        bool
 	RuntimeImageDisabled        bool
 	DefaultPreflightMinReplicas int32
-	DeniedPriorityClasses       []string
-	AllowedRuntimeClasses       []string
-	AllowedSchedulers           []string
 	PassthroughLabelPrefixes    []string
 	GPUResourceNames            []string
 	RDMAResourceName            string
@@ -273,8 +268,8 @@ func ValidateTrainTaskUpdate(oldTask, newTask *trainingv1alpha1.TrainTask, opts 
 	if newTask.Spec.RunID == oldTask.Spec.RunID {
 		immutErrs := ValidateRunIDImmutability(&oldTask.Spec, &newTask.Spec)
 		errs = append(errs, immutErrs...)
-		// Allow suspending a running task within the same runID even if operator security guardrails
-		// were tightened after creation, as long as no frozen fields changed and metadata/mutable fields are valid.
+		// Allow suspending a running task within the same runID even if operator policy
+		// was tightened after creation, as long as no frozen fields changed and metadata/mutable fields are valid.
 		if newTask.Spec.Suspend && !oldTask.Spec.Suspend && len(immutErrs) == 0 {
 			specPath := field.NewPath("spec")
 			errs = append(errs, validateMetadata(newTask, opts)...)
@@ -482,7 +477,7 @@ func ValidateTrainTaskSpec(
 	errs = append(errs, validateTopology(p.Child("topology"), spec.Topology)...)
 	errs = append(errs, validateCheckpoint(p.Child("checkpoint"), spec.Checkpoint)...)
 	errs = append(errs, validatePreStop(p.Child("preStopCommand"), spec.PreStopCommand)...)
-	errs = append(errs, validateSchedulingAndIdentity(p, spec, opts)...)
+	errs = append(errs, validateSchedulingAndIdentity(p, spec)...)
 	errs = append(errs, validateInitContainers(p.Child("initContainers"), spec.InitContainers, definedRoles, opts)...)
 	errs = append(errs, validateSidecars(
 		p.Child("sidecars"), spec.Sidecars, spec.InitContainers, definedRoles, opts,

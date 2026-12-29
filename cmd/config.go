@@ -61,17 +61,12 @@ type managerFlags struct {
 	SharedMemoryRatio               float64                      `json:"sharedMemoryRatio,omitempty"`
 	DefaultSharedMemorySize         string                       `json:"defaultSharedMemorySize,omitempty"`
 	WorkerServiceAccount            string                       `json:"workerServiceAccount,omitempty"`
-	AllowCustomServiceAccount       bool                         `json:"allowCustomServiceAccount,omitempty"`
 	DefaultQueueName                string                       `json:"defaultQueueName,omitempty"`
 	EnforceDefaultQueue             bool                         `json:"enforceDefaultQueue,omitempty"`
 	RecoveryPriorityClass           string                       `json:"recoveryPriorityClass,omitempty"`
 	AllowHostNetwork                bool                         `json:"allowHostNetwork,omitempty"`
 	AllowRDMAIPCLock                bool                         `json:"allowRDMAIPCLock,omitempty"`
 	StrictWorkerSecurity            bool                         `json:"strictWorkerSecurity,omitempty"`
-	RequireNonRoot                  bool                         `json:"requireNonRoot,omitempty"`
-	DeniedPriorityClasses           string                       `json:"deniedPriorityClasses,omitempty"`
-	AllowedRuntimeClasses           string                       `json:"allowedRuntimeClasses,omitempty"`
-	AllowedSchedulers               string                       `json:"allowedSchedulers,omitempty"`
 	PassthroughLabelPrefixes        string                       `json:"passthroughLabelPrefixes,omitempty"`
 	RDMAResourceName                string                       `json:"rdmaResourceName,omitempty"`
 	RDMAPerWorker                   int                          `json:"rdmaPerWorker,omitempty"`
@@ -90,7 +85,6 @@ type managerFlags struct {
 	EnableTrainTask                 bool                         `json:"enableTrainTask,omitempty"`
 	EnableEnhancer                  bool                         `json:"enableEnhancer,omitempty"`
 	EnhancerDefaultPreflight        bool                         `json:"enhancerDefaultPreflight,omitempty"`
-	EnhancerEnforceGuardrails       bool                         `json:"enhancerEnforceGuardrails,omitempty"`
 	EnhancerPodWebhook              bool                         `json:"enhancerPodWebhook,omitempty"`
 	KubeAPIQPS                      float64                      `json:"kubeAPIQPS,omitempty"`
 	KubeAPIBurst                    int                          `json:"kubeAPIBurst,omitempty"`
@@ -121,8 +115,6 @@ func defaultManagerFlags() *managerFlags {
 		AllowHostNetwork:                false,
 		AllowRDMAIPCLock:                true,
 		StrictWorkerSecurity:            true,
-		RequireNonRoot:                  false,
-		DeniedPriorityClasses:           "system-cluster-critical,system-node-critical",
 		RDMAResourceName:                "",
 		RDMAPerWorker:                   1,
 		DefaultMasterPort:               29500,
@@ -136,7 +128,6 @@ func defaultManagerFlags() *managerFlags {
 		EnableTrainTask:                 true,
 		EnableEnhancer:                  false,
 		EnhancerDefaultPreflight:        false,
-		EnhancerEnforceGuardrails:       false,
 		EnhancerPodWebhook:              true,
 		KubeAPIQPS:                      50,
 		KubeAPIBurst:                    100,
@@ -269,8 +260,6 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Fallback /dev/shm sizeLimit when role memory is unset (e.g. '8Gi' for external webhooks; empty omits sizeLimit).")
 	fs.StringVar(&f.WorkerServiceAccount, "worker-service-account", f.WorkerServiceAccount,
 		"Default ServiceAccount for worker pods.")
-	fs.BoolVar(&f.AllowCustomServiceAccount, "allow-custom-service-account", f.AllowCustomServiceAccount,
-		"Allow TrainTasks to specify custom spec.serviceAccountName.")
 	fs.StringVar(&f.DefaultQueueName, "default-queue-name", f.DefaultQueueName,
 		"Default Kueue LocalQueue when label is unset.")
 	fs.BoolVar(&f.EnforceDefaultQueue, "enforce-default-queue", f.EnforceDefaultQueue,
@@ -283,14 +272,6 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Add IPC_LOCK capability to RDMA worker containers (disable under PSA baseline).")
 	fs.BoolVar(&f.StrictWorkerSecurity, "strict-worker-security", f.StrictWorkerSecurity,
 		"Drop all capabilities (keeping IPC_LOCK for RDMA when allowed) and disallow privilege escalation.")
-	fs.BoolVar(&f.RequireNonRoot, "require-non-root", f.RequireNonRoot,
-		"Require worker, init, and sidecar containers to run as non-root.")
-	fs.StringVar(&f.DeniedPriorityClasses, "denied-priority-classes", f.DeniedPriorityClasses,
-		"Comma-separated PriorityClassNames disallowed on TrainTasks.")
-	fs.StringVar(&f.AllowedRuntimeClasses, "allowed-runtime-classes", f.AllowedRuntimeClasses,
-		"Optional comma-separated RuntimeClassName allowlist for TrainTasks (empty allows any).")
-	fs.StringVar(&f.AllowedSchedulers, "allowed-schedulers", f.AllowedSchedulers,
-		"Optional comma-separated schedulerName allowlist for TrainTasks (empty allows any).")
 	fs.StringVar(&f.PassthroughLabelPrefixes, "passthrough-label-prefixes", f.PassthroughLabelPrefixes,
 		"Comma-separated non-Kueue label key prefixes propagated to rendered child objects.")
 	fs.StringVar(&f.RDMAResourceName, "rdma-resource-name", f.RDMAResourceName,
@@ -327,8 +308,6 @@ func bindFlagsInto(fs *flag.FlagSet, f *managerFlags) {
 		"Enable the external workload Enhancer (JobSet/Kubeflow Trainer v2 and Pod webhooks + side-channel diagnosis).")
 	fs.BoolVar(&f.EnhancerDefaultPreflight, "enhancer-default-preflight", f.EnhancerDefaultPreflight,
 		"Auto-enable built-in GPU/RDMA/storage preflight on opted-in enhanced external workloads when annotation is omitted.")
-	fs.BoolVar(&f.EnhancerEnforceGuardrails, "enhancer-enforce-guardrails", f.EnhancerEnforceGuardrails,
-		"Enforce cluster PodSpec security guardrails on opted-in enhanced external workloads by default.")
 	fs.BoolVar(&f.EnhancerPodWebhook, "enhancer-pod-webhook", f.EnhancerPodWebhook,
 		"Enable Pod-layer enhancer webhooks and standalone PodGroupReconciler for non-JobSet training Pods.")
 	fs.Float64Var(&f.KubeAPIQPS, "kube-api-qps", f.KubeAPIQPS, "QPS limit for Kubernetes API client calls.")
@@ -495,7 +474,6 @@ func buildRenderOptions(f *managerFlags) (render.Options, bool, error) {
 		SharedMemoryRatio:              f.SharedMemoryRatio,
 		DefaultSharedMemorySize:        defaultShmSize,
 		ServiceAccountName:             f.WorkerServiceAccount,
-		AllowCustomServiceAccount:      f.AllowCustomServiceAccount,
 		DefaultQueueName:               f.DefaultQueueName,
 		EnforceDefaultQueue:            enforceQueue,
 		RecoveryPriorityClass:          recoveryPriorityClass,

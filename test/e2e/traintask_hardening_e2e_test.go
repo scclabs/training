@@ -384,7 +384,7 @@ func TestE2E_TrainTask_RecoveryPriority_RunIDWait_StartingFailover_And_DebugSelf
 
 // TestE2E_TrainTask_HardenedNegatives_TightenedPolicy_MaxRuntime_Budgets_And_ForeignCollision covers:
 //   - Hardened CRD CEL & Webhook rejections (>63 name, fractional/overflow GPU, /var/run, '..', preflight bounds)
-//   - Tightened --require-non-root=true allowing terminating & pure suspend=true updates on legacy tasks
+//   - Tightened --auto-ssh-secret=false allowing terminating & pure suspend=true updates on legacy tasks
 //   - MaxRuntimeSeconds enforced under SpecValid=False / rejected rerun with zero orphan cleanup
 //   - Foreign enhancer/sibling JobSet collision protection, MaxPreemptions/MaxNodeFailures exhaustion,
 //     PhaseStopped immunity to DeleteFinishedTasksAfterSeconds
@@ -490,24 +490,26 @@ func TestE2E_TrainTask_HardenedNegatives_TightenedPolicy_MaxRuntime_Budgets_And_
 		})
 	}
 
-	// --- B. Tightened --require-non-root=true allows suspend=true & terminating updates ---
+	// --- B. Tightened --auto-ssh-secret=false allows suspend=true & terminating updates ---
+	legacySpec := e2eSingleRoleSpec(1, e2eTestCmd, nil)
+	legacySpec.SSH = &trainingv1alpha1.SSHSpec{ServerRoles: []string{e2eRoleWorker}}
 	legacyTk := &trainingv1alpha1.TrainTask{
-		Name: "legacy-root-task", Namespace: nsNeg,
+		Name: "legacy-auto-ssh-task", Namespace: nsNeg,
 		Finalizers: []string{ttHoldFinalizer},
-		Spec:       e2eSingleRoleSpec(1, e2eTestCmd, nil),
+		Spec:       legacySpec,
 	}
 	if err := e2eClient.Create(ctx, legacyTk); err != nil {
-		t.Fatalf("create legacy root task under permissive policy: %v", err)
+		t.Fatalf("create legacy auto-ssh task under permissive policy: %v", err)
 	}
 	_ = waitJobSet(t, nsNeg, roundName(legacyTk, 1, 1))
 	mgrPerm.stopGraceful(t)
 
-	// Restart with --require-non-root=true + live TLS webhook.
+	// Restart with --auto-ssh-secret=false + live TLS webhook.
 	mgrStrict := startManager(t, managerOpts{
 		watchNamespaces:  []string{nsNeg},
 		enableWebhook:    true,
 		webhookNamespace: nsNeg,
-		requireNonRoot:   true,
+		autoSSHSecret:    new(false),
 	})
 	// 1. Frozen mutation alongside suspend=true is STILL denied.
 	curLeg := getTask(t, nsNeg, legacyTk.Name)
@@ -521,12 +523,12 @@ func TestE2E_TrainTask_HardenedNegatives_TightenedPolicy_MaxRuntime_Budgets_And_
 	origLeg := curLeg.DeepCopy()
 	curLeg.Spec.Suspend = true
 	if err := e2eClient.Patch(ctx, curLeg, client.MergeFrom(origLeg)); err != nil {
-		t.Fatalf("pure suspend=true under tightened guardrails must succeed: %v", err)
+		t.Fatalf("pure suspend=true under tightened policy must succeed: %v", err)
 	}
 	waitTaskPhase(t, nsNeg, legacyTk.Name, trainingv1alpha1.PhaseStopped)
 	assertNoTaskJobSets(t, nsNeg, legacyTk.Name)
 
-	// 3. Deletion + finalizer removal while DeletionTimestamp != nil SUCCEEDS under tightened guardrails.
+	// 3. Deletion + finalizer removal while DeletionTimestamp != nil SUCCEEDS under tightened policy.
 	if err := e2eClient.Delete(ctx, curLeg); err != nil {
 		t.Fatalf("delete legacy task: %v", err)
 	}
@@ -551,7 +553,7 @@ func TestE2E_TrainTask_HardenedNegatives_TightenedPolicy_MaxRuntime_Budgets_And_
 		watchNamespaces:         []string{nsRes},
 		enableWebhook:           false, // defense-in-depth mode
 		runtimeImage:            enhTestImage,
-		deniedPriorityClasses:   []string{"system-cluster-critical"},
+		autoSSHSecret:           new(false),
 		deleteFinishedAfterSecs: &deleteCR,
 		extraArgs:               []string{"--preflight-settle-seconds=1"},
 	})
@@ -587,11 +589,11 @@ func TestE2E_TrainTask_HardenedNegatives_TightenedPolicy_MaxRuntime_Budgets_And_
 	if err := e2eClient.Status().Patch(ctx, curMR, client.MergeFrom(origMRStatus)); err != nil {
 		t.Fatalf("backdate SegmentStartedAt: %v", err)
 	}
-	// Submit an invalid runID=2 rerun (denied priorityClass) -> SpecValid=False while run 1 stays active.
+	// Submit an invalid runID=2 rerun (auto-SSH without secretName while disabled) -> SpecValid=False while run 1 stays active.
 	curMR = getTask(t, nsRes, tkMaxRT.Name)
 	origMR := curMR.DeepCopy()
 	curMR.Spec.RunID = 2
-	curMR.Spec.PriorityClassName = "system-cluster-critical"
+	curMR.Spec.SSH = &trainingv1alpha1.SSHSpec{ServerRoles: []string{e2eRoleWorker}}
 	if err := e2eClient.Patch(ctx, curMR, client.MergeFrom(origMR)); err != nil {
 		t.Fatal(err)
 	}

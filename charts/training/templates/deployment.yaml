@@ -100,7 +100,6 @@ spec:
             {{- if .Values.controller.workerServiceAccount }}
             - --worker-service-account={{ .Values.controller.workerServiceAccount }}
             {{- end }}
-            - --allow-custom-service-account={{ .Values.controller.allowCustomServiceAccount | default false }}
             {{- if .Values.controller.defaultQueueName }}
             - --default-queue-name={{ .Values.controller.defaultQueueName }}
             {{- end }}
@@ -111,16 +110,6 @@ spec:
             - --allow-host-network={{ if hasKey .Values.controller "allowHostNetwork" }}{{ .Values.controller.allowHostNetwork }}{{ else }}false{{ end }}
             - --allow-rdma-ipc-lock={{ if hasKey .Values.controller "allowRDMAIPCLock" }}{{ .Values.controller.allowRDMAIPCLock }}{{ else }}true{{ end }}
             - --strict-worker-security={{ if hasKey .Values.controller "strictWorkerSecurity" }}{{ .Values.controller.strictWorkerSecurity }}{{ else }}true{{ end }}
-            - --require-non-root={{ .Values.controller.requireNonRoot | default false }}
-            {{- if hasKey .Values.controller "deniedPriorityClasses" }}
-            - {{ printf "--denied-priority-classes=%s" .Values.controller.deniedPriorityClasses | quote }}
-            {{- end }}
-            {{- if .Values.controller.allowedRuntimeClasses }}
-            - {{ printf "--allowed-runtime-classes=%s" .Values.controller.allowedRuntimeClasses | quote }}
-            {{- end }}
-            {{- if .Values.controller.allowedSchedulers }}
-            - {{ printf "--allowed-schedulers=%s" .Values.controller.allowedSchedulers | quote }}
-            {{- end }}
             {{- if .Values.controller.passthroughLabelPrefixes }}
             - {{ printf "--passthrough-label-prefixes=%s" .Values.controller.passthroughLabelPrefixes | quote }}
             {{- end }}
@@ -162,7 +151,6 @@ spec:
             - --concurrent-traintask-reconciles={{ .Values.controller.concurrentTrainTaskReconciles | default 16 }}
             {{- if $enhancerEnabled }}
             - --enhancer-default-preflight={{ .Values.enhancer.defaultPreflight | default false }}
-            - --enhancer-enforce-guardrails={{ .Values.enhancer.enforceGuardrails | default false }}
             - --concurrent-enhancer-reconciles={{ .Values.enhancer.concurrentReconciles | default 8 }}
             {{- end }}
             {{- end }}

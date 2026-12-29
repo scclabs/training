@@ -204,7 +204,7 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) f
 					Rule: admissionregistrationv1.Rule{
 						APIGroups:   []string{""},
 						APIVersions: []string{"v1"},
-						Resources:   []string{"pods", "pods/ephemeralcontainers"},
+						Resources:   []string{"pods"},
 						Scope:       &nsScope,
 					},
 				}},
@@ -228,7 +228,7 @@ func registerEnhancerWebhooks(t *testing.T, ns string, port int, caPEM []byte) f
 					Rule: admissionregistrationv1.Rule{
 						APIGroups:   []string{""},
 						APIVersions: []string{"v1"},
-						Resources:   []string{"pods", "pods/ephemeralcontainers"},
+						Resources:   []string{"pods"},
 						Scope:       &nsScope,
 					},
 				}},
@@ -256,29 +256,26 @@ func TestE2E_DualTrackEnhancerAndTrainTaskCoexistence(t *testing.T) {
 	ctx := testCtx(t)
 	ns := newTestNamespace(t, "enhancer")
 
-	// Label namespace to opt external JobSets into enhancer + default preflight + guardrails.
+	// Label namespace to opt external JobSets into enhancer + default preflight.
 	var nsObj corev1.Namespace
 	if err := e2eClient.Get(ctx, types.NamespacedName{Name: ns}, &nsObj); err != nil {
 		t.Fatal(err)
 	}
 	nsObj.Labels[enhancer.AnnEnabled] = "true"
 	nsObj.Labels[enhancer.AnnPreflight] = "auto"
-	nsObj.Labels[enhancer.AnnGuardrails] = "enforce"
 	if err := e2eClient.Update(ctx, &nsObj); err != nil {
 		t.Fatal(err)
 	}
 
 	proc := startManager(t, managerOpts{
-		watchNamespaces:       []string{ns},
-		enableWebhook:         true,
-		webhookNamespace:      ns,
-		runtimeImage:          "registry.local/training:test",
-		deniedPriorityClasses: []string{"system-cluster-critical"},
+		watchNamespaces:  []string{ns},
+		enableWebhook:    true,
+		webhookNamespace: ns,
+		runtimeImage:     "registry.local/training:test",
 		extraArgs: []string{
 			"--enable-traintask=true",
 			"--enable-enhancer=true",
 			"--enhancer-default-preflight=true",
-			"--enhancer-enforce-guardrails=true",
 			"--preflight-settle-seconds=0",
 		},
 	})
@@ -460,7 +457,7 @@ func TestE2E_DualTrackEnhancerAndTrainTaskCoexistence(t *testing.T) {
 		return false, nil
 	})
 
-	// 5. Verify standalone labeled Pod enhancement + guardrail rejection of privileged Pod.
+	// 5. Verify standalone labeled Pod enhancement + anti-spoofing rejection of forged TrainTask label.
 	goodPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "volcano-worker-0",
@@ -498,26 +495,10 @@ func TestE2E_DualTrackEnhancerAndTrainTaskCoexistence(t *testing.T) {
 			gotPod.Labels, gotPod.Annotations, gotPod.Spec.InitContainers)
 	}
 
-	privPod := goodPod.DeepCopy()
-	privPod.Name = "evil-privileged-pod"
-	privPod.ResourceVersion = ""
-	privPod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: new(true)}
-	err := e2eClient.Create(ctx, privPod)
-	if err == nil || (!apierrors.IsForbidden(err) && !strings.Contains(err.Error(), "privileged")) {
-		t.Fatalf("expected guardrail webhook to deny privileged Pod, got err=%v", err)
-	}
-
-	// Attempt to bypass namespace guardrails via guardrails=off annotation must be DENIED.
-	bypassPod := privPod.DeepCopy()
-	bypassPod.Name = "evil-guardrail-off-pod"
-	bypassPod.Annotations[enhancer.AnnGuardrails] = "off"
-	if err := e2eClient.Create(ctx, bypassPod); err == nil {
-		t.Fatal("expected guardrails=off bypass attempt to be denied")
-	}
-
-	// Attempt to bypass guardrails by spoofing training.scclabs.dev/task without Job OwnerReference must be DENIED.
-	spoofPod := privPod.DeepCopy()
+	// Spoofing training.scclabs.dev/task without Job OwnerReference must be DENIED.
+	spoofPod := goodPod.DeepCopy()
 	spoofPod.Name = "evil-spoof-task-pod"
+	spoofPod.ResourceVersion = ""
 	spoofPod.Labels[render.TaskLabel] = "spoofed-task"
 	if err := e2eClient.Create(ctx, spoofPod); err == nil {
 		t.Fatal("expected task-label spoofed bare Pod to be denied")
