@@ -14,7 +14,7 @@ internal/inject/                      共享运行时注入内核（就地预检
 internal/enhancer/                    外置开源工作负载增强轨道（JobSet/Pod Mutating+Validating Webhook、Trainer v2 SSA 更新保护、旁路诊断与端点控制器）
 internal/webhook/v1alpha1/            TrainTask 准入校验（复用 pkg/validation）
 internal/metrics/                     精确 int64 O(1) 无锁 RCU 快照、HA Leader 门控与有界基数 Prometheus MetricsStore
-pkg/{naming,policy,validation}/       共享命名截断、凭据脱敏、框架无关 PodSpec 安全护栏与单源校验引擎
+pkg/{naming,validation}/              共享命名截断、凭据脱敏与单源校验引擎
 charts/training/                      Helm Chart（独立开箱默认 values.yaml + values-production.yaml / values-workspace.yaml / values-enhancer.yaml overlay）
 examples/enhancer/                    Kubeflow Trainer v2 / 原生 JobSet / KubeRay / Volcano 外置增强示例
 ```

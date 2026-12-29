@@ -1126,7 +1126,7 @@ type TrainTaskSpec struct {
 	// +optional
 	SecurityContext *PodSecurityContextSpec `json:"securityContext,omitempty"`
 
-	// ServiceAccountName overrides the worker pod ServiceAccount (requires operator opt-in).
+	// ServiceAccountName overrides the default worker pod ServiceAccount.
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`

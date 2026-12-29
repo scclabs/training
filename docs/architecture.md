@@ -5,7 +5,7 @@
 ```text
                        ┌─────────────────────────────────────────────┐
                        │           共享内核（零外部框架耦合）            │
-                       │  pkg/policy · internal/diagnosis · internal/inject │
+                       │    internal/diagnosis · internal/inject      │
                        └───────────────┬─────────────────┬───────────┘
                                        │                 │
          轨道 A: TrainTask（1:N 全量编排）               轨道 B: Enhancer（外置增强）
@@ -22,7 +22,7 @@ batch/v1 Indexed Job → Pod + Sidecars              │ failurePolicy + 保护 
                                                  端点 Service、少数派预检/灰故障 SuspectedNodeFault）
 ```
 
-Operator 通过两个可独立开关的运行轨道复用同一套安全护栏、故障诊断与运行时注入内核（详见 [`docs/dual-track-enhancer-design.md`](dual-track-enhancer-design.md)）：
+Operator 通过两个可独立开关的运行轨道复用同一套故障诊断与运行时注入内核（详见 [`docs/dual-track-enhancer-design.md`](dual-track-enhancer-design.md)）；集群级多租户 PodSpec 安全护栏与租户 RBAC 交由集群策略层（`workspace` / PSA / ValidatingAdmissionPolicy / Kyverno / OPA）统一执行：
 - **轨道 A（`TrainTask`，`--enable-traintask`）**：为每一轮运行直接渲染独立的原生 `JobSet`（零外部平台或框架耦合），JobSet 的 `failurePolicy.maxRestarts` 固定为 `0`——跨轮重启、带抖动退避与节点排除账本由 Operator 统一管理；单个角色的局部容错可通过 `role.restartPolicy: Pod` 下放至该子 Job 的 `backoffLimit`。
 - **轨道 B（`Enhancer`，`--enable-enhancer`）**：不引入任何外部训练框架 Go/CRD 依赖，仅拦截显式 opt-in（`enhance.training.scclabs.dev/enabled: "true"` 注解/标签或 Namespace 标签）且非 `TrainTask` 拥有的外部 `JobSet` 与 `Pod`：
   - **所有权严格隔离**：带 `training.scclabs.dev/task` 标签或 `OwnerReference` 指向 `TrainTask` 的对象自动跳过，双轨同命名空间共存零串扰。

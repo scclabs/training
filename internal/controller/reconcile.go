@@ -75,12 +75,8 @@ type TrainTaskReconciler struct {
 	// Embedded render options eliminate duplicate field plumbing across reconciler and renderer.
 	render.Options
 
-	// Cluster policy guardrails enforced in defense-in-depth validation (mirroring webhook options).
-	RequireNonRoot        bool
-	DisableAutoSSHSecret  bool
-	DeniedPriorityClasses []string
-	AllowedRuntimeClasses []string
-	AllowedSchedulers     []string
+	// DisableAutoSSHSecret rejects spec.ssh without an explicit secretName (mirroring webhook options).
+	DisableAutoSSHSecret bool
 
 	DefaultTTLSecondsAfterFinished  *int32
 	DeleteFinishedTasksAfterSeconds *int32
@@ -216,15 +212,10 @@ func (r *TrainTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 func (r *TrainTaskReconciler) validationOptions() validation.Options {
 	return validation.Options{
 		EnforceDefaultQueue:         r.EnforceDefaultQueue && r.DefaultQueueName != "" && r.DefaultQueueName != render.NoQueue,
-		AllowCustomServiceAccount:   r.AllowCustomServiceAccount,
 		AllowHostNetwork:            !r.DisallowHostNetwork,
-		RequireNonRoot:              r.RequireNonRoot,
 		DisableAutoSSHSecret:        r.DisableAutoSSHSecret,
 		RuntimeImageDisabled:        !render.UsesBuiltinRuntime(r.Options),
 		DefaultPreflightMinReplicas: r.DefaultPreflightMinReplicas,
-		DeniedPriorityClasses:       r.DeniedPriorityClasses,
-		AllowedRuntimeClasses:       r.AllowedRuntimeClasses,
-		AllowedSchedulers:           r.AllowedSchedulers,
 		PassthroughLabelPrefixes:    r.PassthroughLabelPrefixes,
 		GPUResourceNames:            r.EffectiveGPUResourceNames(),
 		RDMAResourceName:            r.RDMAResourceName,

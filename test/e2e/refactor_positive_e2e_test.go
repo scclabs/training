@@ -46,25 +46,22 @@ import (
 	"github.com/scclabs/training/pkg/naming"
 )
 
-// TestE2E_ClusterPolicyGuardrails_Webhook_And_DefenseInDepth verifies:
-//  1. Live TLS ValidatingWebhook enforces cluster guardrails (--require-non-root,
-//     --denied-priority-classes, --allowed-runtime-classes, --allowed-schedulers)
-//     and hardened CRD CEL rules (0m/0.0 quantities, jobset podAnnotations, path normalization,
-//     SSH key filename traversal, cross-role Service suffix collision, port name length <= 15,
-//     and removal of deprecated spec.debug.release).
-//  2. Compliant non-root task runs end-to-end with PSA-restricted Drop:ALL and zero orphans.
-//  3. Without webhook (--enable-webhook=false), controller defense-in-depth rejects policy
-//     violations with SpecValid=False and creates zero child JobSets/Services.
-func TestE2E_ClusterPolicyGuardrails_Webhook_And_DefenseInDepth(t *testing.T) {
-	ns := newTestNamespace(t, "guardrails")
+// TestE2E_HardenedValidation_Webhook_And_DefenseInDepth verifies:
+//  1. Live TLS ValidatingWebhook enforces format rules and hardened CRD CEL rules
+//     (0m/0.0 quantities, jobset podAnnotations, path normalization, SSH key filename traversal,
+//     cross-role Service suffix collision, port name length <= 15, and removal of deprecated
+//     spec.debug.release).
+//  2. Compliant non-root task runs end-to-end with PSA-restricted Drop:ALL, scheduler/runtimeClass/SA
+//     propagation, and zero orphans.
+//  3. Without webhook (--enable-webhook=false), controller defense-in-depth rejects operator-policy
+//     violations (e.g. auto-SSH without secretName when --auto-ssh-secret=false) with SpecValid=False
+//     and creates zero child JobSets/Services.
+func TestE2E_HardenedValidation_Webhook_And_DefenseInDepth(t *testing.T) {
+	ns := newTestNamespace(t, "hardened-val")
 	startManager(t, managerOpts{
-		watchNamespaces:       []string{ns},
-		enableWebhook:         true,
-		webhookNamespace:      ns,
-		requireNonRoot:        true,
-		deniedPriorityClasses: []string{"system-cluster-critical", "system-node-critical"},
-		allowedRuntimeClasses: []string{e2eRuntimeNvidia, "runc"},
-		allowedSchedulers:     []string{"default-scheduler", e2eSchedulerVolc},
+		watchNamespaces:  []string{ns},
+		enableWebhook:    true,
+		webhookNamespace: ns,
 	})
 
 	compliantTask := func(name string) *trainingv1alpha1.TrainTask {
@@ -72,9 +69,10 @@ func TestE2E_ClusterPolicyGuardrails_Webhook_And_DefenseInDepth(t *testing.T) {
 			Name:      name,
 			Namespace: ns,
 			Spec: trainingv1alpha1.TrainTaskSpec{
-				Image:            e2eTestImage,
-				RuntimeClassName: e2eRuntimeNvidia,
-				SchedulerName:    e2eSchedulerVolc,
+				Image:              e2eTestImage,
+				RuntimeClassName:   e2eRuntimeNvidia,
+				SchedulerName:      e2eSchedulerVolc,
+				ServiceAccountName: "ml-worker-sa",
 				SecurityContext: &trainingv1alpha1.PodSecurityContextSpec{
 					RunAsNonRoot: new(true),
 					RunAsUser:    new(int64(1000)),
@@ -94,23 +92,17 @@ func TestE2E_ClusterPolicyGuardrails_Webhook_And_DefenseInDepth(t *testing.T) {
 		name  string
 		build func(*trainingv1alpha1.TrainTask)
 	}{
-		{"missing-non-root", func(tk *trainingv1alpha1.TrainTask) {
-			tk.Spec.SecurityContext = nil
+		{"invalid-priority-class", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.PriorityClassName = "INVALID_PC"
 		}},
-		{"root-uid-zero", func(tk *trainingv1alpha1.TrainTask) {
-			tk.Spec.SecurityContext = &trainingv1alpha1.PodSecurityContextSpec{
-				RunAsNonRoot: new(true),
-				RunAsUser:    new(int64(0)),
-			}
+		{"invalid-runtime-class", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.RuntimeClassName = "INVALID_RT"
 		}},
-		{"denied-priority-class", func(tk *trainingv1alpha1.TrainTask) {
-			tk.Spec.PriorityClassName = "system-cluster-critical"
+		{"invalid-scheduler", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.SchedulerName = "INVALID_SCHED"
 		}},
-		{"disallowed-runtime-class", func(tk *trainingv1alpha1.TrainTask) {
-			tk.Spec.RuntimeClassName = "kata"
-		}},
-		{"disallowed-scheduler", func(tk *trainingv1alpha1.TrainTask) {
-			tk.Spec.SchedulerName = "evil-scheduler"
+		{"invalid-service-account", func(tk *trainingv1alpha1.TrainTask) {
+			tk.Spec.ServiceAccountName = "INVALID_SA"
 		}},
 		{"cel-zero-cpu-0m", func(tk *trainingv1alpha1.TrainTask) {
 			tk.Spec.Roles[0].Resources[corev1.ResourceCPU] = resource.MustParse("0m")
@@ -209,8 +201,9 @@ func TestE2E_ClusterPolicyGuardrails_Webhook_And_DefenseInDepth(t *testing.T) {
 	r1 := roundName(okTask, 1, 1)
 	js := waitJobSet(t, ns, r1)
 	ps := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec
-	if ps.SchedulerName != e2eSchedulerVolc || ps.RuntimeClassName == nil || *ps.RuntimeClassName != e2eRuntimeNvidia {
-		t.Fatalf("unexpected scheduler/runtimeClass: sched=%q rc=%v", ps.SchedulerName, ps.RuntimeClassName)
+	if ps.SchedulerName != e2eSchedulerVolc || ps.RuntimeClassName == nil || *ps.RuntimeClassName != e2eRuntimeNvidia ||
+		ps.ServiceAccountName != "ml-worker-sa" {
+		t.Fatalf("unexpected scheduler/runtimeClass/sa: sched=%q rc=%v sa=%q", ps.SchedulerName, ps.RuntimeClassName, ps.ServiceAccountName)
 	}
 	if ps.SecurityContext == nil || ps.SecurityContext.RunAsNonRoot == nil || !*ps.SecurityContext.RunAsNonRoot {
 		t.Fatalf("expected pod RunAsNonRoot=true, got %+v", ps.SecurityContext)
@@ -230,30 +223,29 @@ func TestE2E_ClusterPolicyGuardrails_Webhook_And_DefenseInDepth(t *testing.T) {
 	waitTaskPhase(t, ns, okTask.Name, trainingv1alpha1.PhaseSucceeded)
 	assertNoTaskServices(t, ns, okTask.Name)
 
-	// Defense-in-depth without Webhook: controller rejects non-root/scheduler guardrail bypass.
-	noWhNS := newTestNamespace(t, "guardrails-did")
+	// Defense-in-depth without Webhook: controller rejects auto-SSH without secretName when disabled.
+	noWhNS := newTestNamespace(t, "hardened-did")
 	startManager(t, managerOpts{
-		watchNamespaces:   []string{noWhNS},
-		enableWebhook:     false,
-		requireNonRoot:    true,
-		allowedSchedulers: []string{e2eSchedulerVolc},
+		watchNamespaces: []string{noWhNS},
+		enableWebhook:   false,
+		autoSSHSecret:   new(false),
 	})
 	bypass := &trainingv1alpha1.TrainTask{
-		Name:      "bypass-nonroot",
+		Name:      "bypass-auto-ssh",
 		Namespace: noWhNS,
 		Spec: trainingv1alpha1.TrainTaskSpec{
-			Image:         e2eTestImage,
-			SchedulerName: "other-sched",
-			Roles:         []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
+			Image: e2eTestImage,
+			SSH:   &trainingv1alpha1.SSHSpec{ServerRoles: []string{e2eRoleWorker}},
+			Roles: []trainingv1alpha1.RoleSpec{{Name: e2eRoleWorker, Replicas: 1, Script: e2eTestCmd}},
 		},
 	}
 	if err := e2eClient.Create(testCtx(t), bypass); err != nil {
 		t.Fatalf("create bypass task without webhook: %v", err)
 	}
-	waitFor(t, "defense-in-depth rejects non-root/scheduler violation", func() (bool, error) {
+	waitFor(t, "defense-in-depth rejects auto-SSH when disabled", func() (bool, error) {
 		cur := getTask(t, noWhNS, bypass.Name)
 		cond := meta.FindStatusCondition(cur.Status.Conditions, trainingv1alpha1.ConditionSpecValid)
-		return cond != nil && cond.Status == metav1.ConditionFalse && strings.Contains(cond.Message, "runAsNonRoot"), nil
+		return cond != nil && cond.Status == metav1.ConditionFalse && strings.Contains(cond.Message, "secretName"), nil
 	})
 	assertNoTaskJobSets(t, noWhNS, bypass.Name)
 	assertNoTaskServices(t, noWhNS, bypass.Name)

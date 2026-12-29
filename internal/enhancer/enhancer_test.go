@@ -42,7 +42,6 @@ import (
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/internal/runtimehelper"
 	"github.com/scclabs/training/pkg/naming"
-	"github.com/scclabs/training/pkg/policy"
 )
 
 const (
@@ -54,10 +53,10 @@ const (
 	testImageBusybox    = "busybox"
 	testWorkerRole      = "worker"
 	testTrainerName     = "trainer"
-	valEnforce          = "enforce"
 	testAPIVersion      = "training.scclabs.dev/v1alpha1"
 	testKindTrainTask   = "TrainTask"
 	testTaskName        = "task-1"
+	testGhostTask       = "ghost-task"
 )
 
 func newTestScheme(t *testing.T) *runtime.Scheme {
@@ -80,7 +79,6 @@ func TestResolvePolicyPrecedenceAndValidation(t *testing.T) {
 		AnnEnabled:          valTrue,
 		AnnPreflight:        "auto",
 		AnnPreflightTimeout: "120",
-		AnnGuardrails:       valEnforce,
 	}
 	meta := metav1.ObjectMeta{
 		Name: "job-1",
@@ -99,27 +97,15 @@ func TestResolvePolicyPrecedenceAndValidation(t *testing.T) {
 	}
 	if !pol.Enabled || pol.PreflightMode != PreflightModeAuto || pol.PreflightTimeoutSeconds != 240 ||
 		pol.HostfileFormat != testHostfileOpenMPI || !pol.SSHBuiltin || !pol.IgnorePreemptionRestarts ||
-		len(pol.FastFailExitCodes) != 3 || len(pol.ExposePorts) != 2 || !pol.EnforceGuardrails {
+		len(pol.FastFailExitCodes) != 3 || len(pol.ExposePorts) != 2 {
 		t.Fatalf("unexpected resolved policy: %+v", pol)
 	}
 
-	// Explicit enabled=false on object disables mutations while preserving namespace guardrails.
+	// Explicit enabled=false on object disables enhancement mutations.
 	optOut := metav1.ObjectMeta{Name: "job-2", Annotations: map[string]string{AnnEnabled: valFalse}}
 	pol2, err := ResolvePolicy(optOut, nsLabels, Options{}, false)
-	if err != nil || pol2.Enabled || !pol2.EnforceGuardrails {
-		t.Fatalf("expected enabled=false to disable mutation while preserving guardrails, got pol=%+v err=%v", pol2, err)
-	}
-
-	// Operator-enforced guardrails apply even when the namespace is not opted in and the object opts out.
-	polOp, err := ResolvePolicy(optOut, nil, Options{EnforceGuardrails: true}, false)
-	if err != nil || polOp.Enabled || !polOp.EnforceGuardrails {
-		t.Fatalf("expected operator guardrails to apply on enabled=false object, got pol=%+v err=%v", polOp, err)
-	}
-
-	// Object cannot downgrade namespace/operator guardrails to off.
-	downgrade := metav1.ObjectMeta{Name: "job-dg", Annotations: map[string]string{AnnGuardrails: "off"}}
-	if _, err := ResolvePolicy(downgrade, nsLabels, Options{}, false); err == nil {
-		t.Fatal("expected guardrails=off downgrade under enforced namespace to be rejected")
+	if err != nil || pol2.Enabled {
+		t.Fatalf("expected enabled=false to disable mutation, got pol=%+v err=%v", pol2, err)
 	}
 
 	// Unknown enhancer keys must fail validation; pod-enabled=false must not opt in.
@@ -144,7 +130,7 @@ func TestResolvePolicyPrecedenceAndValidation(t *testing.T) {
 		}},
 	}
 	pol3, err := ResolvePolicy(ttMeta, nsLabels, Options{}, false)
-	if err != nil || pol3.Enabled || pol3.EnforceGuardrails {
+	if err != nil || pol3.Enabled {
 		t.Fatalf("expected TrainTask-owned object to be skipped, got pol=%+v err=%v", pol3, err)
 	}
 
@@ -315,25 +301,19 @@ func TestJobSetMutatorCreateAndSSAReconcilePreservation(t *testing.T) {
 	}
 }
 
-func TestJobSetAndPodValidatorsEnforceGuardrailsAndSkipTrainTask(t *testing.T) {
+func TestJobSetAndPodValidatorsAntiSpoofingAndSkipTrainTask(t *testing.T) {
 	s := newTestScheme(t)
 	c := fake.NewClientBuilder().WithScheme(s).Build()
-	opts := Options{
-		EnforceGuardrails: true,
-		Guardrails: policy.GuardrailOptions{
-			RequireNonRoot:        true,
-			DeniedPriorityClasses: []string{"system-cluster-critical"},
-		},
-	}
+	opts := Options{}
 
 	podVal := &PodValidator{Client: c, Options: opts}
 	badPod := &corev1.Pod{
-		Name:      "bad-volcano-pod",
-		Namespace: testDefaultNS,
-		Labels:    map[string]string{AnnEnabled: valTrue},
+		Name:        "bad-volcano-pod",
+		Namespace:   testDefaultNS,
+		Labels:      map[string]string{AnnEnabled: valTrue},
+		Annotations: map[string]string{Prefix + "unknown-key": valTrue},
 		Spec: corev1.PodSpec{
-			PriorityClassName: "system-cluster-critical",
-			Containers:        []corev1.Container{{Name: testTrainerName, Image: testImageBusybox}},
+			Containers: []corev1.Container{{Name: testTrainerName, Image: testImageBusybox}},
 		},
 	}
 	rawBad, _ := json.Marshal(badPod)
@@ -342,33 +322,25 @@ func TestJobSetAndPodValidatorsEnforceGuardrailsAndSkipTrainTask(t *testing.T) {
 		Namespace: testDefaultNS,
 		Object:    runtime.RawExtension{Raw: rawBad},
 	})
-	if resp.Allowed || !strings.Contains(resp.Result.Message, "system-cluster-critical") {
-		t.Fatalf("expected PodValidator to deny bad Pod, got allowed=%v res=%+v", resp.Allowed, resp.Result)
-	}
-
-	// Operator-enforced guardrails must also deny an opt-out object in a non-opted-in namespace.
-	optOutPod := badPod.DeepCopy()
-	delete(optOutPod.Labels, AnnEnabled)
-	optOutPod.Annotations = map[string]string{AnnEnabled: valFalse}
-	rawOptOut, _ := json.Marshal(optOutPod)
-	respOptOut := podVal.Handle(context.Background(), admission.Request{
-		Operation: admissionv1.Create,
-		Namespace: testDefaultNS,
-		Object:    runtime.RawExtension{Raw: rawOptOut},
-	})
-	if respOptOut.Allowed || !strings.Contains(respOptOut.Result.Message, "system-cluster-critical") {
-		t.Fatalf("expected PodValidator to deny guardrail violation on enabled=false Pod, got allowed=%v res=%+v", respOptOut.Allowed, respOptOut.Result)
+	if resp.Allowed || !strings.Contains(resp.Result.Message, "unknown enhancer key") {
+		t.Fatalf("expected PodValidator to deny unknown enhancer key, got allowed=%v res=%+v", resp.Allowed, resp.Result)
 	}
 
 	// Genuine TrainTask-owned Pod (backed by batch/v1 Job OwnerReference) must be skipped untouched.
-	ttPod := badPod.DeepCopy()
-	ttPod.Labels[render.TaskLabel] = testTaskName
-	ttPod.OwnerReferences = []metav1.OwnerReference{{
-		APIVersion: "batch/v1",
-		Kind:       "Job",
-		Name:       "task-1-r1-1-worker-0",
-		UID:        types.UID("job-uid-1"),
-	}}
+	ttPod := &corev1.Pod{
+		Name:      "tt-worker-0",
+		Namespace: testDefaultNS,
+		Labels:    map[string]string{render.TaskLabel: testTaskName},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "batch/v1",
+			Kind:       "Job",
+			Name:       "task-1-r1-1-worker-0",
+			UID:        types.UID("job-uid-1"),
+		}},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: testTrainerName, Image: testImageBusybox}},
+		},
+	}
 	rawTT, _ := json.Marshal(ttPod)
 	respTT := podVal.Handle(context.Background(), admission.Request{
 		Operation: admissionv1.Create,
@@ -380,8 +352,14 @@ func TestJobSetAndPodValidatorsEnforceGuardrailsAndSkipTrainTask(t *testing.T) {
 	}
 
 	// Spoofed TrainTask label on a bare Pod without Job OwnerReference must be DENIED.
-	spoofPod := badPod.DeepCopy()
-	spoofPod.Labels[render.TaskLabel] = "fake-task"
+	spoofPod := &corev1.Pod{
+		Name:      "spoof-tt-pod",
+		Namespace: testDefaultNS,
+		Labels:    map[string]string{render.TaskLabel: "fake-task"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: testTrainerName, Image: testImageBusybox}},
+		},
+	}
 	rawSpoof, _ := json.Marshal(spoofPod)
 	respSpoof := podVal.Handle(context.Background(), admission.Request{
 		Operation: admissionv1.Create,
@@ -657,13 +635,13 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 	_ = trainingv1alpha1.AddToScheme(s)
 	nsObj := &corev1.Namespace{
 		Name:   testNS,
-		Labels: map[string]string{LabelPodEnabled: valTrue, AnnGuardrails: valEnforce},
+		Labels: map[string]string{LabelPodEnabled: valTrue},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(nsObj).Build()
 	pv := &PodValidator{
 		Client:    cl,
 		APIReader: cl,
-		Options:   Options{EnforceGuardrails: true},
+		Options:   Options{},
 	}
 	spoofPod := &corev1.Pod{
 		Name: "spoof-pod", Namespace: testNS,
@@ -671,10 +649,7 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 			jobsetv1alpha2.JobSetNameKey: "nonexistent-js",
 			AnnEnabled:                   valTrue,
 		},
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{
-			Name: containerApp, Image: imgAlpine,
-			SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
-		}}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: containerApp, Image: imgAlpine}}},
 	}
 	rawSpoof, _ := json.Marshal(spoofPod)
 	resp := pv.Handle(context.Background(), admission.Request{
@@ -683,7 +658,7 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 		Object:    runtime.RawExtension{Raw: rawSpoof},
 	})
 	if resp.Allowed {
-		t.Fatal("expected privileged pod spoofing nonexistent jobset-name to be DENIED")
+		t.Fatal("expected pod spoofing nonexistent jobset-name to be DENIED")
 	}
 
 	oldPod := &corev1.Pod{
@@ -705,8 +680,7 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 	}
 
 	// 7. Hardening regressions:
-	// - Forged non-controller Job OwnerReference + jobset-name or TrainTask label is DENIED;
-	// - JobSet UPDATE and Pod UPDATE (including ephemeralContainers) enforce PodSpec guardrails;
+	// - Forged non-controller Job OwnerReference + TrainTask label is DENIED;
 	// - PodGroupReconciler attaches SuspectedNodeFault to the actual failing Pod, not a healthy sibling.
 	realTT := &trainingv1alpha1.TrainTask{
 		Name: "real-tt", Namespace: testNS, UID: "tt-uid-real",
@@ -735,7 +709,7 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 	pvHard := &PodValidator{
 		Client:    clHard,
 		APIReader: clHard,
-		Options:   Options{EnforceGuardrails: true},
+		Options:   Options{},
 	}
 
 	// Forged TrainTask pod without owned JobSet / controller Job ref is DENIED.
@@ -745,57 +719,13 @@ func TestEnhancerDeepReviewRegressions(t *testing.T) {
 		OwnerReferences: []metav1.OwnerReference{{
 			APIVersion: "batch/v1", Kind: "Job", Name: "arbitrary-job", UID: "fake-uid",
 		}},
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{
-			Name: containerApp, Image: imgAlpine,
-			SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
-		}}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: containerApp, Image: imgAlpine}}},
 	}
 	rawForgedTT, _ := json.Marshal(forgedTTPod)
 	if r := pvHard.Handle(context.Background(), admission.Request{
 		Operation: admissionv1.Create, Namespace: testNS, Object: runtime.RawExtension{Raw: rawForgedTT},
 	}); r.Allowed {
 		t.Fatal("expected forged TrainTask Pod without verified owned JobSet to be DENIED")
-	}
-
-	// EphemeralContainer with privileged=true on Pod UPDATE is DENIED.
-	basePod := &corev1.Pod{
-		Name: "dbg-pod", Namespace: testNS,
-		Labels: map[string]string{AnnEnabled: valTrue},
-		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: containerApp, Image: imgAlpine}}},
-	}
-	ephemPod := basePod.DeepCopy()
-	ephemPod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
-		Name: "evil-dbg", Image: imgAlpine,
-		SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
-	}}
-	rawBasePod, _ := json.Marshal(basePod)
-	rawEphemPod, _ := json.Marshal(ephemPod)
-	if r := pvHard.Handle(context.Background(), admission.Request{
-		Operation: admissionv1.Update, Namespace: testNS,
-		OldObject: runtime.RawExtension{Raw: rawBasePod},
-		Object:    runtime.RawExtension{Raw: rawEphemPod},
-	}); r.Allowed {
-		t.Fatal("expected privileged ephemeralContainer on Pod UPDATE to be DENIED")
-	}
-
-	// JobSet UPDATE adding privileged container is DENIED by JobSetValidator.
-	jvHard := &JobSetValidator{
-		Client:    clHard,
-		APIReader: clHard,
-		Options:   Options{EnforceGuardrails: true},
-	}
-	mutatedJS := realJS.DeepCopy()
-	mutatedJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
-		Privileged: new(true),
-	}
-	rawOldJS, _ := json.Marshal(realJS)
-	rawNewJS, _ := json.Marshal(mutatedJS)
-	if r := jvHard.Handle(context.Background(), admission.Request{
-		Operation: admissionv1.Update, Namespace: testNS,
-		OldObject: runtime.RawExtension{Raw: rawOldJS},
-		Object:    runtime.RawExtension{Raw: rawNewJS},
-	}); r.Allowed {
-		t.Fatal("expected JobSet UPDATE introducing privileged container to be DENIED")
 	}
 
 	// PodGroupReconciler attaches SuspectedNodeFault to badPod even when reconciling healthyPod.
@@ -901,46 +831,46 @@ func TestMutatorsSetTerminationPolicyWithoutPreflight(t *testing.T) {
 	}
 }
 
-func TestForgedTrainTaskOwnerReferenceDoesNotBypassGuardrails(t *testing.T) {
+func TestForgedTrainTaskOwnerReferenceDoesNotBypassOwnership(t *testing.T) {
 	s := newTestScheme(t)
 	_ = trainingv1alpha1.AddToScheme(s)
 	nsObj := &corev1.Namespace{
 		Name:   testNS,
-		Labels: map[string]string{AnnEnabled: valTrue, AnnGuardrails: valEnforce},
+		Labels: map[string]string{AnnEnabled: valTrue},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(nsObj).Build()
-	opts := Options{
-		EnforceGuardrails: true,
-		Guardrails:        policy.GuardrailOptions{RequireNonRoot: true},
-	}
+	opts := Options{}
 
-	privilegedPodSpec := corev1.PodSpec{Containers: []corev1.Container{{
-		Name: "trainer", Image: "busybox",
-		SecurityContext: &corev1.SecurityContext{RunAsUser: new(int64(0))},
+	basePodSpec := corev1.PodSpec{Containers: []corev1.Container{{
+		Name: testTrainerName, Image: testImageBusybox,
 	}}}
 	forgedJS := &jobsetv1alpha2.JobSet{
 		Name: "forged-js", Namespace: testNS,
 		OwnerReferences: []metav1.OwnerReference{{
 			APIVersion: testAPIVersion,
 			Kind:       testKindTrainTask,
-			Name:       "ghost-task",
+			Name:       testGhostTask,
 			UID:        types.UID("00000000-0000-0000-0000-000000000000"),
 		}},
 		Spec: jobsetv1alpha2.JobSetSpec{ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{{
 			Name:     testWorkerRole,
-			Template: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: privilegedPodSpec}}},
+			Template: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: basePodSpec}}},
 		}}},
 	}
 	rawForged, _ := json.Marshal(forgedJS)
 
+	// Forged TrainTask ownerReference + reserved TrainTask label is denied by JobSetValidator.
+	forgedLabeledJS := forgedJS.DeepCopy()
+	forgedLabeledJS.Labels = map[string]string{render.TaskLabel: testGhostTask}
+	rawForgedLabeled, _ := json.Marshal(forgedLabeledJS)
 	jsVal := &JobSetValidator{Client: cl, APIReader: cl, Options: opts}
 	resp := jsVal.Handle(context.Background(), admission.Request{
 		Operation: admissionv1.Create,
 		Namespace: testNS,
-		Object:    runtime.RawExtension{Raw: rawForged},
+		Object:    runtime.RawExtension{Raw: rawForgedLabeled},
 	})
-	if resp.Allowed || !strings.Contains(resp.Result.Message, "runAsUser=0") {
-		t.Fatalf("expected forged TrainTask ownerReference JobSet to be denied by guardrails, got allowed=%v res=%+v", resp.Allowed, resp.Result)
+	if resp.Allowed || !strings.Contains(resp.Result.Message, "reserved TrainTask ownership labels") {
+		t.Fatalf("expected forged TrainTask ownerReference + label JobSet to be denied, got allowed=%v res=%+v", resp.Allowed, resp.Result)
 	}
 
 	jsMut := &JobSetMutator{Client: cl, APIReader: cl, Options: opts}
@@ -986,7 +916,7 @@ func TestForgedTrainTaskOwnerReferenceDoesNotBypassGuardrails(t *testing.T) {
 	}
 
 	// Pure Enhancer mode (TrainTask controller disabled) preserves mutator skip semantics for
-	// labeled TrainTask-owned objects, but forged ownerReferences without labels stay guarded.
+	// labeled TrainTask-owned objects, while forged ownerReferences without labels are treated as external.
 	pureOpts := opts
 	pureOpts.DisableTrainTaskOwnership = true
 	pureMut := &JobSetMutator{Client: clReal, APIReader: clReal, Options: pureOpts}
@@ -1001,9 +931,9 @@ func TestForgedTrainTaskOwnerReferenceDoesNotBypassGuardrails(t *testing.T) {
 	if vResp := pureVal.Handle(context.Background(), admission.Request{
 		Operation: admissionv1.Create,
 		Namespace: testNS,
-		Object:    runtime.RawExtension{Raw: rawForged},
+		Object:    runtime.RawExtension{Raw: rawForgedLabeled},
 	}); vResp.Allowed {
-		t.Fatalf("expected forged ownerReference JobSet to be denied in pure Enhancer mode, got allowed=%v", vResp.Allowed)
+		t.Fatalf("expected forged ownerReference + label JobSet to be denied in pure Enhancer mode, got allowed=%v", vResp.Allowed)
 	}
 	pureMutForged := &JobSetMutator{Client: cl, APIReader: cl, Options: pureOpts}
 	if vResp := pureMutForged.Handle(context.Background(), admission.Request{
@@ -1014,16 +944,17 @@ func TestForgedTrainTaskOwnerReferenceDoesNotBypassGuardrails(t *testing.T) {
 		t.Fatalf("expected forged ownerReference JobSet to be mutated in pure Enhancer mode, got allowed=%v patches=%d", vResp.Allowed, len(vResp.Patches))
 	}
 
-	// Forged TrainTask ownerReference on a bare Pod must also be subject to Pod guardrails.
+	// Forged TrainTask ownerReference + reserved label on a bare Pod must be denied by PodValidator.
 	forgedPod := &corev1.Pod{
 		Name: "forged-pod", Namespace: testNS,
+		Labels: map[string]string{render.TaskLabel: testGhostTask},
 		OwnerReferences: []metav1.OwnerReference{{
 			APIVersion: testAPIVersion,
 			Kind:       testKindTrainTask,
-			Name:       "ghost-task",
+			Name:       testGhostTask,
 			UID:        types.UID("00000000-0000-0000-0000-000000000000"),
 		}},
-		Spec: privilegedPodSpec,
+		Spec: basePodSpec,
 	}
 	rawPod, _ := json.Marshal(forgedPod)
 	podVal := &PodValidator{Client: cl, APIReader: cl, Options: opts}
@@ -1032,6 +963,6 @@ func TestForgedTrainTaskOwnerReferenceDoesNotBypassGuardrails(t *testing.T) {
 		Namespace: testNS,
 		Object:    runtime.RawExtension{Raw: rawPod},
 	}); pResp.Allowed {
-		t.Fatalf("expected forged TrainTask ownerReference Pod to be denied by guardrails, got allowed=%v", pResp.Allowed)
+		t.Fatalf("expected forged TrainTask ownerReference + label Pod to be denied, got allowed=%v", pResp.Allowed)
 	}
 }

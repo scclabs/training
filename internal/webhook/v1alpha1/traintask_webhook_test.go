@@ -91,20 +91,17 @@ func TestWebhookCreateAndUpdateImmutability(t *testing.T) {
 	}
 }
 
-func TestWebhookWarningsAndPolicyGuardrails(t *testing.T) {
+func TestWebhookWarningsAndFormatValidation(t *testing.T) {
 	ctx := context.Background()
-	w := &TrainTaskWebhook{
-		RequireNonRoot:        true,
-		DeniedPriorityClasses: []string{"system-cluster-critical", "system-node-critical"},
-		AllowedRuntimeClasses: []string{"nvidia"},
-		AllowedSchedulers:     []string{"volcano"},
-	}
+	w := &TrainTaskWebhook{}
 
 	tk := validTask()
 	tk.Spec.Checkpoint = &trainingv1alpha1.CheckpointSpec{Dir: "/checkpoints/run1"}
 	tk.Spec.SecurityContext = &trainingv1alpha1.PodSecurityContextSpec{RunAsNonRoot: new(true)}
 	tk.Spec.RuntimeClassName = "nvidia"
 	tk.Spec.SchedulerName = "volcano"
+	tk.Spec.PriorityClassName = "high-priority"
+	tk.Spec.ServiceAccountName = "worker-sa"
 	warnings, err := w.ValidateCreate(ctx, tk)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -113,32 +110,32 @@ func TestWebhookWarningsAndPolicyGuardrails(t *testing.T) {
 		t.Fatalf("expected warning for local checkpoint without writable PVC, got %v", warnings)
 	}
 
-	// Denied PriorityClassName rejected.
+	// Invalid PriorityClassName format rejected.
 	badPC := tk.DeepCopy()
-	badPC.Spec.PriorityClassName = "system-node-critical"
+	badPC.Spec.PriorityClassName = "INVALID_PC"
 	if _, err := w.ValidateCreate(ctx, badPC); err == nil {
-		t.Fatal("expected denied priorityClassName to be rejected")
+		t.Fatal("expected invalid priorityClassName to be rejected")
 	}
 
-	// Root user rejected under RequireNonRoot.
-	badRoot := tk.DeepCopy()
-	badRoot.Spec.SecurityContext = &trainingv1alpha1.PodSecurityContextSpec{RunAsUser: new(int64(0))}
-	if _, err := w.ValidateCreate(ctx, badRoot); err == nil {
-		t.Fatal("expected runAsUser=0 rejected under RequireNonRoot")
+	// Negative UID rejected.
+	badUID := tk.DeepCopy()
+	badUID.Spec.SecurityContext = &trainingv1alpha1.PodSecurityContextSpec{RunAsUser: new(int64(-1))}
+	if _, err := w.ValidateCreate(ctx, badUID); err == nil {
+		t.Fatal("expected negative runAsUser to be rejected")
 	}
 
-	// Disallowed RuntimeClassName rejected.
+	// Invalid RuntimeClassName format rejected.
 	badRT := tk.DeepCopy()
-	badRT.Spec.RuntimeClassName = "kata"
+	badRT.Spec.RuntimeClassName = "INVALID_RT"
 	if _, err := w.ValidateCreate(ctx, badRT); err == nil {
-		t.Fatal("expected disallowed runtimeClassName rejected")
+		t.Fatal("expected invalid runtimeClassName rejected")
 	}
 
-	// Disallowed SchedulerName rejected.
+	// Invalid SchedulerName format rejected.
 	badSched := tk.DeepCopy()
-	badSched.Spec.SchedulerName = "rogue-scheduler"
+	badSched.Spec.SchedulerName = "INVALID_SCHED"
 	if _, err := w.ValidateCreate(ctx, badSched); err == nil {
-		t.Fatal("expected disallowed schedulerName rejected")
+		t.Fatal("expected invalid schedulerName rejected")
 	}
 
 	// DefaultQueueName forwards TAS spreadPolicy=Required warning on create and update.

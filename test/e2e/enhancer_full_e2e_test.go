@@ -49,7 +49,6 @@ import (
 const (
 	enhTestImage       = "registry.local/training:e2e"
 	enhValFalse        = "false"
-	enhGuardrailEnf    = "enforce"
 	enhRoleTrainer     = "trainer"
 	enhRayClusterLabel = "ray.io/cluster"
 	enhVolcanoJobLabel = "volcano.sh/job-name"
@@ -175,7 +174,6 @@ func TestE2E_Enhancer_PureMode_GenerateName_Services_PodGroup_And_SSA(t *testing
 	setNamespaceLabels(t, ns, map[string]string{
 		enhancer.AnnEnabled:      enhValFalse,
 		enhancer.LabelPodEnabled: e2eValTrue,
-		enhancer.AnnGuardrails:   enhGuardrailEnf,
 	})
 
 	proc := startManager(t, managerOpts{
@@ -186,7 +184,6 @@ func TestE2E_Enhancer_PureMode_GenerateName_Services_PodGroup_And_SSA(t *testing
 			"--enable-traintask=false",
 			"--enable-enhancer=true",
 			"--enhancer-default-preflight=true",
-			"--enhancer-enforce-guardrails=true",
 			"--preflight-settle-seconds=0",
 		},
 	})
@@ -239,7 +236,7 @@ func TestE2E_Enhancer_PureMode_GenerateName_Services_PodGroup_And_SSA(t *testing
 			gotUnopted.Labels, gotUnopted.Annotations)
 	}
 
-	// 3. Pod with enabled=false opts out of mutation yet STILL enforces guardrails.
+	// 3. Pod with enabled=false opts out of mutation cleanly.
 	optOutPod := &corev1.Pod{
 		Name:        "optout-pod",
 		Namespace:   ns,
@@ -262,13 +259,6 @@ func TestE2E_Enhancer_PureMode_GenerateName_Services_PodGroup_And_SSA(t *testing
 	}
 	if gotOptOut.Labels[render.ManagedByLabel] != "" {
 		t.Fatalf("opt-out Pod must not be mutated: labels=%v", gotOptOut.Labels)
-	}
-	optOutEvil := optOutPod.DeepCopy()
-	optOutEvil.Name = "optout-evil-pod"
-	optOutEvil.ResourceVersion = ""
-	optOutEvil.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: new(true)}
-	if err := e2eClient.Create(ctx, optOutEvil); err == nil {
-		t.Fatal("opt-out Pod in guardrails=enforce namespace must still be denied when privileged")
 	}
 
 	// --- B. generateName JobSet + Leader/All Services + NonIndexed + dynamic expose-ports GC ---
@@ -556,19 +546,18 @@ func TestE2E_Enhancer_PureMode_GenerateName_Services_PodGroup_And_SSA(t *testing
 	assertNoEnhancerServices(t, ns)
 }
 
-// TestE2E_Enhancer_SecurityMatrix_AntiSpoofing_And_AntiPoisoning verifies:
-//   - Full PodSpec security guardrail matrix on BOTH JobSets and Pods
-//   - Anti-spoofing and marker-tamper rejections on CREATE and UPDATE
+// TestE2E_Enhancer_AntiSpoofing_FailurePolicy_And_AntiPoisoning verifies:
+//   - Anti-spoofing and marker-tamper rejections on CREATE and UPDATE (Pods & JobSets)
+//   - Enhancer annotation validation (unknown keys, bad expose-ports)
 //   - Safe FailurePolicy skips for OnFailure & TerminatingOrFailed
 //   - Majority vs minority preflight anti-poisoning (zero false bad-node events on 2/4 failure)
 //   - Non-isolatable classes (config, single-replica storage) never poison nodes or fall through to grey-fault.
-func TestE2E_Enhancer_SecurityMatrix_AntiSpoofing_And_AntiPoisoning(t *testing.T) {
+func TestE2E_Enhancer_AntiSpoofing_FailurePolicy_And_AntiPoisoning(t *testing.T) {
 	ctx := testCtx(t)
 	ns := newTestNamespace(t, "enh-sec")
 	setNamespaceLabels(t, ns, map[string]string{
 		enhancer.AnnEnabled:      e2eValTrue,
 		enhancer.LabelPodEnabled: e2eValTrue,
-		enhancer.AnnGuardrails:   enhGuardrailEnf,
 	})
 
 	proc := startManager(t, managerOpts{
@@ -576,12 +565,10 @@ func TestE2E_Enhancer_SecurityMatrix_AntiSpoofing_And_AntiPoisoning(t *testing.T
 		enableWebhook:    true,
 		webhookNamespace: ns,
 		runtimeImage:     enhTestImage,
-		requireNonRoot:   true,
 		extraArgs: []string{
 			"--enable-traintask=true",
 			"--enable-enhancer=true",
 			"--enhancer-default-preflight=true",
-			"--enhancer-enforce-guardrails=true",
 			"--preflight-settle-seconds=1",
 		},
 	})
@@ -607,63 +594,20 @@ func TestE2E_Enhancer_SecurityMatrix_AntiSpoofing_And_AntiPoisoning(t *testing.T
 		}
 	}
 
-	// --- A. Full Pod guardrail rejection matrix ---
+	// --- A. Pod anti-spoofing and annotation validation matrix ---
 	badPodCases := []struct {
 		name   string
 		mutate func(*corev1.Pod)
 	}{
-		{"lower-cap-sys-admin", func(p *corev1.Pod) {
-			p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
-				Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"cap_sys_admin"}},
-			}
-		}},
-		{"mixed-cap-all", func(p *corev1.Pod) {
-			p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
-				Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"Cap_ALL"}},
-			}
-		}},
-		{"cap-setuid", func(p *corev1.Pod) {
-			p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
-				Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SETUID"}},
-			}
-		}},
-		{"host-port", func(p *corev1.Pod) {
-			p.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 8080, HostPort: 18080}}
-		}},
-		{"allow-privesc", func(p *corev1.Pod) {
-			p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{AllowPrivilegeEscalation: new(true)}
-		}},
-		{"selinux-spct", func(p *corev1.Pod) {
-			p.Spec.SecurityContext.SELinuxOptions = &corev1.SELinuxOptions{Type: "spc_t"}
-		}},
-		{"host-network", func(p *corev1.Pod) { p.Spec.HostNetwork = true }},
-		{"host-pid", func(p *corev1.Pod) { p.Spec.HostPID = true }},
-		{"host-ipc", func(p *corev1.Pod) { p.Spec.HostIPC = true }},
-		{"host-path", func(p *corev1.Pod) {
-			p.Spec.Volumes = []corev1.Volume{{Name: "hp", HostPath: &corev1.HostPathVolumeSource{Path: "/tmp"}}}
-		}},
-		{"unmasked-proc", func(p *corev1.Pod) {
-			unm := corev1.UnmaskedProcMount
-			p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{ProcMount: &unm}
-		}},
-		{"mount-var-run", func(p *corev1.Pod) {
-			p.Spec.Volumes = []corev1.Volume{{Name: "v", EmptyDir: &corev1.EmptyDirVolumeSource{}}}
-			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "v", MountPath: "/var/run"}}
-		}},
-		{"hijack-runtime-bin", func(p *corev1.Pod) {
-			p.Spec.Volumes = []corev1.Volume{{Name: naming.RuntimeVolumeName, EmptyDir: &corev1.EmptyDirVolumeSource{}}}
-			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: naming.RuntimeVolumeName, MountPath: "/var/run/training/bin"}}
-		}},
-		{"writable-ssh-keys", func(p *corev1.Pod) {
-			p.Spec.Volumes = []corev1.Volume{{Name: naming.SSHKeyVolumeName, Secret: &corev1.SecretVolumeSource{SecretName: "k"}}}
-			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: naming.SSHKeyVolumeName, MountPath: "/var/run/training/ssh-keys"}}
-		}},
-		{"root-user-denied", func(p *corev1.Pod) {
-			p.Spec.SecurityContext = &corev1.PodSecurityContext{RunAsUser: new(int64(0))}
-		}},
 		{"spoof-jobset-name", func(p *corev1.Pod) {
 			p.Labels = map[string]string{jobsetv1alpha2.JobSetNameKey: "nonexistent-js", enhancer.AnnEnabled: e2eValTrue}
-			p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: new(true)}
+		}},
+		{"spoof-task-label", func(p *corev1.Pod) {
+			p.Labels = map[string]string{render.TaskLabel: "forged-task"}
+		}},
+		{"spoof-managed-by-controller", func(p *corev1.Pod) {
+			p.Labels = map[string]string{render.ManagedByLabel: render.ManagedByValue}
+			p.Annotations = map[string]string{enhancer.AnnEnabled: enhValFalse}
 		}},
 		{"unknown-enhancer-ann", func(p *corev1.Pod) {
 			p.Annotations = map[string]string{enhancer.Prefix + "bogus-key": e2eValTrue}
@@ -679,13 +623,13 @@ func TestE2E_Enhancer_SecurityMatrix_AntiSpoofing_And_AntiPoisoning(t *testing.T
 		})
 	}
 
-	// --- B. JobSet guardrail, spoofed OwnerRef, UPDATE marker tamper & bad expose-ports ---
+	// --- B. JobSet spoofed OwnerRef, UPDATE marker tamper & bad expose-ports ---
 	makeNonRootJS := func(name string, anns map[string]string) *jobsetv1alpha2.JobSet {
 		js := makeEnhancerJobSet(ns, name, "", anns, enhRoleTrainer, 1, []string{"true"}, nil)
 		js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.SecurityContext = validNonRootSC.DeepCopy()
 		return js
 	}
-	// 1. JobSet with forged TrainTask OwnerRef + privileged container -> DENIED!
+	// 1. JobSet with forged TrainTask OwnerRef + reserved TrainTask label -> DENIED!
 	spoofJS := makeNonRootJS("spoof-tt-owner", nil)
 	spoofJS.Labels = map[string]string{render.TaskLabel: "fake-tt"}
 	spoofJS.OwnerReferences = []metav1.OwnerReference{{
@@ -695,11 +639,8 @@ func TestE2E_Enhancer_SecurityMatrix_AntiSpoofing_And_AntiPoisoning(t *testing.T
 		UID:        types.UID("00000000-0000-0000-0000-000000000099"),
 		Controller: new(true),
 	}}
-	spoofJS.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
-		Privileged: new(true),
-	}
 	if err := e2eClient.Create(ctx, spoofJS); err == nil {
-		t.Fatal("expected JobSet with forged TrainTask OwnerRef + privileged container to be DENIED")
+		t.Fatal("expected JobSet with forged TrainTask OwnerRef + reserved label to be DENIED")
 	}
 
 	// 2. JobSet with bad expose-ports (numeric-only / double-hyphen) -> DENIED!

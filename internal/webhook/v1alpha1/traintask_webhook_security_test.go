@@ -26,9 +26,8 @@ import (
 func TestWebhookSecurityGuardrails(t *testing.T) {
 	ctx := context.Background()
 	w := &TrainTaskWebhook{
-		EnforceDefaultQueue:       true,
-		AllowCustomServiceAccount: false,
-		AllowHostNetwork:          true,
+		EnforceDefaultQueue: true,
+		AllowHostNetwork:    true,
 	}
 
 	// Queue opt-out rejected when EnforceDefaultQueue=true.
@@ -38,11 +37,11 @@ func TestWebhookSecurityGuardrails(t *testing.T) {
 		t.Fatal("expected queue opt-out rejected when EnforceDefaultQueue=true")
 	}
 
-	// Custom serviceAccount rejected unless operator opts in.
+	// Invalid serviceAccountName DNS-1123 format rejected.
 	saTask := validTask()
-	saTask.Spec.ServiceAccountName = "custom-sa"
+	saTask.Spec.ServiceAccountName = "INVALID_SA"
 	if _, err := w.ValidateCreate(ctx, saTask); err == nil {
-		t.Fatal("expected custom serviceAccount rejected when AllowCustomServiceAccount=false")
+		t.Fatal("expected invalid serviceAccountName rejected")
 	}
 
 	// Internal Kueue labels/annotations rejected.

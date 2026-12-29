@@ -244,9 +244,9 @@ func rolePodSpec(
 		rc := spec.RuntimeClassName
 		podSpec.RuntimeClassName = &rc
 	}
-	saName := opts.ServiceAccountName
-	if opts.AllowCustomServiceAccount && spec.ServiceAccountName != "" {
-		saName = spec.ServiceAccountName
+	saName := spec.ServiceAccountName
+	if saName == "" {
+		saName = opts.ServiceAccountName
 	}
 	if saName != "" {
 		podSpec.ServiceAccountName = saName

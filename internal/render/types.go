@@ -159,7 +159,6 @@ type Options struct {
 	SharedMemoryRatio              float64
 	DefaultSharedMemorySize        string
 	ServiceAccountName             string
-	AllowCustomServiceAccount      bool
 	DefaultQueueName               string
 	EnforceDefaultQueue            bool
 	RecoveryPriorityClass          string

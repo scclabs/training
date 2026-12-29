@@ -46,7 +46,6 @@ import (
 	"github.com/scclabs/training/internal/metrics"
 	"github.com/scclabs/training/internal/render"
 	webhookv1alpha1 "github.com/scclabs/training/internal/webhook/v1alpha1"
-	"github.com/scclabs/training/pkg/policy"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -96,10 +95,6 @@ func main() {
 		setupLog.Error(err, "Invalid render configuration")
 		os.Exit(1)
 	}
-
-	deniedPriorityClasses := splitList(f.DeniedPriorityClasses)
-	allowedRuntimeClasses := splitList(f.AllowedRuntimeClasses)
-	allowedSchedulers := splitList(f.AllowedSchedulers)
 
 	tlsOpts := []func(*tls.Config){
 		func(c *tls.Config) {
@@ -171,7 +166,6 @@ func main() {
 	if err := setupControllersAndWebhooks(
 		signalCtx, mgr, f, renderOpts, enforceQueue,
 		unhealthyConditionRules, unhealthyTaintRules, extraFaultPatterns,
-		deniedPriorityClasses, allowedRuntimeClasses, allowedSchedulers,
 	); err != nil {
 		setupLog.Error(err, "Failed to configure controllers or webhooks")
 		os.Exit(1)
@@ -210,7 +204,6 @@ func setupControllersAndWebhooks(
 	unhealthyConditionRules []controller.NodeConditionRule,
 	unhealthyTaintRules []controller.NodeTaintRule,
 	extraFaultPatterns []*regexp.Regexp,
-	deniedPriorityClasses, allowedRuntimeClasses, allowedSchedulers []string,
 ) error {
 	var metricsCollector prometheus.Collector
 	if f.EnableTrainTask {
@@ -261,11 +254,7 @@ func setupControllersAndWebhooks(
 			APIReader:                       mgr.GetAPIReader(),
 			Scheme:                          mgr.GetScheme(),
 			Options:                         renderOpts,
-			RequireNonRoot:                  f.RequireNonRoot,
 			DisableAutoSSHSecret:            !f.AutoSSHSecret,
-			DeniedPriorityClasses:           deniedPriorityClasses,
-			AllowedRuntimeClasses:           allowedRuntimeClasses,
-			AllowedSchedulers:               allowedSchedulers,
 			DefaultTTLSecondsAfterFinished:  defaultTTLPtr,
 			DeleteFinishedTasksAfterSeconds: deleteFinishedPtr,
 			UnhealthyNodeConditions:         unhealthyConditionRules,
@@ -289,19 +278,9 @@ func setupControllersAndWebhooks(
 		DefaultPreflightMinReplicas:    renderOpts.DefaultPreflightMinReplicas,
 		DefaultPreflightTimeoutSeconds: renderOpts.DefaultPreflightTimeoutSeconds,
 		PreflightSettleDuration:        preflightSettle,
-		EnforceGuardrails:              f.EnhancerEnforceGuardrails,
-		Guardrails: policy.GuardrailOptions{
-			RequireNonRoot:            f.RequireNonRoot,
-			AllowHostNetwork:          f.AllowHostNetwork,
-			AllowCustomServiceAccount: f.AllowCustomServiceAccount,
-			DefaultServiceAccount:     f.WorkerServiceAccount,
-			DeniedPriorityClasses:     deniedPriorityClasses,
-			AllowedRuntimeClasses:     allowedRuntimeClasses,
-			AllowedSchedulers:         allowedSchedulers,
-		},
-		UnhealthyNodeConditions: unhealthyConditionRules,
-		UnhealthyNodeTaints:     unhealthyTaintRules,
-		ExtraNodeFaultPatterns:  extraFaultPatterns,
+		UnhealthyNodeConditions:        unhealthyConditionRules,
+		UnhealthyNodeTaints:            unhealthyTaintRules,
+		ExtraNodeFaultPatterns:         extraFaultPatterns,
 	}
 
 	if f.EnableEnhancer {
@@ -321,15 +300,10 @@ func setupControllersAndWebhooks(
 			if err := webhookv1alpha1.SetupTrainTaskWebhookWithValidator(mgr, &webhookv1alpha1.TrainTaskWebhook{
 				DefaultQueueName:            f.DefaultQueueName,
 				EnforceDefaultQueue:         enforceQueue,
-				AllowCustomServiceAccount:   f.AllowCustomServiceAccount,
 				AllowHostNetwork:            f.AllowHostNetwork,
-				RequireNonRoot:              f.RequireNonRoot,
 				DisableAutoSSHSecret:        !f.AutoSSHSecret,
 				RuntimeImageDisabled:        !render.UsesBuiltinRuntime(renderOpts),
 				DefaultPreflightMinReplicas: renderOpts.DefaultPreflightMinReplicas,
-				DeniedPriorityClasses:       deniedPriorityClasses,
-				AllowedRuntimeClasses:       allowedRuntimeClasses,
-				AllowedSchedulers:           allowedSchedulers,
 				PassthroughLabelPrefixes:    renderOpts.PassthroughLabelPrefixes,
 				GPUResourceNames:            renderOpts.EffectiveGPUResourceNames(),
 				RDMAResourceName:            renderOpts.RDMAResourceName,

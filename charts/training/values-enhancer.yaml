@@ -13,7 +13,7 @@ traintask:
 enhancer:
   enabled: true
   defaultPreflight: true
-  enforceGuardrails: true
+  # Cluster-level PodSpec security policies are delegated to PSA / ValidatingAdmissionPolicy / Kyverno / OPA.
   webhookFailurePolicy: Ignore
   podWebhook:
     enabled: true

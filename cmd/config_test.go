@@ -123,6 +123,9 @@ extraNodeFaultPatterns:
 		"unknownKey: 123\n",
 		"enableWorkspaceIntegration: true\n",
 		"spotPriorityClass: low\n",
+		"requireNonRoot: true\n",
+		"allowCustomServiceAccount: true\n",
+		"enhancerEnforceGuardrails: true\n",
 	}
 	for _, badYAML := range badYAMLs {
 		badCfg := filepath.Join(t.TempDir(), "bad.yaml")
@@ -302,6 +305,12 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 		"vtraintask.training.scclabs.dev",
 		"reinvocationPolicy: IfNeeded",
 		"- traintasks\n",
+		"--enhancer-enforce-guardrails=",
+		"--require-non-root=",
+		"--denied-priority-classes=",
+		"--allowed-runtime-classes=",
+		"--allowed-schedulers=",
+		"--allow-custom-service-account=",
 	} {
 		if strings.Contains(enhancerText, absent) {
 			t.Fatalf("values-enhancer.yaml must omit %q", absent)
@@ -311,7 +320,6 @@ func TestHelmChartStandaloneProductionAndWorkspaceOverlays(t *testing.T) {
 		"--enable-traintask=false",
 		"--enable-enhancer=true",
 		"--enhancer-default-preflight=true",
-		"--enhancer-enforce-guardrails=true",
 		"--enhancer-pod-webhook=true",
 		"kind: MutatingWebhookConfiguration",
 		"mjobset.enhancer.training.scclabs.dev",

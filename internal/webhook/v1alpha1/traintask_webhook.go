@@ -34,15 +34,10 @@ import (
 type TrainTaskWebhook struct {
 	DefaultQueueName            string
 	EnforceDefaultQueue         bool
-	AllowCustomServiceAccount   bool
 	AllowHostNetwork            bool
-	RequireNonRoot              bool
 	DisableAutoSSHSecret        bool
 	RuntimeImageDisabled        bool
 	DefaultPreflightMinReplicas int32
-	DeniedPriorityClasses       []string
-	AllowedRuntimeClasses       []string
-	AllowedSchedulers           []string
 	PassthroughLabelPrefixes    []string
 	GPUResourceNames            []string
 	RDMAResourceName            string
@@ -66,15 +61,10 @@ func (w *TrainTaskWebhook) options() validation.Options {
 	return validation.Options{
 		DefaultQueueName:            w.DefaultQueueName,
 		EnforceDefaultQueue:         w.EnforceDefaultQueue,
-		AllowCustomServiceAccount:   w.AllowCustomServiceAccount,
 		AllowHostNetwork:            w.AllowHostNetwork,
-		RequireNonRoot:              w.RequireNonRoot,
 		DisableAutoSSHSecret:        w.DisableAutoSSHSecret,
 		RuntimeImageDisabled:        w.RuntimeImageDisabled,
 		DefaultPreflightMinReplicas: w.DefaultPreflightMinReplicas,
-		DeniedPriorityClasses:       w.DeniedPriorityClasses,
-		AllowedRuntimeClasses:       w.AllowedRuntimeClasses,
-		AllowedSchedulers:           w.AllowedSchedulers,
 		PassthroughLabelPrefixes:    w.PassthroughLabelPrefixes,
 		GPUResourceNames:            w.GPUResourceNames,
 		RDMAResourceName:            w.RDMAResourceName,

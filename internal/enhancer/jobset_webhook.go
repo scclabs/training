@@ -35,7 +35,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -47,7 +46,6 @@ import (
 	"github.com/scclabs/training/internal/render"
 	"github.com/scclabs/training/internal/runtimehelper"
 	"github.com/scclabs/training/pkg/naming"
-	"github.com/scclabs/training/pkg/policy"
 )
 
 var enhancerWebhookLog = logf.Log.WithName("enhancer-webhook")
@@ -129,7 +127,7 @@ func isVerifiedTrainTaskJobSet(
 	}
 	// When an authoritative live APIReader is wired (production/envtest), confirm that the
 	// referenced TrainTask actually exists in the same namespace with matching UID so tenants
-	// cannot forge a fake TrainTask OwnerReference to bypass enhancer guardrails.
+	// cannot forge a fake TrainTask OwnerReference to spoof TrainTask ownership.
 	if apiReader == nil || namespace == "" {
 		return true
 	}
@@ -861,8 +859,8 @@ func hasInitContainer(inits []corev1.Container, name string) bool {
 	return findContainer(inits, name) != nil
 }
 
-// JobSetValidator validates enhancer annotations and enforces cluster PodSpec security guardrails
-// on opted-in external JobSets.
+// JobSetValidator validates enhancer annotations and enforces ownership/marker anti-spoofing
+// on external JobSets (PodSpec security policies are delegated to cluster PSA/VAP/Kyverno/OPA).
 type JobSetValidator struct {
 	Client    client.Reader
 	APIReader client.Reader
@@ -905,23 +903,8 @@ func (v *JobSetValidator) handleCreate(ctx context.Context, req admission.Reques
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
 	}
-	pol, err := ResolvePolicyFor(js.ObjectMeta, nsLabels, v.Options, false, v.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(js.ObjectMeta))
-	if err != nil {
+	if _, err := ResolvePolicyFor(js.ObjectMeta, nsLabels, v.Options, false, v.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(js.ObjectMeta)); err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
-	}
-	if !pol.EnforceGuardrails {
-		return admission.Allowed("")
-	}
-
-	var errs field.ErrorList
-	for i := range js.Spec.ReplicatedJobs {
-		rj := &js.Spec.ReplicatedJobs[i]
-		p := field.NewPath("spec", "replicatedJobs").Index(i).Child("template", "spec", "template", "spec")
-		errs = append(errs, policy.ValidatePodSpec(&rj.Template.Spec.Template.Spec, p, v.Options.Guardrails)...)
-	}
-	if len(errs) > 0 {
-		metrics.RecordEnhancerMutation("JobSet", "guardrails_denied")
-		return admission.Denied(errs.ToAggregate().Error())
 	}
 	return admission.Allowed("")
 }
@@ -970,22 +953,8 @@ func (v *JobSetValidator) handleUpdate(ctx context.Context, req admission.Reques
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("lookup namespace %q: %w", req.Namespace, err))
 	}
-	pol, err := ResolvePolicyFor(newJS.ObjectMeta, nsLabels, v.Options, false, v.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(newJS.ObjectMeta))
-	if err != nil {
+	if _, err := ResolvePolicyFor(newJS.ObjectMeta, nsLabels, v.Options, false, v.Options.DisableTrainTaskOwnership && isTrainTaskOwnedInPureMode(newJS.ObjectMeta)); err != nil {
 		return admission.Denied(fmt.Sprintf("invalid training enhancer configuration: %v", err))
-	}
-	if !pol.EnforceGuardrails {
-		return admission.Allowed("")
-	}
-	var errs field.ErrorList
-	for i := range newJS.Spec.ReplicatedJobs {
-		rj := &newJS.Spec.ReplicatedJobs[i]
-		p := field.NewPath("spec", "replicatedJobs").Index(i).Child("template", "spec", "template", "spec")
-		errs = append(errs, policy.ValidatePodSpec(&rj.Template.Spec.Template.Spec, p, v.Options.Guardrails)...)
-	}
-	if len(errs) > 0 {
-		metrics.RecordEnhancerMutation("JobSet", "guardrails_denied")
-		return admission.Denied(errs.ToAggregate().Error())
 	}
 	return admission.Allowed("")
 }

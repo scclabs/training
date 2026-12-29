@@ -1,7 +1,8 @@
 # External Mutating Webhook (Workspace / ModelDock / DataDock) integration overlay:
 # Disables default CPU/memory injection so external webhooks expand role podLabels
 # and podAnnotations without conflicts, while training reads back resolved resources &
-# GPU models from JobSet.
+# GPU models from JobSet. Cluster-level PodSpec security guardrails and tenant RBAC
+# are centrally enforced by Workspace (PSA + ValidatingAdmissionPolicies).
 controller:
   defaultWorkerCPU: ""
   defaultWorkerMemory: ""
